@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/app", "crates/app-service", "crates/platform"]
+members = [
+    "crates/app",
+    "crates/app-service",
+    "crates/core-manager",
+    "crates/platform",
+]
 resolver = "2"
 
 [workspace.package]
@@ -10,8 +15,26 @@ rust-version = "1.100"
 [workspace.dependencies]
 anyhow = "1"
 async-channel = "2"
+base64 = "0.22"
+percent-encoding = "2"
 raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "gzip",
+    "brotli",
+    "zstd",
+    "stream",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+sha2 = "0.10"
+thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+tokio-util = "0.7"
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
 single-instance = "0.3"
 tray-icon = "0"
 windows-sys = { version = "0.61", features = [

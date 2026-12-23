@@ -1,0 +1,242 @@
+use std::fmt;
+use std::path::PathBuf;
+
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::download::{DownloadedSubscription, SubscriptionDownloader};
+use crate::error::{DownloadError, StoreError, SubscriptionError};
+use crate::link_parse::SkippedEntry;
+use crate::metadata::SubscriptionMetadata;
+use crate::profile::{ProfileKind, ProfileStore};
+use crate::subscription::{ParseLimits, SourceFormat, parse_subscription};
+
+#[derive(Clone)]
+pub struct RemoteFetchRequest<'a> {
+    pub profile_id: Option<&'a str>,
+    pub name_hint: &'a str,
+    pub url: &'a str,
+}
+
+impl fmt::Debug for RemoteFetchRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteFetchRequest")
+            .field("profile_id", &self.profile_id)
+            .field("name_hint", &self.name_hint)
+            .field("url", &"<redacted>")
+            .finish()
+    }
+}
+
+pub struct ProfileFetchOutcome {
+    pub profile_id: String,
+    pub source_revision: String,
+    pub revision_path: PathBuf,
+    pub active_revision: Option<String>,
+    pub content_sha256: String,
+    pub format: SourceFormat,
+    pub imported_count: usize,
+    pub skipped: Vec<SkippedEntry>,
+    pub metadata: SubscriptionMetadata,
+}
+
+impl fmt::Debug for ProfileFetchOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileFetchOutcome")
+            .field("profile_id", &self.profile_id)
+            .field("source_revision", &self.source_revision)
+            .field("active_revision", &self.active_revision)
+            .field("format", &self.format)
+            .field("imported_count", &self.imported_count)
+            .field("skipped_count", &self.skipped.len())
+            .finish()
+    }
+}
+
+impl ProfileFetchOutcome {
+    pub fn skipped_count(&self) -> usize {
+        self.skipped.len()
+    }
+}
+
+pub struct ProfileService {
+    store: ProfileStore,
+    downloader: SubscriptionDownloader,
+    proxy_downloader: Option<SubscriptionDownloader>,
+    parse_limits: ParseLimits,
+}
+
+impl ProfileService {
+    pub fn new(store: ProfileStore, downloader: SubscriptionDownloader) -> Self {
+        Self {
+            store,
+            downloader,
+            proxy_downloader: None,
+            parse_limits: ParseLimits::default(),
+        }
+    }
+
+    pub fn with_proxy_fallback_downloader(mut self, fallback: SubscriptionDownloader) -> Self {
+        self.proxy_downloader = Some(fallback);
+        self
+    }
+
+    pub fn with_parse_limits(mut self, limits: ParseLimits) -> Self {
+        self.parse_limits = limits;
+        self
+    }
+
+    pub fn store(&self) -> &ProfileStore {
+        &self.store
+    }
+
+    pub async fn refresh_remote(
+        &self,
+        request: &RemoteFetchRequest<'_>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        tracing::debug!(
+            has_existing_profile = request.profile_id.is_some(),
+            "starting subscription refresh"
+        );
+        let downloaded = self
+            .downloader
+            .download_with_fallback(request.url, self.proxy_downloader.as_ref(), cancel)
+            .await
+            .inspect_err(|err| {
+                tracing::debug!(
+                    error_kind = download_error_kind(err),
+                    "subscription download failed"
+                );
+            })?;
+        self.persist_downloaded(request, downloaded)
+    }
+
+    pub async fn refresh_profile(
+        &self,
+        profile_id: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        crate::paths::validate_id(profile_id, "profile")?;
+        let entry =
+            self.store
+                .find_profile(profile_id)?
+                .ok_or_else(|| StoreError::ProfileNotFound {
+                    profile_id: profile_id.to_string(),
+                })?;
+        let url = entry.url.filter(|u| !u.trim().is_empty()).ok_or_else(|| {
+            StoreError::RemoteUrlMissing {
+                profile_id: profile_id.to_string(),
+            }
+        })?;
+        tracing::debug!(profile_id = %profile_id, "refreshing stored remote profile");
+        let request = RemoteFetchRequest {
+            profile_id: Some(profile_id),
+            name_hint: &entry.name,
+            url: &url,
+        };
+        self.refresh_remote(&request, cancel).await
+    }
+
+    pub fn import_local_links(
+        &self,
+        name: &str,
+        text: &str,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        let normalized = parse_subscription(text.as_bytes(), &self.parse_limits)?;
+        let profile_id = Uuid::new_v4().to_string();
+        let stored = self.store.save_source_revision(
+            &profile_id,
+            name,
+            ProfileKind::Local,
+            None,
+            &normalized,
+            &SubscriptionMetadata::default(),
+        )?;
+        let active_revision = self
+            .store
+            .find_profile(&profile_id)?
+            .and_then(|p| p.active_revision);
+        Ok(ProfileFetchOutcome {
+            profile_id: stored.profile_id,
+            source_revision: stored.source_revision,
+            revision_path: stored.path,
+            active_revision,
+            content_sha256: stored.content_sha256,
+            format: stored.format,
+            imported_count: stored.imported_count,
+            skipped: stored.skipped,
+            metadata: SubscriptionMetadata::default(),
+        })
+    }
+
+    pub fn commit_active_revision(
+        &self,
+        profile_id: &str,
+        source_revision: &str,
+        make_active_profile: bool,
+    ) -> Result<(), StoreError> {
+        self.store
+            .commit_active_revision(profile_id, source_revision, make_active_profile)
+    }
+
+    fn persist_downloaded(
+        &self,
+        request: &RemoteFetchRequest<'_>,
+        downloaded: DownloadedSubscription,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        if let Some(id) = request.profile_id {
+            crate::paths::validate_id(id, "profile")?;
+        }
+        let normalized = parse_subscription(downloaded.body(), &self.parse_limits)?;
+        let metadata = downloaded.metadata;
+        let profile_id = request
+            .profile_id
+            .map(str::to_string)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let kind = ProfileKind::Remote;
+
+        if request.profile_id.is_some() && self.store.find_profile(&profile_id)?.is_none() {
+            return Err(StoreError::ProfileNotFound { profile_id }.into());
+        }
+
+        let stored = self.store.save_source_revision(
+            &profile_id,
+            request.name_hint,
+            kind,
+            Some(request.url),
+            &normalized,
+            &metadata,
+        )?;
+        let active_revision = self
+            .store
+            .find_profile(&profile_id)?
+            .and_then(|p| p.active_revision);
+
+        Ok(ProfileFetchOutcome {
+            profile_id: stored.profile_id,
+            source_revision: stored.source_revision,
+            revision_path: stored.path,
+            active_revision,
+            content_sha256: stored.content_sha256,
+            format: stored.format,
+            imported_count: stored.imported_count,
+            skipped: stored.skipped,
+            metadata,
+        })
+    }
+}
+
+fn download_error_kind(err: &DownloadError) -> &'static str {
+    match err {
+        DownloadError::InvalidUrl => "invalid_url",
+        DownloadError::UnsupportedScheme { .. } => "unsupported_scheme",
+        DownloadError::HttpStatus { .. } => "http_status",
+        DownloadError::Timeout { .. } => "timeout",
+        DownloadError::TooManyRedirects { .. } => "too_many_redirects",
+        DownloadError::Redirect { .. } => "redirect",
+        DownloadError::BodyTooLarge { .. } => "body_too_large",
+        DownloadError::Cancelled => "cancelled",
+        DownloadError::Transport { .. } => "transport",
+    }
+}
