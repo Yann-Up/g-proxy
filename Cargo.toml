@@ -1,0 +1,40 @@
+[workspace]
+members = ["crates/app", "crates/app-service", "crates/platform"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+anyhow = "1"
+async-channel = "2"
+raw-window-handle = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+single-instance = "0.3"
+tray-icon = "0"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev.package.gpui]
+opt-level = 3
+
+[profile.dev.package.gpui_platform]
+opt-level = 3
+
+[profile.dev.package.gpui_sum_tree]
+opt-level = 3
+
+[profile.dev.package.gpui_util]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,6 @@
+/target
+/resources/core/*.exe
+/resources/core/*.metadb
+/resources/core/*.dat
+/resources/core/*.mmdb
+/data/
