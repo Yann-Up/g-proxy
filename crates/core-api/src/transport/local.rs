@@ -79,6 +79,8 @@ impl LocalTransport {
 
         let client = reqwest::Client::builder()
             .no_proxy()
+            // Fresh loopback TCP connection per request avoids reusing sockets closed by mihomo reload.
+            .pool_max_idle_per_host(0)
             .default_headers(default_headers)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
             .timeout(timeout)
@@ -144,6 +146,9 @@ impl LocalTransport {
             None => req,
         };
         let resp = req.send().await.map_err(|e| self.map_reqwest(e))?;
+        if !resp.status().is_success() {
+            return Err(self.http_error(resp).await);
+        }
         let bytes = read_body_limited(resp, MAX_JSON_BODY_BYTES, self.core_generation).await?;
         serde_json::from_slice(&bytes).map_err(|e| {
             self.tagged(ApiError::new(ApiErrorKind::InvalidResponse {

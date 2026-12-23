@@ -391,6 +391,53 @@ async fn non_2xx_json_text_errors_and_redacted_decode_errors() {
 }
 
 #[tokio::test]
+async fn json_get_apis_reject_non_2xx_even_when_body_decodes() {
+    let server = spawn_mock(|rec| {
+        let path = rec.target.split('?').next().unwrap_or("");
+        match path {
+            "/version" => MockResponse::json(401, r#"{"message":"unauthorized"}"#),
+            "/configs" => MockResponse::json(400, r#"{"mixed-port":1234,"mode":"global"}"#),
+            "/proxies" => MockResponse::json(401, r#"{"proxies":{}}"#),
+            p if p.starts_with("/proxies/") && p.ends_with("/delay") => {
+                MockResponse::json(400, r#"{"delay":999}"#)
+            }
+            p if p.starts_with("/group/") && p.ends_with("/delay") => {
+                MockResponse::json(401, r#"{"A":50}"#)
+            }
+            _ => MockResponse::empty(404),
+        }
+    })
+    .await;
+    let transport = LocalTransport::with_base_url(server.url.clone(), "bad-secret").unwrap();
+
+    let v = transport.version().await.unwrap_err();
+    assert_eq!(v.status(), Some(401), "version must reject 401: {v:?}");
+    assert!(v.to_string().contains("unauthorized"));
+
+    let c = transport.configs().await.unwrap_err();
+    assert_eq!(c.status(), Some(400), "configs must reject 400: {c:?}");
+
+    let p = transport.proxies().await.unwrap_err();
+    assert_eq!(p.status(), Some(401), "proxies must reject 401: {p:?}");
+
+    let nd = transport
+        .node_delay("A", "http://127.0.0.1:1/x", 1000)
+        .await
+        .unwrap_err();
+    assert_eq!(nd.status(), Some(400), "node_delay must reject 400: {nd:?}");
+
+    let gd = transport
+        .group_delay("Proxy", "http://127.0.0.1:1/x", 1000)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        gd.status(),
+        Some(401),
+        "group_delay must reject 401: {gd:?}"
+    );
+}
+
+#[tokio::test]
 async fn timeouts_carry_core_generation_and_no_url_leak() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

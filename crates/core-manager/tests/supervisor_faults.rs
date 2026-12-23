@@ -1,0 +1,700 @@
+//! Deterministic fault-injection regressions driven by the scripted loopback `fake-mihomo` binary.
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use core_manager::merge::sha256_hex;
+use core_manager::settings::SettingsStore;
+use core_manager::supervisor::{CandidateInput, CoreState, CoreSupervisor, SupervisorOptions};
+use core_manager::transaction::{OperationStatus, RuntimeStore, reconcile_committed_metadata};
+use core_manager::{
+    AppPaths, AppSettings, ParseLimits, ProfileKind, ProfileStore, SubscriptionMetadata,
+    parse_subscription,
+};
+use serde_json::{Value, json};
+
+fn fake_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_fake-mihomo"))
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn settings_free() -> AppSettings {
+    AppSettings {
+        mixed_port: free_port(),
+        controller_port: free_port(),
+        ..AppSettings::default()
+    }
+}
+
+fn base_yaml() -> String {
+    "mode: rule\nallow-lan: false\nproxies:\n  - {name: A, type: direct}\n  - {name: B, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [A, B]}\nrules:\n  - MATCH,Proxy\n".to_string()
+}
+
+fn candidate(s: &AppSettings) -> CandidateInput {
+    CandidateInput {
+        source_yaml: Some(base_yaml()),
+        merge_yaml: None,
+        settings: s.core_settings_snapshot(),
+        profile_id: None,
+        source_revision: None,
+        settings_revision: 1,
+        op_seq: 1,
+    }
+}
+
+fn make_options(bin: &Path, s: &AppSettings, verify_ms: u64) -> SupervisorOptions {
+    SupervisorOptions::new(bin.to_path_buf(), s.clone())
+        .with_auto_restart(false)
+        .with_max_port_attempts(4)
+        .with_timeouts(
+            Duration::from_secs(8),
+            Duration::from_millis(50),
+            Duration::from_millis(verify_ms),
+        )
+}
+
+fn behavior_path(paths: &AppPaths) -> PathBuf {
+    paths.core_data_dir().join("fake-behavior.json")
+}
+
+fn write_behavior(paths: &AppPaths, v: &Value) {
+    std::fs::create_dir_all(paths.core_data_dir()).unwrap();
+    let p = behavior_path(paths);
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap()).unwrap();
+    std::fs::rename(tmp, p).unwrap();
+}
+
+fn read_stats(paths: &AppPaths) -> Value {
+    let p = paths.core_data_dir().join("fake-stats.json");
+    serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+fn spawn_log_pids(paths: &AppPaths) -> Vec<u32> {
+    let p = paths.core_data_dir().join("fake-spawns.log");
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect()
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    unsafe {
+        let h = OpenProcess(0x0010_0000, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let res = WaitForSingleObject(h, 0);
+        CloseHandle(h);
+        res == WAIT_TIMEOUT
+    }
+}
+
+#[cfg(not(windows))]
+fn process_alive(_pid: u32) -> bool {
+    false
+}
+
+fn prev_yaml_path(paths: &AppPaths, generation: &str) -> PathBuf {
+    paths.generation_yaml(generation).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_non2xx_unchanged_direct_reject_without_reload() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let core0 = st0.last_core_generation.clone().unwrap();
+
+    write_behavior(&paths, &json!({ "id": "rej", "mode": "reject_unchanged" }));
+    let mut input = candidate(&s);
+    input.merge_yaml = Some("prepend-rules:\n  - DOMAIN-SUFFIX,new.example,DIRECT\n".to_string());
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert!(state.pending.is_none(), "pending cleared on direct Reject");
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::Rejected
+    );
+    let stats = read_stats(&paths);
+    assert_eq!(
+        stats["puts"].as_u64(),
+        Some(1),
+        "direct Reject must NOT issue reload PUT"
+    );
+    assert_eq!(
+        stats["loaded_file"].as_str(),
+        Some(format!("{gen0}.yaml").as_str())
+    );
+    assert_eq!(
+        sup.status().last_core_generation.as_deref(),
+        Some(&core0[..])
+    );
+    assert!(matches!(sup.status().state, CoreState::Running { .. }));
+
+    sup.stop().await.unwrap();
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_non2xx_partial_effect_rolls_back_previous_generation() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let core0 = st0.last_core_generation.clone().unwrap();
+
+    // Partial effect changes loaded_file while mixed-port/mode/allow-lan remain equal to previous active.
+    write_behavior(
+        &paths,
+        &json!({ "id": "part", "mode": "reject_partial", "times": 1 }),
+    );
+    let mut input = candidate(&s);
+    input.merge_yaml =
+        Some("prepend-rules:\n  - DOMAIN-SUFFIX,partial.example,DIRECT\n".to_string());
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(
+        err.to_string().contains("rolled back"),
+        "expected rollback: {err}"
+    );
+
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert!(state.pending.is_none());
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::RolledBack,
+        "partial non-2xx must be RolledBack, not direct Rejected"
+    );
+    let stats = read_stats(&paths);
+    assert_eq!(
+        stats["puts"].as_u64(),
+        Some(2),
+        "expected candidate PUT + one rollback reload PUT"
+    );
+    assert_eq!(
+        stats["loaded_file"].as_str(),
+        Some(format!("{gen0}.yaml").as_str())
+    );
+    assert_eq!(
+        sup.status().last_core_generation.as_deref(),
+        Some(&core0[..])
+    );
+
+    sup.stop().await.unwrap();
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_204_verify_failure_rolls_back_with_previous_reload() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 1200)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let core0 = st0.last_core_generation.clone().unwrap();
+
+    // 204 returned but fake ignores candidate mode change -> Verify sees mode mismatch and times out.
+    write_behavior(
+        &paths,
+        &json!({ "id": "noop", "mode": "accept_noop", "times": 1, "after": "normal" }),
+    );
+    let mut input = candidate(&s);
+    input.settings.mode = "global".to_string();
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(err.to_string().contains("rolled back"), "got: {err}");
+
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert!(state.pending.is_none());
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::RolledBack
+    );
+    let stats = read_stats(&paths);
+    assert_eq!(
+        stats["puts"].as_u64(),
+        Some(2),
+        "post-204 failure must issue previous reload PUT"
+    );
+    assert_eq!(
+        stats["mode"].as_str(),
+        Some("rule"),
+        "rollback restored previous mode"
+    );
+    assert_eq!(
+        stats["loaded_file"].as_str(),
+        Some(format!("{gen0}.yaml").as_str())
+    );
+    assert_eq!(
+        sup.status().last_core_generation.as_deref(),
+        Some(&core0[..])
+    );
+
+    sup.stop().await.unwrap();
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_reload_failure_restarts_previous_active_with_new_process() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 1500)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let core0 = st0.last_core_generation.clone().unwrap();
+    let pid0 = st0.pid.unwrap();
+
+    write_behavior(
+        &paths,
+        &json!({ "id": "p", "mode": "reject_partial", "times": 1, "after": "fail_500" }),
+    );
+    let mut input = candidate(&s);
+    input.settings.mode = "direct".to_string();
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(
+        err.to_string().contains("rolled back"),
+        "expected rollback: {err}"
+    );
+
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert!(state.pending.is_none());
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::RolledBack
+    );
+    let st1 = sup.status();
+    assert_ne!(st1.last_core_generation.as_deref(), Some(&core0[..]));
+    assert_ne!(st1.pid, Some(pid0));
+    assert!(!process_alive(pid0), "old process fully killed and waited");
+    assert!(process_alive(st1.pid.unwrap()));
+    assert!(prev_yaml_path(&paths, &gen0).exists());
+    assert_eq!(
+        read_stats(&paths)["loaded_file"].as_str(),
+        Some(format!("{gen0}.yaml").as_str())
+    );
+
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn total_rollback_failure_keeps_pending_recovery_error_and_crashed() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 1200)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+
+    write_behavior(
+        &paths,
+        &json!({ "id": "f", "mode": "reject_partial", "times": 1, "after": "fail_500", "fail_start": true }),
+    );
+    let mut input = candidate(&s);
+    input.settings.mode = "global".to_string();
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(!err.to_string().contains(&s.controller_secret));
+
+    let st = sup.status();
+    assert!(
+        matches!(st.state, CoreState::Crashed { .. }),
+        "expected Crashed: {st:?}"
+    );
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(
+        state.active_config_generation.as_deref(),
+        Some(&gen0[..]),
+        "committed active LKG pointer must stay untouched"
+    );
+    let pending = state
+        .pending
+        .as_ref()
+        .expect("pending kept when recovery failed");
+    assert!(
+        pending.recovery_error.is_some(),
+        "recovery_error recorded on pending"
+    );
+
+    // No un-waited or orphan fake child left behind (failed restart child exited itself).
+    for pid in spawn_log_pids(&paths) {
+        assert!(!process_alive(pid), "orphan fake PID {pid} still running");
+    }
+    assert!(prev_yaml_path(&paths, &gen0).exists());
+
+    sup.stop().await.unwrap();
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn injected_stop_timeout_blocks_restart_and_retains_child_until_wait() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let pid0 = st0.pid.unwrap();
+
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(10, Ordering::SeqCst);
+    let e1 = sup.restart().await.unwrap_err();
+    assert!(
+        matches!(e1, core_manager::SupervisorError::CleanupFailed { .. }),
+        "got {e1}"
+    );
+    let e2 = sup.restart().await.unwrap_err();
+    assert!(
+        matches!(e2, core_manager::SupervisorError::CleanupFailed { .. }),
+        "got {e2}"
+    );
+
+    // Old child never spawned a replacement, is still tracked (not dropped), and still alive.
+    assert_eq!(
+        spawn_log_pids(&paths).len(),
+        1,
+        "no replacement spawned before old child waited"
+    );
+    assert!(
+        process_alive(pid0),
+        "old child retained rather than dropped on failed wait"
+    );
+    assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
+
+    // Clearing fault allows Stop to drain retained failed_cleanup instance and wait it.
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(0, Ordering::SeqCst);
+    let stopped = sup.stop().await.unwrap();
+    assert_eq!(stopped.state, CoreState::Stopped);
+    assert!(!process_alive(pid0));
+    assert!(sup.status().pid.is_none());
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_start_cleanup_timeout_blocks_replacement_spawn_and_retains_child() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 1000);
+    opts.startup_timeout = Duration::from_millis(350);
+    opts.max_port_attempts = 4;
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    write_behavior(
+        &paths,
+        &json!({ "ready_delay_ms": 4000, "id": "slow", "mode": "normal" }),
+    );
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(1, Ordering::SeqCst);
+
+    let err = sup.start(candidate(&s)).await.unwrap_err();
+    assert!(!err.to_string().is_empty());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let pids = spawn_log_pids(&paths);
+    assert_eq!(
+        pids.len(),
+        1,
+        "failed-start cleanup timeout must block replacement spawns/port retries: {pids:?}"
+    );
+    assert!(
+        process_alive(pids[0]),
+        "un-waited child retained under supervisor ownership rather than leaked"
+    );
+    assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
+
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(0, Ordering::SeqCst);
+    sup.stop().await.unwrap();
+    assert!(
+        !process_alive(pids[0]),
+        "retained failed-start child cleaned by subsequent Stop"
+    );
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn port_only_recovery_preserves_subscription_identity_metadata() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+
+    let store = ProfileStore::new(home.path());
+    let norm = parse_subscription(base_yaml().as_bytes(), &ParseLimits::default()).unwrap();
+    let profile_id = uuid::Uuid::new_v4().to_string();
+    let saved = store
+        .save_source_revision(
+            &profile_id,
+            "test-profile",
+            ProfileKind::Local,
+            None,
+            &norm,
+            &SubscriptionMetadata::default(),
+        )
+        .unwrap();
+
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let merge_yaml = Some("append-rules:\n  - DOMAIN-SUFFIX,meta.example,DIRECT\n".to_string());
+    let input = CandidateInput {
+        source_yaml: Some(base_yaml()),
+        merge_yaml: merge_yaml.clone(),
+        settings: s.core_settings_snapshot(),
+        profile_id: Some(profile_id.clone()),
+        source_revision: Some(saved.source_revision.clone()),
+        settings_revision: 7,
+        op_seq: 42,
+    };
+    let st0 = sup.start(input).await.unwrap();
+    let state0 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    let meta0 = state0.committed_metadata.clone().unwrap();
+    assert_eq!(meta0.profile_id.as_deref(), Some(profile_id.as_str()));
+    assert_eq!(meta0.settings_revision, 7);
+    assert_eq!(meta0.op_seq, 42);
+    assert!(meta0.merge_hash.is_some());
+
+    sup.stop().await.unwrap();
+    // Occupy both previously committed actual ports so port-only recovery changes both.
+    let block_mixed = TcpListener::bind(("127.0.0.1", st0.mixed_port.unwrap())).unwrap();
+    let block_ctrl = TcpListener::bind(("127.0.0.1", st0.controller_port.unwrap())).unwrap();
+
+    let restarted = sup.restart().await.expect("port-only recovery restart");
+    assert_ne!(restarted.mixed_port, st0.mixed_port);
+    assert_ne!(restarted.controller_port, st0.controller_port);
+    assert_ne!(
+        restarted.active_config_generation,
+        st0.active_config_generation
+    );
+
+    let state1 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    let meta1 = state1.committed_metadata.clone().unwrap();
+    assert_eq!(meta1.profile_id.as_deref(), Some(profile_id.as_str()));
+    assert_eq!(meta1.source_revision, meta0.source_revision);
+    assert_eq!(meta1.merge_hash, meta0.merge_hash);
+    assert_eq!(meta1.settings_revision, 7, "settings_revision preserved");
+    assert_eq!(meta1.op_seq, 42, "op_seq preserved");
+    assert_eq!(meta1.actual_mixed_port, restarted.mixed_port.unwrap());
+    assert_eq!(
+        meta1.actual_controller_port,
+        restarted.controller_port.unwrap()
+    );
+    assert_eq!(
+        store.load_profiles().unwrap().active_profile_id.as_deref(),
+        Some(profile_id.as_str())
+    );
+    assert_eq!(
+        sha256_hex(
+            &std::fs::read(prev_yaml_path(
+                &paths,
+                restarted.active_config_generation.as_ref().unwrap()
+            ))
+            .unwrap()
+        ),
+        state1.active_config_sha256.unwrap()
+    );
+
+    drop(block_mixed);
+    drop(block_ctrl);
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_to_direct_transition_clears_active_profile_on_commit_and_reconcile() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let store = ProfileStore::new(home.path());
+    let norm = parse_subscription(base_yaml().as_bytes(), &ParseLimits::default()).unwrap();
+    let profile_id = uuid::Uuid::new_v4().to_string();
+    let saved = store
+        .save_source_revision(
+            &profile_id,
+            "sub",
+            ProfileKind::Local,
+            None,
+            &norm,
+            &SubscriptionMetadata::default(),
+        )
+        .unwrap();
+
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let input = CandidateInput {
+        source_yaml: Some(base_yaml()),
+        merge_yaml: None,
+        settings: s.core_settings_snapshot(),
+        profile_id: Some(profile_id.clone()),
+        source_revision: Some(saved.source_revision.clone()),
+        settings_revision: 1,
+        op_seq: 1,
+    };
+    sup.start(input).await.unwrap();
+    assert_eq!(
+        store.load_profiles().unwrap().active_profile_id.as_deref(),
+        Some(profile_id.as_str())
+    );
+
+    // Normal commit of direct/no-profile candidate clears active_profile_id.
+    let direct = CandidateInput {
+        source_yaml: None,
+        merge_yaml: None,
+        settings: s.core_settings_snapshot(),
+        profile_id: None,
+        source_revision: None,
+        settings_revision: 2,
+        op_seq: 2,
+    };
+    sup.apply(direct).await.expect("direct apply commits");
+    assert_eq!(
+        store.load_profiles().unwrap().active_profile_id,
+        None,
+        "committed direct/no-profile config clears stale active_profile_id"
+    );
+
+    // Crash reconcile path also handles committed profile_id=None.
+    store
+        .commit_active_revision(&profile_id, &saved.source_revision, true)
+        .unwrap();
+    assert!(reconcile_committed_metadata(&paths).unwrap());
+    assert_eq!(store.load_profiles().unwrap().active_profile_id, None);
+
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_commit_metadata_failure_hot_keeps_running_committed_instance() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let pid0 = st0.pid.unwrap();
+    let core0 = st0.last_core_generation.clone().unwrap();
+
+    sup.fault_hooks()
+        .next_metadata_write_failures
+        .store(1, Ordering::SeqCst);
+    let mut input = candidate(&s);
+    input.settings.mode = "global".to_string();
+    let st1 = sup
+        .apply(input)
+        .await
+        .expect("committed hot apply reports Ok despite metadata fault");
+
+    assert!(matches!(st1.state, CoreState::Running { .. }));
+    assert_ne!(st1.active_config_generation, st0.active_config_generation);
+    assert_eq!(
+        st1.last_core_generation.as_deref(),
+        Some(&core0[..]),
+        "hot reload reuses process"
+    );
+    assert_eq!(st1.pid, Some(pid0));
+    assert!(process_alive(pid0));
+    assert!(
+        st1.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("metadata reconcile pending"),
+        "metadata failure surfaced on status.last_error: {st1:?}"
+    );
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation, st1.active_config_generation);
+    assert!(state.pending.is_none());
+    assert_eq!(
+        SettingsStore::new(home.path()).load().unwrap().mode,
+        "rule",
+        "settings.json not yet updated due to injected fault"
+    );
+    assert!(reconcile_committed_metadata(&paths).unwrap());
+    assert_eq!(
+        SettingsStore::new(home.path()).load().unwrap().mode,
+        "global",
+        "reconcile_committed_metadata heals settings.json from committed snapshot"
+    );
+
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_commit_metadata_failure_spawn_keeps_running_committed_instance() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+
+    sup.fault_hooks()
+        .next_metadata_write_failures
+        .store(1, Ordering::SeqCst);
+    let st1 = sup
+        .start(candidate(&s))
+        .await
+        .expect("committed spawn start returns Ok");
+    assert!(matches!(st1.state, CoreState::Running { .. }));
+    let pid = st1.pid.expect("installed running pid in status");
+    assert!(process_alive(pid));
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation, st1.active_config_generation);
+    assert!(state.committed_metadata.is_some());
+
+    // Instance must be installed in self.running: stop() finds and kills it.
+    sup.stop().await.unwrap();
+    assert!(
+        !process_alive(pid),
+        "spawn-committed instance retained in supervisor and stopped"
+    );
+    sup.shutdown().await.unwrap();
+}

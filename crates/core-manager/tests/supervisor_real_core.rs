@@ -752,3 +752,112 @@ async fn job_kill_on_close_terminates_core_when_host_process_is_killed() {
         "mihomo {core_pid} survived UI host kill despite KILL_ON_JOB_CLOSE job"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_core_mixed_port_only_apply_keeps_controller_endpoint() {
+    let Some(core) = workspace_core_path() else {
+        eprintln!("skipping: mihomo binary not found");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let settings = settings_with_free_ports();
+    let mut opts = supervisor_options(core, &settings).with_auto_restart(false);
+    opts.verify_timeout = Duration::from_secs(8);
+    let supervisor = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    let st0 = supervisor
+        .start(input_with(Some(sample_source_yaml()), None, &settings))
+        .await
+        .expect("initial start");
+    let mixed0 = st0.mixed_port.unwrap();
+    let ctrl0 = st0.controller_port.unwrap();
+    let pid0 = st0.pid.unwrap();
+    let core_gen0 = st0.last_core_generation.clone().unwrap();
+
+    let mut new_mixed = free_port();
+    while new_mixed == ctrl0 || new_mixed == mixed0 {
+        new_mixed = free_port();
+    }
+
+    let mut input = input_with(Some(sample_source_yaml()), None, &settings);
+    input.settings.mixed_port = new_mixed;
+    input.settings.controller_port = ctrl0;
+
+    let st1 = supervisor
+        .apply(input)
+        .await
+        .expect("mixed-port-only hot Apply succeeds");
+    assert!(matches!(st1.state, CoreState::Running { .. }));
+    assert_eq!(
+        st1.last_core_generation.as_deref(),
+        Some(&core_gen0[..]),
+        "same core_generation reused"
+    );
+    assert_eq!(
+        st1.pid,
+        Some(pid0),
+        "same child process reused on hot reload"
+    );
+    assert_eq!(
+        st1.controller_port,
+        Some(ctrl0),
+        "mixed-port-only hot Apply must NOT change controller port"
+    );
+    assert_eq!(st1.mixed_port, Some(new_mixed));
+
+    // Controller still reachable on original port through supervisor transport and fresh client.
+    let switched = supervisor
+        .switch_node("GroupA", "NodeB")
+        .await
+        .expect("switch after mixed-port Apply");
+    assert_eq!(switched.core_generation.to_string(), core_gen0);
+    let direct_ctrl_client =
+        core_api::LocalTransport::new(ctrl0, settings.controller_secret.clone()).unwrap();
+    let cfg = direct_ctrl_client.configs().await.unwrap();
+    assert_eq!(cfg.mixed_port, new_mixed);
+    assert_eq!(cfg.mode, "rule");
+
+    // Real traffic through NEW mixed port works; old mixed port is released.
+    let upstream = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = upstream.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b).await;
+                let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let proxy_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{new_mixed}")).unwrap())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let resp = proxy_client
+        .get(format!(
+            "http://127.0.0.1:{upstream_port}/after-mixed-change"
+        ))
+        .send()
+        .await
+        .expect("HTTP GET through new mixed port");
+    assert_eq!(resp.status().as_u16(), 204);
+    upstream_task.abort();
+
+    let store = RuntimeStore::from_paths(paths.clone());
+    let state = store.load_state().unwrap();
+    let meta = state.committed_metadata.unwrap();
+    assert_eq!(meta.actual_controller_port, ctrl0);
+    assert_eq!(meta.actual_mixed_port, new_mixed);
+    let persisted = SettingsStore::new(home.path()).load().unwrap();
+    assert_eq!(persisted.controller_port, ctrl0);
+    assert_eq!(persisted.mixed_port, new_mixed);
+
+    supervisor.shutdown().await.unwrap();
+    assert!(!process_alive(pid0));
+}

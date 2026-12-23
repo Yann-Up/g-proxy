@@ -501,20 +501,12 @@ pub fn reconcile_committed_metadata(paths: &AppPaths) -> Result<bool, RuntimeErr
         settings_store.save(&settings)?;
     }
 
-    if let (Some(profile_id), Some(source_revision)) =
-        (&committed.profile_id, &committed.source_revision)
-    {
-        let profile_store = ProfileStore::new(paths.root().to_path_buf());
-        if let Ok(Some(entry)) = profile_store.find_profile(profile_id) {
-            let needs_update = profile_store.load_profiles()?.active_profile_id.as_deref()
-                != Some(profile_id.as_str())
-                || entry.active_revision.as_deref() != Some(source_revision.as_str());
-            if needs_update {
-                profile_store.commit_active_revision(profile_id, source_revision, true)?;
-            }
-        }
-    }
-    Ok(desired_ports_differ)
+    let profile_store = ProfileStore::new(paths.root().to_path_buf());
+    let profile_changed = profile_store.reconcile_active_profile(
+        committed.profile_id.as_deref(),
+        committed.source_revision.as_deref(),
+    )?;
+    Ok(desired_ports_differ || profile_changed)
 }
 
 #[cfg(test)]

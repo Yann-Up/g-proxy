@@ -8,7 +8,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::atomic_write::{atomic_write_bytes_with_backup, backup_path};
+use crate::atomic_write::{atomic_write_bytes, atomic_write_bytes_with_backup, backup_path};
 use crate::error::StoreError;
 use crate::paths::AppPaths;
 
@@ -182,31 +182,38 @@ impl SettingsStore {
 
     pub fn load(&self) -> Result<AppSettings, StoreError> {
         let main_path = self.paths.settings_json();
-        if let Ok(bytes) = fs::read(&main_path)
-            && let Ok(mut settings) = serde_json::from_slice::<AppSettings>(&bytes)
-        {
-            if !settings.secret_is_valid() {
-                settings.controller_secret = generate_local_secret();
+        let main_state = read_settings_file(&main_path)?;
+        if let SettingsReadState::Valid(settings) = main_state {
+            return Ok(*settings);
+        }
+
+        let bak_path = backup_path(&main_path);
+        let bak_state = read_settings_file(&bak_path)?;
+        if let SettingsReadState::Valid(settings) = bak_state {
+            let mut bytes =
+                serde_json::to_vec_pretty(&settings).map_err(StoreError::SerializeJson)?;
+            bytes.push(b'\n');
+            atomic_write_bytes(&main_path, &bytes)
+                .map_err(|e| StoreError::io("restore settings from .bak", &main_path, e))?;
+            return Ok(*settings);
+        }
+
+        match (main_state, bak_state) {
+            (SettingsReadState::Missing, SettingsReadState::Missing) => {
+                let settings = AppSettings::default();
                 self.save(&settings)?;
+                Ok(settings)
             }
-            return Ok(settings);
+            _ => Err(StoreError::CorruptSettings),
         }
-        let bak = backup_path(&main_path);
-        if let Ok(bytes) = fs::read(&bak)
-            && let Ok(mut settings) = serde_json::from_slice::<AppSettings>(&bytes)
-        {
-            if !settings.secret_is_valid() {
-                settings.controller_secret = generate_local_secret();
-            }
-            self.save(&settings)?;
-            return Ok(settings);
-        }
-        let settings = AppSettings::default();
-        self.save(&settings)?;
-        Ok(settings)
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<(), StoreError> {
+        if !settings.secret_is_valid() {
+            return Err(StoreError::InvalidSettingsData(
+                "controller_secret must be 64 lowercase hex characters",
+            ));
+        }
         let _guard = self
             .write_lock
             .lock()
@@ -215,8 +222,34 @@ impl SettingsStore {
         let mut bytes = serde_json::to_vec_pretty(settings).map_err(StoreError::SerializeJson)?;
         bytes.push(b'\n');
         let previous = fs::read(&target).ok();
-        atomic_write_bytes_with_backup(&target, &bytes, previous.as_deref())
+        let valid_previous = previous
+            .as_deref()
+            .filter(|bytes| parse_valid_settings(bytes).is_some());
+        atomic_write_bytes_with_backup(&target, &bytes, valid_previous)
             .map_err(|e| StoreError::io("write settings.json", &target, e))
+    }
+}
+
+#[derive(Debug)]
+enum SettingsReadState {
+    Missing,
+    Valid(Box<AppSettings>),
+    Corrupt,
+}
+
+fn parse_valid_settings(bytes: &[u8]) -> Option<AppSettings> {
+    let settings: AppSettings = serde_json::from_slice(bytes).ok()?;
+    settings.secret_is_valid().then_some(settings)
+}
+
+fn read_settings_file(path: &std::path::Path) -> Result<SettingsReadState, StoreError> {
+    match fs::read(path) {
+        Ok(bytes) => match parse_valid_settings(&bytes) {
+            Some(settings) => Ok(SettingsReadState::Valid(Box::new(settings))),
+            None => Ok(SettingsReadState::Corrupt),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsReadState::Missing),
+        Err(e) => Err(StoreError::io("read settings.json", path, e)),
     }
 }
 
@@ -252,6 +285,95 @@ mod tests {
         assert_eq!(reloaded.mixed_port, 7895);
         assert_eq!(reloaded.controller_secret, loaded.controller_secret);
         assert_eq!(reloaded.extra.get("custom_pref"), Some(&Value::from(42)));
+    }
+
+    #[test]
+    fn double_corrupt_settings_and_invalid_secret_evidence_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let main = dir.path().join("settings.json");
+        let bak = dir.path().join("settings.json.bak");
+
+        fs::write(&main, b"{broken main").unwrap();
+        fs::write(&bak, b"{broken bak").unwrap();
+        assert!(matches!(store.load(), Err(StoreError::CorruptSettings)));
+        assert_eq!(fs::read(&main).unwrap(), b"{broken main");
+        assert_eq!(fs::read(&bak).unwrap(), b"{broken bak");
+
+        let mut valid_json_bad_secret = serde_json::to_value(AppSettings::default()).unwrap();
+        valid_json_bad_secret["controller_secret"] = Value::String("too-short".into());
+        let bad_secret_bytes = serde_json::to_vec_pretty(&valid_json_bad_secret).unwrap();
+        fs::write(&main, &bad_secret_bytes).unwrap();
+        fs::remove_file(&bak).unwrap();
+        assert!(matches!(store.load(), Err(StoreError::CorruptSettings)));
+        assert_eq!(
+            fs::read(&main).unwrap(),
+            bad_secret_bytes,
+            "invalid-secret main must not be overwritten with a regenerated default secret"
+        );
+
+        // Corrupt main with valid .bak recovers .bak secret without clobbering .bak.
+        let seed = AppSettings {
+            mixed_port: 17877,
+            ..AppSettings::default()
+        };
+        store.save(&seed).unwrap();
+        let mut second = seed.clone();
+        second.mixed_port = 17899;
+        store.save(&second).unwrap();
+        fs::write(&main, b"corrupt-json").unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(recovered.controller_secret, seed.controller_secret);
+        assert_eq!(recovered.mixed_port, seed.mixed_port);
+        let bak_after = fs::read(&bak).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<AppSettings>(&bak_after)
+                .unwrap()
+                .controller_secret,
+            seed.controller_secret
+        );
+    }
+
+    #[test]
+    fn save_only_rotates_validated_previous_main_to_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let main = dir.path().join("settings.json");
+        let bak = dir.path().join("settings.json.bak");
+
+        let v1 = AppSettings {
+            mixed_port: 17890,
+            ..AppSettings::default()
+        };
+        store.save(&v1).unwrap();
+
+        let mut v2 = v1.clone();
+        v2.mixed_port = 17891;
+        store.save(&v2).unwrap();
+        let bak_v2 = serde_json::from_slice::<AppSettings>(&fs::read(&bak).unwrap()).unwrap();
+        assert_eq!(bak_v2.mixed_port, 17890);
+
+        // Corrupt/invalid-secret main between v2 and v3 must not overwrite good .bak (v1 -> updated by v3 save).
+        let mut bad_secret_json: Value = serde_json::from_slice(&fs::read(&main).unwrap()).unwrap();
+        bad_secret_json["controller_secret"] = Value::String("bad".into());
+        fs::write(&main, serde_json::to_vec(&bad_secret_json).unwrap()).unwrap();
+
+        let mut v3 = v1.clone();
+        v3.mixed_port = 17892;
+        store.save(&v3).unwrap();
+        let bak_after_v3: AppSettings = serde_json::from_slice(&fs::read(&bak).unwrap()).unwrap();
+        assert_eq!(
+            bak_after_v3.mixed_port, 17890,
+            "corrupt previous main must not replace validated backup"
+        );
+        assert_eq!(bak_after_v3.controller_secret, v1.controller_secret);
+
+        let mut invalid_input = v3.clone();
+        invalid_input.controller_secret = "bad".into();
+        assert!(matches!(
+            store.save(&invalid_input),
+            Err(StoreError::InvalidSettingsData(_))
+        ));
     }
 
     #[test]

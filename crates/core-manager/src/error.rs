@@ -117,6 +117,12 @@ pub enum StoreError {
         "profiles.json and its .bak backup are both corrupt; files were left untouched for manual repair"
     )]
     CorruptProfiles,
+    #[error(
+        "settings.json and its .bak backup are both invalid or corrupt; files were left untouched for manual repair"
+    )]
+    CorruptSettings,
+    #[error("refusing to persist invalid settings.json: {0}")]
+    InvalidSettingsData(&'static str),
     #[error("metadata JSON serialization failed: {0}")]
     SerializeJson(serde_json::Error),
 }

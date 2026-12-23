@@ -42,7 +42,7 @@ pub use subscription::{
 };
 pub use supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreRuntimeEventKind, CoreState, CoreStatus, CoreSupervisor,
-    DelayOutcome, SelectionOutcome, SupervisorOptions,
+    DelayOutcome, SelectionOutcome, SupervisorFaultHooks, SupervisorOptions,
 };
 pub use transaction::{
     CommittedMetadata, LastOperation, OperationStatus, PendingOperation, RuntimeState, RuntimeStore,

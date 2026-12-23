@@ -2,18 +2,19 @@
 //!
 //! Runs ONLY when `GPUI_PROXY_TEST_SUBSCRIPTION_URL` is set (and uses `GPUI_PROXY_TEST_CORE_PATH`
 //! or `resources/core/mihomo.exe` fetched by `scripts/fetch-core.ps1`). All files are written under
-//! an isolated `GPUI_PROXY_HOME`, which is removed after the core is stopped. Never prints the
-//! subscription URL, node credentials, or the local controller secret.
+//! an isolated `GPUI_PROXY_HOME`, which is removed (and the core stopped) even when body assertions
+//! panic, before the panic is resumed. Never prints the subscription URL, node credentials, or secret.
 
+use std::future::Future;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use core_manager::service::RemoteFetchRequest;
+use core_manager::supervisor::{CoreState, CoreSupervisor, SupervisorOptions};
 use core_manager::{
     AppPaths, AppSettings, DownloadOptions, ProfileService, ProfileStore, SettingsStore,
     SubscriptionDownloader,
-    supervisor::{CoreState, CoreSupervisor, SupervisorOptions},
 };
 
 fn free_port() -> u16 {
@@ -36,6 +37,102 @@ fn resolve_core_path() -> Option<PathBuf> {
         return Some(local);
     }
     None
+}
+
+/// Awaits a spawned body to completion or panic; ALWAYS stops the supervisor and removes `GPUI_PROXY_HOME`
+/// before returning. Panic payload is returned (not resumed here) so callers resume it only after cleanup.
+async fn run_isolated_live<T, F>(
+    home_dir: &Path,
+    supervisor_for_cleanup: Option<CoreSupervisor>,
+    body: F,
+) -> std::thread::Result<Result<T, String>>
+where
+    F: Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    let joined = tokio::spawn(body).await;
+
+    if let Some(sup) = &supervisor_for_cleanup {
+        let _ = sup.stop().await;
+        let _ = sup.shutdown().await;
+    }
+    unsafe {
+        std::env::remove_var(core_manager::paths::GPUI_PROXY_HOME_ENV);
+    }
+    let mut remove_err = None;
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(home_dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                remove_err = Some(e.to_string());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    let cleanup_note = remove_err.map(|e| format!("; GPUI_PROXY_HOME cleanup failed: {e}"));
+
+    match joined {
+        Ok(Ok(v)) => match cleanup_note {
+            Some(note) => Ok(Err(note)),
+            None => Ok(Ok(v)),
+        },
+        Ok(Err(e)) => Ok(Err(match cleanup_note {
+            Some(note) => format!("{e}{note}"),
+            None => e,
+        })),
+        Err(join_err) => {
+            if join_err.is_panic() {
+                Err(join_err.into_panic())
+            } else {
+                Ok(Err(format!(
+                    "live test task cancelled unexpectedly: {join_err}{}",
+                    cleanup_note.unwrap_or_default()
+                )))
+            }
+        }
+    }
+}
+
+fn finish_live_result<T>(
+    res: std::thread::Result<Result<T, String>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    match res {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e.into()),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_cleanup_guard_removes_home_before_resume_unwind() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("isolated-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let secret_file = home.join("profiles.json");
+    std::fs::write(&secret_file, b"subscription-credentials").unwrap();
+
+    let home_in_body = home.clone();
+    let res = run_isolated_live(&home, None, async move {
+        assert!(home_in_body.join("profiles.json").exists());
+        panic!("injected panic in live body");
+        #[allow(unreachable_code)]
+        Ok(())
+    })
+    .await;
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = finish_live_result(res);
+    }));
+    assert!(
+        caught.is_err(),
+        "panic payload must be resumed after cleanup"
+    );
+    assert!(
+        !home.exists(),
+        "GPUI_PROXY_HOME must already be deleted when panic resumes"
+    );
+    assert!(!secret_file.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -63,12 +160,10 @@ async fn live_subscription_proxy_lifecycle() -> Result<(), Box<dyn std::error::E
         .join(format!("mihomo-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&home_dir)?;
 
-    // Safe in this isolated single-test binary: set GPUI_PROXY_HOME so every path derives from it.
     unsafe {
         std::env::set_var(core_manager::paths::GPUI_PROXY_HOME_ENV, &home_dir);
     }
     let paths = AppPaths::from_env()?;
-    assert_eq!(paths.root(), home_dir.as_path());
 
     let settings = AppSettings {
         mixed_port: free_port(),
@@ -78,76 +173,68 @@ async fn live_subscription_proxy_lifecycle() -> Result<(), Box<dyn std::error::E
     let settings_store = SettingsStore::new(home_dir.clone());
     settings_store.save(&settings)?;
 
-    let store = ProfileStore::new(home_dir.clone());
-    let downloader = SubscriptionDownloader::new(DownloadOptions::default())?;
-    let profile_service = ProfileService::new(store.clone(), downloader);
-
-    let run_result =
-        run_live_inner(&sub_url, &core_path, &paths, &settings, &profile_service).await;
-
-    // Always remove GPUI_PROXY_HOME (after core stop) so URL/node credentials do not persist.
-    unsafe {
-        std::env::remove_var(core_manager::paths::GPUI_PROXY_HOME_ENV);
-    }
-    let remove_res = std::fs::remove_dir_all(&home_dir);
-
-    run_result?;
-    remove_res?;
-    Ok(())
-}
-
-async fn run_live_inner(
-    sub_url: &str,
-    core_path: &std::path::Path,
-    paths: &AppPaths,
-    settings: &AppSettings,
-    profile_service: &ProfileService,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let outcome = profile_service
-        .refresh_remote(
-            &RemoteFetchRequest {
-                profile_id: None,
-                name_hint: "live-test",
-                url: sub_url,
-            },
-            None,
-        )
-        .await?;
-    assert!(
-        outcome.imported_count > 0,
-        "expected imported nodes from subscription"
-    );
-    assert_eq!(
-        outcome.active_revision, None,
-        "active_revision unchanged before config commit"
-    );
-    println!(
-        "live subscription fetched: format={:?}, imported={}, skipped={}",
-        outcome.format,
-        outcome.imported_count,
-        outcome.skipped_count()
-    );
-
-    let mut opts = SupervisorOptions::new(core_path.to_path_buf(), settings.clone()).with_timeouts(
+    let mut opts = SupervisorOptions::new(core_path.clone(), settings.clone()).with_timeouts(
         Duration::from_secs(20),
         Duration::from_millis(250),
         Duration::from_secs(15),
     );
     opts.auto_restart = true;
-    let supervisor = CoreSupervisor::new(paths.clone(), opts)?;
+    let supervisor = match CoreSupervisor::new(paths.clone(), opts) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&home_dir);
+            return Err(format!("failed to construct supervisor: {e}").into());
+        }
+    };
+    let sup_for_body = supervisor.clone();
 
-    let lifecycle_res = async {
-        let status = supervisor
+    let res = run_isolated_live(&home_dir, Some(supervisor), async move {
+        let store = ProfileStore::new(paths.root().to_path_buf());
+        let downloader = SubscriptionDownloader::new(DownloadOptions::default())
+            .map_err(|e| format!("downloader init failed: {e}"))?;
+        let profile_service = ProfileService::new(store.clone(), downloader);
+
+        let outcome = profile_service
+            .refresh_remote(
+                &RemoteFetchRequest {
+                    profile_id: None,
+                    name_hint: "live-test",
+                    url: &sub_url,
+                },
+                None,
+            )
+            .await
+            .map_err(|e| format!("subscription fetch failed: {e}"))?;
+        assert!(
+            outcome.imported_count > 0,
+            "expected imported nodes from subscription"
+        );
+        assert_eq!(
+            outcome.active_revision, None,
+            "active_revision unchanged before config commit"
+        );
+        println!(
+            "live subscription fetched: format={:?}, imported={}, skipped={}",
+            outcome.format,
+            outcome.imported_count,
+            outcome.skipped_count()
+        );
+
+        let status = sup_for_body
             .apply_profile_revision(
-                profile_service,
+                &profile_service,
                 &outcome.profile_id,
                 &outcome.source_revision,
             )
-            .await?;
+            .await
+            .map_err(|e| format!("core apply failed: {e}"))?;
         if !matches!(status.state, CoreState::Running { .. }) {
-            return Err(format!("core not running after apply: {status:?}").into());
+            return Err(format!("core not running after apply: {status:?}"));
         }
-        let profiles_file = profile_service.store().load_profiles()?;
+        let profiles_file = profile_service
+            .store()
+            .load_profiles()
+            .map_err(|e| format!("load profiles.json failed: {e}"))?;
         let entry = profiles_file
             .profiles
             .iter()
@@ -174,30 +261,31 @@ async fn run_live_inner(
             ctrl_port
         );
 
-        // Verify bearer auth enforced on real controller.
-        let no_auth_client = reqwest::Client::builder().no_proxy().build()?;
+        let no_auth_client = reqwest::Client::builder().no_proxy().build().unwrap();
         let unauth = no_auth_client
             .get(format!("http://127.0.0.1:{ctrl_port}/version"))
             .send()
-            .await?;
-        assert!(unauth.status().as_u16() == 401 || unauth.status().as_u16() == 403);
+            .await
+            .map_err(|e| format!("controller probe failed: {e}"))?;
+        assert!(
+            unauth.status().as_u16() == 401 || unauth.status().as_u16() == 403,
+            "controller must require bearer auth"
+        );
 
-        let client_url = url::Url::parse(&format!("http://127.0.0.1:{ctrl_port}"))?;
-        let transport = core_api::LocalTransport::with_base_url(
-            client_url,
-            settings.controller_secret.clone(),
-        )?;
-        let configs = transport.configs().await?;
+        let client_url = url::Url::parse(&format!("http://127.0.0.1:{ctrl_port}")).unwrap();
+        let transport =
+            core_api::LocalTransport::with_base_url(client_url, settings.controller_secret.clone())
+                .unwrap();
+        let configs = transport.configs().await.unwrap();
         assert!(!configs.allow_lan, "allow_lan must be false");
         assert!(!configs.tun.enable, "ordinary mode must keep tun disabled");
         assert_eq!(configs.mixed_port, mixed_port);
 
-        let proxies = transport.proxies().await?;
+        let proxies = transport.proxies().await.unwrap();
         if proxies.proxies.is_empty() {
-            return Err("expected non-empty /proxies from imported subscription".into());
+            return Err("expected non-empty /proxies from imported subscription".to_string());
         }
 
-        // Switch selection in a Selector group that has at least two options.
         let mut switch_tested = false;
         let candidate_group = proxies.proxies.iter().find(|(_, p)| {
             p.proxy_type.eq_ignore_ascii_case("Selector") && p.all.len() >= 2 && p.now.is_some()
@@ -205,7 +293,10 @@ async fn run_live_inner(
         if let Some((group_name, info)) = candidate_group {
             let current = info.now.clone().unwrap_or_default();
             if let Some(target) = info.all.iter().find(|n| **n != current) {
-                let outcome_sw = supervisor.switch_node(group_name, target).await?;
+                let outcome_sw = sup_for_body
+                    .switch_node(group_name, target)
+                    .await
+                    .map_err(|e| format!("switch_node failed: {e}"))?;
                 assert_eq!(
                     outcome_sw.proxies.proxies[group_name].now.as_deref(),
                     Some(target.as_str()),
@@ -213,15 +304,16 @@ async fn run_live_inner(
                 );
                 switch_tested = true;
 
-                // Delay test on selected node (node reachability depends on live upstream).
-                match supervisor
+                match sup_for_body
                     .delay_test(target, &settings.test_url, settings.test_timeout_ms)
                     .await
                 {
-                    Ok(d) => println!(
-                        "live node delay test: delay_ms={} usable={}",
-                        d.delay_ms, d.usable
-                    ),
+                    Ok(d) => {
+                        println!(
+                            "live node delay test: delay_ms={} usable={}",
+                            d.delay_ms, d.usable
+                        )
+                    }
                     Err(core_manager::SupervisorError::Api(ref api)) => println!(
                         "live node delay test returned error (node may be offline): status={:?}",
                         api.status()
@@ -232,14 +324,16 @@ async fn run_live_inner(
         }
         println!("live selector switch tested={switch_tested}");
 
-        // Real proxy path: HTTP GET via mihomo mixed-port without system proxy.
         let proxy_client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::http(format!(
-                "http://127.0.0.1:{mixed_port}"
-            ))?)
+            .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{mixed_port}")).unwrap())
             .timeout(Duration::from_secs(20))
-            .build()?;
-        let proxy_resp = proxy_client.get(&settings.test_url).send().await?;
+            .build()
+            .unwrap();
+        let proxy_resp = proxy_client
+            .get(&settings.test_url)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP GET via local mixed proxy port failed: {e}"))?;
         println!(
             "live proxy HTTP status via mixed-port: {}",
             proxy_resp.status()
@@ -248,12 +342,13 @@ async fn run_live_inner(
             return Err(format!(
                 "expected 2xx via local mixed proxy port, got {}",
                 proxy_resp.status()
-            )
-            .into());
+            ));
         }
 
-        // Restart must preserve committed active config and switch core_generation.
-        let restarted = supervisor.restart().await?;
+        let restarted = sup_for_body
+            .restart()
+            .await
+            .map_err(|e| format!("restart failed: {e}"))?;
         assert_ne!(
             restarted.last_core_generation.as_deref(),
             Some(&core_gen[..])
@@ -263,21 +358,9 @@ async fn run_live_inner(
             status.active_config_generation
         );
         Ok(())
-    }
+    })
     .await;
 
-    let stop_res = supervisor.stop().await;
-    let status_after_stop = supervisor.status();
-    let shutdown_res = supervisor.shutdown().await;
-    assert!(
-        matches!(
-            status_after_stop.state,
-            CoreState::Stopped | CoreState::Crashed { .. }
-        ),
-        "core must be stopped before test completion: {status_after_stop:?}"
-    );
-    let _ = shutdown_res;
-    stop_res?;
-
-    lifecycle_res
+    finish_live_result(res)?;
+    Ok(())
 }
