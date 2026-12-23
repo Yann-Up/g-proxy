@@ -122,6 +122,7 @@ pub struct SupervisorFaultHooks {
     pub next_job_assignment_failures: AtomicUsize,
     pub next_prune_failures: AtomicUsize,
     pub spawn_attempts: AtomicUsize,
+    pub next_state_commit_failures: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -312,6 +313,7 @@ enum ActorCommand {
 #[derive(Clone)]
 pub struct CoreSupervisor {
     paths: AppPaths,
+    runtime_store: RuntimeStore,
     cmd_tx: mpsc::Sender<ActorCommand>,
     status: Arc<RwLock<CoreStatus>>,
     events: async_channel::Receiver<CoreRuntimeEvent>,
@@ -363,6 +365,7 @@ impl CoreSupervisor {
         let settings_slot = Arc::new(RwLock::new(initial_snapshot.clone()));
 
         let fault_hooks = options.fault_hooks.clone();
+        let runtime_store_clone_for_handle = runtime_store.clone();
         let inner = SupervisorInner {
             paths: paths.clone(),
             local_secret: options.settings.controller_secret.clone(),
@@ -383,6 +386,7 @@ impl CoreSupervisor {
         let task = tokio::spawn(run_actor(inner));
         Ok(Self {
             paths,
+            runtime_store: runtime_store_clone_for_handle,
             cmd_tx,
             status,
             events: event_rx,
@@ -407,6 +411,11 @@ impl CoreSupervisor {
 
     pub fn fault_hooks(&self) -> Arc<SupervisorFaultHooks> {
         self.fault_hooks.clone()
+    }
+
+    /// Returns a RuntimeStore handle sharing this supervisor's protected-generation set.
+    pub fn runtime_store_handle(&self) -> RuntimeStore {
+        self.runtime_store.clone()
     }
 
     /// Cancels the currently running lifecycle operation token (used by UI cancellation and tests).
@@ -762,9 +771,15 @@ async fn run_actor(mut inner: SupervisorInner) {
     }
     if let Some(mut inst) = inner.running.take() {
         let _ = kill_and_wait(&mut inst, inner.options.stop_timeout).await;
+        inner
+            .runtime_store
+            .unprotect_generation(&inst.config_generation);
     }
     for mut inst in std::mem::take(&mut inner.failed_cleanup) {
         let _ = kill_and_wait(&mut inst, inner.options.stop_timeout).await;
+        inner
+            .runtime_store
+            .unprotect_generation(&inst.config_generation);
     }
 }
 
@@ -1350,10 +1365,19 @@ impl SupervisorInner {
         ctrl_port: u16,
         core_gen: Uuid,
     ) {
-        if let Some(inst) = self.running.as_mut() {
-            inst.config_generation = config_gen.to_string();
+        let previous_cfg = if let Some(inst) = self.running.as_mut() {
+            let old = std::mem::replace(&mut inst.config_generation, config_gen.to_string());
             inst.mixed_port = mixed_port;
             inst.controller_port = ctrl_port;
+            Some(old)
+        } else {
+            None
+        };
+        if let Some(old_id) = previous_cfg
+            && old_id != config_gen
+        {
+            self.runtime_store.protect_generation(config_gen);
+            self.runtime_store.unprotect_generation(&old_id);
         }
         self.update_status(|s| {
             s.state = CoreState::Running {
@@ -1681,11 +1705,7 @@ impl SupervisorInner {
                     let committed = match self.commit_candidate_active(&config_gen) {
                         Ok(c) => c,
                         Err(e) => {
-                            let mut inst = inst;
-                            if self.kill_and_wait_checked(&mut inst).await.is_err() {
-                                self.failed_cleanup.push(inst);
-                            }
-                            return Err(e.into());
+                            return self.handle_pre_commit_failure(&config_gen, inst, e).await;
                         }
                     };
                     let prune_warning = committed.maintenance_warning.clone();
@@ -1998,10 +2018,9 @@ impl SupervisorInner {
                         let committed = match self.commit_candidate_active(&gen_for_spawn) {
                             Ok(c) => c,
                             Err(e) => {
-                                if self.kill_and_wait_checked(&mut inst).await.is_err() {
-                                    self.failed_cleanup.push(inst);
-                                }
-                                return Err(e.into());
+                                return self
+                                    .handle_pre_commit_failure(&gen_for_spawn, inst, e)
+                                    .await;
                             }
                         };
                         let prune_warning = committed.maintenance_warning.clone();
@@ -2378,6 +2397,21 @@ impl SupervisorInner {
         &self,
         config_generation: &str,
     ) -> Result<crate::transaction::RuntimeState, crate::error::RuntimeError> {
+        if self
+            .options
+            .fault_hooks
+            .next_state_commit_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(crate::error::RuntimeError::Store(
+                crate::error::StoreError::io(
+                    "write runtime state.json (injected pre-atomic-commit failure)",
+                    self.paths.runtime_state_json(),
+                    std::io::Error::other("injected pre-atomic-commit failure (test hook)"),
+                ),
+            ));
+        }
         let inject_prune = self
             .options
             .fault_hooks
@@ -2386,6 +2420,73 @@ impl SupervisorInner {
             .is_ok();
         self.runtime_store
             .commit_active_with_fault(config_generation, inject_prune)
+    }
+
+    async fn handle_pre_commit_failure(
+        &mut self,
+        candidate_gen: &str,
+        inst: RunningInstance,
+        original_err: crate::error::RuntimeError,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let candidate_core_gen = inst.core_generation;
+        let clean_detail = redact_for_error(&original_err.to_string(), &self.local_secret);
+        let clean = self.cleanup_failed_spawn(inst).await;
+        if !clean || !self.failed_cleanup.is_empty() {
+            // Unconfirmed candidate wait: never spawn replacement LKG over an un-waited child.
+            let msg = format!(
+                "pre-commit state write failed ({clean_detail}) and candidate cleanup was unconfirmed; retained Child+Job without starting replacement"
+            );
+            let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+            self.desired_running = false;
+            self.mark_crashed(candidate_core_gen, &msg);
+            return Err(SupervisorError::Crashed { detail: msg });
+        }
+
+        // Candidate confirmed waited and unprotected. Check committed active LKG on disk.
+        let prev_active = self.runtime_store.load_state()?.active_config_generation;
+        if prev_active.is_none() {
+            let msg = format!("pre-commit state write failed: {clean_detail}");
+            let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+            self.desired_running = false;
+            self.mark_crashed(candidate_core_gen, &msg);
+            return Err(SupervisorError::Crashed { detail: msg });
+        }
+
+        match Box::pin(self.restart_committed_active(CancellationToken::new())).await {
+            Ok(_) => {
+                let candidate_op_id = self
+                    .runtime_store
+                    .load_state()
+                    .ok()
+                    .and_then(|st| st.pending)
+                    .filter(|p| p.config_generation == candidate_gen)
+                    .map(|p| p.operation_id)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let note = format!(
+                    "pre-commit state write failed ({clean_detail}); previous active restored"
+                );
+                let state_after = self.runtime_store.finish_without_commit(
+                    &candidate_op_id,
+                    Some(candidate_gen),
+                    OperationStatus::RolledBack,
+                    Some(note.clone()),
+                )?;
+                self.update_status(|s| {
+                    s.active_config_generation = state_after.active_config_generation.clone();
+                    s.last_error = Some(note.clone());
+                });
+                Err(SupervisorError::Runtime(original_err))
+            }
+            Err(restore_err) => {
+                let msg = format!(
+                    "pre-commit state write failed ({clean_detail}) and previous-active restore failed: {restore_err}"
+                );
+                let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+                self.desired_running = false;
+                self.mark_crashed(candidate_core_gen, &msg);
+                Err(SupervisorError::Crashed { detail: msg })
+            }
+        }
     }
 
     async fn cleanup_failed_spawn(&mut self, mut inst: RunningInstance) -> bool {
@@ -2510,8 +2611,8 @@ impl SupervisorInner {
         let code = exit_res.ok().and_then(|s| s.code());
         let _ = timeout(Duration::from_millis(400), &mut inst.log_task).await;
         let log_tail = inst.logs.summary(30);
-        // Child has been waited on; closing its Job now cannot affect a new process.
-        drop(inst);
+        // Child has been waited on; unprotect its generation and close Job after wait.
+        self.drop_waited_instance(inst);
 
         self.emit(old_gen, CoreRuntimeEventKind::Exited { code });
         self.update_status(|s| {

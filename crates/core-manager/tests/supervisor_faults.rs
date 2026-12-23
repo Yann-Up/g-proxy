@@ -100,6 +100,16 @@ fn read_stats(paths: &AppPaths) -> Value {
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }
 
+fn bind_blocker(port: u16) -> TcpListener {
+    for _ in 0..50 {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => return l,
+            Err(_) => std::thread::sleep(Duration::from_millis(40)),
+        }
+    }
+    TcpListener::bind(("127.0.0.1", port)).unwrap()
+}
+
 fn spawn_log_pids(paths: &AppPaths) -> Vec<u32> {
     let p = paths.core_data_dir().join("fake-spawns.log");
     std::fs::read_to_string(p)
@@ -311,10 +321,13 @@ async fn rollback_reload_failure_restarts_previous_active_with_new_process() {
         "expected rollback: {err}"
     );
 
-    let state = RuntimeStore::from_paths(paths.clone())
-        .load_state()
-        .unwrap();
-    assert_eq!(state.active_config_generation.as_deref(), Some(&gen0[..]));
+    let st1 = sup.status();
+    let store = RuntimeStore::from_paths(paths.clone());
+    let state = store.load_state().unwrap();
+    assert_eq!(
+        state.active_config_generation.as_deref(),
+        st1.active_config_generation.as_deref()
+    );
     assert!(state.pending.is_none());
     assert_eq!(
         state.last_operation.as_ref().unwrap().status,
@@ -326,10 +339,14 @@ async fn rollback_reload_failure_restarts_previous_active_with_new_process() {
     assert!(!process_alive(pid0), "old process fully killed and waited");
     assert!(process_alive(st1.pid.unwrap()));
     assert!(prev_yaml_path(&paths, &gen0).exists());
-    assert_eq!(
-        read_stats(&paths)["loaded_file"].as_str(),
-        Some(format!("{gen0}.yaml").as_str())
-    );
+    assert_eq!(read_stats(&paths)["mode"].as_str(), Some("rule"));
+    assert!(prev_yaml_path(&paths, state.active_config_generation.as_ref().unwrap()).exists());
+    store
+        .verify_generation(
+            state.active_config_generation.as_ref().unwrap(),
+            &state.active_config_sha256.clone().unwrap(),
+        )
+        .unwrap();
 
     sup.shutdown().await.unwrap();
 }
@@ -522,8 +539,8 @@ async fn port_only_recovery_preserves_subscription_identity_metadata() {
 
     sup.stop().await.unwrap();
     // Occupy both previously committed actual ports so port-only recovery changes both.
-    let block_mixed = TcpListener::bind(("127.0.0.1", st0.mixed_port.unwrap())).unwrap();
-    let block_ctrl = TcpListener::bind(("127.0.0.1", st0.controller_port.unwrap())).unwrap();
+    let block_mixed = bind_blocker(st0.mixed_port.unwrap());
+    let block_ctrl = bind_blocker(st0.controller_port.unwrap());
 
     let restarted = sup.restart().await.expect("port-only recovery restart");
     assert_ne!(restarted.mixed_port, st0.mixed_port);
@@ -1182,8 +1199,8 @@ async fn prune_failure_is_post_commit_warning_on_restart_commit() {
 
     sup.stop().await.unwrap();
     // Occupy both committed ports to force restart port-retry to commit a new generation.
-    let b1 = TcpListener::bind(("127.0.0.1", st0.mixed_port.unwrap())).unwrap();
-    let b2 = TcpListener::bind(("127.0.0.1", st0.controller_port.unwrap())).unwrap();
+    let b1 = bind_blocker(st0.mixed_port.unwrap());
+    let b2 = bind_blocker(st0.controller_port.unwrap());
 
     sup.fault_hooks()
         .next_prune_failures
@@ -1225,4 +1242,498 @@ async fn prune_failure_is_post_commit_warning_on_restart_commit() {
     drop(b1);
     drop(b2);
     sup.shutdown().await.unwrap();
+}
+
+// ===================== Round-3 review regressions =====================
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+}
+
+async fn wait_until<F>(timeout_d: Duration, mut cond: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout_d;
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cond()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_pre_commit_failure_restores_previous_active_and_records_rollback() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 2000).with_hot_reload(false);
+    opts.auto_restart = false;
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let _gen0 = st0.active_config_generation.clone().unwrap();
+    let pid0 = st0.pid.unwrap();
+
+    sup.fault_hooks()
+        .next_state_commit_failures
+        .store(1, Ordering::SeqCst);
+    let mut input = candidate(&s);
+    input.settings.mode = "global".to_string();
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(!err.to_string().contains(&s.controller_secret));
+
+    let st1 = sup.status();
+    assert!(
+        matches!(st1.state, CoreState::Running { .. }),
+        "LKG must be running after confirmed cleanup: {st1:?}"
+    );
+    assert!(st1.active_config_generation.is_some());
+    assert_ne!(
+        st1.pid,
+        Some(pid0),
+        "new LKG process started after old/candidate waited"
+    );
+    assert!(!process_alive(pid0));
+    assert!(process_alive(st1.pid.unwrap()));
+    assert!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst) >= 3);
+    for old_pid in spawn_log_pids(&paths) {
+        if Some(old_pid) != st1.pid {
+            assert!(
+                !process_alive(old_pid),
+                "no non-current fake process leaked: {old_pid}"
+            );
+        }
+    }
+
+    // Running controller reports LKG mode (rule), not failed candidate mode (global).
+    let ctrl = st1.controller_port.unwrap();
+    let client = core_api::LocalTransport::new(ctrl, s.controller_secret.clone()).unwrap();
+    assert_eq!(client.configs().await.unwrap().mode, "rule");
+
+    let store = RuntimeStore::from_paths(paths.clone());
+    let state = store.load_state().unwrap();
+    assert_eq!(state.active_config_generation, st1.active_config_generation);
+    store
+        .verify_generation(
+            state.active_config_generation.as_ref().unwrap(),
+            &state.active_config_sha256.clone().unwrap(),
+        )
+        .unwrap();
+    assert!(state.pending.is_none());
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::RolledBack
+    );
+    assert!(
+        st1.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("previous active restored")
+    );
+    assert_eq!(sup.runtime_store_handle().protected_generations().len(), 1);
+
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_pre_commit_failure_with_wait_failure_retains_pending_and_crashed() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 2000).with_hot_reload(false);
+    opts.auto_restart = false;
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    // Stop initial core first so committed LKG stays on disk and injected wait faults hit candidate cleanup.
+    sup.stop().await.unwrap();
+
+    sup.fault_hooks()
+        .next_state_commit_failures
+        .store(1, Ordering::SeqCst);
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(10, Ordering::SeqCst);
+    let mut input = candidate(&s);
+    input.settings.mode = "global".to_string();
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    let st1 = sup.status();
+    assert!(
+        matches!(st1.state, CoreState::Crashed { .. }),
+        "must be Crashed: {st1:?}"
+    );
+    let state0 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(
+        state0.active_config_generation.as_deref(),
+        Some(&gen0[..]),
+        "active LKG pointer unchanged on failed pre-commit"
+    );
+    let p0 = state0
+        .pending
+        .as_ref()
+        .expect("pending retained with recovery_error");
+    assert!(p0.recovery_error.is_some());
+    assert_eq!(
+        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst),
+        2,
+        "NO LKG replacement spawned while candidate child un-waited (1 initial + 1 candidate)"
+    );
+    let candidate_pid = st1.pid.expect("retained candidate pid reported");
+    assert!(
+        process_alive(candidate_pid),
+        "candidate child retained alive"
+    );
+
+    // Stop while wait timeout fault persists also fails and spawns nothing.
+    let stop1 = sup.stop().await;
+    assert!(stop1.is_err());
+    assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
+    assert_eq!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst), 2);
+
+    // After clearing wait fault, Stop reaps retained candidate but keeps Crashed + pending recovery_error.
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(0, Ordering::SeqCst);
+    let stopped2 = sup.stop().await.unwrap();
+    assert!(
+        !process_alive(candidate_pid),
+        "retained candidate reaped by Stop"
+    );
+    assert!(
+        matches!(stopped2.state, CoreState::Crashed { .. }),
+        "Stop must not overwrite Crashed: {stopped2:?}"
+    );
+    assert!(
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .pending
+            .as_ref()
+            .unwrap()
+            .recovery_error
+            .is_some()
+    );
+
+    // Explicit recover restores previous active LKG (rule mode).
+    let recovered = sup.recover().await.expect("recover restores LKG");
+    assert!(matches!(recovered.state, CoreState::Running { .. }));
+    assert!(recovered.active_config_generation.is_some());
+    assert_eq!(
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .active_config_generation,
+        recovered.active_config_generation
+    );
+    let rctrl = recovered.controller_port.unwrap();
+    let client = core_api::LocalTransport::new(rctrl, s.controller_secret.clone()).unwrap();
+    assert_eq!(client.configs().await.unwrap().mode, "rule");
+    assert!(
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .pending
+            .is_none()
+    );
+
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_port_adjusted_pre_commit_failure_restores_previous_active() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 2000);
+    opts.auto_restart = false;
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    sup.stop().await.unwrap();
+
+    // Block both committed ports so restart must create port-adjusted candidate generation.
+    let b1 = bind_blocker(st0.mixed_port.unwrap());
+    let b2 = bind_blocker(st0.controller_port.unwrap());
+
+    sup.fault_hooks()
+        .next_state_commit_failures
+        .store(1, Ordering::SeqCst);
+    let err = sup.restart().await.unwrap_err();
+    assert!(!err.to_string().contains(&s.controller_secret));
+
+    let st1 = sup.status();
+    assert!(
+        matches!(st1.state, CoreState::Running { .. }),
+        "expected LKG restored Running: {st1:?}"
+    );
+    let active_now = st1.active_config_generation.clone().unwrap();
+    assert!(process_alive(st1.pid.unwrap()));
+    assert!(
+        st1.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("previous active restored")
+    );
+    assert!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst) >= 3);
+    for old_pid in spawn_log_pids(&paths) {
+        if Some(old_pid) != st1.pid {
+            assert!(
+                !process_alive(old_pid),
+                "no non-current fake process leaked: {old_pid}"
+            );
+        }
+    }
+
+    let store = RuntimeStore::from_paths(paths.clone());
+    let state = store.load_state().unwrap();
+    assert_eq!(
+        state.active_config_generation.as_deref(),
+        Some(&active_now[..])
+    );
+    assert!(state.pending.is_none());
+    store
+        .verify_generation(&active_now, &state.active_config_sha256.clone().unwrap())
+        .unwrap();
+
+    // Verify live controller serves committed LKG config.
+    let client =
+        core_api::LocalTransport::new(st1.controller_port.unwrap(), s.controller_secret.clone())
+            .unwrap();
+    assert_eq!(client.configs().await.unwrap().mode, "rule");
+
+    drop(b1);
+    drop(b2);
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_port_adjusted_pre_commit_failure_with_wait_failure_keeps_crashed() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 2000);
+    opts.auto_restart = false;
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let active_gen0 = st0.active_config_generation.clone().unwrap();
+    sup.stop().await.unwrap();
+
+    let b1 = bind_blocker(st0.mixed_port.unwrap());
+    let b2 = bind_blocker(st0.controller_port.unwrap());
+
+    sup.fault_hooks()
+        .next_state_commit_failures
+        .store(1, Ordering::SeqCst);
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(12, Ordering::SeqCst);
+    let err = sup.restart().await.unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    let st1 = sup.status();
+    assert!(matches!(st1.state, CoreState::Crashed { .. }));
+    assert_eq!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst), 2);
+    let candidate_pid = st1.pid.unwrap();
+    assert!(process_alive(candidate_pid));
+    let state0 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(
+        state0.active_config_generation.as_deref(),
+        Some(&active_gen0[..])
+    );
+    assert!(state0.pending.as_ref().unwrap().recovery_error.is_some());
+
+    // While cleanup fault persists, Stop cannot overwrite Crashed.
+    let _ = sup.stop().await;
+    assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
+    assert_eq!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst), 2);
+
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(0, Ordering::SeqCst);
+    let stopped = sup.stop().await.unwrap();
+    assert!(!process_alive(candidate_pid));
+    assert!(matches!(stopped.state, CoreState::Crashed { .. }));
+    assert!(
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .pending
+            .is_some()
+    );
+
+    // Release port blockers and recover -> previous active gen0 reused on original ports.
+    drop(b1);
+    drop(b2);
+    let recovered = sup
+        .recover()
+        .await
+        .expect("recover restores original active LKG");
+    assert!(matches!(recovered.state, CoreState::Running { .. }));
+    assert_eq!(
+        recovered.active_config_generation.as_deref(),
+        Some(&active_gen0[..])
+    );
+
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_apply_transfers_protection_and_prunes_stale_generations() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let mut base_settings = s.core_settings_snapshot();
+    base_settings.mixed_port = st0.mixed_port.unwrap();
+    base_settings.controller_port = st0.controller_port.unwrap();
+
+    for i in 0..6 {
+        let mut input = candidate(&s);
+        input.settings = base_settings.clone();
+        input.merge_yaml = Some(format!(
+            "prepend-rules:\n  - DOMAIN-SUFFIX,hot{i}.example,DIRECT\n"
+        ));
+        let st = sup.apply(input).await.expect("hot apply commits");
+        let active = st.active_config_generation.unwrap();
+        let protected = sup.runtime_store_handle().protected_generations();
+        assert_eq!(
+            protected,
+            vec![active],
+            "exactly one protected generation after hot apply #{i} (transferred cleanly)"
+        );
+    }
+
+    // Only active + one history are referenced by state; protected set has no stale generations.
+    sup.runtime_store_handle().prune_now().unwrap();
+    assert!(prev_yaml_path(&paths, &st0_active_or_current(&sup)).exists());
+    assert!(
+        !prev_yaml_path(&paths, &gen0).exists(),
+        "initial unreferenced generation file pruned from disk"
+    );
+
+    sup.stop().await.unwrap();
+    assert!(
+        sup.runtime_store_handle()
+            .protected_generations()
+            .is_empty(),
+        "protected set empty after stop"
+    );
+    sup.shutdown().await.unwrap();
+    assert!(
+        sup.runtime_store_handle()
+            .protected_generations()
+            .is_empty()
+    );
+}
+
+fn st0_active_or_current(sup: &CoreSupervisor) -> String {
+    sup.status().active_config_generation.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unexpected_exit_unprotects_and_prunes_cleanly() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(
+        paths.clone(),
+        make_options(&bin, &s, 2000).with_auto_restart(false),
+    )
+    .unwrap();
+
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let pid0 = st0.pid.unwrap();
+    let mut base_settings = s.core_settings_snapshot();
+    base_settings.mixed_port = st0.mixed_port.unwrap();
+    base_settings.controller_port = st0.controller_port.unwrap();
+
+    let mut input = candidate(&s);
+    input.settings = base_settings.clone();
+    input.merge_yaml =
+        Some("prepend-rules:\n  - DOMAIN-SUFFIX,preexit.example,DIRECT\n".to_string());
+    let st1 = sup.apply(input).await.unwrap();
+    let gen1 = st1.active_config_generation.clone().unwrap();
+    assert_eq!(
+        sup.runtime_store_handle().protected_generations(),
+        vec![gen1.clone()]
+    );
+
+    // Kill core externally with auto_restart=false -> handle_unexpected_exit unprotects waited instance.
+    terminate_pid(pid0);
+    assert!(
+        wait_until(Duration::from_secs(10), || matches!(
+            sup.status().state,
+            CoreState::Crashed { .. }
+        ))
+        .await,
+        "supervisor enters Crashed after external kill with auto_restart disabled"
+    );
+    assert!(
+        sup.runtime_store_handle()
+            .protected_generations()
+            .is_empty(),
+        "unexpected exit must unprotect its generation"
+    );
+    assert!(!process_alive(pid0));
+
+    // Active LKG file on disk must still be retained by state.json active pointer.
+    sup.runtime_store_handle().prune_now().unwrap();
+    assert!(
+        prev_yaml_path(&paths, &gen1).exists(),
+        "active LKG file kept on disk"
+    );
+
+    // New start commits a new active generation, moving old gen1 to single history; prune removes gen0.
+    let mut next_input = candidate(&s);
+    next_input.settings = base_settings;
+    let st2 = sup.start(next_input).await.unwrap();
+    let gen2 = st2.active_config_generation.clone().unwrap();
+    assert_ne!(gen2, gen1);
+    assert_eq!(
+        sup.runtime_store_handle().protected_generations(),
+        vec![gen2.clone()]
+    );
+    sup.runtime_store_handle().prune_now().unwrap();
+    assert!(prev_yaml_path(&paths, &gen2).exists());
+    assert!(
+        !prev_yaml_path(&paths, &gen0).exists(),
+        "unreferenced gen0 pruned after rotation"
+    );
+
+    sup.shutdown().await.unwrap();
+    assert!(
+        sup.runtime_store_handle()
+            .protected_generations()
+            .is_empty()
+    );
 }

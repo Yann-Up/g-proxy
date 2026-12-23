@@ -435,6 +435,25 @@ impl RuntimeStore {
             .remove(config_generation);
     }
 
+    /// IDs currently protected by live or retained child instances (for diagnostics/tests).
+    pub fn protected_generations(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .protected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Runs reference-safe pruning against current state.json.
+    pub fn prune_now(&self) -> Result<(), RuntimeError> {
+        let state = self.load_state()?;
+        self.prune_unreferenced(&state)
+    }
+
     pub fn prune_unreferenced(&self, state: &RuntimeState) -> Result<(), RuntimeError> {
         let mut keep = HashSet::new();
         for generation in [
