@@ -2801,9 +2801,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "embed-resource",
  "gpui-kit",
  "gpui-proxy-app-service",
  "gpui-proxy-platform",
+ "image",
  "raw-window-handle",
  "tokio",
  "tray-icon",
@@ -2823,6 +2825,8 @@ name = "gpui-proxy-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "serde",
+ "serde_json",
  "single-instance",
  "windows-sys 0.61.2",
 ]
