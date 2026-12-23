@@ -1,3 +1,4 @@
+use crate::window::ICON_RESOURCE_ID;
 use anyhow::{Context, Result};
 use async_channel::Sender;
 use gpui_proxy_app_service::UiEvent;
@@ -24,8 +25,8 @@ pub fn build_tray(events: Sender<UiEvent>) -> Result<AppTray> {
     menu.append(&exit_item)
         .context("append exit item to tray menu")?;
 
-    let icon = Icon::from_rgba(blue_icon_rgba(), ICON_SIZE, ICON_SIZE)
-        .context("create tray icon from RGBA")?;
+    let icon = Icon::from_resource(ICON_RESOURCE_ID, Some((ICON_SIZE, ICON_SIZE)))
+        .context("load application icon from Windows resources")?;
     let tray_icon = TrayIconBuilder::new()
         .with_tooltip("GProxy")
         .with_menu(Box::new(menu.clone()))
@@ -72,12 +73,4 @@ pub fn build_tray(events: Sender<UiEvent>) -> Result<AppTray> {
         _tray_icon: tray_icon,
         _menu: menu,
     })
-}
-
-fn blue_icon_rgba() -> Vec<u8> {
-    let mut rgba = Vec::with_capacity((ICON_SIZE * ICON_SIZE * 4) as usize);
-    for _ in 0..(ICON_SIZE * ICON_SIZE) {
-        rgba.extend_from_slice(&[0x2f, 0x80, 0xed, 0xff]);
-    }
-    rgba
 }

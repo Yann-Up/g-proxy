@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 use crate::theme;
 use gpui_kit::assets::IconName;
@@ -10,6 +13,17 @@ use gpui_kit::component::{Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::{RuntimeHandle, UiEvent};
+
+fn app_logo() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/gpui-proxy-logo.png").to_vec(),
+        ))
+    })
+    .clone()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -268,21 +282,7 @@ impl AppView {
                     .items_center()
                     .gap_3()
                     .px_2()
-                    .child(
-                        div()
-                            .size_10()
-                            .flex_shrink_0()
-                            .rounded_lg()
-                            .bg(rgb(theme::ACCENT_BRIGHT))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(IconName::Network)
-                                    .size_5()
-                                    .text_color(rgb(theme::SIDEBAR)),
-                            ),
-                    )
+                    .child(img(app_logo()).size_10().rounded_lg())
                     .child(
                         v_flex()
                             .gap_0p5()

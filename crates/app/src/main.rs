@@ -51,6 +51,7 @@ fn main() -> Result<()> {
             };
 
             gpui_kit::open_window(options, cx, move |window, cx| {
+                window::set_icon(window);
                 window.on_window_should_close(cx, |window, _| {
                     window::hide_to_tray(window);
                     false
