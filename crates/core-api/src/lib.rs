@@ -13,5 +13,5 @@ pub use error::{ApiError, ApiErrorKind};
 pub use transport::{Transport, local::LocalTransport};
 pub use types::{
     DelayResponse, GenerationEvent, GenerationFilter, ProxiesResponse, ProxyHistory, ProxyInfo,
-    ReloadConfigRequest, RuntimeConfigs, TunRuntimeConfig, VersionInfo,
+    ReloadConfigRequest, RuleInfo, RulesResponse, RuntimeConfigs, TunRuntimeConfig, VersionInfo,
 };

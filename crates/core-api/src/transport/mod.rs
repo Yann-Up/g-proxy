@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::Path;
 
 use crate::error::ApiError;
-use crate::types::{ProxiesResponse, RuntimeConfigs, VersionInfo};
+use crate::types::{ProxiesResponse, RulesResponse, RuntimeConfigs, VersionInfo};
 
 pub mod local;
 
@@ -20,6 +20,7 @@ pub trait Transport: Clone + Send + Sync + 'static {
         force: bool,
     ) -> impl Future<Output = Result<(), ApiError>> + Send;
     fn proxies(&self) -> impl Future<Output = Result<ProxiesResponse, ApiError>> + Send;
+    fn rules(&self) -> impl Future<Output = Result<RulesResponse, ApiError>> + Send;
     fn select_proxy(
         &self,
         group: &str,

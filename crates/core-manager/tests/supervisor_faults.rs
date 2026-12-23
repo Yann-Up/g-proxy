@@ -20,11 +20,32 @@ fn fake_binary() -> PathBuf {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    static CURSOR: OnceLock<AtomicU32> = OnceLock::new();
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let cursor = CURSOR.get_or_init(|| {
+        let seed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port() as u32;
+        AtomicU32::new(20000 + (seed % 20000))
+    });
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    loop {
+        let n = cursor.fetch_add(1, Ordering::Relaxed);
+        let candidate = 10240 + ((n - 10240) % 50000) as u16;
+        let mut guard = used.lock().unwrap();
+        if guard.contains(&candidate) {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            guard.insert(candidate);
+            return candidate;
+        }
+    }
 }
 
 fn settings_free() -> AppSettings {
@@ -696,5 +717,512 @@ async fn post_commit_metadata_failure_spawn_keeps_running_committed_instance() {
         !process_alive(pid),
         "spawn-committed instance retained in supervisor and stopped"
     );
+    sup.shutdown().await.unwrap();
+}
+
+// ===================== Round-2 review regressions =====================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_hot_apply_with_rollback_failure_keeps_pending_and_crashed_despite_stop() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+
+    // Candidate PUT sleeps 400ms; rollback reload also returns 400 reject_unchanged; restart fails fail_start.
+    write_behavior(
+        &paths,
+        &json!({
+            "id": "cancel-fail",
+            "mode": "reject_unchanged",
+            "delay_put_ms": 400,
+            "fail_start": true
+        }),
+    );
+    let mut input = candidate(&s);
+    input.settings.mode = "global".to_string();
+
+    let sup_apply = sup.clone();
+    let apply_task = tokio::spawn(async move { sup_apply.apply(input).await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    sup.cancel_inflight_operation();
+
+    let apply_res = apply_task.await.unwrap();
+    assert!(
+        apply_res.is_err(),
+        "cancelled apply with failed rollback must not report success/clean cancel"
+    );
+
+    let st = sup.status();
+    assert!(
+        matches!(st.state, CoreState::Crashed { .. }),
+        "must be Crashed: {st:?}"
+    );
+    let state0 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state0.active_config_generation.as_deref(), Some(&gen0[..]));
+    let p0 = state0
+        .pending
+        .as_ref()
+        .expect("pending retained on cancel rollback failure");
+    assert!(
+        p0.recovery_error.is_some(),
+        "recovery_error retained on pending"
+    );
+
+    // Explicit Stop must stop processes but NEVER overwrite the failed-recovery Crashed or clear pending.
+    let stopped = sup.stop().await.unwrap();
+    assert!(
+        matches!(stopped.state, CoreState::Crashed { .. }),
+        "Stop must not overwrite failed-recovery Crashed with Stopped: {stopped:?}"
+    );
+    let state_after_stop = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    let p_after = state_after_stop
+        .pending
+        .as_ref()
+        .expect("Stop must not clear unrecovered pending");
+    assert!(p_after.recovery_error.is_some());
+    for pid in spawn_log_pids(&paths) {
+        assert!(
+            !process_alive(pid),
+            "orphan fake PID {pid} still alive after Stop"
+        );
+    }
+
+    // Subsequent explicit recover clears stale pending and starts LKG cleanly.
+    write_behavior(&paths, &json!({ "mode": "normal" }));
+    let recovered = sup
+        .recover()
+        .await
+        .expect("recover after failed cancel rollback");
+    assert!(matches!(recovered.state, CoreState::Running { .. }));
+    assert_eq!(
+        recovered.active_config_generation.as_deref(),
+        Some(&gen0[..])
+    );
+    assert!(
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .pending
+            .is_none()
+    );
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_spawn_with_stop_wait_failure_keeps_pending_and_blocks_stop_overwrite() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 1000);
+    opts.startup_timeout = Duration::from_secs(5);
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    write_behavior(&paths, &json!({ "ready_delay_ms": 4000, "mode": "normal" }));
+
+    let sup_start = sup.clone();
+    let s_start = s.clone();
+    let start_task = tokio::spawn(async move { sup_start.start(candidate(&s_start)).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(5, Ordering::SeqCst);
+    sup.cancel_inflight_operation();
+
+    let start_res = start_task.await.unwrap();
+    assert!(start_res.is_err());
+
+    let st = sup.status();
+    assert!(
+        matches!(st.state, CoreState::Crashed { .. }),
+        "expected Crashed: {st:?}"
+    );
+    let state0 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state0.active_config_generation, None);
+    let p0 = state0
+        .pending
+        .as_ref()
+        .expect("pending kept on spawn cancel cleanup failure");
+    assert!(p0.recovery_error.is_some());
+
+    assert_eq!(
+        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst),
+        1,
+        "no replacement spawned"
+    );
+    let child_pid = st.pid.expect("retained child pid reported in status");
+    assert!(
+        process_alive(child_pid),
+        "un-waited cancelled child retained and still alive"
+    );
+
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(0, Ordering::SeqCst);
+    let stopped = sup.stop().await.unwrap();
+    assert!(
+        !process_alive(child_pid),
+        "Stop cleaned and waited retained child"
+    );
+    assert!(
+        matches!(stopped.state, CoreState::Crashed { .. }),
+        "Stop must not hide retained pending recovery_error by reporting Stopped"
+    );
+    let state_after = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert!(
+        state_after
+            .pending
+            .as_ref()
+            .unwrap()
+            .recovery_error
+            .is_some()
+    );
+
+    write_behavior(&paths, &json!({ "mode": "normal" }));
+    let restarted = sup
+        .start(candidate(&s))
+        .await
+        .expect("start recovers stale cancelled pending");
+    assert!(matches!(restarted.state, CoreState::Running { .. }));
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_non2xx_rule_only_partial_effect_rolls_back_without_marker() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let core0 = st0.last_core_generation.clone().unwrap();
+
+    let ctrl = st0.controller_port.unwrap();
+    let client = core_api::LocalTransport::new(ctrl, s.controller_secret.clone()).unwrap();
+    let cfg = client.configs().await.unwrap();
+    assert!(
+        !cfg.extra.contains_key("fake-loaded-file"),
+        "fake must NOT serve synthetic loaded-file marker via /configs"
+    );
+    let before_rules = client.rules().await.unwrap();
+    assert_eq!(before_rules.rules.len(), 1);
+
+    // Non-2xx partial apply that changes ONLY rules (mixed-port/mode/allow-lan unchanged).
+    write_behavior(
+        &paths,
+        &json!({ "id": "rule-part", "mode": "reject_partial", "times": 1 }),
+    );
+    let mut input = candidate(&s);
+    input.merge_yaml =
+        Some("prepend-rules:\n  - DOMAIN-SUFFIX,rule-only.example,DIRECT\n".to_string());
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(
+        err.to_string().contains("rolled back"),
+        "expected rollback: {err}"
+    );
+
+    let after_rules = client.rules().await.unwrap();
+    assert_eq!(
+        after_rules, before_rules,
+        "rule-only partial effect must be rolled back to previous rules"
+    );
+
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert!(state.pending.is_none());
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::RolledBack
+    );
+    assert_eq!(read_stats(&paths)["puts"].as_u64(), Some(2));
+    assert_eq!(
+        sup.status().last_core_generation.as_deref(),
+        Some(&core0[..])
+    );
+
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_assignment_failure_cleans_child_and_blocks_retry() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+
+    sup.fault_hooks()
+        .next_job_assignment_failures
+        .store(1, Ordering::SeqCst);
+    let err = sup.start(candidate(&s)).await.unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    assert_eq!(
+        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst),
+        1,
+        "Job assignment failure must NOT trigger port-retry replacement spawn"
+    );
+    assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
+    assert!(
+        core_manager::ports::is_port_bindable(s.controller_port),
+        "assignment-failed child fully waited and released controller port"
+    );
+
+    // Clean subsequent start succeeds after confirmed cleanup of prior failed instance.
+    let st = sup
+        .start(candidate(&s))
+        .await
+        .expect("clean start after assignment failure");
+    assert!(matches!(st.state, CoreState::Running { .. }));
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn job_assignment_failure_with_wait_failure_retains_job_and_child_and_blocks_spawn() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+
+    sup.fault_hooks()
+        .next_job_assignment_failures
+        .store(1, Ordering::SeqCst);
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(8, Ordering::SeqCst);
+    let err = sup.start(candidate(&s)).await.unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    assert_eq!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst), 1);
+    let st0 = sup.status();
+    assert!(matches!(st0.state, CoreState::Crashed { .. }));
+    let child_pid = st0.pid.expect("retained child pid in status");
+    assert!(
+        process_alive(child_pid),
+        "un-waited assignment-failed child retained (not dropped)"
+    );
+    let state0 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert!(state0.pending.as_ref().unwrap().recovery_error.is_some());
+
+    // Restart while cleanup still failing must NOT spawn another process.
+    let e2 = sup.restart().await.unwrap_err();
+    assert!(!e2.to_string().is_empty());
+    assert_eq!(
+        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst),
+        1,
+        "no replacement spawn while assignment-failed child un-waited"
+    );
+    assert!(
+        process_alive(child_pid),
+        "retained child still alive after blocked restart"
+    );
+    let state_after_restart = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert!(
+        state_after_restart
+            .pending
+            .as_ref()
+            .and_then(|p| p.recovery_error.as_ref())
+            .is_some(),
+        "pending recovery_error kept after failed restart cleanup"
+    );
+
+    // Clearing fault -> Stop cleans retained child without hiding unrecovered pending recovery_error.
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(0, Ordering::SeqCst);
+    let stopped = sup.stop().await.unwrap();
+    assert!(!process_alive(child_pid));
+    assert!(matches!(stopped.state, CoreState::Crashed { .. }));
+    assert!(
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .pending
+            .is_some()
+    );
+
+    // Explicit recover restores running state (no active LKG existed -> DIRECT bootstrap).
+    let recovered = sup
+        .recover()
+        .await
+        .expect("recover after assignment+wait failure");
+    assert!(matches!(recovered.state, CoreState::Running { .. }));
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_failure_is_post_commit_warning_on_hot_commit() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let pid0 = st0.pid.unwrap();
+
+    sup.fault_hooks()
+        .next_prune_failures
+        .store(1, Ordering::SeqCst);
+    let mut input = candidate(&s);
+    input.merge_yaml = Some("prepend-rules:\n  - DOMAIN-SUFFIX,prune.example,DIRECT\n".to_string());
+    let st1 = sup
+        .apply(input)
+        .await
+        .expect("prune failure after commit must NOT fail hot apply");
+
+    assert!(matches!(st1.state, CoreState::Running { .. }));
+    assert_ne!(st1.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert_eq!(
+        st1.pid,
+        Some(pid0),
+        "hot committed instance kept running, not rolled back"
+    );
+    assert!(process_alive(pid0));
+    assert!(
+        st1.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("maintenance warning"),
+        "prune warning surfaced in status.last_error: {st1:?}"
+    );
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation, st1.active_config_generation);
+    assert!(state.pending.is_none());
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::Committed
+    );
+
+    // Subsequent clean commit clears warning and re-prunes cleanly.
+    let mut input2 = candidate(&s);
+    input2.merge_yaml =
+        Some("prepend-rules:\n  - DOMAIN-SUFFIX,prune2.example,DIRECT\n".to_string());
+    let st2 = sup.apply(input2).await.unwrap();
+    assert_eq!(st2.last_error, None);
+
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_failure_is_post_commit_warning_on_spawn_commit() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+
+    sup.fault_hooks()
+        .next_prune_failures
+        .store(1, Ordering::SeqCst);
+    let st1 = sup
+        .start(candidate(&s))
+        .await
+        .expect("prune failure after spawn commit returns Ok");
+
+    assert!(matches!(st1.state, CoreState::Running { .. }));
+    assert!(st1.active_config_generation.is_some());
+    assert!(
+        st1.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("maintenance warning")
+    );
+    let pid = st1.pid.unwrap();
+    assert!(process_alive(pid));
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.active_config_generation, st1.active_config_generation);
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::Committed
+    );
+    assert!(state.pending.is_none());
+
+    sup.stop().await.unwrap();
+    assert!(
+        !process_alive(pid),
+        "spawn instance installed and cleaned up on stop"
+    );
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_failure_is_post_commit_warning_on_restart_commit() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let old_gen = st0.active_config_generation.clone().unwrap();
+
+    sup.stop().await.unwrap();
+    // Occupy both committed ports to force restart port-retry to commit a new generation.
+    let b1 = TcpListener::bind(("127.0.0.1", st0.mixed_port.unwrap())).unwrap();
+    let b2 = TcpListener::bind(("127.0.0.1", st0.controller_port.unwrap())).unwrap();
+
+    sup.fault_hooks()
+        .next_prune_failures
+        .store(1, Ordering::SeqCst);
+    let st1 = sup
+        .restart()
+        .await
+        .expect("prune failure after restart commit must return Ok");
+
+    assert!(matches!(st1.state, CoreState::Running { .. }));
+    let new_gen = st1
+        .active_config_generation
+        .clone()
+        .expect("committed active gen");
+    assert_ne!(
+        new_gen, old_gen,
+        "restart committed new port-adjusted generation"
+    );
+    assert!(
+        st1.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("maintenance warning")
+    );
+    assert!(process_alive(st1.pid.unwrap()));
+    let state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(
+        state.active_config_generation.as_deref(),
+        Some(&new_gen[..])
+    );
+    assert_eq!(
+        state.last_operation.as_ref().unwrap().status,
+        OperationStatus::Committed
+    );
+    assert!(state.pending.is_none());
+
+    drop(b1);
+    drop(b2);
     sup.shutdown().await.unwrap();
 }

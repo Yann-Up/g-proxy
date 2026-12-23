@@ -98,6 +98,9 @@ pub struct RuntimeState {
     pub last_operation: Option<LastOperation>,
     #[serde(default)]
     pub previous_committed_generation: Option<String>,
+    /// Non-persistent post-commit pruning warning. Commit has already succeeded on disk.
+    #[serde(skip)]
+    pub maintenance_warning: Option<String>,
 }
 
 fn default_version() -> u32 {
@@ -114,6 +117,7 @@ impl Default for RuntimeState {
             pending: None,
             last_operation: None,
             previous_committed_generation: None,
+            maintenance_warning: None,
         }
     }
 }
@@ -122,6 +126,7 @@ impl Default for RuntimeState {
 pub struct RuntimeStore {
     paths: AppPaths,
     write_lock: Arc<Mutex<()>>,
+    protected: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RuntimeStore {
@@ -129,6 +134,7 @@ impl RuntimeStore {
         Self {
             paths: AppPaths::new(root),
             write_lock: Arc::new(Mutex::new(())),
+            protected: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -136,6 +142,7 @@ impl RuntimeStore {
         Self {
             paths,
             write_lock: Arc::new(Mutex::new(())),
+            protected: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -318,8 +325,16 @@ impl RuntimeStore {
     }
 
     pub fn commit_active(&self, config_generation: &str) -> Result<RuntimeState, RuntimeError> {
+        self.commit_active_with_fault(config_generation, false)
+    }
+
+    pub(crate) fn commit_active_with_fault(
+        &self,
+        config_generation: &str,
+        inject_prune_failure: bool,
+    ) -> Result<RuntimeState, RuntimeError> {
         let generation = config_generation.to_string();
-        let state = self.update_state(move |state| {
+        let mut state = self.update_state(move |state| {
             let pending = state.pending.clone().ok_or(RuntimeError::PendingMismatch)?;
             if pending.config_generation != generation {
                 return Err(RuntimeError::PendingMismatch);
@@ -339,7 +354,22 @@ impl RuntimeStore {
             });
             Ok(())
         })?;
-        self.prune_unreferenced(&state)?;
+        // Point of no return: atomic state.json commit above already succeeded. Pruning is
+        // post-commit maintenance and must only surface warnings, never Err (uncommitted).
+        let prune_result = if inject_prune_failure {
+            Err(RuntimeError::Store(StoreError::io(
+                "post-commit prune",
+                self.paths.generations_dir(),
+                std::io::Error::other("injected prune failure (test hook)"),
+            )))
+        } else {
+            self.prune_unreferenced(&state)
+        };
+        if let Err(err) = prune_result {
+            let msg = format!("post-commit pruning failed (commit already committed): {err}");
+            tracing::warn!("{msg}");
+            state.maintenance_warning = Some(msg);
+        }
         Ok(state)
     }
 
@@ -385,8 +415,24 @@ impl RuntimeStore {
             });
             Ok(())
         })?;
-        self.prune_unreferenced(&state)?;
+        if let Err(err) = self.prune_unreferenced(&state) {
+            tracing::warn!("post-operation pruning maintenance failed: {err}");
+        }
         Ok(state)
+    }
+
+    pub fn protect_generation(&self, config_generation: &str) {
+        self.protected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(config_generation.to_string());
+    }
+
+    pub fn unprotect_generation(&self, config_generation: &str) {
+        self.protected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(config_generation);
     }
 
     pub fn prune_unreferenced(&self, state: &RuntimeState) -> Result<(), RuntimeError> {
@@ -400,6 +446,14 @@ impl RuntimeStore {
         .flatten()
         {
             keep.insert(generation.to_string());
+        }
+        for protected_gen in self
+            .protected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            keep.insert(protected_gen.clone());
         }
 
         for dir in [self.paths.generations_dir(), self.paths.candidates_dir()] {

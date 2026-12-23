@@ -60,6 +60,10 @@ pub fn proxies_path() -> String {
     "/proxies".to_string()
 }
 
+pub fn rules_path() -> String {
+    "/rules".to_string()
+}
+
 pub fn select_proxy_path(group: &str) -> Result<String, ApiError> {
     Ok(format!("/proxies/{}", validated_segment(group)?))
 }

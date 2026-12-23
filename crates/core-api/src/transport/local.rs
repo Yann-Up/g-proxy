@@ -13,8 +13,8 @@ use super::Transport;
 use crate::error::{ApiError, ApiErrorKind, bounded_summary};
 use crate::rest;
 use crate::types::{
-    DelayResponse, ProxiesResponse, ReloadConfigRequest, RuntimeConfigs, SelectProxyRequest,
-    VersionInfo,
+    DelayResponse, ProxiesResponse, ReloadConfigRequest, RulesResponse, RuntimeConfigs,
+    SelectProxyRequest, VersionInfo,
 };
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -216,6 +216,11 @@ impl LocalTransport {
         self.send_json(self.client.get(url), None).await
     }
 
+    pub async fn rules(&self) -> Result<RulesResponse, ApiError> {
+        let url = self.url(&rest::rules_path(), "")?;
+        self.send_json(self.client.get(url), None).await
+    }
+
     pub async fn select_proxy(&self, group: &str, node: &str) -> Result<(), ApiError> {
         let path = rest::select_proxy_path(group).map_err(|e| self.tagged(e))?;
         let url = self.url(&path, "")?;
@@ -338,6 +343,10 @@ impl Transport for LocalTransport {
         node: &str,
     ) -> impl Future<Output = Result<(), ApiError>> + Send {
         LocalTransport::select_proxy(self, group, node)
+    }
+
+    fn rules(&self) -> impl Future<Output = Result<RulesResponse, ApiError>> + Send {
+        LocalTransport::rules(self)
     }
 
     fn node_delay(

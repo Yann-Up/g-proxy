@@ -18,6 +18,7 @@ struct FakeState {
     mixed_port: u16,
     mode: String,
     allow_lan: bool,
+    rules: Vec<String>,
     puts: u64,
     primary_used: HashMap<String, u64>,
 }
@@ -38,6 +39,17 @@ fn load_behavior(dir: &Path) -> JsonValue {
 
 fn yaml_str<'a>(v: &'a serde_norway::Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(serde_norway::Value::as_str)
+}
+
+fn yaml_rules(v: &serde_norway::Value) -> Vec<String> {
+    v.get("rules")
+        .and_then(serde_norway::Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn apply_yaml_file(state: &mut FakeState, path: &str) -> bool {
@@ -69,6 +81,7 @@ fn apply_yaml_file(state: &mut FakeState, path: &str) -> bool {
     {
         state.loaded_file = name;
     }
+    state.rules = yaml_rules(&value);
     true
 }
 
@@ -107,6 +120,8 @@ fn respond(mut stream: TcpStream, status: u16, body: &[u8]) {
 }
 
 fn handle_conn(mut stream: TcpStream, dir: &Path, state: &Arc<Mutex<FakeState>>) {
+    // Accepted sockets inherit nonblocking mode from listener on Windows; switch to blocking.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut buf = Vec::with_capacity(4096);
@@ -166,13 +181,32 @@ fn handle_conn(mut stream: TcpStream, dir: &Path, state: &Arc<Mutex<FakeState>>)
                     "mode": s.mode,
                     "allow-lan": s.allow_lan,
                     "tun": { "enable": false },
-                    "fake-loaded-file": s.loaded_file,
                 })
             };
             respond(stream, 200, b.to_string().as_bytes());
         }
         ("GET", "/proxies") => respond(stream, 200, br#"{"proxies":{}}"#),
+        ("GET", "/rules") => {
+            let b = {
+                let st = state.lock().unwrap();
+                let items: Vec<JsonValue> = st
+                    .rules
+                    .iter()
+                    .map(|r| json!({"type": "Raw", "payload": r, "proxy": ""}))
+                    .collect();
+                json!({ "rules": items })
+            };
+            respond(stream, 200, b.to_string().as_bytes());
+        }
         ("PUT", "/configs") => {
+            let pre_behavior = load_behavior(dir);
+            let delay_ms = pre_behavior
+                .get("delay_put_ms")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
             let mut state = state.lock().unwrap();
             let path_str = serde_json::from_slice::<JsonValue>(body)
                 .ok()
@@ -279,7 +313,7 @@ fn main() {
     let listener = match TcpListener::bind(("127.0.0.1", ctrl_port)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("fake mihomo bind failed: {e}");
+            eprintln!("fake mihomo bind failed: address already in use: {e}");
             std::process::exit(9);
         }
     };
@@ -296,6 +330,7 @@ fn main() {
         mixed_port,
         mode,
         allow_lan,
+        rules: yaml_rules(&yaml),
         puts: 0,
         primary_used: HashMap::new(),
     }));

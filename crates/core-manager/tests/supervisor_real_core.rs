@@ -30,11 +30,32 @@ fn workspace_core_path() -> Option<PathBuf> {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    static CURSOR: OnceLock<AtomicU32> = OnceLock::new();
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let cursor = CURSOR.get_or_init(|| {
+        let seed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port() as u32;
+        AtomicU32::new(20000 + (seed % 20000))
+    });
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    loop {
+        let n = cursor.fetch_add(1, Ordering::Relaxed);
+        let candidate = 10240 + ((n - 10240) % 50000) as u16;
+        let mut guard = used.lock().unwrap();
+        if guard.contains(&candidate) {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            guard.insert(candidate);
+            return candidate;
+        }
+    }
 }
 
 fn settings_with_free_ports() -> AppSettings {
@@ -157,11 +178,9 @@ fn job_helper_child_host() {
             ..AppSettings::default()
         };
         let paths = AppPaths::new(&home);
-        let supervisor = CoreSupervisor::new(
-            paths,
-            supervisor_options(core, &settings).with_auto_restart(false),
-        )
-        .unwrap();
+        let mut opts = supervisor_options(core, &settings).with_auto_restart(false);
+        opts.max_port_attempts = 3;
+        let supervisor = CoreSupervisor::new(paths, opts).unwrap();
         let st = supervisor
             .start(input_with(Some(sample_source_yaml()), None, &settings))
             .await
@@ -197,6 +216,9 @@ async fn lifecycle_switch_delay_hot_reload_failure_preservation_and_restart() {
     let core_gen_1 = st.last_core_generation.clone().unwrap();
     let pid_1 = st.pid.unwrap();
     assert!(process_alive(pid_1));
+    let mut apply_settings = settings.clone();
+    apply_settings.mixed_port = st.mixed_port.unwrap();
+    apply_settings.controller_port = st.controller_port.unwrap();
 
     // Forced loopback controller and injected secret on disk; source external-controller ignored.
     let runtime_store = RuntimeStore::from_paths(paths.clone());
@@ -289,7 +311,7 @@ async fn lifecycle_switch_delay_hot_reload_failure_preservation_and_restart() {
         .apply(input_with(
             Some(sample_source_yaml()),
             Some("append-rules:\n  - DOMAIN-SUFFIX,example.test,NodeB\n".to_string()),
-            &settings,
+            &apply_settings,
         ))
         .await
         .expect("hot reload commits");
@@ -306,7 +328,7 @@ async fn lifecycle_switch_delay_hot_reload_failure_preservation_and_restart() {
         std::fs::read(runtime_store.generation_path(&config_gen_2).unwrap()).unwrap();
     let bad_ref = sample_source_yaml().replace("proxies: [NodeB, NodeA]", "proxies: [NoSuchNode]");
     let err = supervisor
-        .apply(input_with(Some(bad_ref), None, &settings))
+        .apply(input_with(Some(bad_ref), None, &apply_settings))
         .await
         .unwrap_err();
     assert!(!err.to_string().contains(&settings.controller_secret));
@@ -325,7 +347,7 @@ async fn lifecycle_switch_delay_hot_reload_failure_preservation_and_restart() {
     let bad_rule_source =
         sample_source_yaml().replace("MATCH,GroupA", "MATCH,DefinitelyMissingPolicy");
     let err2 = supervisor
-        .apply(input_with(Some(bad_rule_source), None, &settings))
+        .apply(input_with(Some(bad_rule_source), None, &apply_settings))
         .await
         .unwrap_err();
     assert!(!err2.to_string().contains(&settings.controller_secret));
@@ -350,7 +372,7 @@ async fn lifecycle_switch_delay_hot_reload_failure_preservation_and_restart() {
     assert!(process_alive(pid_1));
 
     // Mode change via candidate works and commits settings.
-    let mut direct_input = input_with(Some(sample_source_yaml()), None, &settings);
+    let mut direct_input = input_with(Some(sample_source_yaml()), None, &apply_settings);
     direct_input.settings.mode = "global".to_string();
     let mode_st = supervisor.apply(direct_input).await.unwrap();
     assert_eq!(
@@ -715,7 +737,7 @@ async fn job_kill_on_close_terminates_core_when_host_process_is_killed() {
     let ready_file = root.path().join("ready.json");
     let exe = std::env::current_exe().unwrap();
 
-    let mut child = std::process::Command::new(exe)
+    let child = std::process::Command::new(exe)
         .arg("--exact")
         .arg("job_helper_child_host")
         .arg("--nocapture")
@@ -728,10 +750,18 @@ async fn job_kill_on_close_terminates_core_when_host_process_is_killed() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    struct HelperGuard(std::process::Child);
+    impl Drop for HelperGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut helper_guard = HelperGuard(child);
 
-    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     while !ready_file.exists() && tokio::time::Instant::now() < ready_deadline {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = helper_guard.0.try_wait().unwrap() {
             panic!("helper exited before ready: {status}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -743,8 +773,8 @@ async fn job_kill_on_close_terminates_core_when_host_process_is_killed() {
     assert!(process_alive(core_pid));
 
     // Force-kill the host process without running its destructors: OS closes last Job handle.
-    child.kill().unwrap();
-    child.wait().unwrap();
+    helper_guard.0.kill().unwrap();
+    helper_guard.0.wait().unwrap();
 
     let exited = wait_until(Duration::from_secs(10), || !process_alive(core_pid)).await;
     assert!(
@@ -816,6 +846,11 @@ async fn real_core_mixed_port_only_apply_keeps_controller_endpoint() {
         core_api::LocalTransport::new(ctrl0, settings.controller_secret.clone()).unwrap();
     let cfg = direct_ctrl_client.configs().await.unwrap();
     assert_eq!(cfg.mixed_port, new_mixed);
+    let rules = direct_ctrl_client
+        .rules()
+        .await
+        .expect("real mihomo GET /rules decodes");
+    assert!(!rules.rules.is_empty());
     assert_eq!(cfg.mode, "rule");
 
     // Real traffic through NEW mixed port works; old mixed port is released.
