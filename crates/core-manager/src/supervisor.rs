@@ -842,7 +842,15 @@ impl SupervisorInner {
             }
             ActorCommand::Restart { cancel, reply } => {
                 self.desired_running = true;
-                let result = self.restart_or_bootstrap(cancel).await;
+                let result = match self.restart_or_bootstrap(cancel).await {
+                    Ok(_) => {
+                        // Verified LKG Running: clear stale failed-recovery pending only now.
+                        // Preserve post-commit maintenance warnings on last_error and leave Err paths alone.
+                        self.finalize_successful_restart_pending();
+                        Ok(self.read_status())
+                    }
+                    Err(err) => Err(err),
+                };
                 let _ = reply.send(result);
                 false
             }
@@ -906,6 +914,20 @@ impl SupervisorInner {
                 let _ = reply.send(result);
                 false
             }
+        }
+    }
+
+    fn finalize_successful_restart_pending(&self) {
+        if let Ok(state) = self.runtime_store.clear_pending_after_verified_recovery() {
+            let active_gen = state.active_config_generation;
+            self.update_status(|s| {
+                s.active_config_generation = active_gen;
+                s.desired_running = true;
+            });
+        } else {
+            self.update_status(|s| {
+                s.desired_running = true;
+            });
         }
     }
 

@@ -1912,3 +1912,55 @@ async fn manual_recover_clears_pending_only_after_verified_restoration() {
     assert_eq!(stopped.state, CoreState::Stopped);
     sup.shutdown().await.unwrap();
 }
+
+// ===================== Round-5 review regression =====================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_same_port_restart_clears_pending_and_clean_stop_is_stopped() {
+    let (_home, sup, _gen0, _secret) = crashed_pending_lkg_supervisor().await;
+    let paths = AppPaths::new(_home.path());
+
+    let before_state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert!(
+        before_state
+            .pending
+            .as_ref()
+            .unwrap()
+            .recovery_error
+            .is_some()
+    );
+    assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
+
+    // Same-port verified LKG restart (is_new_config == false path: no commit_active to clear pending).
+    let restarted = sup
+        .restart()
+        .await
+        .expect("successful same-port Restart on LKG");
+    assert!(matches!(restarted.state, CoreState::Running { .. }));
+    assert!(restarted.active_config_generation.is_some());
+
+    let mid_state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert!(
+        mid_state.pending.is_none(),
+        "stale pending recovery state must be cleared after verified Restart Running"
+    );
+    assert_eq!(
+        mid_state.active_config_generation, restarted.active_config_generation,
+        "persisted active matches running LKG"
+    );
+
+    // Subsequent clean Stop must now report Stopped (no leftover pending recovery_error).
+    let stopped = sup.stop().await.unwrap();
+    assert_eq!(
+        stopped.state,
+        CoreState::Stopped,
+        "clean Stop after verified Restart must report Stopped: {stopped:?}"
+    );
+    assert_eq!(sup.status().state, CoreState::Stopped);
+    assert!(stopped.pid.is_none());
+    sup.shutdown().await.unwrap();
+}
