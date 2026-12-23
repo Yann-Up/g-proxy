@@ -349,6 +349,58 @@ impl ProfileStore {
         })
     }
 
+    /// Reconciles `profiles.json.active_profile_id` / `active_revision` with committed metadata,
+    /// including clearing `active_profile_id` for committed direct/no-profile configurations.
+    /// Returns whether the file was mutated.
+    pub fn reconcile_active_profile(
+        &self,
+        profile_id: Option<&str>,
+        source_revision: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        match (profile_id, source_revision) {
+            (Some(pid), Some(rev)) => {
+                let current = self.load_profiles()?;
+                let already = current.active_profile_id.as_deref() == Some(pid)
+                    && current
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .is_some_and(|p| p.active_revision.as_deref() == Some(rev));
+                if already {
+                    return Ok(false);
+                }
+                self.commit_active_revision(pid, rev, true)?;
+                Ok(true)
+            }
+            (Some(pid), None) => {
+                let current = self.load_profiles()?;
+                if !current.profiles.iter().any(|p| p.id == pid) {
+                    return Err(StoreError::ProfileNotFound {
+                        profile_id: pid.to_string(),
+                    });
+                }
+                if current.active_profile_id.as_deref() == Some(pid) {
+                    return Ok(false);
+                }
+                self.mutate_profiles(|file| {
+                    file.active_profile_id = Some(pid.to_string());
+                    Ok(())
+                })?;
+                Ok(true)
+            }
+            (None, _) => {
+                if self.load_profiles()?.active_profile_id.is_none() {
+                    return Ok(false);
+                }
+                self.mutate_profiles(|file| {
+                    file.active_profile_id = None;
+                    Ok(())
+                })?;
+                Ok(true)
+            }
+        }
+    }
+
     pub fn read_source_revision(
         &self,
         profile_id: &str,

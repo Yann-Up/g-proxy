@@ -1,0 +1,2862 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use core_api::{LocalTransport, ProxiesResponse};
+use serde_norway::Value;
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::error::{ConfigError, StoreError, SupervisorError};
+use crate::job::JobObject;
+use crate::logs::{
+    DEFAULT_CORE_LOG_BACKUPS, DEFAULT_CORE_LOG_MAX_BYTES, LogBuffer, spawn_log_drain,
+};
+use crate::merge::{generate_semantic_candidate, inject_host_runtime};
+use crate::paths::AppPaths;
+use crate::ports::{MAX_PORT_ATTEMPTS_LIMIT, select_port_pair};
+use crate::profile::ProfileStore;
+use crate::service::ProfileService;
+use crate::settings::{AppSettings, CoreSettingsSnapshot, SettingsStore};
+use crate::subscription::ParseLimits;
+use crate::transaction::{
+    OperationStatus, PendingOperation, RuntimeStore, reconcile_committed_metadata,
+};
+
+const COMMAND_CHANNEL_CAPACITY: usize = 64;
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_READINESS_INTERVAL: Duration = Duration::from_millis(250);
+const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreState {
+    Stopped,
+    Starting {
+        core_generation: String,
+    },
+    Running {
+        core_generation: String,
+    },
+    Restarting {
+        core_generation: String,
+        attempt: u32,
+    },
+    Stopping {
+        core_generation: String,
+    },
+    Crashed {
+        last_core_generation: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreStatus {
+    pub state: CoreState,
+    pub desired_running: bool,
+    pub last_core_generation: Option<String>,
+    pub active_config_generation: Option<String>,
+    pub pid: Option<u32>,
+    pub mixed_port: Option<u16>,
+    pub controller_port: Option<u16>,
+    pub version: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for CoreStatus {
+    fn default() -> Self {
+        Self {
+            state: CoreState::Stopped,
+            desired_running: false,
+            last_core_generation: None,
+            active_config_generation: None,
+            pid: None,
+            mixed_port: None,
+            controller_port: None,
+            version: None,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreRuntimeEventKind {
+    StateChanged(CoreState),
+    Started { version: String },
+    Stopped,
+    Exited { code: Option<i32> },
+    Restarting { attempt: u32 },
+    ConfigCommitted { config_generation: String },
+    ConfigRejected { error: String },
+    ConfigRolledBack { error: String },
+    Crashed { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreRuntimeEvent {
+    pub core_generation: Uuid,
+    pub kind: CoreRuntimeEventKind,
+}
+
+impl CoreRuntimeEvent {
+    pub fn is_for_generation(&self, generation: Uuid) -> bool {
+        self.core_generation == generation
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SupervisorFaultHooks {
+    pub next_stop_wait_timeouts: AtomicUsize,
+    pub next_metadata_write_failures: AtomicUsize,
+    pub next_job_assignment_failures: AtomicUsize,
+    pub next_prune_failures: AtomicUsize,
+    pub spawn_attempts: AtomicUsize,
+    pub next_state_commit_failures: AtomicUsize,
+}
+
+#[derive(Clone)]
+pub struct SupervisorOptions {
+    pub core_path: PathBuf,
+    pub settings: AppSettings,
+    pub max_port_attempts: usize,
+    pub startup_timeout: Duration,
+    pub readiness_interval: Duration,
+    pub verify_timeout: Duration,
+    pub stop_timeout: Duration,
+    pub auto_restart: bool,
+    pub restart_backoffs: Vec<Duration>,
+    pub max_restarts_per_minute: usize,
+    pub log_max_file_bytes: u64,
+    pub log_max_backups: usize,
+    pub hot_reload: bool,
+    pub fault_hooks: Arc<SupervisorFaultHooks>,
+}
+
+impl fmt::Debug for SupervisorOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SupervisorOptions")
+            .field("core_path", &self.core_path)
+            .field("settings", &self.settings)
+            .field("max_port_attempts", &self.max_port_attempts)
+            .field("startup_timeout", &self.startup_timeout)
+            .field("readiness_interval", &self.readiness_interval)
+            .field("verify_timeout", &self.verify_timeout)
+            .field("stop_timeout", &self.stop_timeout)
+            .field("auto_restart", &self.auto_restart)
+            .field("max_restarts_per_minute", &self.max_restarts_per_minute)
+            .field("hot_reload", &self.hot_reload)
+            .finish()
+    }
+}
+
+impl SupervisorOptions {
+    pub fn new(core_path: impl Into<PathBuf>, settings: AppSettings) -> Self {
+        Self {
+            core_path: core_path.into(),
+            settings,
+            max_port_attempts: 20,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            readiness_interval: DEFAULT_READINESS_INTERVAL,
+            verify_timeout: DEFAULT_VERIFY_TIMEOUT,
+            stop_timeout: DEFAULT_STOP_TIMEOUT,
+            auto_restart: true,
+            restart_backoffs: vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(10),
+            ],
+            max_restarts_per_minute: 5,
+            log_max_file_bytes: DEFAULT_CORE_LOG_MAX_BYTES,
+            log_max_backups: DEFAULT_CORE_LOG_BACKUPS,
+            hot_reload: true,
+            fault_hooks: Arc::new(SupervisorFaultHooks::default()),
+        }
+    }
+
+    pub fn with_auto_restart(mut self, enabled: bool) -> Self {
+        self.auto_restart = enabled;
+        self
+    }
+
+    pub fn with_max_port_attempts(mut self, max: usize) -> Self {
+        self.max_port_attempts = max.clamp(1, MAX_PORT_ATTEMPTS_LIMIT);
+        self
+    }
+
+    pub fn with_hot_reload(mut self, enabled: bool) -> Self {
+        self.hot_reload = enabled;
+        self
+    }
+
+    pub fn with_timeouts(
+        mut self,
+        startup: Duration,
+        readiness_interval: Duration,
+        verify: Duration,
+    ) -> Self {
+        self.startup_timeout = startup;
+        self.readiness_interval = readiness_interval;
+        self.verify_timeout = verify;
+        self
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CandidateInput {
+    pub source_yaml: Option<String>,
+    pub merge_yaml: Option<String>,
+    pub settings: CoreSettingsSnapshot,
+    pub profile_id: Option<String>,
+    pub source_revision: Option<String>,
+    pub settings_revision: u64,
+    pub op_seq: u64,
+}
+
+impl fmt::Debug for CandidateInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CandidateInput")
+            .field("source_bytes", &self.source_yaml.as_ref().map(String::len))
+            .field("merge_bytes", &self.merge_yaml.as_ref().map(String::len))
+            .field("settings", &self.settings)
+            .field("profile_id", &self.profile_id)
+            .field("source_revision", &self.source_revision)
+            .field("settings_revision", &self.settings_revision)
+            .field("op_seq", &self.op_seq)
+            .finish()
+    }
+}
+
+impl CandidateInput {
+    pub fn bootstrap(settings: CoreSettingsSnapshot) -> Self {
+        Self {
+            source_yaml: None,
+            merge_yaml: None,
+            settings,
+            profile_id: None,
+            source_revision: None,
+            settings_revision: 0,
+            op_seq: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectionOutcome {
+    pub core_generation: Uuid,
+    pub proxies: ProxiesResponse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelayOutcome {
+    pub core_generation: Uuid,
+    pub delay_ms: u32,
+    pub usable: bool,
+}
+
+enum ActorCommand {
+    Start {
+        input: CandidateInput,
+        cancel: CancellationToken,
+        reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
+    },
+    Apply {
+        input: CandidateInput,
+        cancel: CancellationToken,
+        reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
+    },
+    Restart {
+        cancel: CancellationToken,
+        reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
+    },
+    Recover {
+        cancel: CancellationToken,
+        reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
+    },
+    Stop {
+        reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
+    },
+    SwitchNode {
+        group: String,
+        node: String,
+        reply: oneshot::Sender<Result<SelectionOutcome, SupervisorError>>,
+    },
+    DelayTest {
+        name: String,
+        test_url: String,
+        timeout_ms: u32,
+        reply: oneshot::Sender<Result<DelayOutcome, SupervisorError>>,
+    },
+    GroupDelayTest {
+        group: String,
+        test_url: String,
+        timeout_ms: u32,
+        reply: oneshot::Sender<Result<BTreeMap<String, u32>, SupervisorError>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct CoreSupervisor {
+    paths: AppPaths,
+    runtime_store: RuntimeStore,
+    cmd_tx: mpsc::Sender<ActorCommand>,
+    status: Arc<RwLock<CoreStatus>>,
+    events: async_channel::Receiver<CoreRuntimeEvent>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    logs_slot: Arc<Mutex<Option<LogBuffer>>>,
+    settings_slot: Arc<RwLock<CoreSettingsSnapshot>>,
+    fault_hooks: Arc<SupervisorFaultHooks>,
+    actor_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl fmt::Debug for CoreSupervisor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreSupervisor")
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+impl CoreSupervisor {
+    pub fn new(paths: AppPaths, options: SupervisorOptions) -> Result<Self, SupervisorError> {
+        if !options.core_path.is_absolute() {
+            return Err(SupervisorError::CorePathNotAbsolute {
+                path: options.core_path.clone(),
+            });
+        }
+        if !options.core_path.exists() {
+            return Err(SupervisorError::CoreNotFound {
+                path: options.core_path.clone(),
+            });
+        }
+        options
+            .settings
+            .core_settings_snapshot()
+            .validate()
+            .map_err(ConfigError::InvalidSettings)?;
+        reconcile_committed_metadata(&paths)?;
+
+        let runtime_store = RuntimeStore::from_paths(paths.clone());
+        let state = runtime_store.load_state()?;
+        let initial_snapshot = options.settings.core_settings_snapshot();
+        let status = Arc::new(RwLock::new(CoreStatus {
+            active_config_generation: state.active_config_generation,
+            ..CoreStatus::default()
+        }));
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let (event_tx, event_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+        let active_cancel = Arc::new(Mutex::new(None));
+        let logs_slot = Arc::new(Mutex::new(None));
+        let settings_slot = Arc::new(RwLock::new(initial_snapshot.clone()));
+
+        let fault_hooks = options.fault_hooks.clone();
+        let runtime_store_clone_for_handle = runtime_store.clone();
+        let inner = SupervisorInner {
+            paths: paths.clone(),
+            local_secret: options.settings.controller_secret.clone(),
+            options,
+            runtime_store,
+            settings_store: SettingsStore::from_paths(paths.clone()),
+            status: status.clone(),
+            event_tx,
+            cmd_rx,
+            running: None,
+            failed_cleanup: Vec::new(),
+            restart_times: VecDeque::new(),
+            desired_running: false,
+            logs_slot: logs_slot.clone(),
+            settings_slot: settings_slot.clone(),
+        };
+
+        let task = tokio::spawn(run_actor(inner));
+        Ok(Self {
+            paths,
+            runtime_store: runtime_store_clone_for_handle,
+            cmd_tx,
+            status,
+            events: event_rx,
+            active_cancel,
+            logs_slot,
+            settings_slot,
+            fault_hooks,
+            actor_task: Arc::new(tokio::sync::Mutex::new(Some(task))),
+        })
+    }
+
+    pub fn status(&self) -> CoreStatus {
+        self.status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn events(&self) -> async_channel::Receiver<CoreRuntimeEvent> {
+        self.events.clone()
+    }
+
+    pub fn fault_hooks(&self) -> Arc<SupervisorFaultHooks> {
+        self.fault_hooks.clone()
+    }
+
+    /// Returns a RuntimeStore handle sharing this supervisor's protected-generation set.
+    pub fn runtime_store_handle(&self) -> RuntimeStore {
+        self.runtime_store.clone()
+    }
+
+    /// Cancels the currently running lifecycle operation token (used by UI cancellation and tests).
+    pub fn cancel_inflight_operation(&self) {
+        let slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = slot.as_ref() {
+            token.cancel();
+        }
+    }
+
+    pub fn logs_tail(&self, max_lines: usize) -> Vec<String> {
+        self.logs_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| b.tail(max_lines))
+            .unwrap_or_default()
+    }
+
+    pub fn logs_summary(&self, max_lines: usize) -> String {
+        self.logs_tail(max_lines).join("\n")
+    }
+
+    fn next_token(&self) -> CancellationToken {
+        let mut slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+        let token = CancellationToken::new();
+        *slot = Some(token.clone());
+        token
+    }
+
+    pub async fn start(&self, input: CandidateInput) -> Result<CoreStatus, SupervisorError> {
+        let cancel = self.next_token();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::Start {
+                input,
+                cancel,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    pub async fn apply(&self, input: CandidateInput) -> Result<CoreStatus, SupervisorError> {
+        let cancel = self.next_token();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::Apply {
+                input,
+                cancel,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    pub async fn restart(&self) -> Result<CoreStatus, SupervisorError> {
+        let cancel = self.next_token();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::Restart {
+                cancel,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    pub async fn recover(&self) -> Result<CoreStatus, SupervisorError> {
+        let cancel = self.next_token();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::Recover {
+                cancel,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    pub async fn stop(&self) -> Result<CoreStatus, SupervisorError> {
+        {
+            let slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(token) = slot.as_ref() {
+                token.cancel();
+            }
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::Stop { reply: reply_tx })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    pub async fn shutdown(&self) -> Result<CoreStatus, SupervisorError> {
+        {
+            let slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(token) = slot.as_ref() {
+                token.cancel();
+            }
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(ActorCommand::Shutdown { reply: reply_tx })
+            .await;
+        let res = reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?;
+        if let Some(task) = self.actor_task.lock().await.take() {
+            let _ = timeout(Duration::from_secs(5), task).await;
+        }
+        res
+    }
+
+    pub async fn switch_node(
+        &self,
+        group: &str,
+        node: &str,
+    ) -> Result<SelectionOutcome, SupervisorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::SwitchNode {
+                group: group.to_string(),
+                node: node.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    pub async fn delay_test(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<DelayOutcome, SupervisorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::DelayTest {
+                name: name.to_string(),
+                test_url: test_url.to_string(),
+                timeout_ms,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    pub async fn group_delay_test(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<BTreeMap<String, u32>, SupervisorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::GroupDelayTest {
+                group: group.to_string(),
+                test_url: test_url.to_string(),
+                timeout_ms,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    /// Uses existing `ProfileService`/`ProfileStore` APIs and commits `active_revision` only after
+    /// the core candidate has been applied, verified, and committed in `runtime/state.json`.
+    pub async fn apply_profile_revision(
+        &self,
+        profile_service: &ProfileService,
+        profile_id: &str,
+        source_revision: &str,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let store = profile_service.store().clone();
+        let source_yaml = store.read_source_revision(profile_id, source_revision)?;
+        let merge_path = self.paths.merge_yaml(profile_id)?;
+        let merge_yaml = match std::fs::read_to_string(&merge_path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(StoreError::io("read merge.yaml", &merge_path, e).into()),
+        };
+        let settings = self
+            .settings_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let input = CandidateInput {
+            source_yaml: Some(source_yaml),
+            merge_yaml,
+            settings,
+            profile_id: Some(profile_id.to_string()),
+            source_revision: Some(source_revision.to_string()),
+            settings_revision: 0,
+            op_seq: 1,
+        };
+        match self.status().state {
+            CoreState::Running { .. } => self.apply(input).await,
+            _ => self.start(input).await,
+        }
+    }
+
+    pub async fn start_profile_revision(
+        &self,
+        profile_service: &ProfileService,
+        profile_id: &str,
+        source_revision: &str,
+    ) -> Result<CoreStatus, SupervisorError> {
+        self.apply_profile_revision(profile_service, profile_id, source_revision)
+            .await
+    }
+}
+
+struct RunningInstance {
+    core_generation: Uuid,
+    pid: u32,
+    child: Child,
+    job: JobObject,
+    client: LocalTransport,
+    mixed_port: u16,
+    controller_port: u16,
+    config_generation: String,
+    version: String,
+    logs: LogBuffer,
+    log_task: tokio::task::JoinHandle<()>,
+}
+
+struct PostCommitMeta<'a> {
+    snapshot: &'a CoreSettingsSnapshot,
+    actual_mixed: u16,
+    actual_ctrl: u16,
+    profile_id: Option<&'a str>,
+    source_revision: Option<&'a str>,
+    prune_warning: Option<String>,
+}
+
+struct HotFailureCtx<'a> {
+    before_fp: &'a Option<String>,
+    client: &'a LocalTransport,
+    core_gen: Uuid,
+    operation_id: &'a str,
+    config_gen: &'a str,
+    cancelled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyFailureKind {
+    Non2xx,
+    Transport,
+    Verify,
+}
+
+enum HotApplyOutcome {
+    Verified,
+    Non2xxRejected(core_api::ApiError),
+    TransportOrTimeout(String),
+    VerifyFailed(String),
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+struct SpawnSpec<'a> {
+    final_path: &'a Path,
+    mixed_port: u16,
+    ctrl_port: u16,
+    expected: &'a CoreSettingsSnapshot,
+    config_generation: &'a str,
+    core_gen: Uuid,
+    cancel: &'a CancellationToken,
+}
+
+struct AttemptError {
+    retryable_port: bool,
+    cancelled: bool,
+    cleanup_failed: bool,
+    error: SupervisorError,
+}
+
+impl AttemptError {
+    fn fatal(error: SupervisorError) -> Self {
+        Self {
+            retryable_port: false,
+            cancelled: false,
+            cleanup_failed: false,
+            error,
+        }
+    }
+}
+
+struct SupervisorInner {
+    paths: AppPaths,
+    local_secret: String,
+    options: SupervisorOptions,
+    runtime_store: RuntimeStore,
+    settings_store: SettingsStore,
+    status: Arc<RwLock<CoreStatus>>,
+    event_tx: async_channel::Sender<CoreRuntimeEvent>,
+    cmd_rx: mpsc::Receiver<ActorCommand>,
+    running: Option<RunningInstance>,
+    failed_cleanup: Vec<RunningInstance>,
+    restart_times: VecDeque<Instant>,
+    desired_running: bool,
+    logs_slot: Arc<Mutex<Option<LogBuffer>>>,
+    settings_slot: Arc<RwLock<CoreSettingsSnapshot>>,
+}
+
+enum LoopEvent {
+    Command(Option<ActorCommand>),
+    ChildExit(std::io::Result<std::process::ExitStatus>),
+}
+
+async fn run_actor(mut inner: SupervisorInner) {
+    loop {
+        let event = {
+            match inner.running.as_mut() {
+                Some(inst) => {
+                    let cmd_rx = &mut inner.cmd_rx;
+                    let child = &mut inst.child;
+                    tokio::select! {
+                        cmd = cmd_rx.recv() => LoopEvent::Command(cmd),
+                        res = child.wait() => LoopEvent::ChildExit(res),
+                    }
+                }
+                None => LoopEvent::Command(inner.cmd_rx.recv().await),
+            }
+        };
+        match event {
+            LoopEvent::Command(None) => {
+                let _ = inner.stop_running_internal().await;
+                break;
+            }
+            LoopEvent::Command(Some(cmd)) => {
+                if inner.handle_command(cmd).await {
+                    break;
+                }
+            }
+            LoopEvent::ChildExit(res) => {
+                if inner.handle_unexpected_exit(res).await {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(mut inst) = inner.running.take() {
+        let _ = kill_and_wait(&mut inst, inner.options.stop_timeout).await;
+        inner
+            .runtime_store
+            .unprotect_generation(&inst.config_generation);
+    }
+    for mut inst in std::mem::take(&mut inner.failed_cleanup) {
+        let _ = kill_and_wait(&mut inst, inner.options.stop_timeout).await;
+        inner
+            .runtime_store
+            .unprotect_generation(&inst.config_generation);
+    }
+}
+
+impl SupervisorInner {
+    fn read_status(&self) -> CoreStatus {
+        self.status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn update_status<F>(&self, f: F) -> CoreStatus
+    where
+        F: FnOnce(&mut CoreStatus),
+    {
+        let mut guard = self.status.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
+        guard.clone()
+    }
+
+    fn emit(&self, generation: Uuid, kind: CoreRuntimeEventKind) {
+        let _ = self.event_tx.try_send(CoreRuntimeEvent {
+            core_generation: generation,
+            kind,
+        });
+    }
+
+    fn max_attempts(&self) -> usize {
+        self.options
+            .max_port_attempts
+            .clamp(1, MAX_PORT_ATTEMPTS_LIMIT)
+    }
+
+    async fn handle_command(&mut self, cmd: ActorCommand) -> bool {
+        match cmd {
+            ActorCommand::Start {
+                input,
+                cancel,
+                reply,
+            } => {
+                let result = if self.running.is_some() {
+                    Err(SupervisorError::AlreadyRunning)
+                } else {
+                    self.desired_running = true;
+                    // Candidate apply replaces pending via begin_applying; never pre-clear LKG pending.
+                    self.run_candidate(input, cancel).await
+                };
+                let _ = reply.send(result);
+                false
+            }
+            ActorCommand::Apply {
+                input,
+                cancel,
+                reply,
+            } => {
+                self.desired_running = true;
+                let result = self.run_candidate(input, cancel).await;
+                let _ = reply.send(result);
+                false
+            }
+            ActorCommand::Restart { cancel, reply } => {
+                self.desired_running = true;
+                let result = match self.restart_or_bootstrap(cancel).await {
+                    Ok(_) => {
+                        // Verified LKG Running: clear stale failed-recovery pending only now.
+                        // Preserve post-commit maintenance warnings on last_error and leave Err paths alone.
+                        self.finalize_successful_restart_pending();
+                        Ok(self.read_status())
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            ActorCommand::Recover { cancel, reply } => {
+                self.desired_running = true;
+                // Preserve pending recovery_error throughout manual recovery until verified success.
+                let result = self.restart_or_bootstrap(cancel).await;
+                let result = self.finalize_manual_recovery(result);
+                let _ = reply.send(result);
+                false
+            }
+            ActorCommand::Stop { reply } => {
+                self.desired_running = false;
+                self.restart_times.clear();
+                let stop_res = self.stop_running_internal().await;
+                let result = match stop_res {
+                    Ok(()) => Ok(self.apply_explicit_stop_status()),
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            ActorCommand::Shutdown { reply } => {
+                self.desired_running = false;
+                self.restart_times.clear();
+                let stop_res = self.stop_running_internal().await;
+                let status = if stop_res.is_ok() {
+                    self.apply_explicit_stop_status()
+                } else {
+                    self.update_status(|s| {
+                        s.desired_running = false;
+                        s.pid = None;
+                    })
+                };
+                let result = stop_res.map(|_| status);
+                let _ = reply.send(result);
+                true
+            }
+            ActorCommand::SwitchNode { group, node, reply } => {
+                let result = self.do_switch_node(&group, &node).await;
+                let _ = reply.send(result);
+                false
+            }
+            ActorCommand::DelayTest {
+                name,
+                test_url,
+                timeout_ms,
+                reply,
+            } => {
+                let result = self.do_delay_test(&name, &test_url, timeout_ms).await;
+                let _ = reply.send(result);
+                false
+            }
+            ActorCommand::GroupDelayTest {
+                group,
+                test_url,
+                timeout_ms,
+                reply,
+            } => {
+                let result = self.do_group_delay(&group, &test_url, timeout_ms).await;
+                let _ = reply.send(result);
+                false
+            }
+        }
+    }
+
+    fn finalize_successful_restart_pending(&self) {
+        if let Ok(state) = self.runtime_store.clear_pending_after_verified_recovery() {
+            let active_gen = state.active_config_generation;
+            self.update_status(|s| {
+                s.active_config_generation = active_gen;
+                s.desired_running = true;
+            });
+        } else {
+            self.update_status(|s| {
+                s.desired_running = true;
+            });
+        }
+    }
+
+    fn finalize_manual_recovery(
+        &self,
+        result: Result<CoreStatus, SupervisorError>,
+    ) -> Result<CoreStatus, SupervisorError> {
+        match result {
+            Ok(_) => {
+                if let Ok(state) = self.runtime_store.clear_pending_after_verified_recovery() {
+                    let active_gen = state.active_config_generation;
+                    self.update_status(|s| {
+                        s.active_config_generation = active_gen;
+                        s.desired_running = true;
+                    });
+                } else {
+                    self.update_status(|s| {
+                        s.desired_running = true;
+                    });
+                }
+                Ok(self.read_status())
+            }
+            Err(err) => {
+                if !matches!(err, SupervisorError::Cancelled) {
+                    let running_restored =
+                        matches!(self.read_status().state, CoreState::Running { .. })
+                            && self.running.is_some();
+                    if !running_restored {
+                        // Genuine failed recovery: keep/recreate pending recovery_error and Crashed.
+                        let clean = redact_for_error(&err.to_string(), &self.local_secret);
+                        let _ = self.runtime_store.ensure_pending_recovery_error(&clean);
+                        let last_core = self.read_status().last_core_generation;
+                        self.update_status(|s| {
+                            s.state = CoreState::Crashed {
+                                last_core_generation: last_core.clone(),
+                            };
+                            s.desired_running = false;
+                            s.last_error = Some(clean.clone());
+                        });
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn do_switch_node(
+        &self,
+        group: &str,
+        node: &str,
+    ) -> Result<SelectionOutcome, SupervisorError> {
+        let inst = self.running.as_ref().ok_or(SupervisorError::NotRunning)?;
+        if !matches!(self.read_status().state, CoreState::Running { .. }) {
+            return Err(SupervisorError::NotRunning);
+        }
+        let expected_gen = inst.core_generation;
+        inst.client.select_proxy(group, node).await?;
+        self.ensure_running_generation(expected_gen).await?;
+        let proxies = inst.client.proxies().await?;
+        self.ensure_running_generation(expected_gen).await?;
+        Ok(SelectionOutcome {
+            core_generation: expected_gen,
+            proxies,
+        })
+    }
+
+    async fn do_delay_test(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<DelayOutcome, SupervisorError> {
+        let inst = self.running.as_ref().ok_or(SupervisorError::NotRunning)?;
+        if !matches!(self.read_status().state, CoreState::Running { .. }) {
+            return Err(SupervisorError::NotRunning);
+        }
+        let expected_gen = inst.core_generation;
+        let delay = inst.client.node_delay(name, test_url, timeout_ms).await?;
+        self.ensure_running_generation(expected_gen).await?;
+        Ok(DelayOutcome {
+            core_generation: expected_gen,
+            delay_ms: delay,
+            usable: delay != 0 && delay < timeout_ms,
+        })
+    }
+
+    async fn do_group_delay(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<BTreeMap<String, u32>, SupervisorError> {
+        let inst = self.running.as_ref().ok_or(SupervisorError::NotRunning)?;
+        if !matches!(self.read_status().state, CoreState::Running { .. }) {
+            return Err(SupervisorError::NotRunning);
+        }
+        let expected_gen = inst.core_generation;
+        let map = inst.client.group_delay(group, test_url, timeout_ms).await?;
+        self.ensure_running_generation(expected_gen).await?;
+        Ok(map)
+    }
+
+    async fn ensure_running_generation(&self, expected: Uuid) -> Result<(), SupervisorError> {
+        match self.running.as_ref() {
+            Some(inst) if inst.core_generation == expected => Ok(()),
+            _ => Err(SupervisorError::Unhealthy {
+                detail: "core_generation changed during control request".to_string(),
+            }),
+        }
+    }
+
+    fn check_child_alive(&mut self, expected: Uuid) -> Result<(), SupervisorError> {
+        match self.running.as_mut() {
+            Some(inst) if inst.core_generation == expected => match inst.child.try_wait() {
+                Ok(None) => Ok(()),
+                Ok(Some(status)) => Err(SupervisorError::Unhealthy {
+                    detail: format!("core exited with status {status}"),
+                }),
+                Err(e) => Err(SupervisorError::Unhealthy {
+                    detail: format!("core try_wait failed: {e}"),
+                }),
+            },
+            _ => Err(SupervisorError::Unhealthy {
+                detail: "core_generation is no longer current".to_string(),
+            }),
+        }
+    }
+
+    async fn kill_and_wait_checked(
+        &self,
+        inst: &mut RunningInstance,
+    ) -> Result<(), SupervisorError> {
+        // Already-exited children only need reaping; simulated stop timeouts must not block that.
+        if matches!(inst.child.try_wait(), Ok(Some(_))) {
+            return kill_and_wait(inst, self.options.stop_timeout).await;
+        }
+        if self
+            .options
+            .fault_hooks
+            .next_stop_wait_timeouts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(SupervisorError::CleanupFailed {
+                detail: "injected stop wait timeout (test fault hook)".to_string(),
+            });
+        }
+        kill_and_wait(inst, self.options.stop_timeout).await
+    }
+
+    fn drop_waited_instance(&self, inst: RunningInstance) {
+        self.runtime_store
+            .unprotect_generation(&inst.config_generation);
+        drop(inst);
+    }
+
+    async fn drain_failed_cleanup(&mut self) -> Result<(), SupervisorError> {
+        let pending = std::mem::take(&mut self.failed_cleanup);
+        for mut inst in pending {
+            if self.kill_and_wait_checked(&mut inst).await.is_ok() {
+                self.drop_waited_instance(inst);
+            } else {
+                self.failed_cleanup.push(inst);
+            }
+        }
+        if self.failed_cleanup.is_empty() {
+            Ok(())
+        } else {
+            Err(SupervisorError::CleanupFailed {
+                detail: format!(
+                    "{} old core process(es) are not yet waited; refusing replacement spawn",
+                    self.failed_cleanup.len()
+                ),
+            })
+        }
+    }
+
+    fn apply_explicit_stop_status(&self) -> CoreStatus {
+        let pending_recovery_error = self
+            .runtime_store
+            .load_state()
+            .ok()
+            .and_then(|st| st.pending)
+            .and_then(|p| p.recovery_error)
+            .is_some();
+        if pending_recovery_error || !self.failed_cleanup.is_empty() {
+            // Core processes were stopped, but an unrecovered failure must remain visible.
+            return self.update_status(|s| {
+                s.state = CoreState::Crashed {
+                    last_core_generation: s.last_core_generation.clone(),
+                };
+                s.desired_running = false;
+                s.pid = None;
+                if s.last_error.is_none() {
+                    s.last_error = Some(
+                        "core stopped; unrecovered pending recovery_error retained".to_string(),
+                    );
+                }
+            });
+        }
+        self.update_status(|s| {
+            s.state = CoreState::Stopped;
+            s.desired_running = false;
+            s.pid = None;
+            s.last_error = None;
+        })
+    }
+
+    async fn stop_running_internal(&mut self) -> Result<(), SupervisorError> {
+        if let Some(mut inst) = self.running.take() {
+            let old_gen = inst.core_generation;
+            let old_str = old_gen.to_string();
+            let old_pid = inst.pid;
+            self.update_status(|s| {
+                s.state = CoreState::Stopping {
+                    core_generation: old_str.clone(),
+                };
+                s.last_core_generation = Some(old_str.clone());
+                s.pid = Some(old_pid);
+            });
+            self.emit(
+                old_gen,
+                CoreRuntimeEventKind::StateChanged(self.read_status().state.clone()),
+            );
+            match self.kill_and_wait_checked(&mut inst).await {
+                Ok(()) => {
+                    self.drop_waited_instance(inst);
+                    self.emit(old_gen, CoreRuntimeEventKind::Stopped);
+                }
+                Err(e) => {
+                    self.failed_cleanup.push(inst);
+                    self.desired_running = false;
+                    self.update_status(|s| {
+                        s.state = CoreState::Crashed {
+                            last_core_generation: Some(old_str.clone()),
+                        };
+                        s.desired_running = false;
+                        s.pid = Some(old_pid);
+                    });
+                    let _ = self.drain_failed_cleanup().await;
+                    return Err(e);
+                }
+            }
+        }
+        self.drain_failed_cleanup().await
+    }
+
+    async fn run_candidate(
+        &mut self,
+        input: CandidateInput,
+        cancel: CancellationToken,
+    ) -> Result<CoreStatus, SupervisorError> {
+        input
+            .settings
+            .validate()
+            .map_err(ConfigError::InvalidSettings)?;
+        let state = self.runtime_store.load_state()?;
+        let previous_active = state.active_config_generation.clone();
+        let prev_meta = state.committed_metadata.clone();
+        let operation_id = Uuid::new_v4().to_string();
+
+        let can_hot = self.options.hot_reload
+            && self.running.is_some()
+            && previous_active.is_some()
+            && prev_meta
+                .as_ref()
+                .map(|m| m.actual_controller_port)
+                .unwrap_or(0)
+                == input.settings.controller_port
+            && input.settings.controller_port
+                == self
+                    .running
+                    .as_ref()
+                    .map(|r| r.controller_port)
+                    .unwrap_or(0);
+
+        if can_hot {
+            return self
+                .run_hot_candidate(input, previous_active, prev_meta, operation_id, cancel)
+                .await;
+        }
+        self.run_spawn_candidate(input, previous_active, operation_id, cancel)
+            .await
+    }
+
+    async fn run_hot_candidate(
+        &mut self,
+        input: CandidateInput,
+        previous_active: Option<String>,
+        _prev_meta: Option<crate::transaction::CommittedMetadata>,
+        operation_id: String,
+        cancel: CancellationToken,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let running_mixed = self.running.as_ref().unwrap().mixed_port;
+        // Same-endpoint hot reload MUST keep the running controller endpoint (design §5.4, §6.3).
+        let ctrl_port = self.running.as_ref().unwrap().controller_port;
+        let mixed_port = if input.settings.mixed_port == running_mixed {
+            running_mixed
+        } else {
+            let mut excluded = HashSet::new();
+            excluded.insert(running_mixed);
+            crate::ports::next_free_port(input.settings.mixed_port.max(1024), ctrl_port, &excluded)
+        };
+        let mut attempt_settings = input.settings.clone();
+        attempt_settings.mixed_port = mixed_port;
+        attempt_settings.controller_port = ctrl_port;
+        let (semantic, _notices, merge_hash) = generate_semantic_candidate(
+            input.source_yaml.as_deref(),
+            input.merge_yaml.as_deref(),
+            &attempt_settings,
+            &ParseLimits::default(),
+        )?;
+        let final_bytes = inject_host_runtime(&semantic, ctrl_port, &self.local_secret)?;
+        let (config_gen, final_path, sha) = self
+            .runtime_store
+            .prepare_generation_files(&semantic, &final_bytes)?;
+
+        let pending = PendingOperation {
+            operation_id: operation_id.clone(),
+            op_seq: input.op_seq,
+            config_generation: config_gen.clone(),
+            previous_active: previous_active.clone(),
+            config_sha256: sha,
+            profile_id: input.profile_id.clone(),
+            source_revision: input.source_revision.clone(),
+            settings_revision: input.settings_revision,
+            core_settings_snapshot: input.settings.clone(),
+            actual_mixed_port: mixed_port,
+            actual_controller_port: ctrl_port,
+            merge_hash,
+            recovery_error: None,
+        };
+        self.runtime_store.begin_applying(pending)?;
+
+        let client = self.running.as_ref().unwrap().client.clone();
+        let core_gen = self.running.as_ref().unwrap().core_generation;
+        let before_fp = self.runtime_fingerprint(&client).await;
+
+        let apply_outcome = tokio::select! {
+            _ = cancel.cancelled() => HotApplyOutcome::Cancelled,
+            out = async {
+                match timeout(
+                    self.options.verify_timeout.max(Duration::from_secs(5)),
+                    client.reload_configs(&final_path, true),
+                )
+                .await
+                {
+                    Ok(Ok(())) => match self
+                        .verify_runtime(
+                            &client,
+                            core_gen,
+                            mixed_port,
+                            &input.settings,
+                            self.options.verify_timeout,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        Ok(()) => HotApplyOutcome::Verified,
+                        Err(_) if cancel.is_cancelled() => HotApplyOutcome::Cancelled,
+                        Err(e) => HotApplyOutcome::VerifyFailed(e.to_string()),
+                    },
+                    Ok(Err(api_err)) => {
+                        if cancel.is_cancelled() {
+                            HotApplyOutcome::Cancelled
+                        } else if api_err.status().is_some() {
+                            HotApplyOutcome::Non2xxRejected(api_err)
+                        } else {
+                            HotApplyOutcome::TransportOrTimeout(api_err.to_string())
+                        }
+                    }
+                    Err(_) => {
+                        if cancel.is_cancelled() {
+                            HotApplyOutcome::Cancelled
+                        } else {
+                            HotApplyOutcome::TransportOrTimeout("PUT /configs timed out".to_string())
+                        }
+                    }
+                }
+            } => out,
+        };
+
+        match apply_outcome {
+            HotApplyOutcome::Verified => {
+                if cancel.is_cancelled() || self.check_child_alive(core_gen).is_err() {
+                    return self
+                        .finish_failed_hot_apply(
+                            ApplyFailureKind::Verify,
+                            "core became unavailable before commit".to_string(),
+                            &HotFailureCtx {
+                                before_fp: &before_fp,
+                                client: &client,
+                                core_gen,
+                                operation_id: &operation_id,
+                                config_gen: &config_gen,
+                                cancelled: false,
+                            },
+                        )
+                        .await;
+                }
+                let committed = match self.commit_candidate_active(&config_gen) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return self
+                            .finish_failed_hot_apply(
+                                ApplyFailureKind::Verify,
+                                format!("state commit failed: {e}"),
+                                &HotFailureCtx {
+                                    before_fp: &before_fp,
+                                    client: &client,
+                                    core_gen,
+                                    operation_id: &operation_id,
+                                    config_gen: &config_gen,
+                                    cancelled: false,
+                                },
+                            )
+                            .await;
+                    }
+                };
+                let prune_warning = committed.maintenance_warning.clone();
+                self.apply_committed_hot_runtime(&config_gen, mixed_port, ctrl_port, core_gen);
+                self.emit(
+                    core_gen,
+                    CoreRuntimeEventKind::ConfigCommitted {
+                        config_generation: config_gen,
+                    },
+                );
+                self.apply_post_commit_metadata(PostCommitMeta {
+                    snapshot: &input.settings,
+                    actual_mixed: mixed_port,
+                    actual_ctrl: ctrl_port,
+                    profile_id: input.profile_id.as_deref(),
+                    source_revision: input.source_revision.as_deref(),
+                    prune_warning,
+                });
+                Ok(self.read_status())
+            }
+            HotApplyOutcome::Cancelled => {
+                self.finish_failed_hot_apply(
+                    ApplyFailureKind::Verify,
+                    "apply cancelled by caller".to_string(),
+                    &HotFailureCtx {
+                        before_fp: &before_fp,
+                        client: &client,
+                        core_gen,
+                        operation_id: &operation_id,
+                        config_gen: &config_gen,
+                        cancelled: true,
+                    },
+                )
+                .await
+            }
+            outcome => {
+                let (kind, detail) = match outcome {
+                    HotApplyOutcome::Non2xxRejected(e) => (ApplyFailureKind::Non2xx, e.to_string()),
+                    HotApplyOutcome::TransportOrTimeout(s) => (ApplyFailureKind::Transport, s),
+                    HotApplyOutcome::VerifyFailed(s) => (ApplyFailureKind::Verify, s),
+                    HotApplyOutcome::Verified | HotApplyOutcome::Cancelled => unreachable!(),
+                };
+                self.finish_failed_hot_apply(
+                    kind,
+                    detail,
+                    &HotFailureCtx {
+                        before_fp: &before_fp,
+                        client: &client,
+                        core_gen,
+                        operation_id: &operation_id,
+                        config_gen: &config_gen,
+                        cancelled: false,
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    fn apply_committed_hot_runtime(
+        &mut self,
+        config_gen: &str,
+        mixed_port: u16,
+        ctrl_port: u16,
+        core_gen: Uuid,
+    ) {
+        let previous_cfg = if let Some(inst) = self.running.as_mut() {
+            let old = std::mem::replace(&mut inst.config_generation, config_gen.to_string());
+            inst.mixed_port = mixed_port;
+            inst.controller_port = ctrl_port;
+            Some(old)
+        } else {
+            None
+        };
+        if let Some(old_id) = previous_cfg
+            && old_id != config_gen
+        {
+            self.runtime_store.protect_generation(config_gen);
+            self.runtime_store.unprotect_generation(&old_id);
+        }
+        self.update_status(|s| {
+            s.state = CoreState::Running {
+                core_generation: core_gen.to_string(),
+            };
+            s.active_config_generation = Some(config_gen.to_string());
+            s.mixed_port = Some(mixed_port);
+            s.controller_port = Some(ctrl_port);
+            s.last_error = None;
+        });
+    }
+
+    async fn finish_failed_hot_apply(
+        &mut self,
+        kind: ApplyFailureKind,
+        detail: String,
+        ctx: &HotFailureCtx<'_>,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let HotFailureCtx {
+            before_fp: _,
+            client,
+            core_gen,
+            operation_id,
+            config_gen,
+            cancelled,
+        } = *ctx;
+        let clean_detail = redact_for_error(&detail, &self.local_secret);
+
+        // Direct Reject is only valid for a non-2xx apply that provably left runtime unchanged.
+        let unchanged_non2xx = if kind == ApplyFailureKind::Non2xx
+            && !cancelled
+            && ctx.before_fp.is_some()
+            && self.check_child_alive(core_gen).is_ok()
+        {
+            matches!(self.runtime_fingerprint(client).await, Some(after) if Some(&after) == ctx.before_fp.as_ref())
+        } else {
+            false
+        };
+
+        if unchanged_non2xx {
+            let state = self.runtime_store.finish_without_commit(
+                operation_id,
+                Some(config_gen),
+                OperationStatus::Rejected,
+                Some(clean_detail.clone()),
+            )?;
+            self.update_status(|s| {
+                s.active_config_generation = state.active_config_generation;
+                s.last_error = Some(clean_detail.clone());
+            });
+            self.emit(
+                core_gen,
+                CoreRuntimeEventKind::ConfigRejected {
+                    error: clean_detail.clone(),
+                },
+            );
+            return Err(SupervisorError::Unhealthy {
+                detail: format!("candidate rejected; last-known-good preserved: {clean_detail}"),
+            });
+        }
+
+        // Partial effect, transport ambiguity, or post-204 verify failure: must restore previous active.
+        let rb_cancel = CancellationToken::new();
+        match self.rollback_previous_runtime(core_gen, &rb_cancel).await {
+            Ok(current_core_gen) => {
+                let state = self.runtime_store.finish_without_commit(
+                    operation_id,
+                    Some(config_gen),
+                    OperationStatus::RolledBack,
+                    Some(clean_detail.clone()),
+                )?;
+                let running_fields = self.running.as_ref().map(|r| {
+                    (
+                        r.pid,
+                        r.mixed_port,
+                        r.controller_port,
+                        r.core_generation.to_string(),
+                    )
+                });
+                self.update_status(|s| {
+                    s.state = CoreState::Running {
+                        core_generation: running_fields
+                            .as_ref()
+                            .map(|f| f.3.clone())
+                            .unwrap_or_else(|| current_core_gen.to_string()),
+                    };
+                    s.active_config_generation = state.active_config_generation.clone();
+                    if let Some((pid, mixed, ctrl, _)) = &running_fields {
+                        s.pid = Some(*pid);
+                        s.mixed_port = Some(*mixed);
+                        s.controller_port = Some(*ctrl);
+                    }
+                    s.last_error = Some(clean_detail.clone());
+                });
+                self.emit(
+                    current_core_gen,
+                    CoreRuntimeEventKind::ConfigRolledBack {
+                        error: clean_detail.clone(),
+                    },
+                );
+                if cancelled {
+                    Err(SupervisorError::Cancelled)
+                } else {
+                    Err(SupervisorError::Unhealthy {
+                        detail: format!(
+                            "candidate failed and was rolled back to last-known-good: {clean_detail}"
+                        ),
+                    })
+                }
+            }
+            Err(rb_err) => {
+                let msg = format!("{clean_detail}; rollback failed: {rb_err}");
+                let _ = self.runtime_store.set_recovery_error(config_gen, &msg);
+                self.mark_crashed(core_gen, &msg);
+                Err(SupervisorError::Crashed { detail: msg })
+            }
+        }
+    }
+
+    async fn runtime_fingerprint(&self, client: &LocalTransport) -> Option<String> {
+        let cfg = timeout(Duration::from_secs(3), client.configs())
+            .await
+            .ok()?
+            .ok()?;
+        let mut proxies = timeout(Duration::from_secs(3), client.proxies())
+            .await
+            .ok()?
+            .ok()?;
+        for p in proxies.proxies.values_mut() {
+            p.history.clear();
+        }
+        let rules = timeout(Duration::from_secs(3), client.rules())
+            .await
+            .ok()?
+            .ok()?;
+        serde_json::to_string(&(&cfg, &proxies, &rules)).ok()
+    }
+
+    async fn rollback_previous_runtime(
+        &mut self,
+        expected_core_gen: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<Uuid, SupervisorError> {
+        let prev_state = self.runtime_store.load_state()?;
+        let prev_active = prev_state
+            .active_config_generation
+            .clone()
+            .ok_or(SupervisorError::NotRunning)?;
+        let prev_sha = prev_state.active_config_sha256.clone().unwrap_or_default();
+        let prev_meta = prev_state
+            .committed_metadata
+            .clone()
+            .ok_or(SupervisorError::Runtime(
+                crate::error::RuntimeError::PendingMismatch,
+            ))?;
+        let prev_mixed = prev_meta.actual_mixed_port;
+        let prev_ctrl = prev_meta.actual_controller_port;
+        let prev_path = self
+            .runtime_store
+            .verify_generation(&prev_active, &prev_sha)?;
+
+        let can_reload_in_place = self.check_child_alive(expected_core_gen).is_ok()
+            && self
+                .running
+                .as_ref()
+                .map(|r| r.core_generation == expected_core_gen && r.controller_port == prev_ctrl)
+                .unwrap_or(false);
+        if can_reload_in_place && let Some(running) = self.running.as_ref() {
+            let client = running.client.clone();
+            if matches!(
+                timeout(
+                    self.options.verify_timeout.max(Duration::from_secs(5)),
+                    client.reload_configs(&prev_path, true),
+                )
+                .await,
+                Ok(Ok(()))
+            ) && self
+                .verify_runtime(
+                    &client,
+                    expected_core_gen,
+                    prev_mixed,
+                    &prev_meta.core_settings_snapshot,
+                    self.options.verify_timeout.max(Duration::from_secs(5)),
+                    cancel,
+                )
+                .await
+                .is_ok()
+            {
+                if let Some(inst) = self.running.as_mut() {
+                    inst.config_generation = prev_active.clone();
+                    inst.mixed_port = prev_mixed;
+                }
+                self.update_status(|s| {
+                    s.active_config_generation = Some(prev_active.clone());
+                    s.mixed_port = Some(prev_mixed);
+                    s.controller_port = Some(prev_ctrl);
+                });
+                return Ok(expected_core_gen);
+            }
+        }
+
+        // Controller changed, process died, or rollback reload failed: kill + wait then restart previous active.
+        self.stop_running_internal().await?;
+        let st = self.restart_committed_active(cancel.clone()).await?;
+        Ok(st
+            .last_core_generation
+            .and_then(|g| g.parse::<Uuid>().ok())
+            .unwrap_or(expected_core_gen))
+    }
+
+    async fn run_spawn_candidate(
+        &mut self,
+        input: CandidateInput,
+        previous_active: Option<String>,
+        operation_id: String,
+        cancel: CancellationToken,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let mut failed_ports = HashSet::new();
+        let max_attempts = self.max_attempts();
+        let mut last_error: Option<String> = None;
+        let mut last_core_gen = Uuid::new_v4();
+
+        for attempt in 0..max_attempts {
+            if cancel.is_cancelled() {
+                let _ = self.runtime_store.finish_without_commit(
+                    &operation_id,
+                    None,
+                    OperationStatus::Failed,
+                    None,
+                );
+                return Err(SupervisorError::Cancelled);
+            }
+            let (mixed_port, ctrl_port) = select_port_pair(
+                input.settings.mixed_port,
+                input.settings.controller_port,
+                &failed_ports,
+            );
+            let mut attempt_settings = input.settings.clone();
+            attempt_settings.mixed_port = mixed_port;
+            attempt_settings.controller_port = ctrl_port;
+            let (semantic, _notices, merge_hash) = match generate_semantic_candidate(
+                input.source_yaml.as_deref(),
+                input.merge_yaml.as_deref(),
+                &attempt_settings,
+                &ParseLimits::default(),
+            ) {
+                Ok(v) => v,
+                Err(e) => return Err(e.into()),
+            };
+            let final_bytes = inject_host_runtime(&semantic, ctrl_port, &self.local_secret)?;
+            let (config_gen, final_path, sha) = self
+                .runtime_store
+                .prepare_generation_files(&semantic, &final_bytes)?;
+
+            let pending = PendingOperation {
+                operation_id: operation_id.clone(),
+                op_seq: input.op_seq,
+                config_generation: config_gen.clone(),
+                previous_active: previous_active.clone(),
+                config_sha256: sha,
+                profile_id: input.profile_id.clone(),
+                source_revision: input.source_revision.clone(),
+                settings_revision: input.settings_revision,
+                core_settings_snapshot: input.settings.clone(),
+                actual_mixed_port: mixed_port,
+                actual_controller_port: ctrl_port,
+                merge_hash: merge_hash.clone(),
+                recovery_error: None,
+            };
+            self.runtime_store.begin_applying(pending)?;
+
+            if let Err(e) = self.stop_running_internal().await {
+                let msg = e.to_string();
+                let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                return Err(e);
+            }
+
+            let core_gen = Uuid::new_v4();
+            last_core_gen = core_gen;
+            self.update_status(|s| {
+                s.state = CoreState::Starting {
+                    core_generation: core_gen.to_string(),
+                };
+                s.desired_running = true;
+                s.last_core_generation = Some(core_gen.to_string());
+            });
+            self.emit(
+                core_gen,
+                CoreRuntimeEventKind::StateChanged(self.read_status().state.clone()),
+            );
+
+            match self
+                .spawn_and_ready(&SpawnSpec {
+                    final_path: &final_path,
+                    mixed_port,
+                    ctrl_port,
+                    expected: &input.settings,
+                    config_generation: &config_gen,
+                    core_gen,
+                    cancel: &cancel,
+                })
+                .await
+            {
+                Ok(inst) => {
+                    if cancel.is_cancelled() {
+                        let mut inst = inst;
+                        if self.kill_and_wait_checked(&mut inst).await.is_ok() {
+                            self.drop_waited_instance(inst);
+                            let _ = self.runtime_store.finish_without_commit(
+                                &operation_id,
+                                Some(&config_gen),
+                                OperationStatus::Failed,
+                                Some("start cancelled after spawn".to_string()),
+                            );
+                            return Err(SupervisorError::Cancelled);
+                        }
+                        self.failed_cleanup.push(inst);
+                        let msg =
+                            "start cancelled but candidate child wait was unconfirmed".to_string();
+                        let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                        self.desired_running = false;
+                        self.mark_crashed(core_gen, &msg);
+                        return Err(SupervisorError::Crashed { detail: msg });
+                    }
+                    let committed = match self.commit_candidate_active(&config_gen) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return self.handle_pre_commit_failure(&config_gen, inst, e).await;
+                        }
+                    };
+                    let prune_warning = committed.maintenance_warning.clone();
+                    let mixed_port = inst.mixed_port;
+                    let ctrl_port = inst.controller_port;
+                    // Point of no return: install verified running instance before metadata writes.
+                    self.install_running_instance(inst, &committed, true);
+                    self.emit(
+                        core_gen,
+                        CoreRuntimeEventKind::ConfigCommitted {
+                            config_generation: config_gen.clone(),
+                        },
+                    );
+                    self.apply_post_commit_metadata(PostCommitMeta {
+                        snapshot: &input.settings,
+                        actual_mixed: mixed_port,
+                        actual_ctrl: ctrl_port,
+                        profile_id: input.profile_id.as_deref(),
+                        source_revision: input.source_revision.as_deref(),
+                        prune_warning,
+                    });
+                    return Ok(self.read_status());
+                }
+                Err(err) => {
+                    last_error = Some(err.error.to_string());
+                    // Check cleanup failure BEFORE cancellation: never clear pending or hide Crashed.
+                    if err.cleanup_failed || !self.failed_cleanup.is_empty() {
+                        let msg = format!(
+                            "candidate cleanup incomplete; refusing replacement spawn and retaining pending: {}",
+                            err.error
+                        );
+                        let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                        self.desired_running = false;
+                        self.mark_crashed(core_gen, &msg);
+                        return Err(SupervisorError::Crashed { detail: msg });
+                    }
+                    if err.cancelled || cancel.is_cancelled() {
+                        let _ = self.runtime_store.finish_without_commit(
+                            &operation_id,
+                            Some(&config_gen),
+                            OperationStatus::Failed,
+                            None,
+                        );
+                        return Err(SupervisorError::Cancelled);
+                    }
+                    if err.retryable_port && attempt + 1 < max_attempts {
+                        failed_ports.insert(mixed_port);
+                        failed_ports.insert(ctrl_port);
+                        let d = self
+                            .options
+                            .readiness_interval
+                            .min(Duration::from_millis(500));
+                        tokio::select! {
+                            _ = sleep(d) => {}
+                            _ = cancel.cancelled() => {
+                                let _ = self.runtime_store.finish_without_commit(
+                                    &operation_id,
+                                    Some(&config_gen),
+                                    OperationStatus::Failed,
+                                    None,
+                                );
+                                return Err(SupervisorError::Cancelled);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Non-port-retryable failure or attempts exhausted.
+                    if previous_active.is_some() {
+                        match self.restart_committed_active(cancel.clone()).await {
+                            Ok(_) => {
+                                self.runtime_store.finish_without_commit(
+                                    &operation_id,
+                                    Some(&config_gen),
+                                    OperationStatus::RolledBack,
+                                    last_error.clone(),
+                                )?;
+                                return Err(SupervisorError::StartupFailed {
+                                    attempts: attempt + 1,
+                                    detail: format!(
+                                        "candidate failed; restored previous active: {}",
+                                        last_error.clone().unwrap_or_default()
+                                    ),
+                                });
+                            }
+                            Err(restore_err) => {
+                                let msg = format!(
+                                    "{}; restore of previous active failed: {}",
+                                    last_error.clone().unwrap_or_default(),
+                                    restore_err
+                                );
+                                let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                                self.mark_crashed(core_gen, &msg);
+                                return Err(SupervisorError::Crashed { detail: msg });
+                            }
+                        }
+                    } else {
+                        let msg = last_error
+                            .clone()
+                            .unwrap_or_else(|| "bootstrap failed".to_string());
+                        let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                        self.mark_crashed(core_gen, &msg);
+                        return Err(SupervisorError::Crashed { detail: msg });
+                    }
+                }
+            }
+        }
+
+        let detail = last_error.unwrap_or_else(|| "no candidate attempts ran".to_string());
+        self.mark_crashed(last_core_gen, &detail);
+        Err(SupervisorError::Crashed { detail })
+    }
+
+    async fn verify_runtime(
+        &mut self,
+        client: &LocalTransport,
+        core_gen: Uuid,
+        expected_mixed_port: u16,
+        settings: &CoreSettingsSnapshot,
+        verify_timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(), SupervisorError> {
+        let deadline = Instant::now() + verify_timeout;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(SupervisorError::Cancelled);
+            }
+            if let Some(running) = self.running.as_ref()
+                && running.core_generation == core_gen
+            {
+                self.check_child_alive(core_gen)?;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SupervisorError::Unhealthy {
+                    detail: "configuration verify timed out".to_string(),
+                });
+            }
+            let probe_budget = PROBE_REQUEST_TIMEOUT.min(remaining);
+            let version_ok = matches!(timeout(probe_budget, client.version()).await, Ok(Ok(_)));
+            if version_ok && let Ok(Ok(configs)) = timeout(probe_budget, client.configs()).await {
+                let ports_match = configs.mixed_port == expected_mixed_port;
+                let mode_match = configs.mode.eq_ignore_ascii_case(&settings.mode);
+                let lan_match = configs.allow_lan == settings.allow_lan;
+                if ports_match && mode_match && lan_match && !configs.tun.enable {
+                    return Ok(());
+                }
+            }
+            let step = self
+                .options
+                .readiness_interval
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if !step.is_zero() {
+                tokio::select! {
+                    _ = sleep(step) => {}
+                    _ = cancel.cancelled() => return Err(SupervisorError::Cancelled),
+                }
+            }
+        }
+    }
+
+    async fn restart_or_bootstrap(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let has_active = self
+            .runtime_store
+            .load_state()?
+            .active_config_generation
+            .is_some();
+        if has_active {
+            self.restart_committed_active(cancel).await
+        } else {
+            let settings = self.settings_snapshot_fallback();
+            self.run_candidate(CandidateInput::bootstrap(settings), cancel)
+                .await
+        }
+    }
+
+    async fn restart_committed_active(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<CoreStatus, SupervisorError> {
+        if let Err(e) = self.stop_running_internal().await {
+            self.desired_running = false;
+            self.update_status(|s| {
+                s.state = CoreState::Crashed {
+                    last_core_generation: self
+                        .failed_cleanup
+                        .last()
+                        .map(|i| i.core_generation.to_string())
+                        .or_else(|| s.last_core_generation.clone()),
+                };
+                s.desired_running = false;
+            });
+            return Err(e);
+        }
+        let state = self.runtime_store.load_state()?;
+        let Some(active_gen) = state.active_config_generation.clone() else {
+            return Err(SupervisorError::NotRunning);
+        };
+        let sha = state.active_config_sha256.clone().unwrap_or_default();
+        let active_path = self.runtime_store.verify_generation(&active_gen, &sha)?;
+        let committed_bytes = self.runtime_store.read_generation(&active_gen)?;
+        let meta = state.committed_metadata.clone();
+        let requested_mixed = meta
+            .as_ref()
+            .map(|m| m.actual_mixed_port)
+            .unwrap_or_else(|| self.settings_snapshot_fallback().mixed_port);
+        let requested_ctrl = meta
+            .as_ref()
+            .map(|m| m.actual_controller_port)
+            .unwrap_or_else(|| self.settings_snapshot_fallback().controller_port);
+        let expected_snapshot = meta
+            .as_ref()
+            .map(|m| m.core_settings_snapshot.clone())
+            .unwrap_or_else(|| self.settings_snapshot_fallback());
+
+        let mut failed_ports = HashSet::new();
+        let max_attempts = self.max_attempts();
+        let mut last_detail = String::from("committed active start failed");
+        let mut last_core_gen = Uuid::new_v4();
+        let mut last_gen_for_recovery = active_gen.clone();
+
+        for attempt in 0..max_attempts {
+            if cancel.is_cancelled() {
+                return Err(SupervisorError::Cancelled);
+            }
+            let (mixed_port, ctrl_port) =
+                select_port_pair(requested_mixed, requested_ctrl, &failed_ports);
+            let ports_unchanged = mixed_port == requested_mixed && ctrl_port == requested_ctrl;
+
+            let (gen_for_spawn, final_path, is_new_config) = if ports_unchanged {
+                (active_gen.clone(), active_path.clone(), false)
+            } else {
+                let (semantic, final_bytes) = final_bytes_with_ports(
+                    &committed_bytes,
+                    mixed_port,
+                    ctrl_port,
+                    &self.local_secret,
+                )?;
+                let (new_gen, path, new_sha) = self
+                    .runtime_store
+                    .prepare_generation_files(&semantic, &final_bytes)?;
+                // Port-only recovery preserves all prior committed identity metadata.
+                let pending = PendingOperation {
+                    operation_id: Uuid::new_v4().to_string(),
+                    op_seq: meta.as_ref().map(|m| m.op_seq).unwrap_or(1),
+                    config_generation: new_gen.clone(),
+                    previous_active: Some(active_gen.clone()),
+                    config_sha256: new_sha,
+                    profile_id: meta.as_ref().and_then(|m| m.profile_id.clone()),
+                    source_revision: meta.as_ref().and_then(|m| m.source_revision.clone()),
+                    settings_revision: meta.as_ref().map(|m| m.settings_revision).unwrap_or(0),
+                    core_settings_snapshot: meta
+                        .as_ref()
+                        .map(|m| m.core_settings_snapshot.clone())
+                        .unwrap_or_else(|| expected_snapshot.clone()),
+                    actual_mixed_port: mixed_port,
+                    actual_controller_port: ctrl_port,
+                    merge_hash: meta.as_ref().and_then(|m| m.merge_hash.clone()),
+                    recovery_error: None,
+                };
+                self.runtime_store.begin_applying(pending)?;
+                (new_gen, path, true)
+            };
+
+            let core_gen = Uuid::new_v4();
+            last_core_gen = core_gen;
+            last_gen_for_recovery = gen_for_spawn.clone();
+            self.update_status(|s| {
+                s.state = CoreState::Starting {
+                    core_generation: core_gen.to_string(),
+                };
+                s.desired_running = true;
+                s.last_core_generation = Some(core_gen.to_string());
+            });
+            self.emit(
+                core_gen,
+                CoreRuntimeEventKind::StateChanged(self.read_status().state.clone()),
+            );
+
+            if !self.failed_cleanup.is_empty() {
+                self.drain_failed_cleanup().await.map_err(|e| {
+                    let _ = self
+                        .runtime_store
+                        .set_recovery_error(&gen_for_spawn, &e.to_string());
+                    SupervisorError::StartupFailed {
+                        attempts: attempt + 1,
+                        detail: e.to_string(),
+                    }
+                })?;
+            }
+            match self
+                .spawn_and_ready(&SpawnSpec {
+                    final_path: &final_path,
+                    mixed_port,
+                    ctrl_port,
+                    expected: &expected_snapshot,
+                    config_generation: &gen_for_spawn,
+                    core_gen,
+                    cancel: &cancel,
+                })
+                .await
+            {
+                Ok(mut inst) => {
+                    inst.mixed_port = mixed_port;
+                    inst.controller_port = ctrl_port;
+                    if is_new_config {
+                        let committed = match self.commit_candidate_active(&gen_for_spawn) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return self
+                                    .handle_pre_commit_failure(&gen_for_spawn, inst, e)
+                                    .await;
+                            }
+                        };
+                        let prune_warning = committed.maintenance_warning.clone();
+                        self.install_running_instance(inst, &committed, true);
+                        self.apply_post_commit_metadata(PostCommitMeta {
+                            snapshot: &expected_snapshot,
+                            actual_mixed: mixed_port,
+                            actual_ctrl: ctrl_port,
+                            profile_id: meta.as_ref().and_then(|m| m.profile_id.as_deref()),
+                            source_revision: meta
+                                .as_ref()
+                                .and_then(|m| m.source_revision.as_deref()),
+                            prune_warning,
+                        });
+                    } else {
+                        let committed = self.runtime_store.load_state()?;
+                        self.install_running_instance(inst, &committed, true);
+                        self.apply_post_commit_metadata(PostCommitMeta {
+                            snapshot: &expected_snapshot,
+                            actual_mixed: mixed_port,
+                            actual_ctrl: ctrl_port,
+                            profile_id: meta.as_ref().and_then(|m| m.profile_id.as_deref()),
+                            source_revision: meta
+                                .as_ref()
+                                .and_then(|m| m.source_revision.as_deref()),
+                            prune_warning: None,
+                        });
+                    }
+                    return Ok(self.read_status());
+                }
+                Err(err) => {
+                    last_detail = err.error.to_string();
+                    if err.cleanup_failed || !self.failed_cleanup.is_empty() {
+                        last_detail = format!(
+                            "failed candidate cleanup incomplete; refusing replacement spawn: {}",
+                            err.error
+                        );
+                        let _ = self
+                            .runtime_store
+                            .set_recovery_error(&gen_for_spawn, &last_detail);
+                        break;
+                    }
+                    if err.cancelled || cancel.is_cancelled() {
+                        return Err(SupervisorError::Cancelled);
+                    }
+                    if err.retryable_port && attempt + 1 < max_attempts {
+                        failed_ports.insert(mixed_port);
+                        failed_ports.insert(ctrl_port);
+                        tokio::select! {
+                            _ = sleep(self.options.readiness_interval.min(Duration::from_millis(500))) => {}
+                            _ = cancel.cancelled() => return Err(SupervisorError::Cancelled),
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let _ = self
+            .runtime_store
+            .set_recovery_error(&last_gen_for_recovery, &last_detail);
+        self.mark_crashed(last_core_gen, &last_detail);
+        Err(SupervisorError::StartupFailed {
+            attempts: max_attempts,
+            detail: last_detail,
+        })
+    }
+
+    fn settings_snapshot_fallback(&self) -> CoreSettingsSnapshot {
+        self.settings_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    async fn spawn_and_ready(
+        &mut self,
+        spec: &SpawnSpec<'_>,
+    ) -> Result<RunningInstance, AttemptError> {
+        let SpawnSpec {
+            final_path,
+            mixed_port,
+            ctrl_port,
+            expected,
+            config_generation,
+            core_gen,
+            cancel,
+        } = *spec;
+        let core_data_dir = self.paths.core_data_dir();
+        std::fs::create_dir_all(&core_data_dir).map_err(|e| {
+            AttemptError::fatal(SupervisorError::io(
+                "create core data dir",
+                &core_data_dir,
+                e,
+            ))
+        })?;
+
+        let job = JobObject::create_kill_on_close()
+            .map_err(|e| AttemptError::fatal(SupervisorError::job("create_kill_on_close", e)))?;
+
+        if let Some(bundle_dir) = self.options.core_path.parent() {
+            for geo_file in ["geoip.metadb", "geosite.dat", "country.mmdb"] {
+                let src = bundle_dir.join(geo_file);
+                let dst = core_data_dir.join(geo_file);
+                if !dst.exists() && src.is_file() {
+                    let tmp = core_data_dir.join(format!(".{geo_file}.tmp"));
+                    if std::fs::copy(&src, &tmp).is_ok() {
+                        let _ = std::fs::rename(&tmp, &dst);
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+
+        let client = LocalTransport::new(ctrl_port, self.local_secret.clone())
+            .map_err(|e| AttemptError::fatal(SupervisorError::Api(e)))?
+            .with_core_generation(core_gen);
+
+        let mut cmd = Command::new(&self.options.core_path);
+        cmd.arg("-d")
+            .arg(&core_data_dir)
+            .arg("-f")
+            .arg(final_path)
+            .env("SAFE_PATHS", self.paths.generations_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            AttemptError::fatal(SupervisorError::io(
+                "spawn mihomo",
+                &self.options.core_path,
+                e,
+            ))
+        })?;
+        let pid = child.id().unwrap_or(0);
+        self.options
+            .fault_hooks
+            .spawn_attempts
+            .fetch_add(1, Ordering::SeqCst);
+
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+        let log_tasks = spawn_log_drain(
+            stdout,
+            stderr,
+            self.paths.logs_dir(),
+            vec![self.local_secret.clone()],
+            self.options.log_max_file_bytes,
+            self.options.log_max_backups,
+        );
+
+        // Own Child + Job together in RunningInstance immediately after spawn, BEFORE Job assignment.
+        self.runtime_store.protect_generation(config_generation);
+        let inst = RunningInstance {
+            core_generation: core_gen,
+            pid,
+            child,
+            job,
+            client,
+            mixed_port,
+            controller_port: ctrl_port,
+            config_generation: config_generation.to_string(),
+            version: String::new(),
+            logs: log_tasks.buffer,
+            log_task: log_tasks.task,
+        };
+
+        #[cfg(windows)]
+        let assign_result: std::io::Result<()> = (|| {
+            if self
+                .options
+                .fault_hooks
+                .next_job_assignment_failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(std::io::Error::other(
+                    "injected job assignment failure (test hook)",
+                ));
+            }
+            let raw = inst
+                .child
+                .raw_handle()
+                .ok_or_else(|| std::io::Error::other("child raw process handle missing"))?;
+            inst.job.assign_process(raw as usize)
+        })();
+        #[cfg(not(windows))]
+        let assign_result: std::io::Result<()> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "job assignment unsupported",
+        ));
+
+        if let Err(e) = assign_result {
+            let job_err = SupervisorError::job("assign_process", e);
+            let clean = self.cleanup_failed_spawn(inst).await;
+            if clean {
+                return Err(AttemptError {
+                    retryable_port: false,
+                    cancelled: false,
+                    cleanup_failed: false,
+                    error: job_err,
+                });
+            }
+            // Un-waited child + Job retained in failed_cleanup; block any replacement spawn.
+            return Err(AttemptError {
+                retryable_port: false,
+                cancelled: false,
+                cleanup_failed: true,
+                error: SupervisorError::Crashed {
+                    detail: format!(
+                        "job assignment failed and child wait unconfirmed; retained for cleanup: {job_err}"
+                    ),
+                },
+            });
+        }
+
+        let mut inst = inst;
+        let deadline = Instant::now() + self.options.startup_timeout;
+        loop {
+            if cancel.is_cancelled() {
+                let clean = self.cleanup_failed_spawn(inst).await;
+                let _ = clean;
+                return Err(AttemptError {
+                    retryable_port: false,
+                    cancelled: true,
+                    cleanup_failed: !clean,
+                    error: SupervisorError::Cancelled,
+                });
+            }
+            match inst.child.try_wait() {
+                Ok(Some(exit)) => {
+                    let _ = inst.child.wait().await;
+                    let _ = timeout(Duration::from_millis(400), &mut inst.log_task).await;
+                    let summary = inst.logs.summary(30);
+                    let retryable = looks_like_port_conflict(&summary);
+                    let detail = format!(
+                        "mihomo exited during startup with {exit}: {}",
+                        if summary.is_empty() {
+                            "<no logs>"
+                        } else {
+                            &summary
+                        }
+                    );
+                    self.runtime_store
+                        .unprotect_generation(&inst.config_generation);
+                    drop(inst);
+                    return Err(AttemptError {
+                        retryable_port: retryable,
+                        cancelled: false,
+                        cleanup_failed: false,
+                        error: SupervisorError::StartupFailed {
+                            attempts: 1,
+                            detail,
+                        },
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let clean = self.cleanup_failed_spawn(inst).await;
+                    let _ = clean;
+                    return Err(AttemptError {
+                        retryable_port: false,
+                        cancelled: false,
+                        cleanup_failed: !clean,
+                        error: SupervisorError::io(
+                            "try_wait child",
+                            self.options.core_path.clone(),
+                            e,
+                        ),
+                    });
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let summary = inst.logs.summary(30);
+                // Only confirmed bind/listen conflict logs trigger port retry; silent readiness
+                // timeouts fail fast instead of burning 20 startup-timeout rounds.
+                let retryable = looks_like_port_conflict(&summary);
+                let clean = self.cleanup_failed_spawn(inst).await;
+                return Err(AttemptError {
+                    retryable_port: retryable && clean,
+                    cancelled: false,
+                    cleanup_failed: !clean,
+                    error: SupervisorError::StartupFailed {
+                        attempts: 1,
+                        detail: format!(
+                            "readiness timed out: {}",
+                            if summary.is_empty() {
+                                "<no logs>"
+                            } else {
+                                &summary
+                            }
+                        ),
+                    },
+                });
+            }
+            let probe_budget = PROBE_REQUEST_TIMEOUT.min(remaining);
+            if let Ok(Ok(vinfo)) = timeout(probe_budget, inst.client.version()).await
+                && let Ok(Ok(configs)) = timeout(probe_budget, inst.client.configs()).await
+            {
+                let matches = configs.mixed_port == mixed_port
+                    && configs.mode.eq_ignore_ascii_case(&expected.mode)
+                    && configs.allow_lan == expected.allow_lan
+                    && !configs.tun.enable;
+                if matches && inst.child.try_wait().ok().flatten().is_none() {
+                    let proxies_ok = matches!(
+                        timeout(probe_budget, inst.client.proxies()).await,
+                        Ok(Ok(_))
+                    );
+                    if proxies_ok {
+                        inst.version = vinfo.version;
+                        return Ok(inst);
+                    }
+                }
+            }
+
+            let step = self
+                .options
+                .readiness_interval
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if !step.is_zero() {
+                tokio::select! {
+                    _ = sleep(step) => {}
+                    _ = cancel.cancelled() => {}
+                }
+            }
+        }
+    }
+
+    fn install_running_instance(
+        &mut self,
+        inst: RunningInstance,
+        committed: &crate::transaction::RuntimeState,
+        desired_running: bool,
+    ) -> CoreStatus {
+        let core_gen_str = inst.core_generation.to_string();
+        let pid = inst.pid;
+        let mixed = inst.mixed_port;
+        let ctrl = inst.controller_port;
+        let version = inst.version.clone();
+        let log_buf = inst.logs.clone();
+        let core_uuid = inst.core_generation;
+        *self.logs_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(log_buf);
+        self.running = Some(inst);
+        let status = self.update_status(|s| {
+            s.state = CoreState::Running {
+                core_generation: core_gen_str.clone(),
+            };
+            s.desired_running = desired_running;
+            s.last_core_generation = Some(core_gen_str.clone());
+            s.active_config_generation = committed.active_config_generation.clone();
+            s.pid = Some(pid);
+            s.mixed_port = Some(mixed);
+            s.controller_port = Some(ctrl);
+            s.version = Some(version.clone());
+            s.last_error = None;
+        });
+        self.emit(
+            core_uuid,
+            CoreRuntimeEventKind::StateChanged(status.state.clone()),
+        );
+        self.emit(core_uuid, CoreRuntimeEventKind::Started { version });
+        status
+    }
+
+    fn commit_candidate_active(
+        &self,
+        config_generation: &str,
+    ) -> Result<crate::transaction::RuntimeState, crate::error::RuntimeError> {
+        if self
+            .options
+            .fault_hooks
+            .next_state_commit_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(crate::error::RuntimeError::Store(
+                crate::error::StoreError::io(
+                    "write runtime state.json (injected pre-atomic-commit failure)",
+                    self.paths.runtime_state_json(),
+                    std::io::Error::other("injected pre-atomic-commit failure (test hook)"),
+                ),
+            ));
+        }
+        let inject_prune = self
+            .options
+            .fault_hooks
+            .next_prune_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        self.runtime_store
+            .commit_active_with_fault(config_generation, inject_prune)
+    }
+
+    async fn handle_pre_commit_failure(
+        &mut self,
+        candidate_gen: &str,
+        inst: RunningInstance,
+        original_err: crate::error::RuntimeError,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let candidate_core_gen = inst.core_generation;
+        let clean_detail = redact_for_error(&original_err.to_string(), &self.local_secret);
+        let clean = self.cleanup_failed_spawn(inst).await;
+        if !clean || !self.failed_cleanup.is_empty() {
+            // Unconfirmed candidate wait: never spawn replacement LKG over an un-waited child.
+            let msg = format!(
+                "pre-commit state write failed ({clean_detail}) and candidate cleanup was unconfirmed; retained Child+Job without starting replacement"
+            );
+            let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+            self.desired_running = false;
+            self.mark_crashed(candidate_core_gen, &msg);
+            return Err(SupervisorError::Crashed { detail: msg });
+        }
+
+        // Candidate confirmed waited and unprotected. Check committed active LKG on disk.
+        let prev_active = self.runtime_store.load_state()?.active_config_generation;
+        if prev_active.is_none() {
+            let msg = format!("pre-commit state write failed: {clean_detail}");
+            let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+            self.desired_running = false;
+            self.mark_crashed(candidate_core_gen, &msg);
+            return Err(SupervisorError::Crashed { detail: msg });
+        }
+
+        match Box::pin(self.restart_committed_active(CancellationToken::new())).await {
+            Ok(_) => {
+                let candidate_op_id = self
+                    .runtime_store
+                    .load_state()
+                    .ok()
+                    .and_then(|st| st.pending)
+                    .filter(|p| p.config_generation == candidate_gen)
+                    .map(|p| p.operation_id)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let note = format!(
+                    "pre-commit state write failed ({clean_detail}); previous active restored"
+                );
+                let state_after = self.runtime_store.finish_without_commit(
+                    &candidate_op_id,
+                    Some(candidate_gen),
+                    OperationStatus::RolledBack,
+                    Some(note.clone()),
+                )?;
+                self.update_status(|s| {
+                    s.active_config_generation = state_after.active_config_generation.clone();
+                    s.last_error = Some(note.clone());
+                });
+                Err(SupervisorError::Runtime(original_err))
+            }
+            Err(restore_err) => {
+                let msg = format!(
+                    "pre-commit state write failed ({clean_detail}) and previous-active restore failed: {restore_err}"
+                );
+                let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+                self.desired_running = false;
+                self.mark_crashed(candidate_core_gen, &msg);
+                Err(SupervisorError::Crashed { detail: msg })
+            }
+        }
+    }
+
+    async fn cleanup_failed_spawn(&mut self, mut inst: RunningInstance) -> bool {
+        if self.kill_and_wait_checked(&mut inst).await.is_ok() {
+            self.drop_waited_instance(inst);
+            true
+        } else {
+            self.failed_cleanup.push(inst);
+            false
+        }
+    }
+
+    fn apply_post_commit_metadata(&self, meta: PostCommitMeta<'_>) {
+        let mut first_err: Option<String> = None;
+        if let Err(e) =
+            self.persist_committed_settings(meta.snapshot, meta.actual_mixed, meta.actual_ctrl)
+        {
+            first_err = Some(e.to_string());
+        }
+        if let Err(e) = self.reconcile_profile_entry(meta.profile_id, meta.source_revision)
+            && first_err.is_none()
+        {
+            first_err = Some(e.to_string());
+        }
+        let prune_clean = meta
+            .prune_warning
+            .as_ref()
+            .map(|w| redact_for_error(w, &self.local_secret));
+        let note = match (first_err, prune_clean) {
+            (Some(err), Some(pw)) => {
+                let clean = redact_for_error(&err, &self.local_secret);
+                format!(
+                    "configuration committed; metadata reconcile pending: {clean}; maintenance warning: {pw}"
+                )
+            }
+            (Some(err), None) => {
+                let clean = redact_for_error(&err, &self.local_secret);
+                format!("configuration committed; metadata reconcile pending: {clean}")
+            }
+            (None, Some(pw)) => {
+                format!("configuration committed; maintenance warning: {pw}")
+            }
+            (None, None) => return,
+        };
+        tracing::warn!(warning = %note, "post-commit warning surfaced");
+        self.update_status(|s| {
+            s.last_error = Some(note);
+        });
+    }
+
+    fn persist_committed_settings(
+        &self,
+        snapshot: &CoreSettingsSnapshot,
+        actual_mixed: u16,
+        actual_ctrl: u16,
+    ) -> Result<(), SupervisorError> {
+        if self
+            .options
+            .fault_hooks
+            .next_metadata_write_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(SupervisorError::Unhealthy {
+                detail: "injected metadata write failure (test fault hook)".to_string(),
+            });
+        }
+        let mut settings = self
+            .settings_store
+            .load()
+            .map_err(|e| SupervisorError::Runtime(e.into()))?;
+        let mut applied = snapshot.clone();
+        applied.mixed_port = actual_mixed;
+        applied.controller_port = actual_ctrl;
+        settings.apply_core_settings_snapshot(&applied);
+        self.settings_store
+            .save(&settings)
+            .map_err(|e| SupervisorError::Runtime(e.into()))?;
+        *self
+            .settings_slot
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = applied;
+        Ok(())
+    }
+
+    fn reconcile_profile_entry(
+        &self,
+        profile_id: Option<&str>,
+        source_revision: Option<&str>,
+    ) -> Result<(), SupervisorError> {
+        let store = ProfileStore::new(self.paths.root().to_path_buf());
+        store
+            .reconcile_active_profile(profile_id, source_revision)
+            .map_err(|e| SupervisorError::Runtime(e.into()))?;
+        Ok(())
+    }
+
+    fn mark_crashed(&mut self, core_gen: Uuid, detail: &str) {
+        let clean = redact_for_error(detail, &self.local_secret);
+        let core_str = core_gen.to_string();
+        self.desired_running = false;
+        self.update_status(|s| {
+            s.state = CoreState::Crashed {
+                last_core_generation: Some(core_str.clone()),
+            };
+            s.desired_running = false;
+            s.pid = self.failed_cleanup.last().map(|i| i.pid);
+            s.last_error = Some(clean.clone());
+        });
+        self.emit(core_gen, CoreRuntimeEventKind::Crashed { error: clean });
+    }
+
+    async fn handle_unexpected_exit(
+        &mut self,
+        exit_res: std::io::Result<std::process::ExitStatus>,
+    ) -> bool {
+        let Some(mut inst) = self.running.take() else {
+            return false;
+        };
+        let old_gen = inst.core_generation;
+        let old_str = old_gen.to_string();
+        let code = exit_res.ok().and_then(|s| s.code());
+        let _ = timeout(Duration::from_millis(400), &mut inst.log_task).await;
+        let log_tail = inst.logs.summary(30);
+        // Child has been waited on; unprotect its generation and close Job after wait.
+        self.drop_waited_instance(inst);
+
+        self.emit(old_gen, CoreRuntimeEventKind::Exited { code });
+        self.update_status(|s| {
+            s.last_core_generation = Some(old_str.clone());
+            s.pid = None;
+            s.version = None;
+        });
+
+        if !self.desired_running || !self.options.auto_restart {
+            self.desired_running = false;
+            let detail = format!("core exited (code {code:?}): {log_tail}");
+            self.mark_crashed(old_gen, &detail);
+            return false;
+        }
+
+        let mut attempt: u32 = 1;
+        loop {
+            let now = Instant::now();
+            self.restart_times
+                .retain(|t| now.saturating_duration_since(*t) < MAX_RESTART_WINDOW);
+            if self.restart_times.len() >= self.options.max_restarts_per_minute {
+                let msg = format!(
+                    "restart circuit breaker tripped after {} restarts in 60s; last exit: {}",
+                    self.restart_times.len(),
+                    log_tail.chars().take(300).collect::<String>()
+                );
+                self.mark_crashed(old_gen, &msg);
+                return false;
+            }
+            self.restart_times.push_back(now);
+
+            self.update_status(|s| {
+                s.state = CoreState::Restarting {
+                    core_generation: old_str.clone(),
+                    attempt,
+                };
+            });
+            self.emit(old_gen, CoreRuntimeEventKind::Restarting { attempt });
+
+            let backoffs = &self.options.restart_backoffs;
+            let delay = if backoffs.is_empty() {
+                Duration::from_secs(1)
+            } else {
+                backoffs[(attempt as usize - 1).min(backoffs.len() - 1)]
+            };
+            let deadline = Instant::now() + delay;
+            let mut interrupted_cmd: Option<ActorCommand> = None;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = sleep(remaining) => break,
+                    cmd = self.cmd_rx.recv() => {
+                        match cmd {
+                            Some(ActorCommand::Stop { reply }) => {
+                                self.desired_running = false;
+                                self.restart_times.clear();
+                                let _ = reply.send(Ok(self.apply_explicit_stop_status()));
+                                return false;
+                            }
+                            Some(ActorCommand::Shutdown { reply }) => {
+                                self.desired_running = false;
+                                let status = self.update_status(|s| {
+                                    s.state = CoreState::Stopped;
+                                    s.desired_running = false;
+                                    s.pid = None;
+                                });
+                                let _ = reply.send(Ok(status));
+                                return true;
+                            }
+                            Some(ActorCommand::SwitchNode { reply, .. }) => {
+                                let _ = reply.send(Err(SupervisorError::NotRunning));
+                                continue;
+                            }
+                            Some(ActorCommand::DelayTest { reply, .. }) => {
+                                let _ = reply.send(Err(SupervisorError::NotRunning));
+                                continue;
+                            }
+                            Some(ActorCommand::GroupDelayTest { reply, .. }) => {
+                                let _ = reply.send(Err(SupervisorError::NotRunning));
+                                continue;
+                            }
+                            Some(other) => {
+                                interrupted_cmd = Some(other);
+                                break;
+                            }
+                            None => {
+                                self.desired_running = false;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(cmd) = interrupted_cmd {
+                let shutdown = self.handle_command(cmd).await;
+                if shutdown {
+                    return true;
+                }
+                if self.running.is_some() {
+                    return false;
+                }
+                attempt = attempt.saturating_add(1);
+                continue;
+            }
+
+            let cancel = CancellationToken::new();
+            match self.restart_committed_active(cancel).await {
+                Ok(_) => return false,
+                Err(_) => {
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+            }
+        }
+    }
+}
+
+fn final_bytes_with_ports(
+    committed_bytes: &[u8],
+    mixed_port: u16,
+    ctrl_port: u16,
+    secret: &str,
+) -> Result<(String, Vec<u8>), ConfigError> {
+    let mut value: Value = serde_norway::from_slice(committed_bytes).map_err(|err| {
+        crate::error::ParseError::InvalidYaml {
+            line: err.location().map(|l| l.line()),
+            column: err.location().map(|l| l.column()),
+        }
+    })?;
+    let map = value.as_mapping_mut().ok_or(ConfigError::NotMapping {
+        layer: "committed config",
+    })?;
+    map.insert(
+        Value::String("mixed-port".into()),
+        Value::Number(mixed_port.into()),
+    );
+    let mut semantic_map = map.clone();
+    semantic_map.remove(Value::String("secret".into()));
+    semantic_map.remove(Value::String("external-controller".into()));
+    let semantic = serde_norway::to_string(&Value::Mapping(semantic_map)).map_err(|err| {
+        crate::error::ParseError::InvalidYaml {
+            line: err.location().map(|l| l.line()),
+            column: err.location().map(|l| l.column()),
+        }
+    })?;
+    let final_bytes = inject_host_runtime(&semantic, ctrl_port, secret)?;
+    Ok((semantic, final_bytes))
+}
+
+async fn kill_and_wait(
+    inst: &mut RunningInstance,
+    stop_timeout: Duration,
+) -> Result<(), SupervisorError> {
+    if let Ok(Some(_)) = inst.child.try_wait() {
+        let _ = inst.child.wait().await;
+        let _ = timeout(Duration::from_millis(300), &mut inst.log_task).await;
+        return Ok(());
+    }
+    let _ = inst.child.start_kill();
+    match timeout(stop_timeout, inst.child.wait()).await {
+        Ok(Ok(_)) => {
+            let _ = timeout(Duration::from_millis(300), &mut inst.log_task).await;
+            Ok(())
+        }
+        Ok(Err(e)) => Err(SupervisorError::CleanupFailed {
+            detail: format!("child wait failed: {e}"),
+        }),
+        Err(_) => Err(SupervisorError::CleanupFailed {
+            detail: format!("child did not exit within {stop_timeout:?} after kill"),
+        }),
+    }
+}
+
+fn looks_like_port_conflict(logs: &str) -> bool {
+    let lower = logs.to_ascii_lowercase();
+    const MARKERS: [&str; 9] = [
+        "address already in use",
+        "only one usage of each socket",
+        "bind:",
+        "bind address",
+        "failed to listen",
+        "listen failed",
+        "can't bind",
+        "cannot assign requested address",
+        "bind failed",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+pub(crate) fn redact_for_error(text: &str, secret: &str) -> String {
+    let secrets = if secret.is_empty() {
+        vec![]
+    } else {
+        vec![secret]
+    };
+    crate::logs::redact_line(text, &secrets)
+}

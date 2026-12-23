@@ -117,6 +117,12 @@ pub enum StoreError {
         "profiles.json and its .bak backup are both corrupt; files were left untouched for manual repair"
     )]
     CorruptProfiles,
+    #[error(
+        "settings.json and its .bak backup are both invalid or corrupt; files were left untouched for manual repair"
+    )]
+    CorruptSettings,
+    #[error("refusing to persist invalid settings.json: {0}")]
+    InvalidSettingsData(&'static str),
     #[error("metadata JSON serialization failed: {0}")]
     SerializeJson(serde_json::Error),
 }
@@ -144,5 +150,119 @@ pub enum SubscriptionError {
 impl SubscriptionError {
     pub fn is_empty_response(&self) -> bool {
         matches!(self, Self::Parse(ParseError::EmptyResponse))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("{layer} root must be a YAML mapping")]
+    NotMapping { layer: &'static str },
+    #[error("merge directive '{key}' must be a sequence")]
+    ExtensionNotSequence { key: &'static str },
+    #[error("merge directive '{directive}' item #{index} has an invalid shape")]
+    ExtensionItemInvalid {
+        directive: &'static str,
+        index: usize,
+    },
+    #[error("duplicate item '{name}' across merge directives for '{section}'")]
+    DuplicateDirectiveName { section: &'static str, name: String },
+    #[error("duplicate name '{name}' in '{section}'")]
+    DuplicateItemName { section: &'static str, name: String },
+    #[error("proxy group '{group}' references unknown target '{target}'")]
+    InvalidReference { group: String, target: String },
+    #[error("proxy group '{group}' uses missing proxy-provider '{provider}'")]
+    MissingProvider { group: String, provider: String },
+    #[error("field '{field}' has an invalid type or value")]
+    InvalidFieldType { field: &'static str },
+    #[error("invalid core settings: {0}")]
+    InvalidSettings(&'static str),
+    #[error("semantic candidate is {size} bytes, exceeding the {limit}-byte limit")]
+    CandidateTooLarge { size: usize, limit: usize },
+    #[error("final host YAML is {size} bytes, exceeding the {limit}-byte limit")]
+    FinalTooLarge { size: usize, limit: usize },
+}
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Api(#[from] core_api::ApiError),
+    #[error("config generation '{generation}' already exists and is immutable")]
+    GenerationConflict { generation: String },
+    #[error("config generation '{generation}' was not found")]
+    GenerationMissing { generation: String },
+    #[error("config generation '{generation}' failed SHA-256 verification")]
+    GenerationHashMismatch { generation: String },
+    #[error("pending operation does not match expected config generation")]
+    PendingMismatch,
+    #[error("runtime/state.json and its .bak backup are both corrupt; files left untouched")]
+    CorruptState,
+    #[error("metadata JSON serialization failed: {0}")]
+    SerializeJson(serde_json::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum SupervisorError {
+    #[error("mihomo executable not found at {path}")]
+    CoreNotFound { path: PathBuf },
+    #[error("mihomo executable path must be absolute: {path}")]
+    CorePathNotAbsolute { path: PathBuf },
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Api(#[from] core_api::ApiError),
+    #[error("filesystem {operation} failed at {path}: {source}")]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Windows job object {operation} failed: {source}")]
+    Job {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("core is already running")]
+    AlreadyRunning,
+    #[error("core is not running")]
+    NotRunning,
+    #[error("operation was cancelled or superseded by a newer lifecycle command")]
+    Cancelled,
+    #[error("core failed to become healthy after {attempts} attempt(s): {detail}")]
+    StartupFailed { attempts: usize, detail: String },
+    #[error("core exited or became unhealthy: {detail}")]
+    Unhealthy { detail: String },
+    #[error("core entered Crashed state: {detail}")]
+    Crashed { detail: String },
+    #[error("core cleanup failed: {detail}")]
+    CleanupFailed { detail: String },
+    #[error("supervisor actor has stopped")]
+    ChannelClosed,
+}
+
+impl SupervisorError {
+    pub(crate) fn io(operation: &'static str, path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            operation,
+            path: path.into(),
+            source,
+        }
+    }
+
+    pub(crate) fn job(operation: &'static str, source: io::Error) -> Self {
+        Self::Job { operation, source }
     }
 }

@@ -1,0 +1,41 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+
+use crate::error::ApiError;
+use crate::types::{ProxiesResponse, RulesResponse, RuntimeConfigs, VersionInfo};
+
+pub mod local;
+
+pub use local::LocalTransport;
+
+/// Shared mihomo business control interface (design §7). `ServiceTransport` (P3) can implement the
+/// same trait over IPC without giving the UI the service-mode secret.
+pub trait Transport: Clone + Send + Sync + 'static {
+    fn version(&self) -> impl Future<Output = Result<VersionInfo, ApiError>> + Send;
+    fn configs(&self) -> impl Future<Output = Result<RuntimeConfigs, ApiError>> + Send;
+    fn reload_configs(
+        &self,
+        path: &Path,
+        force: bool,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send;
+    fn proxies(&self) -> impl Future<Output = Result<ProxiesResponse, ApiError>> + Send;
+    fn rules(&self) -> impl Future<Output = Result<RulesResponse, ApiError>> + Send;
+    fn select_proxy(
+        &self,
+        group: &str,
+        node: &str,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send;
+    fn node_delay(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> impl Future<Output = Result<u32, ApiError>> + Send;
+    fn group_delay(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> impl Future<Output = Result<BTreeMap<String, u32>, ApiError>> + Send;
+}

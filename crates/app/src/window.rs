@@ -1,15 +1,47 @@
-use std::ffi::c_void;
+use std::{ffi::c_void, ptr};
 
 use gpui_kit::{Window, WindowVisibility};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SW_HIDE, SW_SHOW,
+        SendMessageW, ShowWindow, WM_SETICON,
+    },
+};
+
+pub const ICON_RESOURCE_ID: u16 = 1;
 
 fn hwnd(window: &Window) -> Option<HWND> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as *mut c_void),
         _ => None,
+    }
+}
+
+pub fn set_icon(window: &Window) {
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    unsafe {
+        let instance = GetModuleHandleW(ptr::null());
+        if instance.is_null() {
+            return;
+        }
+        let icon = LoadImageW(
+            instance,
+            ICON_RESOURCE_ID as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        );
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+        }
     }
 }
 
