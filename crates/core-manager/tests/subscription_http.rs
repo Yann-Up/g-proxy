@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use core_manager::{
-    DownloadError, DownloadOptions, ParseError, ProfileKind, ProfileService, ProfileStore,
-    RemoteFetchRequest, SourceFormat, SubscriptionDownloader, SubscriptionError, UserInfo,
+    AppPaths, DownloadError, DownloadOptions, ParseError, ProfileKind, ProfileService,
+    ProfileStore, RemoteFetchRequest, SourceFormat, SubscriptionDownloader, SubscriptionError,
+    UserInfo,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -826,7 +827,7 @@ async fn import_local_links_and_env_home_validation() {
         }
         Some(expected_root) => {
             let store = ProfileStore::from_env().unwrap();
-            assert_eq!(store.paths().root(), PathBuf::from(expected_root).as_path());
+            assert_eq!(store.paths().root(), AppPaths::new(expected_root).root());
         }
     }
 

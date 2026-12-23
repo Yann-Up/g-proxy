@@ -1964,3 +1964,14 @@ async fn successful_same_port_restart_clears_pending_and_clean_stop_is_stopped()
     assert!(stopped.pid.is_none());
     sup.shutdown().await.unwrap();
 }
+
+#[test]
+fn relative_core_binary_path_still_rejected() {
+    let home = tempfile::tempdir().unwrap();
+    let opts = SupervisorOptions::new(PathBuf::from("relative/mihomo.exe"), AppSettings::default());
+    let err = CoreSupervisor::new(AppPaths::new(home.path()), opts).unwrap_err();
+    assert!(matches!(
+        err,
+        core_manager::SupervisorError::CorePathNotAbsolute { .. }
+    ));
+}

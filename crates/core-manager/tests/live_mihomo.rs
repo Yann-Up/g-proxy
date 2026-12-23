@@ -164,6 +164,7 @@ async fn live_subscription_proxy_lifecycle() -> Result<(), Box<dyn std::error::E
         std::env::set_var(core_manager::paths::GPUI_PROXY_HOME_ENV, &home_dir);
     }
     let paths = AppPaths::from_env()?;
+    let home_dir = paths.root().to_path_buf();
 
     let settings = AppSettings {
         mixed_port: free_port(),
