@@ -52,6 +52,50 @@ impl AppPaths {
     pub fn staging_dir(&self) -> PathBuf {
         self.root.join("staging")
     }
+
+    pub fn settings_json(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+
+    pub fn merge_yaml(&self, profile_id: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.profile_dir(profile_id)?.join("merge.yaml"))
+    }
+
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.root.join("runtime")
+    }
+
+    pub fn candidates_dir(&self) -> PathBuf {
+        self.runtime_dir().join("candidates")
+    }
+
+    pub fn generations_dir(&self) -> PathBuf {
+        self.runtime_dir().join("generations")
+    }
+
+    pub fn runtime_state_json(&self) -> PathBuf {
+        self.runtime_dir().join("state.json")
+    }
+
+    pub fn candidate_yaml(&self, candidate_id: &str) -> Result<PathBuf, StoreError> {
+        validate_id(candidate_id, "candidate")?;
+        Ok(self.candidates_dir().join(format!("{candidate_id}.yaml")))
+    }
+
+    pub fn generation_yaml(&self, config_generation: &str) -> Result<PathBuf, StoreError> {
+        validate_id(config_generation, "config generation")?;
+        Ok(self
+            .generations_dir()
+            .join(format!("{config_generation}.yaml")))
+    }
+
+    pub fn core_data_dir(&self) -> PathBuf {
+        self.root.join("core")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
 }
 
 pub fn validate_id(value: &str, kind: &'static str) -> Result<(), StoreError> {
