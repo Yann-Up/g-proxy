@@ -62,6 +62,7 @@ struct FakeBackend {
     current: ProxySnapshot,
     refreshes: usize,
     fail_refresh: bool,
+    fail_refreshes_remaining: usize,
     write_calls: usize,
     fail_before_write: Option<usize>,
     fail_after_write: Option<usize>,
@@ -119,6 +120,10 @@ impl ProxyBackend for FakeBackend {
         self.refreshes += 1;
         if self.fail_refresh {
             bail!("simulated WinInet refresh failure");
+        }
+        if self.fail_refreshes_remaining > 0 {
+            self.fail_refreshes_remaining -= 1;
+            bail!("simulated transient WinInet refresh failure");
         }
         Ok(())
     }
@@ -715,6 +720,7 @@ fn store_preserves_other_ui_state_fields_and_writes_bak() {
     original_root["sysproxy_backup"] = serde_json::to_value(&state.sysproxy_backup).unwrap();
     original_root["sysproxy_applied"] = Value::Null;
     original_root["sysproxy_write_in_progress"] = Value::Null;
+    original_root["sysproxy_refresh_pending"] = json!(false);
     assert_eq!(on_disk, original_root);
 
     state.sysproxy_applied = Some(ProxySnapshot::for_local_proxy(7890, "").unwrap());
@@ -839,4 +845,180 @@ fn registry_value_codecs_roundtrip_byte_exact() {
 fn live_test_guard_requires_explicit_opt_in() {
     assert!(ensure_live_opt_in(false).is_err());
     assert!(ensure_live_opt_in(true).is_ok());
+}
+
+#[test]
+fn restore_retry_after_fail_once_refresh_failure_refreshes_wininet() {
+    let dir = TestDir::new("restore-refresh-fail-once");
+    let original = original_snapshot();
+    let target = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    let mut backend = FakeBackend::new(original.clone());
+    let manager = SysproxyManager::under_home(dir.path());
+
+    manager.apply(&mut backend, target).unwrap();
+    assert_eq!(backend.refreshes, 1);
+
+    backend.fail_refreshes_remaining = 1;
+    let first = manager.restore(&mut backend);
+    assert!(first.is_err(), "first restore must report refresh failure");
+    assert_eq!(backend.refreshes, 2);
+    assert_eq!(
+        backend.current, original,
+        "registry restore itself succeeded"
+    );
+
+    let failed_state = manager.recovery_state().unwrap();
+    assert_eq!(failed_state.sysproxy_applied, None);
+    assert_eq!(failed_state.sysproxy_backup, None);
+    assert!(failed_state.sysproxy_refresh_pending);
+
+    // Retry against a fresh manager instance (simulating an actor restart).
+    let retry_manager = SysproxyManager::under_home(dir.path());
+    let writes_before_retry = backend.write_calls;
+    let retried = retry_manager.restore(&mut backend).unwrap();
+    assert_eq!(
+        retried,
+        RestoreOutcome::AlreadyRestored {
+            snapshot: original.clone()
+        }
+    );
+    assert_eq!(
+        backend.refreshes, 3,
+        "AlreadyRestored retry must actually call WinInet refresh"
+    );
+    assert_eq!(
+        backend.write_calls, writes_before_retry,
+        "no registry rewrites needed on retry"
+    );
+    assert!(!manager.recovery_state().unwrap().sysproxy_refresh_pending);
+
+    let again = retry_manager.restore(&mut backend).unwrap();
+    assert_eq!(again, retried);
+    assert_eq!(
+        backend.refreshes, 3,
+        "no pending refresh remains, so no extra broadcast needed"
+    );
+}
+
+#[test]
+fn restore_retry_propagates_repeated_refresh_failure() {
+    let dir = TestDir::new("restore-refresh-fail-twice");
+    let original = original_snapshot();
+    let target = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    let mut backend = FakeBackend::new(original.clone());
+    let manager = SysproxyManager::under_home(dir.path());
+
+    manager.apply(&mut backend, target).unwrap();
+    backend.fail_refreshes_remaining = 2;
+    assert!(manager.restore(&mut backend).is_err());
+    assert!(manager.restore(&mut backend).is_err());
+    assert_eq!(
+        backend.refreshes, 3,
+        "retry attempted second refresh and failed"
+    );
+    assert!(manager.recovery_state().unwrap().sysproxy_refresh_pending);
+    assert_eq!(backend.current, original);
+
+    assert!(manager.restore(&mut backend).is_ok());
+    assert_eq!(backend.refreshes, 4);
+    assert!(!manager.recovery_state().unwrap().sysproxy_refresh_pending);
+}
+
+#[test]
+fn recover_startup_retries_pending_refresh_before_reporting_clean() {
+    let dir = TestDir::new("recover-refresh-retry");
+    let original = original_snapshot();
+    let mut backend = FakeBackend::new(original.clone());
+    let manager = SysproxyManager::under_home(dir.path());
+
+    manager
+        .store()
+        .save(&SysproxyRecoveryState {
+            sysproxy_refresh_pending: true,
+            ..SysproxyRecoveryState::default()
+        })
+        .unwrap();
+    backend.fail_refreshes_remaining = 1;
+
+    let refreshes_before = backend.refreshes;
+    assert!(manager.recover_startup(&mut backend).is_err());
+    assert_eq!(backend.refreshes, refreshes_before + 1);
+    assert!(manager.recovery_state().unwrap().sysproxy_refresh_pending);
+    assert_eq!(backend.current, original);
+
+    assert_eq!(
+        manager.recover_startup(&mut backend).unwrap(),
+        RecoveryOutcome::Clean
+    );
+    assert_eq!(backend.refreshes, refreshes_before + 2);
+    assert!(!manager.recovery_state().unwrap().sysproxy_refresh_pending);
+}
+
+#[test]
+fn noncanonical_sz_values_roundtrip_byte_exact_as_raw() {
+    for ty in [REG_SZ, REG_EXPAND_SZ] {
+        let unterminated_cn: Vec<u8> = "代理".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let raw_samples: Vec<Vec<u8>> = vec![Vec::new(), vec![b'a', 0], unterminated_cn];
+        for bytes in &raw_samples {
+            let decoded = decode_value(ty, bytes);
+            match decoded {
+                RegistryValue::Raw(ref raw) => {
+                    assert_eq!(raw.reg_type, ty);
+                    assert_eq!(&raw.bytes, bytes);
+                }
+                ref other => panic!("expected Raw for {bytes:?}, got {other:?}"),
+            }
+        }
+
+        for bytes in raw_samples
+            .into_iter()
+            .chain([vec![0, 0, 0, 0], vec![b'a', 0, 0, 0, 0, 0]])
+        {
+            let decoded = decode_value(ty, &bytes);
+            let (re_ty, re_bytes) = encode_value(&decoded);
+            assert_eq!(re_ty, ty);
+            assert_eq!(re_bytes, bytes);
+        }
+
+        let canonical = vec![b'a', 0, 0, 0];
+        let typed = decode_value(ty, &canonical);
+        assert!(matches!(
+            typed,
+            RegistryValue::RegSz(_) | RegistryValue::ExpandSz(_)
+        ));
+        let (re_ty, re_bytes) = encode_value(&typed);
+        assert_eq!((re_ty, re_bytes), (ty, canonical));
+    }
+}
+
+#[test]
+fn restore_recovers_noncanonical_sz_snapshot_bytes() {
+    let dir = TestDir::new("restore-noncanonical-sz");
+    let original = ProxySnapshot {
+        proxy_enable: Some(RegistryValue::Dword(0)),
+        proxy_server: Some(RegistryValue::Raw(RawRegistryValue {
+            reg_type: REG_SZ,
+            bytes: vec![b'a', 0],
+        })),
+        proxy_override: Some(RegistryValue::Raw(RawRegistryValue {
+            reg_type: REG_EXPAND_SZ,
+            bytes: Vec::new(),
+        })),
+    };
+    let target = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    let mut backend = FakeBackend::new(original.clone());
+    let manager = SysproxyManager::under_home(dir.path());
+
+    manager.apply(&mut backend, target).unwrap();
+    manager.restore(&mut backend).unwrap();
+    assert_eq!(backend.current, original);
+
+    let mut simulated_disk = ProxySnapshot::default();
+    for key in ProxyKey::ALL {
+        if let Some(val) = original.get(key).as_ref() {
+            let (ty, bytes) = encode_value(val);
+            simulated_disk.set(key, Some(decode_value(ty, &bytes)));
+        }
+    }
+    assert_eq!(simulated_disk, original);
 }

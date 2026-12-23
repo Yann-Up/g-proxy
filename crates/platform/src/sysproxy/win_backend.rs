@@ -217,16 +217,16 @@ pub(super) fn decode_value(reg_type: REG_VALUE_TYPE, bytes: &[u8]) -> RegistryVa
             let arr: [u8; 8] = bytes.try_into().expect("length checked");
             RegistryValue::Qword(u64::from_le_bytes(arr))
         }
-        REG_SZ | REG_EXPAND_SZ if bytes.len().is_multiple_of(2) => {
+        REG_SZ | REG_EXPAND_SZ
+            if bytes.len() >= 2 && bytes.len().is_multiple_of(2) && bytes.ends_with(&[0, 0]) =>
+        {
             let mut units: Vec<u16> = bytes
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|pair| u16::from_le_bytes(*pair))
                 .collect();
-            if units.last() == Some(&0) {
-                units.pop();
-            }
+            units.pop();
             match String::from_utf16(&units) {
                 Ok(text) => {
                     if reg_type == REG_SZ {

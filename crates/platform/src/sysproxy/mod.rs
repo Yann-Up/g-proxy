@@ -188,6 +188,8 @@ pub struct SysproxyRecoveryState {
     pub sysproxy_write_in_progress: Option<SysproxyWriteIntent>,
     #[serde(default)]
     pub sysproxy_archived_backup: Option<ProxySnapshot>,
+    #[serde(default)]
+    pub sysproxy_refresh_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,6 +384,10 @@ impl SysproxyManager {
                 backend
                     .refresh()
                     .context("system proxy already applied, but WinInet refresh failed")?;
+                if state.sysproxy_refresh_pending {
+                    state.sysproxy_refresh_pending = false;
+                    self.store.save(&state)?;
+                }
                 return Ok(ApplyOutcome::Applied { snapshot: target });
             }
             self.write_with_journal(backend, state, current, &target, WriteIntentKind::Apply)?;
@@ -400,7 +406,7 @@ impl SysproxyManager {
     }
 
     pub fn restore<B: ProxyBackend>(&self, backend: &mut B) -> Result<RestoreOutcome> {
-        let state = self.store.load()?;
+        let mut state = self.store.load()?;
         if state.sysproxy_write_in_progress.is_some() {
             return Ok(RestoreOutcome::RecoveryRequired(Box::new(state)));
         }
@@ -409,6 +415,7 @@ impl SysproxyManager {
             .read_snapshot()
             .context("failed to read system proxy before restore")?;
         let Some(applied) = state.sysproxy_applied.clone() else {
+            self.retry_pending_refresh(backend, &mut state)?;
             return Ok(RestoreOutcome::AlreadyRestored { snapshot: current });
         };
         let Some(backup) = state.sysproxy_backup.clone() else {
@@ -496,10 +503,11 @@ impl SysproxyManager {
                 state.sysproxy_applied = None;
                 state.sysproxy_write_in_progress = None;
             }
-            self.store.save(&state)?;
-            backend
-                .refresh()
-                .context("recovered system proxy, but WinInet refresh failed")?;
+            self.refresh_and_clear_pending(
+                backend,
+                &mut state,
+                "recovered system proxy, but WinInet refresh failed",
+            )?;
 
             return Ok(match intent.kind {
                 WriteIntentKind::Apply => RecoveryOutcome::IntentRolledBack { snapshot: before },
@@ -520,6 +528,7 @@ impl SysproxyManager {
                         .take()
                         .or(state.sysproxy_archived_backup);
                     self.store.save(&state)?;
+                    self.retry_pending_refresh(backend, &mut state)?;
                     return Ok(RecoveryOutcome::Clean);
                 }
                 return Ok(RecoveryOutcome::ExternalModification {
@@ -528,6 +537,7 @@ impl SysproxyManager {
                     backup: state.sysproxy_backup.clone(),
                 });
             }
+            self.retry_pending_refresh(backend, &mut state)?;
             return Ok(RecoveryOutcome::Clean);
         };
 
@@ -607,10 +617,38 @@ impl SysproxyManager {
                 state.sysproxy_write_in_progress = None;
             }
         }
-        self.store.save(&state)?;
+        self.refresh_and_clear_pending(
+            backend,
+            &mut state,
+            "system proxy registry updated, but WinInet refresh failed",
+        )
+    }
 
-        backend
-            .refresh()
-            .context("system proxy registry updated, but WinInet refresh failed")
+    fn refresh_and_clear_pending<B: ProxyBackend>(
+        &self,
+        backend: &mut B,
+        state: &mut SysproxyRecoveryState,
+        error_context: &'static str,
+    ) -> Result<()> {
+        state.sysproxy_refresh_pending = true;
+        self.store.save(state)?;
+        backend.refresh().context(error_context)?;
+        state.sysproxy_refresh_pending = false;
+        self.store.save(state)
+    }
+
+    fn retry_pending_refresh<B: ProxyBackend>(
+        &self,
+        backend: &mut B,
+        state: &mut SysproxyRecoveryState,
+    ) -> Result<()> {
+        if state.sysproxy_refresh_pending {
+            backend
+                .refresh()
+                .context("retrying WinInet refresh for system proxy failed")?;
+            state.sysproxy_refresh_pending = false;
+            self.store.save(state)?;
+        }
+        Ok(())
     }
 }
