@@ -12,10 +12,20 @@ pub struct SkippedEntry {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ShareLinkBatch {
     pub proxies: Vec<Value>,
     pub skipped: Vec<SkippedEntry>,
+}
+
+impl std::fmt::Debug for ShareLinkBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareLinkBatch")
+            .field("imported_count", &self.imported_count())
+            .field("skipped_count", &self.skipped_count())
+            .field("skipped", &self.skipped)
+            .finish()
+    }
 }
 
 impl ShareLinkBatch {
@@ -254,10 +264,33 @@ fn parse_port(raw: &str) -> Result<u16, String> {
     Ok(port)
 }
 
-fn query_pairs_lower(url: &Url) -> BTreeMap<String, String> {
-    url.query_pairs()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
-        .collect()
+fn query_pairs_lower(url: &Url) -> Result<BTreeMap<String, String>, String> {
+    collect_query_pairs_lower(url.query_pairs())
+}
+
+fn collect_query_pairs_lower<I, K, V>(pairs: I) -> Result<BTreeMap<String, String>, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    let mut map = BTreeMap::new();
+    for (k, v) in pairs {
+        let key = k.as_ref().to_ascii_lowercase();
+        let value: String = v.into();
+        if map.contains_key(&key) {
+            return Err(duplicate_param_reason(&key));
+        }
+        map.insert(key, value);
+    }
+    Ok(map)
+}
+
+fn duplicate_param_reason(key: &str) -> String {
+    match safe_token(key) {
+        Some(token) => format!("duplicate case-insensitive query parameter '{token}'"),
+        None => "duplicate case-insensitive query parameter".to_string(),
+    }
 }
 
 fn split_after_authority_query(s: &str) -> (&str, Option<&str>) {
@@ -466,7 +499,7 @@ fn parse_trojan(line: &str) -> Result<Mapping, String> {
         "host",
         "security",
     ];
-    let params = query_pairs_lower(&url);
+    let params = query_pairs_lower(&url)?;
     check_allowed_query_params(&params, "trojan", TROJAN_QUERY_KEYS)?;
 
     let transport = params.get("type").map(String::as_str).unwrap_or("tcp");
@@ -538,9 +571,7 @@ fn parse_vmess(line: &str) -> Result<Mapping, String> {
         None => (before_frag, None),
     };
     if let Some(q) = outer_query {
-        let outer_params: BTreeMap<String, String> = url::form_urlencoded::parse(q.as_bytes())
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
-            .collect();
+        let outer_params = collect_query_pairs_lower(url::form_urlencoded::parse(q.as_bytes()))?;
         check_allowed_query_params(&outer_params, "vmess", &[])?;
     }
     let bytes = decode_base64_flexible(encoded)
@@ -694,7 +725,7 @@ fn parse_vless(line: &str) -> Result<Mapping, String> {
         "alpn",
         "headertype",
     ];
-    let params = query_pairs_lower(&url);
+    let params = query_pairs_lower(&url)?;
     check_allowed_query_params(&params, "vless", VLESS_QUERY_KEYS)?;
 
     if let Some(enc) = params.get("encryption").map(|s| s.trim())
@@ -1170,7 +1201,7 @@ mod tests {
         .join("\n");
         let batch = parse_share_links(&text);
         assert_eq!(batch.imported_count(), 0);
-        assert_eq!(batch.skipped_count(), 8, "batch: {batch:?}");
+        assert_eq!(batch.skipped_count(), 8);
         for skipped in &batch.skipped {
             assert!(
                 !skipped.reason.contains("supersecret"),
@@ -1193,5 +1224,125 @@ mod tests {
         let ok_insecure = parse_share_links("trojan://pw@t.example.com:443?insecure=1#OkTrojan");
         assert_eq!(ok_insecure.imported_count(), 1);
         assert!(p_bool(&ok_insecure.proxies[0], "skip-cert-verify"));
+    }
+
+    #[test]
+    fn duplicate_case_insensitive_query_keys_rejected_safely() {
+        let b64 = STANDARD.encode("{\"add\":\"h\",\"port\":443,\"id\":\"id\"}");
+        let links = [
+            "vless://u@v.example.com:443?security=tls&encryption=secret-nonstandard-enc-value&encryption=none#DupEncOrder",
+            "vless://u@v.example.com:443?security=tls&encryption=none&encryption=none#DupEncSame",
+            "vless://u@v.example.com:443?security=tls&encryption=none&Encryption=other-secret-value#DupEncCase",
+            "vless://u@v.example.com:443?security=tls&%65ncryption=none&encryption=none#DupEncPct",
+            "vless://u@v.example.com:443?type=tcp&allowInsecure=1&allowInsecure=0#DupInsecureDiff",
+            "vless://u@v.example.com:443?type=tcp&allowInsecure=1&allowInsecure=1#DupInsecureSame",
+            "vless://u@v.example.com:443?type=tcp&allowInsecure=0&AllowInsecure=1#DupInsecureCase",
+            "trojan://pw@t.example.com:443?allowInsecure=0&allowinsecure=1#DupTrojanInsecure",
+            "trojan://pw@t.example.com:443?sni=first.example.com&snI=second.example.com#DupTrojanSni",
+            &format!("vmess://{b64}?uot=1&uot=0#DupVmessOuter"),
+        ]
+        .join("\n");
+        let batch = parse_share_links(&links);
+        assert_eq!(batch.imported_count(), 0, "duplicates bypassed validation");
+        assert_eq!(batch.skipped_count(), 10);
+        for entry in &batch.skipped {
+            assert!(
+                entry.reason.contains("duplicate"),
+                "expected duplicate reason, got: {}",
+                entry.reason
+            );
+            for secret in [
+                "secret-nonstandard-enc-value",
+                "other-secret-value",
+                "first.example.com",
+                "second.example.com",
+            ] {
+                assert!(
+                    !entry.reason.contains(secret),
+                    "value leaked in {}",
+                    entry.reason
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn share_link_batch_debug_and_assert_failure_are_redacted() {
+        use std::sync::{Arc, Mutex};
+
+        let ss_marker = "SS_PASS_MARKER_aa99bb";
+        let trojan_marker = "TROJAN_PASS_MARKER_cc88dd";
+        let vmess_uuid = "vmess-uuid-marker-102030";
+        let vless_uuid = "vless-uuid-marker-405060";
+        let b64 = STANDARD.encode(
+            format!(
+                "{{\"ps\":\"m\",\"add\":\"h.example.com\",\"port\":443,\"id\":\"{vmess_uuid}\"}}"
+            )
+            .as_bytes(),
+        );
+        let text = format!(
+            "ss://{}@h.example.com:8388#ss1\ntrojan://{trojan_marker}@t.example.com:443#t1\nvmess://{b64}\nvless://{vless_uuid}@v.example.com:443#v1\nhy2://unsupported-link-marker@hy.example:443#skip1\n",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!("aes-256-gcm:{ss_marker}"))
+        );
+        let batch = parse_share_links(&text);
+        assert_eq!(batch.imported_count(), 4);
+        assert_eq!(batch.skipped_count(), 1);
+
+        let markers = [
+            ss_marker,
+            trojan_marker,
+            vmess_uuid,
+            vless_uuid,
+            "unsupported-link-marker",
+        ];
+        for formatted in [format!("{batch:?}"), format!("{batch:#?}")] {
+            assert!(formatted.contains("imported_count: 4"), "{formatted}");
+            assert!(formatted.contains("skipped_count: 1"), "{formatted}");
+            for m in &markers {
+                assert!(
+                    !formatted.contains(m),
+                    "credential marker {m} leaked in {formatted}"
+                );
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_hook = captured.clone();
+        type PanicFn = dyn for<'a> Fn(&std::panic::PanicHookInfo<'a>) + Send + Sync + 'static;
+        let default_hook: Arc<PanicFn> = Arc::from(std::panic::take_hook());
+        let default_hook_inner = default_hook.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.to_string();
+            if msg.contains("ShareLinkBatch") {
+                *captured_hook.lock().unwrap() = msg;
+            } else {
+                default_hook_inner(info);
+            }
+        }));
+
+        let left = batch.clone();
+        let right = ShareLinkBatch {
+            proxies: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let panicked = std::panic::catch_unwind(|| {
+            assert_eq!(left, right);
+        });
+        let _installed_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| default_hook(info)));
+        assert!(panicked.is_err());
+
+        let failure_msg = captured.lock().unwrap().clone();
+        assert!(
+            failure_msg.contains("ShareLinkBatch"),
+            "captured panic: {failure_msg}"
+        );
+        for m in &markers {
+            assert!(
+                !failure_msg.contains(m),
+                "marker {m} leaked in assertion failure: {failure_msg}"
+            );
+        }
     }
 }
