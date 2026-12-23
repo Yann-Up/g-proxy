@@ -533,6 +533,32 @@ mod tests {
     }
 
     #[test]
+    fn vless_fields_in_subscription_yaml_and_skips_are_explicit() {
+        let links = [
+            "vless://u1@v.example.com:443?type=tcp&security=tls&encryption=none&allowInsecure=1#Keep",
+            "vless://u2@v.example.com:443?type=tcp&security=tls&encryption=nonstandard-superkey-xyz#SkipEnc",
+        ]
+        .join("\n");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(links.as_bytes());
+        let norm = parse_subscription(b64.as_bytes(), &ParseLimits::default()).unwrap();
+        assert_eq!(norm.imported_count(), 1);
+        assert_eq!(norm.skipped_count(), 1);
+        assert!(norm.yaml().contains("skip-cert-verify: true"));
+        let reparsed: Value = serde_norway::from_str(norm.yaml()).unwrap();
+        assert_eq!(
+            reparsed
+                .get("proxies")
+                .and_then(Value::as_sequence)
+                .and_then(|seq| seq.first())
+                .and_then(|p| p.get("skip-cert-verify"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(norm.skipped()[0].reason.contains("encryption"));
+        assert!(!norm.skipped()[0].reason.contains("superkey"));
+    }
+
+    #[test]
     fn yaml_alias_expansion_hits_node_budget() {
         let mut doc = String::from("n0: &n0 [x]\n");
         for i in 1..9 {

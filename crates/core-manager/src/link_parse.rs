@@ -278,7 +278,7 @@ fn parse_ss(line: &str) -> Result<Mapping, String> {
         None => (rest, None),
     };
     let (main_part, query) = split_after_authority_query(before_frag);
-    check_ss_plugin(query)?;
+    check_ss_query(query)?;
 
     let (method, password, server, port) = if let Some(at) = main_part.rfind('@') {
         let userinfo_part = &main_part[..at];
@@ -292,7 +292,7 @@ fn parse_ss(line: &str) -> Result<Mapping, String> {
         let decoded = String::from_utf8(decoded_bytes)
             .map_err(|_| "ss legacy payload is not valid UTF-8".to_string())?;
         let (decoded_main, decoded_query) = split_after_authority_query(&decoded);
-        check_ss_plugin(decoded_query)?;
+        check_ss_query(decoded_query)?;
         let (userinfo, server_part) = decoded_main
             .rsplit_once('@')
             .ok_or_else(|| "ss legacy payload is missing '@'".to_string())?;
@@ -312,17 +312,89 @@ fn parse_ss(line: &str) -> Result<Mapping, String> {
     Ok(map)
 }
 
-fn check_ss_plugin(query: Option<&str>) -> Result<(), String> {
+fn check_ss_query(query: Option<&str>) -> Result<(), String> {
     let Some(query) = query else {
         return Ok(());
     };
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if key.eq_ignore_ascii_case("plugin") && !value.trim().is_empty() {
-            let plugin_name = value.split(';').next().unwrap_or(value.as_ref()).trim();
-            return Err(unsupported_kind("ss", "plugin", plugin_name));
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower.is_empty() {
+            continue;
+        }
+        if key_lower == "plugin" {
+            if !value.trim().is_empty() {
+                let plugin_name = value.split(';').next().unwrap_or(value.as_ref()).trim();
+                return Err(unsupported_kind("ss", "plugin", plugin_name));
+            }
+        } else {
+            return Err(unsupported_kind("ss", "parameter", &key_lower));
         }
     }
     Ok(())
+}
+
+fn check_allowed_query_params(
+    params: &BTreeMap<String, String>,
+    label: &str,
+    allowed: &[&str],
+) -> Result<(), String> {
+    for key in params.keys() {
+        if !key.is_empty() && !allowed.contains(&key.as_str()) {
+            return Err(unsupported_kind(label, "parameter", key));
+        }
+    }
+    Ok(())
+}
+
+fn has_nonempty_param(params: &BTreeMap<String, String>, key: &str) -> bool {
+    params.get(key).is_some_and(|v| !v.trim().is_empty())
+}
+
+fn parse_query_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "0" | "false" | "" => Ok(false),
+        _ => Err("boolean query parameter has an unrecognized value".to_string()),
+    }
+}
+
+fn apply_skip_cert_verify(
+    params: &BTreeMap<String, String>,
+    map: &mut Mapping,
+) -> Result<(), String> {
+    let mut resolved: Option<bool> = None;
+    for key in ["insecure", "allowinsecure"] {
+        if let Some(raw) = params.get(key) {
+            let value = parse_query_bool(raw)?;
+            if let Some(prev) = resolved
+                && prev != value
+            {
+                return Err("conflicting insecure/allowInsecure query parameters".to_string());
+            }
+            resolved = Some(value);
+        }
+    }
+    if let Some(value) = resolved {
+        insert_bool(map, "skip-cert-verify", value);
+    }
+    Ok(())
+}
+
+fn resolved_sni_param(params: &BTreeMap<String, String>) -> Result<Option<&str>, String> {
+    let sni = params
+        .get("sni")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let peer = params
+        .get("peer")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let (Some(a), Some(b)) = (sni, peer)
+        && a != b
+    {
+        return Err("conflicting sni and peer query parameters".to_string());
+    }
+    Ok(sni.or(peer))
 }
 
 fn parse_method_password(raw: &str, percent_decode: bool) -> Result<(String, String), String> {
@@ -384,12 +456,29 @@ fn parse_trojan(line: &str) -> Result<Mapping, String> {
     if port == 0 {
         return Err("trojan port must not be 0".to_string());
     }
+    const TROJAN_QUERY_KEYS: &[&str] = &[
+        "type",
+        "sni",
+        "peer",
+        "allowinsecure",
+        "insecure",
+        "path",
+        "host",
+        "security",
+    ];
     let params = query_pairs_lower(&url);
+    check_allowed_query_params(&params, "trojan", TROJAN_QUERY_KEYS)?;
 
     let transport = params.get("type").map(String::as_str).unwrap_or("tcp");
     let mut ws_opts = None;
     match transport.trim() {
-        "" | "tcp" => {}
+        "" | "tcp" => {
+            for key in ["path", "host"] {
+                if has_nonempty_param(&params, key) {
+                    return Err(unsupported_kind("trojan tcp", "parameter", key));
+                }
+            }
+        }
         "ws" => {
             ws_opts = Some(build_ws_opts(
                 params.get("path").map(String::as_str),
@@ -405,6 +494,7 @@ fn parse_trojan(line: &str) -> Result<Mapping, String> {
     {
         return Err(unsupported_kind("trojan", "security mode", security));
     }
+    let sni = resolved_sni_param(&params)?;
 
     let fallback = format!("{server}:{port}");
     let name = url.fragment().map(str::to_string);
@@ -415,15 +505,10 @@ fn parse_trojan(line: &str) -> Result<Mapping, String> {
     insert_str(&mut map, "server", server);
     insert_u64(&mut map, "port", u64::from(port));
 
-    if let Some(sni) = params.get("sni").or_else(|| params.get("peer"))
-        && !sni.trim().is_empty()
-    {
-        insert_str(&mut map, "sni", sni.trim());
+    if let Some(sni) = sni {
+        insert_str(&mut map, "sni", sni);
     }
-    if let Some(insecure) = params.get("allowinsecure") {
-        let skip = matches!(insecure.trim(), "1" | "true" | "TRUE" | "True");
-        insert_bool(&mut map, "skip-cert-verify", skip);
-    }
+    apply_skip_cert_verify(&params, &mut map)?;
     if let Some(ws) = ws_opts {
         insert_str(&mut map, "network", "ws");
         insert_mapping(&mut map, "ws-opts", ws);
@@ -448,7 +533,16 @@ fn parse_vmess(line: &str) -> Result<Mapping, String> {
         Some((a, b)) => (a, Some(b)),
         None => (rest, None),
     };
-    let encoded = before_frag.split('?').next().unwrap_or(before_frag);
+    let (encoded, outer_query) = match before_frag.split_once('?') {
+        Some((e, q)) => (e, Some(q)),
+        None => (before_frag, None),
+    };
+    if let Some(q) = outer_query {
+        let outer_params: BTreeMap<String, String> = url::form_urlencoded::parse(q.as_bytes())
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        check_allowed_query_params(&outer_params, "vmess", &[])?;
+    }
     let bytes = decode_base64_flexible(encoded)
         .ok_or_else(|| "vmess payload is not valid base64".to_string())?;
     let text = String::from_utf8(bytes)
@@ -458,6 +552,15 @@ fn parse_vmess(line: &str) -> Result<Mapping, String> {
     let obj = json
         .as_object()
         .ok_or_else(|| "vmess payload JSON must be an object".to_string())?;
+
+    const VMESS_JSON_FIELDS: &[&str] = &[
+        "v", "ps", "add", "port", "id", "aid", "scy", "net", "type", "host", "path", "tls", "sni",
+    ];
+    for key in obj.keys() {
+        if !VMESS_JSON_FIELDS.contains(&key.as_str()) {
+            return Err(unsupported_kind("vmess", "field", key));
+        }
+    }
 
     let server = clean_server_host(
         &json_field_string(obj, "add").ok_or("vmess link is missing 'add' (server)")?,
@@ -498,31 +601,33 @@ fn parse_vmess(line: &str) -> Result<Mapping, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "tcp".to_string());
     let header_type = json_field_string(obj, "type").unwrap_or_default();
+    let ht = header_type.trim();
+    if !ht.is_empty() && ht != "none" {
+        return Err(unsupported_kind("vmess", "header type", ht));
+    }
+    let vmess_path = json_field_string(obj, "path").unwrap_or_default();
+    let vmess_host = json_field_string(obj, "host").unwrap_or_default();
     let mut extra_network: Option<(&str, Mapping)> = None;
     match net.as_str() {
         "tcp" => {
-            let ht = header_type.trim();
-            if !ht.is_empty() && ht != "none" {
-                return Err(unsupported_kind("vmess tcp", "header type", ht));
+            if !vmess_path.trim().is_empty() {
+                return Err(unsupported_kind("vmess tcp", "field", "path"));
+            }
+            if !vmess_host.trim().is_empty() {
+                return Err(unsupported_kind("vmess tcp", "field", "host"));
             }
         }
         "ws" => {
-            let ws = build_ws_opts(
-                json_field_string(obj, "path").as_deref(),
-                json_field_string(obj, "host").as_deref(),
-            );
+            let ws = build_ws_opts(Some(&vmess_path), Some(&vmess_host));
             extra_network = Some(("ws-opts", ws));
         }
         "grpc" => {
-            let ht = header_type.trim();
-            if !ht.is_empty() && ht != "none" {
-                return Err(unsupported_kind("vmess grpc", "header type", ht));
+            if !vmess_host.trim().is_empty() {
+                return Err(unsupported_kind("vmess grpc", "field", "host"));
             }
             let mut grpc = Mapping::new();
-            if let Some(service) = json_field_string(obj, "path").map(|s| s.trim().to_string())
-                && !service.is_empty()
-            {
-                insert_str(&mut grpc, "grpc-service-name", service);
+            if !vmess_path.trim().is_empty() {
+                insert_str(&mut grpc, "grpc-service-name", vmess_path.trim());
             }
             extra_network = Some(("grpc-opts", grpc));
         }
@@ -571,24 +676,58 @@ fn parse_vless(line: &str) -> Result<Mapping, String> {
     if port == 0 {
         return Err("vless port must not be 0".to_string());
     }
+    const VLESS_QUERY_KEYS: &[&str] = &[
+        "type",
+        "security",
+        "encryption",
+        "pbk",
+        "sid",
+        "sni",
+        "peer",
+        "fp",
+        "flow",
+        "path",
+        "host",
+        "servicename",
+        "allowinsecure",
+        "insecure",
+        "alpn",
+        "headertype",
+    ];
     let params = query_pairs_lower(&url);
+    check_allowed_query_params(&params, "vless", VLESS_QUERY_KEYS)?;
+
+    if let Some(enc) = params.get("encryption").map(|s| s.trim())
+        && !enc.is_empty()
+        && !enc.eq_ignore_ascii_case("none")
+    {
+        return Err("unsupported vless encryption (only 'none' is supported)".to_string());
+    }
 
     let network = params
         .get("type")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "tcp".to_string());
+    if let Some(ht) = params.get("headertype").map(String::as_str)
+        && !ht.trim().is_empty()
+        && ht.trim() != "none"
+    {
+        return Err(unsupported_kind("vless", "header type", ht));
+    }
     let mut network_opts: Option<(&str, Mapping)> = None;
     match network.as_str() {
         "tcp" => {
-            if let Some(ht) = params.get("headertype").map(String::as_str)
-                && !ht.trim().is_empty()
-                && ht.trim() != "none"
-            {
-                return Err(unsupported_kind("vless tcp", "header type", ht));
+            for key in ["path", "host", "servicename"] {
+                if has_nonempty_param(&params, key) {
+                    return Err(unsupported_kind("vless tcp", "parameter", key));
+                }
             }
         }
         "ws" => {
+            if has_nonempty_param(&params, "servicename") {
+                return Err(unsupported_kind("vless ws", "parameter", "servicename"));
+            }
             let ws = build_ws_opts(
                 params.get("path").map(String::as_str),
                 params.get("host").map(String::as_str),
@@ -596,6 +735,16 @@ fn parse_vless(line: &str) -> Result<Mapping, String> {
             network_opts = Some(("ws-opts", ws));
         }
         "grpc" => {
+            if has_nonempty_param(&params, "host") {
+                return Err(unsupported_kind("vless grpc", "parameter", "host"));
+            }
+            if has_nonempty_param(&params, "servicename")
+                && has_nonempty_param(&params, "path")
+                && params.get("servicename").map(|s| s.trim())
+                    != params.get("path").map(|s| s.trim())
+            {
+                return Err("conflicting serviceName and path on vless grpc".to_string());
+            }
             let mut grpc = Mapping::new();
             let service = params
                 .get("servicename")
@@ -639,6 +788,14 @@ fn parse_vless(line: &str) -> Result<Mapping, String> {
         }
         other => return Err(unsupported_kind("vless", "security mode", other)),
     };
+    if security != "reality" {
+        for key in ["pbk", "sid"] {
+            if has_nonempty_param(&params, key) {
+                return Err(unsupported_kind("vless non-reality", "parameter", key));
+            }
+        }
+    }
+    let sni = resolved_sni_param(&params)?;
 
     let fallback = format!("{server}:{port}");
     let frag = url.fragment().map(str::to_string);
@@ -651,15 +808,28 @@ fn parse_vless(line: &str) -> Result<Mapping, String> {
     insert_str(&mut map, "network", network);
     insert_bool(&mut map, "udp", true);
     insert_bool(&mut map, "tls", tls);
+    apply_skip_cert_verify(&params, &mut map)?;
     if let Some(ro) = reality_opts {
         insert_mapping(&mut map, "reality-opts", ro);
     }
-    if let Some(sni) = params
-        .get("sni")
+    if let Some(sni) = sni {
+        insert_str(&mut map, "servername", sni);
+    }
+    if let Some(alpn) = params
+        .get("alpn")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        insert_str(&mut map, "servername", sni);
+        let entries: Vec<Value> = alpn
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_string()))
+            .collect();
+        if entries.is_empty() {
+            return Err("vless 'alpn' parameter has no entries".to_string());
+        }
+        map.insert(Value::String("alpn".into()), Value::Sequence(entries));
     }
     if let Some(fp) = params.get("fp").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         insert_str(&mut map, "client-fingerprint", fp);
@@ -902,5 +1072,126 @@ mod tests {
         assert_eq!(targets.last().and_then(Value::as_str), Some("DIRECT"));
         let rules = cfg.get("rules").and_then(Value::as_sequence).unwrap();
         assert_eq!(rules[0].as_str(), Some("MATCH,Proxy"));
+    }
+
+    #[test]
+    fn vless_allowinsecure_and_encryption_none_are_preserved() {
+        let links = [
+            "vless://u1@v.example.com:443?type=tcp&security=tls&encryption=none&allowInsecure=1#InsecureTls",
+            "vless://u2@v.example.com:443?type=tcp&security=reality&pbk=pk&allowInsecure=true&peer=peer.example.com&alpn=h2,http/1.1#RealityInsecure",
+            "vless://u3@v.example.com:443?type=tcp&security=tls&allowInsecure=0#SecureFalse",
+        ]
+        .join("\n");
+        let batch = parse_share_links(&links);
+        assert_eq!(batch.imported_count(), 3, "skipped: {:?}", batch.skipped);
+        assert_eq!(batch.skipped_count(), 0);
+        assert!(p_bool(&batch.proxies[0], "skip-cert-verify"));
+        assert!(p_bool(&batch.proxies[1], "skip-cert-verify"));
+        assert_eq!(
+            str_field(&batch.proxies[1], "servername"),
+            "peer.example.com"
+        );
+        assert_eq!(
+            batch.proxies[1]
+                .get("alpn")
+                .and_then(Value::as_sequence)
+                .map(|s| s.len()),
+            Some(2)
+        );
+        assert!(!p_bool(&batch.proxies[2], "skip-cert-verify"));
+
+        let yaml = serde_norway::to_string(&batch.into_normalized_value()).unwrap();
+        assert!(yaml.contains("skip-cert-verify: true"));
+        assert!(yaml.contains("alpn:"));
+    }
+
+    #[test]
+    fn vless_non_none_encryption_and_unknown_params_are_explicit_skips_without_leaks() {
+        let links = [
+            "vless://u@v.example.com:443?security=tls&encryption=xsecret-custom-key-material-123456#BadEnc",
+            "vless://u@v.example.com:443?security=tls&pbk=pbk-on-tls#BadPbk",
+            "vless://u@v.example.com:443?security=reality&pbk=pk&spx=%2Fsecretspider#BadSpx",
+            "vless://u@v.example.com:443?type=tcp&path=%2Fws-path#BadTcpPath",
+            "vless://u@v.example.com:443?type=ws&servicename=svc#BadWsService",
+            "vless://u@v.example.com:443?type=grpc&host=grpc-host#BadGrpcHost",
+            "vless://u@v.example.com:443?type=ws&headertype=http#BadHeader",
+            "vless://u@v.example.com:443?type=tcp&allowInsecure=maybe#BadBool",
+            "vless://u@v.example.com:443?type=tcp&allowInsecure=1&insecure=0#ConflictBool",
+        ]
+        .join("\n");
+        let batch = parse_share_links(&links);
+        assert_eq!(batch.imported_count(), 0);
+        assert_eq!(batch.skipped_count(), 9);
+        let r0 = &batch.skipped[0].reason;
+        assert!(r0.contains("encryption"), "{r0}");
+        assert!(!r0.contains("xsecret"), "encryption value leaked: {r0}");
+        assert!(!batch.skipped[1].reason.contains("pbk-on-tls"));
+        assert!(batch.skipped[2].reason.contains("spx"));
+        assert!(!batch.skipped[2].reason.contains("secretspider"));
+    }
+
+    #[test]
+    fn trojan_ss_and_vmess_parameter_audit_never_drops_or_leaks() {
+        let b64_plugin_inner = STANDARD.encode("aes-256-gcm:pw@host.example:8388?uot=1");
+        let trojan_plugin =
+            "trojan://pw@t.example.com:443?plugin=obfsplugin&encryption=supersecretencryptionval#T";
+        let trojan_tcp_path = "trojan://pw@t.example.com:443?path=%2Funexpected#T2";
+        let ss_unknown_param = format!("ss://{b64_plugin_inner}#SS");
+        let ss_plugin_opts = "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@h.example.com:8388?plugin=obfs-local;obfs=http;obfs-host=topsecret-obfs-host.example.org#P";
+        let vmess_extra = json!({
+            "ps": "v-extra", "add": "h", "port": 443, "id": "id-1",
+            "pluginOpts": "supersecret-plugin-opt-value"
+        });
+        let vmess_tcp_path = json!({
+            "ps": "v-tcp-path", "add": "h", "port": 443, "id": "id-1",
+            "net": "tcp", "path": "/should-not-drop"
+        });
+        let vmess_extra_b64 = STANDARD.encode(vmess_extra.to_string());
+        let vmess_tcp_path_b64 = STANDARD.encode(vmess_tcp_path.to_string());
+        let vmess_outer_query = format!(
+            "vmess://{}?plugin=x",
+            STANDARD.encode("{\"add\":\"h\",\"port\":1,\"id\":\"x\"}".as_bytes())
+        );
+        let vmess_outer_b64 = format!(
+            "vmess://{}?uot=1",
+            STANDARD.encode("{\"add\":\"h\",\"port\":443,\"id\":\"x\"}".as_bytes())
+        );
+
+        let text = [
+            trojan_plugin.to_string(),
+            trojan_tcp_path.to_string(),
+            ss_unknown_param,
+            ss_plugin_opts.to_string(),
+            format!("vmess://{vmess_extra_b64}"),
+            format!("vmess://{vmess_tcp_path_b64}"),
+            vmess_outer_query,
+            vmess_outer_b64,
+        ]
+        .join("\n");
+        let batch = parse_share_links(&text);
+        assert_eq!(batch.imported_count(), 0);
+        assert_eq!(batch.skipped_count(), 8, "batch: {batch:?}");
+        for skipped in &batch.skipped {
+            assert!(
+                !skipped.reason.contains("supersecret"),
+                "leaked in {}",
+                skipped.reason
+            );
+            assert!(
+                !skipped.reason.contains("topsecret"),
+                "leaked in {}",
+                skipped.reason
+            );
+            assert!(
+                !skipped.reason.contains("should-not-drop"),
+                "leaked in {}",
+                skipped.reason
+            );
+        }
+        assert!(batch.skipped[3].reason.contains("obfs-local"));
+
+        let ok_insecure = parse_share_links("trojan://pw@t.example.com:443?insecure=1#OkTrojan");
+        assert_eq!(ok_insecure.imported_count(), 1);
+        assert!(p_bool(&ok_insecure.proxies[0], "skip-cert-verify"));
     }
 }

@@ -285,11 +285,19 @@ async fn downloads_with_mihomo_ua_persists_metadata_and_defers_active_until_comm
     assert_eq!(profile.userinfo.unwrap().total, 0);
     assert!(profile.userinfo.unwrap().is_total_unknown());
     assert_eq!(profile.userinfo.unwrap().expire_unix_timestamp(), None);
-    assert!(profile.url.is_none());
+    assert_eq!(profile.url.as_deref(), Some(url.as_str()));
 
     let on_disk = fs::read_to_string(dir.path().join("profiles.json")).unwrap();
-    assert!(!on_disk.contains(secret_token));
-    assert!(!on_disk.contains("/sub?token"));
+    let on_disk_json: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+    assert_eq!(
+        on_disk_json["profiles"][0]["url"].as_str(),
+        Some(url.as_str()),
+        "remote URL must persist in private profiles.json for durable refresh"
+    );
+    let profile_debug = format!("{profile:?}");
+    let outcome_debug = format!("{outcome:?}");
+    assert!(!profile_debug.contains(secret_token) && !profile_debug.contains(&url));
+    assert!(!outcome_debug.contains(secret_token) && !outcome_debug.contains(&url));
 
     assert_eq!(revision_file_count(dir.path(), &outcome.profile_id), 1);
     let revision_text = fs::read_to_string(&outcome.revision_path).unwrap();
@@ -901,4 +909,145 @@ async fn live_subscription_test() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn refresh_by_profile_survives_store_reopen_without_caller_holding_url() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_for_server = counter.clone();
+    let server = start_server(move |_| {
+        let n = counter_for_server.fetch_add(1, Ordering::SeqCst) + 1;
+        let interval = match n {
+            1 => "12",
+            2 => "24",
+            _ => "48",
+        };
+        let body = if n == 2 {
+            SAMPLE_YAML_2.as_bytes()
+        } else {
+            SAMPLE_YAML.as_bytes()
+        };
+        MockResponse::new(200, body).header("profile-update-interval", interval)
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+
+    let profile_id: String;
+    let rev1: String;
+    {
+        let store1 = ProfileStore::new(&home);
+        let dl1 = SubscriptionDownloader::new(DownloadOptions::default()).unwrap();
+        let service1 = ProfileService::new(store1, dl1);
+        let url = format!("{}/sub?token=restart-secret-token", server.base_url);
+        {
+            let outcome = service1
+                .refresh_remote(
+                    &RemoteFetchRequest {
+                        profile_id: None,
+                        name_hint: "remote",
+                        url: &url,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            profile_id = outcome.profile_id.clone();
+            rev1 = outcome.source_revision.clone();
+            service1
+                .commit_active_revision(&profile_id, &rev1, true)
+                .unwrap();
+
+            let req = RemoteFetchRequest {
+                profile_id: Some(&profile_id),
+                name_hint: "remote",
+                url: &url,
+            };
+            let req_debug = format!("{req:?}");
+            assert!(!req_debug.contains("restart-secret-token"));
+        }
+
+        let p1 = service1.store().find_profile(&profile_id).unwrap().unwrap();
+        assert_eq!(p1.interval_hours, Some(12));
+        assert_eq!(p1.header_interval_hours, Some(12));
+        assert_eq!(p1.interval_override_hours, None);
+        assert_eq!(p1.url.as_deref(), Some(url.as_str()));
+        drop(url);
+    }
+
+    let store2 = ProfileStore::new(&home);
+    let dl2 = SubscriptionDownloader::new(DownloadOptions::default()).unwrap();
+    let service2 = ProfileService::new(store2.clone(), dl2);
+
+    let second = service2.refresh_profile(&profile_id, None).await.unwrap();
+    assert_ne!(second.source_revision, rev1);
+    assert_eq!(second.imported_count, 1);
+    assert_eq!(second.active_revision.as_deref(), Some(rev1.as_str()));
+
+    let after_second = store2.find_profile(&profile_id).unwrap().unwrap();
+    assert_eq!(after_second.interval_hours, Some(24));
+    assert_eq!(after_second.header_interval_hours, Some(24));
+    assert_eq!(after_second.interval_override_hours, None);
+    assert_eq!(
+        store2.active_source_yaml(&profile_id).unwrap().unwrap().0,
+        rev1
+    );
+
+    service2
+        .commit_active_revision(&profile_id, &second.source_revision, false)
+        .unwrap();
+    let (_, active_yaml) = store2.active_source_yaml(&profile_id).unwrap().unwrap();
+    assert!(active_yaml.contains("NodeB"));
+
+    service2
+        .store()
+        .set_user_interval(&profile_id, Some(72))
+        .unwrap();
+    service2.refresh_profile(&profile_id, None).await.unwrap();
+    let after_override = store2.find_profile(&profile_id).unwrap().unwrap();
+    assert_eq!(after_override.interval_override_hours, Some(72));
+    assert_eq!(after_override.interval_hours, Some(72));
+    assert_eq!(after_override.header_interval_hours, Some(48));
+
+    service2
+        .store()
+        .set_user_interval(&profile_id, None)
+        .unwrap();
+    let after_clear = store2.find_profile(&profile_id).unwrap().unwrap();
+    assert_eq!(after_clear.interval_hours, Some(48));
+
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    {
+        let records = server.records.lock().unwrap();
+        assert!(
+            records
+                .iter()
+                .all(|r| r.target.contains("token=restart-secret-token"))
+        );
+    }
+
+    let missing_err = service2
+        .refresh_profile("00000000-0000-0000-0000-000000000000", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        missing_err,
+        SubscriptionError::Store(core_manager::StoreError::ProfileNotFound { .. })
+    ));
+    assert!(!missing_err.to_string().contains("restart-secret-token"));
+
+    let local = service2
+        .import_local_links("local", "trojan://pw@local.example.com:443#Local")
+        .unwrap();
+    let local_err = service2
+        .refresh_profile(&local.profile_id, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        local_err,
+        SubscriptionError::Store(core_manager::StoreError::RemoteUrlMissing { .. })
+    ));
 }

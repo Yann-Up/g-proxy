@@ -104,6 +104,8 @@ pub enum StoreError {
     InvalidId { kind: &'static str },
     #[error("profile '{profile_id}' was not found")]
     ProfileNotFound { profile_id: String },
+    #[error("profile '{profile_id}' has no stored remote URL for refresh")]
+    RemoteUrlMissing { profile_id: String },
     #[error("source revision '{revision}' was not found for profile '{profile_id}'")]
     RevisionNotFound {
         profile_id: String,

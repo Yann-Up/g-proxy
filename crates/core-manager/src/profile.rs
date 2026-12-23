@@ -37,6 +37,10 @@ pub struct ProfileEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_hours: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_override_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_interval_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_updated_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userinfo: Option<UserInfo>,
@@ -52,6 +56,8 @@ impl Default for ProfileEntry {
             active_revision: None,
             auto_update: true,
             interval_hours: None,
+            interval_override_hours: None,
+            header_interval_hours: None,
             last_updated_at: None,
             userinfo: None,
         }
@@ -68,6 +74,8 @@ impl fmt::Debug for ProfileEntry {
             .field("active_revision", &self.active_revision)
             .field("auto_update", &self.auto_update)
             .field("interval_hours", &self.interval_hours)
+            .field("interval_override_hours", &self.interval_override_hours)
+            .field("header_interval_hours", &self.header_interval_hours)
             .field("last_updated_at", &self.last_updated_at)
             .field("userinfo", &self.userinfo)
             .finish()
@@ -212,7 +220,10 @@ impl ProfileStore {
                 .ok_or_else(|| StoreError::ProfileNotFound {
                     profile_id: profile_id.to_string(),
                 })?;
-            entry.interval_hours = interval_hours;
+            entry.interval_override_hours = interval_hours;
+            entry.interval_hours = entry
+                .interval_override_hours
+                .or(entry.header_interval_hours);
             Ok(())
         })
     }
@@ -222,6 +233,7 @@ impl ProfileStore {
         profile_id: &str,
         name_hint: &str,
         kind: ProfileKind,
+        remote_url: Option<&str>,
         normalized: &NormalizedSubscription,
         metadata: &SubscriptionMetadata,
     ) -> Result<StoredSourceRevision, StoreError> {
@@ -251,6 +263,14 @@ impl ProfileStore {
                 }
             };
             let entry = &mut file.profiles[entry_index];
+            match kind {
+                ProfileKind::Local => entry.url = None,
+                ProfileKind::Remote => {
+                    if let Some(url) = remote_url.filter(|u| !u.trim().is_empty()) {
+                        entry.url = Some(url.to_string());
+                    }
+                }
+            }
             if let Some(preferred) = metadata.preferred_name() {
                 if !preferred.trim().is_empty() {
                     entry.name = preferred.trim().to_string();
@@ -261,11 +281,12 @@ impl ProfileStore {
             if let Some(info) = metadata.userinfo {
                 entry.userinfo = Some(info);
             }
-            if entry.interval_hours.is_none()
-                && let Some(hours) = metadata.update_interval_hours
-            {
-                entry.interval_hours = Some(hours);
+            if let Some(hours) = metadata.update_interval_hours {
+                entry.header_interval_hours = Some(hours);
             }
+            entry.interval_hours = entry
+                .interval_override_hours
+                .or(entry.header_interval_hours);
             entry.last_updated_at = Some(now);
             Ok(())
         });
@@ -452,6 +473,7 @@ mod tests {
                 "11111111-2222-3333-4444-555555555555",
                 "Initial",
                 ProfileKind::Remote,
+                Some("https://example.invalid/sub?token=durable"),
                 &sample_norm(),
                 &meta,
             )
@@ -460,8 +482,27 @@ mod tests {
         assert_eq!(p.active_revision, None);
         assert_eq!(p.name, "TitleFromHeader");
         assert_eq!(p.interval_hours, Some(6));
+        assert_eq!(p.header_interval_hours, Some(6));
+        assert_eq!(p.interval_override_hours, None);
         assert_eq!(p.userinfo.unwrap().upload, 10);
-        assert!(p.url.is_none());
+        assert_eq!(
+            p.url.as_deref(),
+            Some("https://example.invalid/sub?token=durable")
+        );
+        let debug = format!("{p:?}");
+        assert!(!debug.contains("durable") && !debug.contains("example.invalid"));
+        let local_id = "99999999-2222-3333-4444-555555555555";
+        store
+            .save_source_revision(
+                local_id,
+                "Local",
+                ProfileKind::Local,
+                Some("https://should-not-persist.invalid/x"),
+                &sample_norm(),
+                &SubscriptionMetadata::default(),
+            )
+            .unwrap();
+        assert_eq!(store.find_profile(local_id).unwrap().unwrap().url, None);
         assert_eq!(store.active_source_yaml(&stored.profile_id).unwrap(), None);
 
         store
@@ -478,40 +519,88 @@ mod tests {
     }
 
     #[test]
-    fn user_interval_overrides_header_and_commit_missing_revision_rejected() {
+    fn header_interval_updates_until_user_override_then_reverts_on_clear() {
         let dir = tempfile::tempdir().unwrap();
         let store = ProfileStore::new(dir.path());
         let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-        let meta = SubscriptionMetadata {
-            update_interval_hours: Some(12),
+        let with_interval = |hours: Option<u64>| SubscriptionMetadata {
+            update_interval_hours: hours,
             ..SubscriptionMetadata::default()
         };
         let stored = store
-            .save_source_revision(id, "Name", ProfileKind::Remote, &sample_norm(), &meta)
+            .save_source_revision(
+                id,
+                "Name",
+                ProfileKind::Remote,
+                Some("https://example.invalid/a"),
+                &sample_norm(),
+                &with_interval(Some(12)),
+            )
             .unwrap();
+
+        let get = || store.find_profile(id).unwrap().unwrap();
+        assert_eq!(get().interval_hours, Some(12));
+        assert_eq!(get().header_interval_hours, Some(12));
+        assert_eq!(get().interval_override_hours, None);
+
+        store
+            .save_source_revision(
+                id,
+                "Name",
+                ProfileKind::Remote,
+                None,
+                &sample_norm(),
+                &with_interval(Some(24)),
+            )
+            .unwrap();
+        assert_eq!(get().interval_hours, Some(24));
+        assert_eq!(get().header_interval_hours, Some(24));
         assert_eq!(
-            store.find_profile(id).unwrap().unwrap().interval_hours,
-            Some(12)
+            get().url.as_deref(),
+            Some("https://example.invalid/a"),
+            "omitted remote_url must preserve stored URL"
         );
 
         store.set_user_interval(id, Some(48)).unwrap();
+        assert_eq!(get().interval_hours, Some(48));
+        assert_eq!(get().interval_override_hours, Some(48));
+
         store
-            .save_source_revision(id, "Name", ProfileKind::Remote, &sample_norm(), &meta)
+            .save_source_revision(
+                id,
+                "Name",
+                ProfileKind::Remote,
+                None,
+                &sample_norm(),
+                &with_interval(Some(36)),
+            )
             .unwrap();
-        assert_eq!(
-            store.find_profile(id).unwrap().unwrap().interval_hours,
-            Some(48)
-        );
+        assert_eq!(get().interval_hours, Some(48));
+        assert_eq!(get().interval_override_hours, Some(48));
+        assert_eq!(get().header_interval_hours, Some(36));
+
+        store
+            .save_source_revision(
+                id,
+                "Name",
+                ProfileKind::Remote,
+                None,
+                &sample_norm(),
+                &with_interval(None),
+            )
+            .unwrap();
+        assert_eq!(get().header_interval_hours, Some(36));
+
+        store.set_user_interval(id, None).unwrap();
+        assert_eq!(get().interval_hours, Some(36));
+        assert_eq!(get().interval_override_hours, None);
 
         assert!(
             store
                 .commit_active_revision(id, "nonexistent-revision", false)
                 .is_err()
         );
-        assert_eq!(
-            store.find_profile(id).unwrap().unwrap().active_revision,
-            None
-        );
+        assert_eq!(get().active_revision, None);
         assert_eq!(stored.imported_count, 1);
     }
 

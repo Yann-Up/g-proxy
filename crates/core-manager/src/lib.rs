@@ -1,7 +1,9 @@
 //! Subscription download, normalization, and source-revision persistence (design §§5.1, 5.3, 8.2).
 //!
 //! Raw response bytes are bounded and staged only in memory, then discarded after normalized
-//! YAML is persisted. Subscription URLs are never written to disk or included in errors/logs.
+//! YAML is persisted. Remote URLs are stored only in private GPUI_PROXY_HOME `profiles.json`
+//! (design §8.2) so `ProfileService::refresh_profile` works across restarts; URLs and credentials
+//! never appear in errors, tracing, or `Debug` output.
 //! `ProfileService::refresh_remote` saves an immutable source revision without touching
 //! `active_revision`; callers (AppActor / later supervisor) invoke `commit_active_revision`
 //! only after the candidate configuration has been applied and committed successfully.

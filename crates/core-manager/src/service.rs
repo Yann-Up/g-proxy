@@ -11,11 +11,21 @@ use crate::metadata::SubscriptionMetadata;
 use crate::profile::{ProfileKind, ProfileStore};
 use crate::subscription::{ParseLimits, SourceFormat, parse_subscription};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RemoteFetchRequest<'a> {
     pub profile_id: Option<&'a str>,
     pub name_hint: &'a str,
     pub url: &'a str,
+}
+
+impl fmt::Debug for RemoteFetchRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteFetchRequest")
+            .field("profile_id", &self.profile_id)
+            .field("name_hint", &self.name_hint)
+            .field("url", &"<redacted>")
+            .finish()
+    }
 }
 
 pub struct ProfileFetchOutcome {
@@ -102,6 +112,32 @@ impl ProfileService {
         self.persist_downloaded(request, downloaded)
     }
 
+    pub async fn refresh_profile(
+        &self,
+        profile_id: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        crate::paths::validate_id(profile_id, "profile")?;
+        let entry =
+            self.store
+                .find_profile(profile_id)?
+                .ok_or_else(|| StoreError::ProfileNotFound {
+                    profile_id: profile_id.to_string(),
+                })?;
+        let url = entry.url.filter(|u| !u.trim().is_empty()).ok_or_else(|| {
+            StoreError::RemoteUrlMissing {
+                profile_id: profile_id.to_string(),
+            }
+        })?;
+        tracing::debug!(profile_id = %profile_id, "refreshing stored remote profile");
+        let request = RemoteFetchRequest {
+            profile_id: Some(profile_id),
+            name_hint: &entry.name,
+            url: &url,
+        };
+        self.refresh_remote(&request, cancel).await
+    }
+
     pub fn import_local_links(
         &self,
         name: &str,
@@ -113,6 +149,7 @@ impl ProfileService {
             &profile_id,
             name,
             ProfileKind::Local,
+            None,
             &normalized,
             &SubscriptionMetadata::default(),
         )?;
@@ -167,6 +204,7 @@ impl ProfileService {
             &profile_id,
             request.name_hint,
             kind,
+            Some(request.url),
             &normalized,
             &metadata,
         )?;
