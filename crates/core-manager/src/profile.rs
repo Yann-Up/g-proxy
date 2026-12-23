@@ -1,0 +1,587 @@
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::atomic_write::{atomic_write_bytes, backup_path};
+use crate::error::StoreError;
+use crate::link_parse::SkippedEntry;
+use crate::metadata::{SubscriptionMetadata, UserInfo};
+use crate::paths::{AppPaths, validate_id};
+use crate::subscription::{NormalizedSubscription, SourceFormat};
+
+pub const PROFILES_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileKind {
+    #[default]
+    Remote,
+    Local,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: ProfileKind,
+    pub url: Option<String>,
+    pub active_revision: Option<String>,
+    pub auto_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo: Option<UserInfo>,
+}
+
+impl Default for ProfileEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: ProfileKind::default(),
+            url: None,
+            active_revision: None,
+            auto_update: true,
+            interval_hours: None,
+            last_updated_at: None,
+            userinfo: None,
+        }
+    }
+}
+
+impl fmt::Debug for ProfileEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("has_url", &self.url.is_some())
+            .field("active_revision", &self.active_revision)
+            .field("auto_update", &self.auto_update)
+            .field("interval_hours", &self.interval_hours)
+            .field("last_updated_at", &self.last_updated_at)
+            .field("userinfo", &self.userinfo)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilesFile {
+    pub version: u32,
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<ProfileEntry>,
+}
+
+impl Default for ProfilesFile {
+    fn default() -> Self {
+        Self {
+            version: PROFILES_VERSION,
+            active_profile_id: None,
+            profiles: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredSourceRevision {
+    pub profile_id: String,
+    pub source_revision: String,
+    pub path: PathBuf,
+    pub content_sha256: String,
+    pub format: SourceFormat,
+    pub imported_count: usize,
+    pub skipped: Vec<SkippedEntry>,
+}
+
+impl StoredSourceRevision {
+    pub fn skipped_count(&self) -> usize {
+        self.skipped.len()
+    }
+}
+
+#[derive(Debug)]
+enum FileReadState {
+    Missing,
+    Valid(ProfilesFile),
+    Corrupt,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfileStore {
+    paths: AppPaths,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl ProfileStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            paths: AppPaths::new(root),
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, StoreError> {
+        Ok(Self {
+            paths: AppPaths::from_env()?,
+            write_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    pub fn load_profiles(&self) -> Result<ProfilesFile, StoreError> {
+        let main_path = self.paths.profiles_json();
+        let main_state = read_profiles_state(&main_path)?;
+        if let FileReadState::Valid(file) = main_state {
+            return Ok(file);
+        }
+
+        let bak_path = backup_path(&main_path);
+        let bak_state = read_profiles_state(&bak_path)?;
+        if let FileReadState::Valid(file) = bak_state {
+            if let Ok(mut bytes) = serde_json::to_vec_pretty(&file) {
+                bytes.push(b'\n');
+                let _ = atomic_write_bytes(&main_path, &bytes);
+            }
+            return Ok(file);
+        }
+
+        match (main_state, bak_state) {
+            (FileReadState::Missing, FileReadState::Missing) => Ok(ProfilesFile::default()),
+            _ => Err(StoreError::CorruptProfiles),
+        }
+    }
+
+    pub fn find_profile(&self, profile_id: &str) -> Result<Option<ProfileEntry>, StoreError> {
+        let profiles = self.load_profiles()?;
+        Ok(profiles.profiles.into_iter().find(|p| p.id == profile_id))
+    }
+
+    pub fn ensure_profile(
+        &self,
+        profile_id: Option<&str>,
+        name: &str,
+        kind: ProfileKind,
+    ) -> Result<ProfileEntry, StoreError> {
+        if let Some(id) = profile_id {
+            validate_id(id, "profile")?;
+            if let Some(existing) = self.find_profile(id)? {
+                return Ok(existing);
+            }
+        }
+        let entry = ProfileEntry {
+            id: profile_id
+                .map(str::to_string)
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            name: name.to_string(),
+            kind,
+            ..ProfileEntry::default()
+        };
+        self.mutate_profiles(|file| {
+            if let Some(existing) = file.profiles.iter().find(|p| p.id == entry.id) {
+                return Ok(existing.clone());
+            }
+            file.profiles.push(entry.clone());
+            Ok(entry)
+        })
+    }
+
+    pub fn set_user_interval(
+        &self,
+        profile_id: &str,
+        interval_hours: Option<u64>,
+    ) -> Result<(), StoreError> {
+        self.mutate_profiles(|file| {
+            let entry = file
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| StoreError::ProfileNotFound {
+                    profile_id: profile_id.to_string(),
+                })?;
+            entry.interval_hours = interval_hours;
+            Ok(())
+        })
+    }
+
+    pub fn save_source_revision(
+        &self,
+        profile_id: &str,
+        name_hint: &str,
+        kind: ProfileKind,
+        normalized: &NormalizedSubscription,
+        metadata: &SubscriptionMetadata,
+    ) -> Result<StoredSourceRevision, StoreError> {
+        validate_id(profile_id, "profile")?;
+        let revision = Uuid::new_v4().to_string();
+        let revision_path = self.paths.revision_yaml(profile_id, &revision)?;
+
+        atomic_write_bytes(&revision_path, normalized.yaml().as_bytes())
+            .map_err(|e| StoreError::io("write source revision", &revision_path, e))?;
+
+        let mut digest = Sha256::new();
+        digest.update(normalized.yaml().as_bytes());
+        let content_sha256 = hex_lower(&digest.finalize());
+
+        let update_result = self.mutate_profiles(|file| {
+            let now = now_unix_seconds();
+            let entry_index = match file.profiles.iter().position(|p| p.id == profile_id) {
+                Some(idx) => idx,
+                None => {
+                    file.profiles.push(ProfileEntry {
+                        id: profile_id.to_string(),
+                        name: name_hint.to_string(),
+                        kind,
+                        ..ProfileEntry::default()
+                    });
+                    file.profiles.len() - 1
+                }
+            };
+            let entry = &mut file.profiles[entry_index];
+            if let Some(preferred) = metadata.preferred_name() {
+                if !preferred.trim().is_empty() {
+                    entry.name = preferred.trim().to_string();
+                }
+            } else if entry.name.trim().is_empty() {
+                entry.name = name_hint.to_string();
+            }
+            if let Some(info) = metadata.userinfo {
+                entry.userinfo = Some(info);
+            }
+            if entry.interval_hours.is_none()
+                && let Some(hours) = metadata.update_interval_hours
+            {
+                entry.interval_hours = Some(hours);
+            }
+            entry.last_updated_at = Some(now);
+            Ok(())
+        });
+
+        if let Err(err) = update_result {
+            let _ = fs::remove_file(&revision_path);
+            return Err(err);
+        }
+
+        let skipped = normalized.skipped().to_vec();
+        let imported_count = normalized.imported_count();
+        Ok(StoredSourceRevision {
+            profile_id: profile_id.to_string(),
+            source_revision: revision,
+            path: revision_path,
+            content_sha256,
+            format: normalized.format(),
+            imported_count,
+            skipped,
+        })
+    }
+
+    pub fn commit_active_revision(
+        &self,
+        profile_id: &str,
+        source_revision: &str,
+        make_active_profile: bool,
+    ) -> Result<(), StoreError> {
+        let revision_path = self.paths.revision_yaml(profile_id, source_revision)?;
+        let bytes = fs::read(&revision_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                StoreError::RevisionNotFound {
+                    profile_id: profile_id.to_string(),
+                    revision: source_revision.to_string(),
+                }
+            } else {
+                StoreError::io("read source revision", &revision_path, err)
+            }
+        })?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| StoreError::InvalidRevisionYaml)?;
+        let value: serde_norway::Value =
+            serde_norway::from_str(text).map_err(|_| StoreError::InvalidRevisionYaml)?;
+        if !value.is_mapping() {
+            return Err(StoreError::InvalidRevisionYaml);
+        }
+
+        self.mutate_profiles(|file| {
+            let entry = file
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| StoreError::ProfileNotFound {
+                    profile_id: profile_id.to_string(),
+                })?;
+            entry.active_revision = Some(source_revision.to_string());
+            if make_active_profile {
+                file.active_profile_id = Some(profile_id.to_string());
+            }
+            Ok(())
+        })
+    }
+
+    pub fn read_source_revision(
+        &self,
+        profile_id: &str,
+        source_revision: &str,
+    ) -> Result<String, StoreError> {
+        let path = self.paths.revision_yaml(profile_id, source_revision)?;
+        fs::read_to_string(&path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                StoreError::RevisionNotFound {
+                    profile_id: profile_id.to_string(),
+                    revision: source_revision.to_string(),
+                }
+            } else {
+                StoreError::io("read source revision", &path, err)
+            }
+        })
+    }
+
+    pub fn active_source_yaml(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let Some(entry) = self.find_profile(profile_id)? else {
+            return Err(StoreError::ProfileNotFound {
+                profile_id: profile_id.to_string(),
+            });
+        };
+        match entry.active_revision {
+            Some(rev) => {
+                let yaml = self.read_source_revision(profile_id, &rev)?;
+                Ok(Some((rev, yaml)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn mutate_profiles<T, F>(&self, mutate: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut ProfilesFile) -> Result<T, StoreError>,
+    {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = self.load_profiles()?;
+        let before = current.clone();
+        let result = mutate(&mut current)?;
+
+        let mut bak_bytes =
+            serde_json::to_vec_pretty(&before).map_err(StoreError::SerializeJson)?;
+        bak_bytes.push(b'\n');
+        let mut new_bytes =
+            serde_json::to_vec_pretty(&current).map_err(StoreError::SerializeJson)?;
+        new_bytes.push(b'\n');
+
+        let target = self.paths.profiles_json();
+        let bak = backup_path(&target);
+        atomic_write_bytes(&bak, &bak_bytes)
+            .map_err(|e| StoreError::io("write profiles backup", &bak, e))?;
+        atomic_write_bytes(&target, &new_bytes)
+            .map_err(|e| StoreError::io("write profiles.json", &target, e))?;
+        Ok(result)
+    }
+}
+
+fn read_profiles_state(path: &Path) -> Result<FileReadState, StoreError> {
+    match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<ProfilesFile>(&bytes) {
+            Ok(file) => Ok(FileReadState::Valid(file)),
+            Err(_) => Ok(FileReadState::Corrupt),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(FileReadState::Missing),
+        Err(err) => Err(StoreError::io("read profiles metadata", path, err)),
+    }
+}
+
+fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subscription::{ParseLimits, parse_subscription};
+
+    fn sample_norm() -> NormalizedSubscription {
+        parse_subscription(
+            b"proxies:\n  - name: A\n    type: ss\n    server: s.example.com\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n",
+            &ParseLimits::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn source_revision_saved_immutable_until_explicit_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        let meta = SubscriptionMetadata {
+            userinfo: Some(UserInfo {
+                upload: 10,
+                download: 20,
+                total: 100,
+                expire: 0,
+            }),
+            update_interval_hours: Some(6),
+            title: Some("TitleFromHeader".to_string()),
+            filename: None,
+        };
+        let stored = store
+            .save_source_revision(
+                "11111111-2222-3333-4444-555555555555",
+                "Initial",
+                ProfileKind::Remote,
+                &sample_norm(),
+                &meta,
+            )
+            .unwrap();
+        let p = store.find_profile(&stored.profile_id).unwrap().unwrap();
+        assert_eq!(p.active_revision, None);
+        assert_eq!(p.name, "TitleFromHeader");
+        assert_eq!(p.interval_hours, Some(6));
+        assert_eq!(p.userinfo.unwrap().upload, 10);
+        assert!(p.url.is_none());
+        assert_eq!(store.active_source_yaml(&stored.profile_id).unwrap(), None);
+
+        store
+            .commit_active_revision(&stored.profile_id, &stored.source_revision, true)
+            .unwrap();
+        let (active_id, active_yaml) = store
+            .active_source_yaml(&stored.profile_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active_id, stored.source_revision);
+        assert_eq!(active_yaml, sample_norm().yaml());
+        let profiles_json = fs::read_to_string(dir.path().join("profiles.json")).unwrap();
+        assert!(profiles_json.contains("\"active_profile_id\""));
+    }
+
+    #[test]
+    fn user_interval_overrides_header_and_commit_missing_revision_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let meta = SubscriptionMetadata {
+            update_interval_hours: Some(12),
+            ..SubscriptionMetadata::default()
+        };
+        let stored = store
+            .save_source_revision(id, "Name", ProfileKind::Remote, &sample_norm(), &meta)
+            .unwrap();
+        assert_eq!(
+            store.find_profile(id).unwrap().unwrap().interval_hours,
+            Some(12)
+        );
+
+        store.set_user_interval(id, Some(48)).unwrap();
+        store
+            .save_source_revision(id, "Name", ProfileKind::Remote, &sample_norm(), &meta)
+            .unwrap();
+        assert_eq!(
+            store.find_profile(id).unwrap().unwrap().interval_hours,
+            Some(48)
+        );
+
+        assert!(
+            store
+                .commit_active_revision(id, "nonexistent-revision", false)
+                .is_err()
+        );
+        assert_eq!(
+            store.find_profile(id).unwrap().unwrap().active_revision,
+            None
+        );
+        assert_eq!(stored.imported_count, 1);
+    }
+
+    #[test]
+    fn corrupt_main_recovers_from_bak_and_double_corruption_preserves_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        store
+            .ensure_profile(None, "P1", ProfileKind::Remote)
+            .unwrap();
+        store
+            .ensure_profile(None, "P2", ProfileKind::Remote)
+            .unwrap();
+        assert!(backup_path(&dir.path().join("profiles.json")).exists());
+
+        let main = dir.path().join("profiles.json");
+        fs::write(&main, b"{corrupt json").unwrap();
+        let recovered = store.load_profiles().unwrap();
+        assert_eq!(recovered.profiles.len(), 1);
+        assert_eq!(recovered.profiles[0].name, "P1");
+        let healed: ProfilesFile = serde_json::from_slice(&fs::read(&main).unwrap()).unwrap();
+        assert_eq!(healed, recovered);
+
+        fs::write(&main, b"still corrupt").unwrap();
+        let bak = backup_path(&main);
+        fs::write(&bak, b"also corrupt").unwrap();
+        let err = store.load_profiles().unwrap_err();
+        assert!(matches!(err, StoreError::CorruptProfiles));
+        assert_eq!(fs::read(&main).unwrap(), b"still corrupt");
+        assert_eq!(fs::read(&bak).unwrap(), b"also corrupt");
+        let mut_err = store
+            .ensure_profile(None, "P3", ProfileKind::Remote)
+            .unwrap_err();
+        assert!(matches!(mut_err, StoreError::CorruptProfiles));
+        assert_eq!(fs::read(&main).unwrap(), b"still corrupt");
+    }
+
+    #[test]
+    fn concurrent_mutations_from_cloned_stores_do_not_lose_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .ensure_profile(None, &format!("profile-{i}"), ProfileKind::Remote)
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = store.load_profiles().unwrap();
+        assert_eq!(loaded.profiles.len(), 8);
+        assert_no_leftover_temp(dir.path());
+    }
+
+    fn assert_no_leftover_temp(root: &Path) {
+        fn walk(dir: &Path) {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path);
+                } else {
+                    assert_ne!(path.extension().and_then(|s| s.to_str()), Some("tmp"));
+                }
+            }
+        }
+        walk(root);
+    }
+}
