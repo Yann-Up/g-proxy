@@ -1,8 +1,48 @@
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::StoreError;
 
 pub const GPUI_PROXY_HOME_ENV: &str = "GPUI_PROXY_HOME";
+
+pub(crate) fn absolute_path(path: &Path) -> io::Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn canonical_or_absolute(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => Ok(strip_verbatim_prefix(&canonical)),
+        Err(_) => absolute_path(path),
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -11,7 +51,9 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        let root = absolute_path(&root).unwrap_or(root);
+        Self { root }
     }
 
     pub fn from_env() -> Result<Self, StoreError> {
@@ -124,5 +166,38 @@ mod tests {
         }
         assert!(validate_id("550e8400-e29b-41d4-a716-446655440000", "profile").is_ok());
         assert!(validate_id("rev_1-2", "source revision").is_ok());
+    }
+
+    #[test]
+    fn relative_root_is_absolutized_and_normalized() {
+        let paths = AppPaths::new("rel-home-root/./a/../b");
+        assert!(paths.root().is_absolute());
+        assert!(
+            !paths
+                .root()
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        );
+        let expected = absolute_path(Path::new("rel-home-root/b")).unwrap();
+        assert_eq!(paths.root(), expected.as_path());
+        assert!(paths.core_data_dir().starts_with(paths.root()));
+        assert!(paths.generations_dir().starts_with(paths.root()));
+    }
+
+    #[test]
+    fn canonical_or_absolute_handles_existing_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = canonical_or_absolute(dir.path()).unwrap();
+        assert!(canonical.is_absolute());
+        assert!(!canonical.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(
+            canonical,
+            strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap())
+        );
+
+        let missing = dir.path().join("not-yet-created").join("sub");
+        let resolved_missing = canonical_or_absolute(&missing).unwrap();
+        assert!(resolved_missing.is_absolute());
+        assert_eq!(resolved_missing, missing);
     }
 }

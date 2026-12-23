@@ -20,7 +20,7 @@ use crate::logs::{
     DEFAULT_CORE_LOG_BACKUPS, DEFAULT_CORE_LOG_MAX_BYTES, LogBuffer, spawn_log_drain,
 };
 use crate::merge::{generate_semantic_candidate, inject_host_runtime};
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, canonical_or_absolute};
 use crate::ports::{MAX_PORT_ATTEMPTS_LIMIT, select_port_pair};
 use crate::profile::ProfileStore;
 use crate::service::ProfileService;
@@ -333,7 +333,7 @@ impl fmt::Debug for CoreSupervisor {
 }
 
 impl CoreSupervisor {
-    pub fn new(paths: AppPaths, options: SupervisorOptions) -> Result<Self, SupervisorError> {
+    pub fn new(paths: AppPaths, mut options: SupervisorOptions) -> Result<Self, SupervisorError> {
         if !options.core_path.is_absolute() {
             return Err(SupervisorError::CorePathNotAbsolute {
                 path: options.core_path.clone(),
@@ -344,6 +344,9 @@ impl CoreSupervisor {
                 path: options.core_path.clone(),
             });
         }
+        options.core_path = canonical_or_absolute(&options.core_path).map_err(|e| {
+            SupervisorError::io("resolve core executable path", &options.core_path, e)
+        })?;
         options
             .settings
             .core_settings_snapshot()
@@ -2155,10 +2158,23 @@ impl SupervisorInner {
             core_gen,
             cancel,
         } = *spec;
-        let core_data_dir = self.paths.core_data_dir();
+        let core_data_dir = canonical_or_absolute(&self.paths.core_data_dir()).map_err(|e| {
+            AttemptError::fatal(SupervisorError::io(
+                "resolve core data dir",
+                self.paths.core_data_dir(),
+                e,
+            ))
+        })?;
         std::fs::create_dir_all(&core_data_dir).map_err(|e| {
             AttemptError::fatal(SupervisorError::io(
                 "create core data dir",
+                &core_data_dir,
+                e,
+            ))
+        })?;
+        let core_data_dir = canonical_or_absolute(&core_data_dir).map_err(|e| {
+            AttemptError::fatal(SupervisorError::io(
+                "resolve core data dir",
                 &core_data_dir,
                 e,
             ))
@@ -2185,12 +2201,27 @@ impl SupervisorInner {
             .map_err(|e| AttemptError::fatal(SupervisorError::Api(e)))?
             .with_core_generation(core_gen);
 
+        let config_path = canonical_or_absolute(final_path).map_err(|e| {
+            AttemptError::fatal(SupervisorError::io(
+                "resolve runtime config path",
+                final_path,
+                e,
+            ))
+        })?;
+        let safe_paths = canonical_or_absolute(&self.paths.generations_dir()).map_err(|e| {
+            AttemptError::fatal(SupervisorError::io(
+                "resolve SAFE_PATHS dir",
+                self.paths.generations_dir(),
+                e,
+            ))
+        })?;
+
         let mut cmd = Command::new(&self.options.core_path);
         cmd.arg("-d")
             .arg(&core_data_dir)
             .arg("-f")
-            .arg(final_path)
-            .env("SAFE_PATHS", self.paths.generations_dir())
+            .arg(&config_path)
+            .env("SAFE_PATHS", &safe_paths)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

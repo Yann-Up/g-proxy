@@ -784,6 +784,159 @@ async fn job_kill_on_close_terminates_core_when_host_process_is_killed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relative_home_loads_geoip_and_core_becomes_healthy() {
+    let Some(core) = workspace_core_path() else {
+        eprintln!("skipping: mihomo binary not found");
+        return;
+    };
+    let bundled_geoip = core
+        .parent()
+        .expect("core path has parent")
+        .join("geoip.metadb");
+    assert!(
+        bundled_geoip.is_file(),
+        "bundled geoip.metadb must exist next to mihomo at {}",
+        bundled_geoip.display()
+    );
+    let bundled_geoip_len = std::fs::metadata(&bundled_geoip).unwrap().len();
+
+    let cwd = std::env::current_dir().unwrap();
+    let relative_home = PathBuf::from(format!(
+        "target/live-test/rel-geo-{}",
+        Uuid::new_v4().simple()
+    ));
+    let absolute_home = cwd.join(&relative_home);
+    assert!(relative_home.is_relative());
+    std::fs::create_dir_all(&absolute_home).unwrap();
+    let canonical_home = std::fs::canonicalize(&absolute_home).unwrap();
+
+    let previous_home_env = std::env::var_os(GPUI_PROXY_HOME_ENV);
+    unsafe {
+        std::env::set_var(GPUI_PROXY_HOME_ENV, &relative_home);
+    }
+    let paths = AppPaths::from_env().unwrap();
+    let settings = settings_with_free_ports();
+    let mut opts = supervisor_options(core.clone(), &settings).with_auto_restart(false);
+    opts.max_port_attempts = 2;
+    let supervisor = match CoreSupervisor::new(paths.clone(), opts) {
+        Ok(s) => s,
+        Err(e) => {
+            unsafe {
+                match &previous_home_env {
+                    Some(v) => std::env::set_var(GPUI_PROXY_HOME_ENV, v),
+                    None => std::env::remove_var(GPUI_PROXY_HOME_ENV),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&canonical_home);
+            panic!("failed to construct supervisor: {e}");
+        }
+    };
+    let sup_for_body = supervisor.clone();
+    let paths_for_body = paths.clone();
+
+    let body = tokio::spawn(async move {
+        let source = "mode: rule\nallow-lan: false\nproxies:\n  - {name: NodeA, type: direct}\nproxy-groups:\n  - name: GroupA\n    type: select\n    proxies: [NodeA, DIRECT]\nrules:\n  - GEOIP,US,DIRECT\n  - GEOIP,CN,GroupA\n  - MATCH,GroupA\n".to_string();
+        let st = sup_for_body
+            .start(input_with(Some(source), None, &settings))
+            .await
+            .map_err(|e| format!("core failed to start from relative home: {e}"))?;
+        if !matches!(st.state, CoreState::Running { .. }) {
+            return Err(format!("core not running from relative home: {st:?}"));
+        }
+        if !process_alive(st.pid.expect("running pid")) {
+            return Err("core pid not alive after start".to_string());
+        }
+        let data_geoip = paths_for_body.core_data_dir().join("geoip.metadb");
+        if !data_geoip.is_file() {
+            return Err(format!(
+                "supervisor did not place geoip.metadb in core data dir: {}",
+                data_geoip.display()
+            ));
+        }
+        let data_geoip_len = std::fs::metadata(&data_geoip)
+            .map_err(|e| format!("stat copied geoip.metadb failed: {e}"))?
+            .len();
+        if data_geoip_len != bundled_geoip_len {
+            return Err(format!(
+                "copied geoip.metadb size {data_geoip_len} != bundled size {bundled_geoip_len}"
+            ));
+        }
+        let ctrl_port = st
+            .controller_port
+            .ok_or_else(|| "missing controller port".to_string())?;
+        let transport =
+            core_api::LocalTransport::new(ctrl_port, settings.controller_secret.clone())
+                .map_err(|e| format!("controller transport failed: {e}"))?;
+        let rules = transport
+            .rules()
+            .await
+            .map_err(|e| format!("GET /rules failed: {e}"))?;
+        let geoip_rules = rules
+            .rules
+            .iter()
+            .filter(|r| r.rule_type.eq_ignore_ascii_case("GeoIP"))
+            .count();
+        if geoip_rules < 2 {
+            return Err(format!(
+                "expected GeoIP rules active in core, got {rules:?}"
+            ));
+        }
+        Ok(st)
+    });
+
+    let joined = body.await;
+    let _ = supervisor.stop().await;
+    let _ = supervisor.shutdown().await;
+    unsafe {
+        match &previous_home_env {
+            Some(v) => std::env::set_var(GPUI_PROXY_HOME_ENV, v),
+            None => std::env::remove_var(GPUI_PROXY_HOME_ENV),
+        }
+    }
+    let mut remove_err = None;
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(&canonical_home) {
+            Ok(()) => {
+                remove_err = None;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                remove_err = None;
+                break;
+            }
+            Err(e) => {
+                remove_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    assert!(
+        remove_err.is_none(),
+        "relative GPUI_PROXY_HOME cleanup failed: {remove_err:?}"
+    );
+    assert!(
+        !canonical_home.exists(),
+        "isolated GPUI_PROXY_HOME must be removed"
+    );
+    let status = match joined {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => panic!("{e}"),
+        Err(join_err) if join_err.is_panic() => std::panic::resume_unwind(join_err.into_panic()),
+        Err(join_err) => panic!("relative-home core task cancelled: {join_err}"),
+    };
+    assert!(paths.root().is_absolute());
+    assert_eq!(paths.root(), cwd.join(&relative_home).as_path());
+    assert!(paths.core_data_dir().is_absolute());
+    assert!(paths.generations_dir().is_absolute());
+    let pid = status.pid.expect("running pid");
+    assert!(
+        !process_alive(pid),
+        "core process {pid} still alive after shutdown"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_core_mixed_port_only_apply_keeps_controller_endpoint() {
     let Some(core) = workspace_core_path() else {
         eprintln!("skipping: mihomo binary not found");
