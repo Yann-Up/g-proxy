@@ -309,19 +309,66 @@ impl RuntimeStore {
 
     pub fn set_recovery_error(
         &self,
-        config_generation: &str,
+        _config_generation: &str,
         error: &str,
     ) -> Result<(), RuntimeError> {
+        self.ensure_pending_recovery_error(error)
+    }
+
+    /// Records recovery_error on the current pending slot (or creates a recovery pending record from
+    /// committed active metadata if none exists). Never touches active_config_generation.
+    pub fn ensure_pending_recovery_error(&self, error: &str) -> Result<(), RuntimeError> {
         let bounded: String = error.chars().take(500).collect();
         self.update_state(|state| {
-            if let Some(pending) = state.pending.as_mut()
-                && pending.config_generation == config_generation
-            {
-                pending.recovery_error = Some(bounded);
+            if let Some(pending) = state.pending.as_mut() {
+                pending.recovery_error = Some(bounded.clone());
+            } else if let Some(active_gen) = state.active_config_generation.clone() {
+                let meta = state.committed_metadata.clone();
+                state.pending = Some(PendingOperation {
+                    operation_id: Uuid::new_v4().to_string(),
+                    op_seq: meta.as_ref().map(|m| m.op_seq).unwrap_or(0),
+                    config_generation: active_gen.clone(),
+                    previous_active: Some(active_gen),
+                    config_sha256: state.active_config_sha256.clone().unwrap_or_default(),
+                    profile_id: meta.as_ref().and_then(|m| m.profile_id.clone()),
+                    source_revision: meta.as_ref().and_then(|m| m.source_revision.clone()),
+                    settings_revision: meta.as_ref().map(|m| m.settings_revision).unwrap_or(0),
+                    core_settings_snapshot: meta
+                        .as_ref()
+                        .map(|m| m.core_settings_snapshot.clone())
+                        .unwrap_or_default(),
+                    actual_mixed_port: meta.as_ref().map(|m| m.actual_mixed_port).unwrap_or(0),
+                    actual_controller_port: meta
+                        .as_ref()
+                        .map(|m| m.actual_controller_port)
+                        .unwrap_or(0),
+                    merge_hash: meta.as_ref().and_then(|m| m.merge_hash.clone()),
+                    recovery_error: Some(bounded.clone()),
+                });
             }
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Clears pending ONLY after verified LKG recovery has already completed (design §5.4 step 7).
+    pub fn clear_pending_after_verified_recovery(&self) -> Result<RuntimeState, RuntimeError> {
+        let state = self.update_state(|state| {
+            if let Some(p) = state.pending.take() {
+                state.last_operation = Some(LastOperation {
+                    operation_id: p.operation_id,
+                    op_seq: p.op_seq,
+                    status: OperationStatus::RolledBack,
+                    config_generation: state.active_config_generation.clone(),
+                    error: None,
+                });
+            }
+            Ok(())
+        })?;
+        if let Err(err) = self.prune_unreferenced(&state) {
+            tracing::warn!("post-recovery pruning maintenance failed: {err}");
+        }
+        Ok(state)
     }
 
     pub fn commit_active(&self, config_generation: &str) -> Result<RuntimeState, RuntimeError> {

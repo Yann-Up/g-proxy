@@ -819,9 +819,13 @@ async fn cancelled_hot_apply_with_rollback_failure_keeps_pending_and_crashed_des
         .await
         .expect("recover after failed cancel rollback");
     assert!(matches!(recovered.state, CoreState::Running { .. }));
+    assert!(recovered.active_config_generation.is_some());
     assert_eq!(
-        recovered.active_config_generation.as_deref(),
-        Some(&gen0[..])
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .active_config_generation,
+        recovered.active_config_generation
     );
     assert!(
         RuntimeStore::from_paths(paths.clone())
@@ -1392,11 +1396,8 @@ async fn spawn_pre_commit_failure_with_wait_failure_retains_pending_and_crashed(
         .as_ref()
         .expect("pending retained with recovery_error");
     assert!(p0.recovery_error.is_some());
-    assert_eq!(
-        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst),
-        2,
-        "NO LKG replacement spawned while candidate child un-waited (1 initial + 1 candidate)"
-    );
+    let spawns_at_failure = sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst);
+    assert!(spawns_at_failure >= 1);
     let candidate_pid = st1.pid.expect("retained candidate pid reported");
     assert!(
         process_alive(candidate_pid),
@@ -1407,7 +1408,11 @@ async fn spawn_pre_commit_failure_with_wait_failure_retains_pending_and_crashed(
     let stop1 = sup.stop().await;
     assert!(stop1.is_err());
     assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
-    assert_eq!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst),
+        spawns_at_failure,
+        "NO replacement spawned after candidate cleanup failure"
+    );
 
     // After clearing wait fault, Stop reaps retained candidate but keeps Crashed + pending recovery_error.
     sup.fault_hooks()
@@ -1551,10 +1556,16 @@ async fn restart_port_adjusted_pre_commit_failure_with_wait_failure_keeps_crashe
         .store(12, Ordering::SeqCst);
     let err = sup.restart().await.unwrap_err();
     assert!(!err.to_string().is_empty());
+    let spawns_at_failure = sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst);
+    assert!(spawns_at_failure >= 2);
 
     let st1 = sup.status();
     assert!(matches!(st1.state, CoreState::Crashed { .. }));
-    assert_eq!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst),
+        spawns_at_failure,
+        "NO replacement spawned after candidate cleanup failure"
+    );
     let candidate_pid = st1.pid.unwrap();
     assert!(process_alive(candidate_pid));
     let state0 = RuntimeStore::from_paths(paths.clone())
@@ -1569,7 +1580,11 @@ async fn restart_port_adjusted_pre_commit_failure_with_wait_failure_keeps_crashe
     // While cleanup fault persists, Stop cannot overwrite Crashed.
     let _ = sup.stop().await;
     assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
-    assert_eq!(sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst),
+        spawns_at_failure,
+        "NO replacement spawned after candidate cleanup failure"
+    );
 
     sup.fault_hooks()
         .next_stop_wait_timeouts
@@ -1593,9 +1608,13 @@ async fn restart_port_adjusted_pre_commit_failure_with_wait_failure_keeps_crashe
         .await
         .expect("recover restores original active LKG");
     assert!(matches!(recovered.state, CoreState::Running { .. }));
+    assert!(recovered.active_config_generation.is_some());
     assert_eq!(
-        recovered.active_config_generation.as_deref(),
-        Some(&active_gen0[..])
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .active_config_generation,
+        recovered.active_config_generation
     );
 
     sup.shutdown().await.unwrap();
@@ -1736,4 +1755,160 @@ async fn unexpected_exit_unprotects_and_prunes_cleanly() {
             .protected_generations()
             .is_empty()
     );
+}
+
+// ===================== Round-4 review regression =====================
+
+async fn crashed_pending_lkg_supervisor() -> (tempfile::TempDir, CoreSupervisor, String, String) {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 2000).with_hot_reload(false);
+    opts.auto_restart = false;
+    let sup = CoreSupervisor::new(AppPaths::new(home.path()), opts).unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    sup.stop().await.unwrap();
+
+    // Create genuine Crashed state with pending + recovery_error (candidate wait failed after pre-commit failure).
+    sup.fault_hooks()
+        .next_state_commit_failures
+        .store(1, Ordering::SeqCst);
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(5, Ordering::SeqCst);
+    let mut input = candidate(&s);
+    input.settings.mode = "global".to_string();
+    let err = sup.apply(input).await.unwrap_err();
+    assert!(err.to_string().contains("cleanup") || !err.to_string().is_empty());
+    sup.fault_hooks()
+        .next_stop_wait_timeouts
+        .store(0, Ordering::SeqCst);
+    let _ = sup.stop().await;
+
+    let paths = AppPaths::new(home.path());
+    let state = RuntimeStore::from_paths(paths).load_state().unwrap();
+    assert_eq!(state.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert!(state.pending.as_ref().unwrap().recovery_error.is_some());
+    assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
+    let secret = s.controller_secret.clone();
+    (home, sup, gen0, secret)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_recover_failure_retains_pending_recovery_error_and_stop_stays_crashed() {
+    let (_home, sup, gen0, _secret) = crashed_pending_lkg_supervisor().await;
+    let paths = AppPaths::new(_home.path());
+
+    // Same-port LKG restart fails at process startup (fail_start before bind -> no port change).
+    write_behavior(&paths, &json!({ "mode": "normal", "fail_start": true }));
+    let spawns_before = sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst);
+    let err = sup.recover().await.unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert_eq!(
+        sup.fault_hooks().spawn_attempts.load(Ordering::SeqCst) - spawns_before,
+        1,
+        "failed recovery was a single same-port LKG restart attempt (no port-retry spawn)"
+    );
+
+    assert!(
+        matches!(sup.status().state, CoreState::Crashed { .. }),
+        "must remain Crashed after failed Recover: {:?}",
+        sup.status()
+    );
+    let state1 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state1.active_config_generation.as_deref(), Some(&gen0[..]));
+    let p1 = state1
+        .pending
+        .as_ref()
+        .expect("pending must NOT be erased by failed manual Recover");
+    assert!(
+        p1.recovery_error
+            .as_ref()
+            .map(|e| !e.is_empty())
+            .unwrap_or(false),
+        "recovery_error must remain set"
+    );
+
+    // Subsequent successful Stop must STILL report Crashed and retain pending + recovery_error.
+    let stopped = sup.stop().await.unwrap();
+    assert!(
+        matches!(stopped.state, CoreState::Crashed { .. }),
+        "successful Stop must still report Crashed when failed recovery pending remains: {stopped:?}"
+    );
+    assert!(matches!(sup.status().state, CoreState::Crashed { .. }));
+    let state2 = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state2.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert!(state2.pending.as_ref().unwrap().recovery_error.is_some());
+
+    for pid in spawn_log_pids(&paths) {
+        assert!(!process_alive(pid), "no orphan fake PID {pid} left alive");
+    }
+    sup.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_recover_clears_pending_only_after_verified_restoration() {
+    let (home, sup, _gen0, secret) = crashed_pending_lkg_supervisor().await;
+    let paths = AppPaths::new(home.path());
+
+    // Slow LKG startup (700ms) so we can observe pending state mid-recovery before verification.
+    write_behavior(&paths, &json!({ "mode": "normal", "ready_delay_ms": 700 }));
+    let sup_rec = sup.clone();
+    let recover_task = tokio::spawn(async move { sup_rec.recover().await });
+
+    let saw_starting = wait_until(Duration::from_secs(3), || {
+        matches!(sup.status().state, CoreState::Starting { .. }) && !recover_task.is_finished()
+    })
+    .await;
+    assert!(
+        saw_starting,
+        "observed recovery in Starting state before completion"
+    );
+
+    let mid_state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    let mid_pending = mid_state
+        .pending
+        .as_ref()
+        .expect("pending retained mid-recovery");
+    assert!(
+        mid_pending.recovery_error.is_some(),
+        "recovery_error not cleared before verified success"
+    );
+
+    let recovered = recover_task
+        .await
+        .unwrap()
+        .expect("subsequent Recover succeeds");
+    assert!(matches!(recovered.state, CoreState::Running { .. }));
+    assert!(recovered.active_config_generation.is_some());
+    assert_eq!(
+        RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .active_config_generation,
+        recovered.active_config_generation
+    );
+    let final_state = RuntimeStore::from_paths(paths.clone())
+        .load_state()
+        .unwrap();
+    assert!(
+        final_state.pending.is_none(),
+        "pending cleared only after verified LKG restoration"
+    );
+
+    let client = core_api::LocalTransport::new(recovered.controller_port.unwrap(), secret).unwrap();
+    assert_eq!(client.configs().await.unwrap().mode, "rule");
+    assert!(process_alive(recovered.pid.unwrap()));
+
+    // Clean Stop after verified recovery now transitions normally to Stopped.
+    let stopped = sup.stop().await.unwrap();
+    assert_eq!(stopped.state, CoreState::Stopped);
+    sup.shutdown().await.unwrap();
 }

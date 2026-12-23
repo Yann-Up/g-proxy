@@ -824,7 +824,7 @@ impl SupervisorInner {
                     Err(SupervisorError::AlreadyRunning)
                 } else {
                     self.desired_running = true;
-                    self.recover_stale_pending().await;
+                    // Candidate apply replaces pending via begin_applying; never pre-clear LKG pending.
                     self.run_candidate(input, cancel).await
                 };
                 let _ = reply.send(result);
@@ -836,22 +836,21 @@ impl SupervisorInner {
                 reply,
             } => {
                 self.desired_running = true;
-                self.recover_stale_pending().await;
                 let result = self.run_candidate(input, cancel).await;
                 let _ = reply.send(result);
                 false
             }
             ActorCommand::Restart { cancel, reply } => {
                 self.desired_running = true;
-                self.recover_stale_pending().await;
                 let result = self.restart_or_bootstrap(cancel).await;
                 let _ = reply.send(result);
                 false
             }
             ActorCommand::Recover { cancel, reply } => {
                 self.desired_running = true;
-                self.recover_stale_pending().await;
+                // Preserve pending recovery_error throughout manual recovery until verified success.
                 let result = self.restart_or_bootstrap(cancel).await;
+                let result = self.finalize_manual_recovery(result);
                 let _ = reply.send(result);
                 false
             }
@@ -910,21 +909,46 @@ impl SupervisorInner {
         }
     }
 
-    async fn recover_stale_pending(&mut self) {
-        let Ok(state) = self.runtime_store.load_state() else {
-            return;
-        };
-        if let Some(pending) = state.pending {
-            // Previous process died; Job already killed its core. Active pointer was never moved
-            // before Commit, so committed active (if any) is still the last-known-good config.
-            let _ = self.runtime_store.finish_without_commit(
-                &pending.operation_id,
-                Some(&pending.config_generation),
-                OperationStatus::RolledBack,
-                Some(
-                    "cleared interrupted pending operation from previous host session".to_string(),
-                ),
-            );
+    fn finalize_manual_recovery(
+        &self,
+        result: Result<CoreStatus, SupervisorError>,
+    ) -> Result<CoreStatus, SupervisorError> {
+        match result {
+            Ok(_) => {
+                if let Ok(state) = self.runtime_store.clear_pending_after_verified_recovery() {
+                    let active_gen = state.active_config_generation;
+                    self.update_status(|s| {
+                        s.active_config_generation = active_gen;
+                        s.desired_running = true;
+                    });
+                } else {
+                    self.update_status(|s| {
+                        s.desired_running = true;
+                    });
+                }
+                Ok(self.read_status())
+            }
+            Err(err) => {
+                if !matches!(err, SupervisorError::Cancelled) {
+                    let running_restored =
+                        matches!(self.read_status().state, CoreState::Running { .. })
+                            && self.running.is_some();
+                    if !running_restored {
+                        // Genuine failed recovery: keep/recreate pending recovery_error and Crashed.
+                        let clean = redact_for_error(&err.to_string(), &self.local_secret);
+                        let _ = self.runtime_store.ensure_pending_recovery_error(&clean);
+                        let last_core = self.read_status().last_core_generation;
+                        self.update_status(|s| {
+                            s.state = CoreState::Crashed {
+                                last_core_generation: last_core.clone(),
+                            };
+                            s.desired_running = false;
+                            s.last_error = Some(clean.clone());
+                        });
+                    }
+                }
+                Err(err)
+            }
         }
     }
 
