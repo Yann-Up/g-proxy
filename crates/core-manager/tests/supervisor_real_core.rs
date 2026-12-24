@@ -21,8 +21,11 @@ fn workspace_core_path() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let candidate =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe");
+    let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .join("resources/core/mihomo.exe");
     if candidate.exists() {
         return Some(candidate);
     }

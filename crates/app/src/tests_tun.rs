@@ -1121,8 +1121,13 @@ fn find_mihomo_exe() -> Option<PathBuf> {
             candidates.push(p);
         }
     }
-    candidates
-        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe"));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("resources/core/mihomo.exe"),
+    );
     candidates.push(PathBuf::from(r"D:\Work\g-proxy\resources\core\mihomo.exe"));
     candidates.into_iter().find(|p| p.exists())
 }

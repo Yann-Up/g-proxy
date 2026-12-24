@@ -47,7 +47,11 @@ fn find_mihomo_exe() -> Option<PathBuf> {
         }
     }
     let mut candidates = vec![
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("resources/core/mihomo.exe"),
         PathBuf::from("resources/core/mihomo.exe"),
     ];
     for ancestor in std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors() {

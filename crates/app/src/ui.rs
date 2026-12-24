@@ -4162,7 +4162,10 @@ fn compute_resource_status(
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let repo_core = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../resources/core/mihomo.exe");
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .join("resources/core/mihomo.exe");
     crate::p2::inspect_core_resources(
         custom_core,
         env_core,

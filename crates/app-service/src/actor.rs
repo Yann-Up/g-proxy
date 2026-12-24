@@ -6020,8 +6020,13 @@ fn resolve_core_path(explicit: Option<&Path>, settings: &AppSettings, paths: &Ap
         candidates.push(dir.join("resources").join("core").join("mihomo.exe"));
         candidates.push(dir.join("mihomo.exe"));
     }
-    candidates
-        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe"));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("resources/core/mihomo.exe"),
+    );
     candidates.push(make_absolute(Path::new("resources/core/mihomo.exe")));
     candidates
         .iter()
