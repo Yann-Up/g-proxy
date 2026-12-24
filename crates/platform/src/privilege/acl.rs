@@ -4,15 +4,18 @@ use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE, LocalFree};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, GetSecurityInfo,
-    SDDL_REVISION, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetNamedSecurityInfoW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+    SE_OBJECT_TYPE, SetNamedSecurityInfoW, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-    IsValidSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+    IsValidAcl, IsValidSecurityDescriptor, IsValidSid, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT,
+    SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
@@ -280,6 +283,53 @@ pub fn evaluate_os_ancestor_acl(snapshot: &AclSnapshot) -> Result<(), AclViolati
     Ok(())
 }
 
+/// Rights on the ProgramData root itself that allow deleting/replacing its protected child subtree
+/// or altering its ACL/owner. `FILE_WRITE_DATA`/`FILE_APPEND_DATA` (add file/subdirectory, granted to
+/// Users on stock `C:\ProgramData`) are allowed here because every directory strictly below
+/// `program_data_root` is separately verified with strict admin/SYSTEM owner and protected DACL.
+pub const PROGRAM_DATA_ROOT_UNSAFE_MASK: u32 =
+    FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+
+pub fn evaluate_program_data_root_acl(snapshot: &AclSnapshot) -> Result<(), AclViolation> {
+    match snapshot.owner_sid.as_deref() {
+        Some(owner) if is_trusted_os_root_owner(owner) => {}
+        Some(owner) => {
+            return Err(AclViolation::UntrustedOwner {
+                owner_sid: owner.to_string(),
+            });
+        }
+        None => return Err(AclViolation::OwnerMissing),
+    }
+    if !snapshot.dacl_present {
+        return Err(AclViolation::DaclMissingOrNull);
+    }
+    for ace in &snapshot.entries {
+        if ace.is_deny()
+            || ace.access_mask & PROGRAM_DATA_ROOT_UNSAFE_MASK == 0
+            || ace.ace_flags & ACE_FLAG_INHERIT_ONLY != 0
+        {
+            continue;
+        }
+        if !matches!(ace.ace_type, 0 | 4 | 5 | 9 | 11) {
+            continue;
+        }
+        if ace.ace_type != ACE_TYPE_ACCESS_ALLOWED {
+            return Err(AclViolation::UnsupportedAllowAce {
+                ace_type: ace.ace_type,
+                access_mask: ace.access_mask,
+            });
+        }
+        if is_trusted_os_root_owner(&ace.sid) {
+            continue;
+        }
+        return Err(AclViolation::UntrustedWriteAce {
+            sid: ace.sid.clone(),
+            access_mask: ace.access_mask,
+        });
+    }
+    Ok(())
+}
+
 /// Protected DACL for service/core binaries and their install directory: Administrators and SYSTEM
 /// have full control; builtin users receive read and execute (FRFX -> 0x1200A9) with no write bits.
 pub fn service_binary_dacl_sddl() -> String {
@@ -292,11 +342,18 @@ pub fn service_runtime_dacl_sddl() -> String {
     format!("D:P(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})")
 }
 
+pub const MIN_SID_BYTES: usize = 8;
+pub const MAX_SID_SUBAUTHORITIES: usize = 15;
+pub const MAX_SID_BYTES: usize = MIN_SID_BYTES + 4 * MAX_SID_SUBAUTHORITIES;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecurityDescriptorError {
     Os { operation: &'static str, code: u32 },
     Win32 { operation: &'static str, code: u32 },
     InvalidSid,
+    InvalidAcl,
+    InvalidAce,
+    InvalidDescriptor,
     NullDescriptor,
 }
 
@@ -310,6 +367,9 @@ impl fmt::Display for SecurityDescriptorError {
                 write!(f, "{operation} failed with Win32 error {code}")
             }
             Self::InvalidSid => write!(f, "invalid SID in security descriptor"),
+            Self::InvalidAcl => write!(f, "invalid ACL structure"),
+            Self::InvalidAce => write!(f, "ACE size or SID bounds exceed ACE buffer"),
+            Self::InvalidDescriptor => write!(f, "invalid security descriptor structure"),
             Self::NullDescriptor => write!(f, "null security descriptor"),
         }
     }
@@ -379,6 +439,114 @@ impl Drop for LocalSecurityDescriptor {
             }
         }
     }
+}
+
+fn valid_handle(handle: HANDLE) -> bool {
+    !handle.is_null() && handle != INVALID_HANDLE_VALUE
+}
+
+/// Applies a protected DACL directly to a pinned file/directory handle (no path lookup TOCTOU).
+///
+/// # Safety
+/// `handle` must be a valid open file/directory object handle with `WRITE_DAC` access, alive for
+/// the duration of the call.
+pub unsafe fn apply_file_handle_dacl(
+    handle: HANDLE,
+    dacl_sddl: &str,
+) -> Result<(), SecurityDescriptorError> {
+    if !valid_handle(handle) {
+        return Err(SecurityDescriptorError::Win32 {
+            operation: "SetSecurityInfo",
+            code: 6,
+        });
+    }
+    let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
+    let dacl = sd.dacl_ptr()?;
+    unsafe {
+        let rc = SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        );
+        if rc != 0 {
+            return Err(SecurityDescriptorError::Win32 {
+                operation: "SetSecurityInfo",
+                code: rc,
+            });
+        }
+    }
+    Ok(())
+}
+
+struct LocalSid(PSID);
+
+impl Drop for LocalSid {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(self.0.cast::<c_void>());
+            }
+        }
+    }
+}
+
+/// Applies owner SID and protected DACL directly to a pinned file/directory handle.
+/// Setting a non-self owner requires the caller token to hold `SeRestorePrivilege` (elevated).
+///
+/// # Safety
+/// `handle` must be a valid open file/directory object handle with `WRITE_DAC` (and `WRITE_OWNER`
+/// when setting owner) access, alive for the duration of the call.
+pub unsafe fn apply_file_handle_owner_and_dacl(
+    handle: HANDLE,
+    owner_sid: &str,
+    dacl_sddl: &str,
+) -> Result<(), SecurityDescriptorError> {
+    if !valid_handle(handle) {
+        return Err(SecurityDescriptorError::Win32 {
+            operation: "SetSecurityInfo",
+            code: 6,
+        });
+    }
+    if !is_strict_sid_string(owner_sid) || owner_sid.contains('\0') {
+        return Err(SecurityDescriptorError::InvalidSid);
+    }
+    let owner_w = wide_null(owner_sid);
+    let mut owner: PSID = ptr::null_mut();
+    unsafe {
+        if ConvertStringSidToSidW(owner_w.as_ptr(), &mut owner) == 0 || owner.is_null() {
+            return Err(SecurityDescriptorError::Os {
+                operation: "ConvertStringSidToSidW",
+                code: windows_sys::Win32::Foundation::GetLastError(),
+            });
+        }
+    }
+    let owner_guard = LocalSid(owner);
+    let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
+    let dacl = sd.dacl_ptr()?;
+    unsafe {
+        let rc = SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            owner_guard.0,
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        );
+        if rc != 0 {
+            return Err(SecurityDescriptorError::Win32 {
+                operation: "SetSecurityInfo",
+                code: rc,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Applies a protected DACL to an existing object. Intended for the elevated installer/service
@@ -505,9 +673,31 @@ fn read_named_acl(
     }
 }
 
+/// Validates SID header via `IsValidSid` and returns its byte length, bounded by Windows
+/// `SID_MAX_SUB_AUTHORITIES` (15) so callers can check the byte range against their buffer.
+///
 /// # Safety
-/// `sd` must point to a valid self-relative or absolute Windows security descriptor that remains
-/// alive for the duration of the call.
+/// `sid` must point to at least a readable 8-byte SID header (or be a valid PSID).
+pub unsafe fn validated_sid_length(sid: PSID) -> Result<usize, SecurityDescriptorError> {
+    unsafe {
+        if sid.is_null() || IsValidSid(sid) == 0 {
+            return Err(SecurityDescriptorError::InvalidSid);
+        }
+        let count = sid.cast::<u8>().add(1).read() as usize;
+        if count > MAX_SID_SUBAUTHORITIES {
+            return Err(SecurityDescriptorError::InvalidSid);
+        }
+        let expected = MIN_SID_BYTES + 4 * count;
+        let reported = GetLengthSid(sid) as usize;
+        if reported != expected || !(MIN_SID_BYTES..=MAX_SID_BYTES).contains(&reported) {
+            return Err(SecurityDescriptorError::InvalidSid);
+        }
+        Ok(reported)
+    }
+}
+
+/// # Safety
+/// `sd` must point to a readable Windows security descriptor that remains alive for the call.
 pub unsafe fn snapshot_from_security_descriptor(
     sd: PSECURITY_DESCRIPTOR,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
@@ -515,6 +705,9 @@ pub unsafe fn snapshot_from_security_descriptor(
         return Err(SecurityDescriptorError::NullDescriptor);
     }
     unsafe {
+        if IsValidSecurityDescriptor(sd) == 0 {
+            return Err(SecurityDescriptorError::InvalidDescriptor);
+        }
         let mut control: u16 = 0;
         let mut revision = 0u32;
         if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 {
@@ -545,6 +738,9 @@ pub unsafe fn snapshot_from_security_descriptor(
         let dacl_present = present != 0 && control & SE_DACL_PRESENT != 0 && !dacl.is_null();
         let mut entries = Vec::new();
         if dacl_present {
+            if IsValidAcl(dacl) == 0 {
+                return Err(SecurityDescriptorError::InvalidAcl);
+            }
             let count = (*dacl).AceCount;
             for index in 0..count {
                 let mut ace_ptr: *mut c_void = ptr::null_mut();
@@ -554,16 +750,21 @@ pub unsafe fn snapshot_from_security_descriptor(
                         code: windows_sys::Win32::Foundation::GetLastError(),
                     });
                 }
-                let header = ace_ptr.cast::<ACE_HEADER>();
-                let ace_type = (*header).AceType;
-                let ace_flags = (*header).AceFlags;
+                let header = ptr::read_unaligned(ace_ptr.cast::<ACE_HEADER>());
+                let ace_size = usize::from(header.AceSize);
+                if ace_size < 8 {
+                    return Err(SecurityDescriptorError::InvalidAce);
+                }
+                let ace_type = header.AceType;
+                let ace_flags = header.AceFlags;
                 let access_mask = ptr::read_unaligned(ace_ptr.cast::<u8>().add(4).cast::<u32>());
                 let sid = match ace_type {
                     0 | 1 => {
-                        let sid_ptr = (&raw mut (*ace_ptr.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
-                            .cast::<c_void>();
-                        if IsValidSid(sid_ptr) == 0 {
-                            return Err(SecurityDescriptorError::InvalidSid);
+                        let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                        let sid_ptr = ace_ptr.cast::<u8>().add(sid_offset).cast::<c_void>() as PSID;
+                        let sid_len = validated_sid_length(sid_ptr)?;
+                        if sid_offset + sid_len > ace_size {
+                            return Err(SecurityDescriptorError::InvalidAce);
                         }
                         sid_to_string(sid_ptr)?
                     }
@@ -589,12 +790,10 @@ pub unsafe fn snapshot_from_security_descriptor(
 }
 
 /// # Safety
-/// `sid` must be a valid, readable SID pointer.
+/// `sid` must be a valid, readable SID pointer containing at least `GetLengthSid(sid)` bytes.
 pub unsafe fn sid_to_string(sid: PSID) -> Result<String, SecurityDescriptorError> {
     unsafe {
-        if sid.is_null() || IsValidSid(sid) == 0 {
-            return Err(SecurityDescriptorError::InvalidSid);
-        }
+        validated_sid_length(sid)?;
         let mut out: *mut u16 = ptr::null_mut();
         if windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut out) == 0
             || out.is_null()
@@ -605,11 +804,15 @@ pub unsafe fn sid_to_string(sid: PSID) -> Result<String, SecurityDescriptorError
             });
         }
         let mut len = 0usize;
-        while *out.add(len) != 0 {
+        while len < 256 && *out.add(len) != 0 {
             len += 1;
         }
-        let result = String::from_utf16(std::slice::from_raw_parts(out, len))
-            .map_err(|_| SecurityDescriptorError::InvalidSid);
+        let result = if len >= 256 {
+            Err(SecurityDescriptorError::InvalidSid)
+        } else {
+            String::from_utf16(std::slice::from_raw_parts(out, len))
+                .map_err(|_| SecurityDescriptorError::InvalidSid)
+        };
         let _ = LocalFree(out.cast::<c_void>());
         result
     }

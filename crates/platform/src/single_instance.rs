@@ -22,13 +22,13 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, GetTokenInformation,
-    IsValidSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
+    IsValidAcl, IsValidSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -79,6 +79,7 @@ pub fn acquire_single_instance() -> anyhow::Result<InstanceStatus> {
 pub enum InstanceCommand {
     ImportUrl { url: String },
     ShowWindow,
+    Exit,
 }
 
 impl fmt::Debug for InstanceCommand {
@@ -90,6 +91,7 @@ impl fmt::Debug for InstanceCommand {
                 .field("url_len", &url.len())
                 .finish(),
             Self::ShowWindow => f.write_str("ShowWindow"),
+            Self::Exit => f.write_str("Exit"),
         }
     }
 }
@@ -110,7 +112,7 @@ impl InstanceCommand {
     pub fn validate(&self) -> Result<(), DeepLinkError> {
         match self {
             Self::ImportUrl { url } => validate_subscription_url(url),
-            Self::ShowWindow => Ok(()),
+            Self::ShowWindow | Self::Exit => Ok(()),
         }
     }
 }
@@ -570,23 +572,24 @@ fn connect_pipe_overlapped(
 }
 
 fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, IpcError> {
+    const MAX_TOKEN_INFO_BYTES: usize = 1024 * 1024;
     unsafe {
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
-            return Err(IpcError::Os {
-                operation: "GetTokenInformation(size)",
-                code: last_error(),
-            });
+        let min_needed = size_of::<TOKEN_USER>();
+        if (needed as usize) < min_needed || (needed as usize) > MAX_TOKEN_INFO_BYTES {
+            return Err(IpcError::Security("token user info size out of bounds"));
         }
         let word_size = size_of::<usize>();
-        let mut buffer = vec![0usize; (needed as usize).div_ceil(word_size)];
+        let capacity_bytes = (needed as usize).div_ceil(word_size) * word_size;
+        let mut buffer = vec![0usize; capacity_bytes / word_size];
+        let mut returned = 0u32;
         if GetTokenInformation(
             token,
             TokenUser,
             buffer.as_mut_ptr().cast::<c_void>(),
-            (buffer.len() * word_size) as u32,
-            &mut needed,
+            capacity_bytes as u32,
+            &mut returned,
         ) == 0
         {
             return Err(IpcError::Os {
@@ -594,13 +597,26 @@ fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, IpcError> {
                 code: last_error(),
             });
         }
-        let sid: PSID = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if (returned as usize) < min_needed || (returned as usize) > capacity_bytes {
+            return Err(IpcError::Security(
+                "token user info returned length invalid",
+            ));
+        }
+        let sid: PSID = ptr::read(
+            (buffer.as_ptr() as *const u8)
+                .add(std::mem::offset_of!(TOKEN_USER, User.Sid))
+                .cast::<PSID>(),
+        );
         if sid.is_null() || IsValidSid(sid) == 0 {
             return Err(IpcError::Security("token SID is invalid"));
         }
-        let len = GetLengthSid(sid) as usize;
-        if len == 0 || len > 68 {
-            return Err(IpcError::Security("token SID length invalid"));
+        let len = crate::privilege::acl::validated_sid_length(sid)
+            .map_err(|_| IpcError::Security("token SID length invalid"))?;
+        let buf_start = buffer.as_ptr() as usize;
+        let buf_end = buf_start + (returned as usize).min(capacity_bytes);
+        let sid_start = sid as usize;
+        if sid_start < buf_start || sid_start > buf_end || len > buf_end - sid_start {
+            return Err(IpcError::Security("token SID extends outside token buffer"));
         }
         Ok(std::slice::from_raw_parts(sid.cast::<u8>(), len).to_vec())
     }
@@ -667,6 +683,7 @@ fn create_pipe_instance(
     name_wide: &[u16],
     max_instances: u32,
     sddl: &str,
+    first_instance: bool,
 ) -> Result<PipeHandle, IpcError> {
     if !(2..=MAX_PIPE_INSTANCES).contains(&max_instances) {
         return Err(IpcError::InvalidPipeName(
@@ -679,10 +696,14 @@ fn create_pipe_instance(
         lpSecurityDescriptor: sd.0,
         bInheritHandle: 0,
     };
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
     unsafe {
         let handle = CreateNamedPipeW(
             name_wide.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             max_instances,
             4096,
@@ -764,7 +785,7 @@ impl InstanceServer {
             .map_err(|_| IpcError::Security("failed to read current user SID"))?;
         let sddl = pipe_security_sddl(&sid)?;
         let name_wide = wide_null(&options.pipe_name);
-        let pipe = create_pipe_instance(&name_wide, options.max_instances, &sddl)?;
+        let pipe = create_pipe_instance(&name_wide, options.max_instances, &sddl, true)?;
         Ok(Self {
             pipe_name: options.pipe_name,
             name_wide,
@@ -784,7 +805,7 @@ impl InstanceServer {
     }
 
     fn replace_pipe(&mut self) -> Result<(), IpcError> {
-        let fresh = create_pipe_instance(&self.name_wide, self.max_instances, &self.sddl)?;
+        let fresh = create_pipe_instance(&self.name_wide, self.max_instances, &self.sddl, false)?;
         self.pipe = fresh;
         Ok(())
     }
@@ -806,7 +827,8 @@ impl InstanceServer {
         }
 
         let result = self.handle_connected(handle, deadline, stop_event);
-        let next_pipe = create_pipe_instance(&self.name_wide, self.max_instances, &self.sddl);
+        let next_pipe =
+            create_pipe_instance(&self.name_wide, self.max_instances, &self.sddl, false);
         if let Ok(next) = next_pipe {
             self.pipe = next;
         }
@@ -865,8 +887,8 @@ impl InstanceServer {
                 });
             }
             let _sd_guard = LocalSd(sd_out);
-            if dacl.is_null() {
-                return Err(IpcError::Security("pipe has a null DACL"));
+            if dacl.is_null() || IsValidAcl(dacl) == 0 {
+                return Err(IpcError::Security("pipe has a null or invalid DACL"));
             }
             let ace_count = (*dacl).AceCount as usize;
             let expected = handle_token_user_sid_bytes(GetCurrentProcess())?;
@@ -874,22 +896,22 @@ impl InstanceServer {
             for i in 0..ace_count {
                 let mut ace_ptr: *mut c_void = ptr::null_mut();
                 if GetAce(dacl, i as u32, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                    return Err(IpcError::Security("pipe DACL ACE unreadable"));
+                }
+                let header = ptr::read_unaligned(ace_ptr.cast::<ACE_HEADER>());
+                let ace_size = usize::from(header.AceSize);
+                let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE || ace_size < sid_offset {
                     only_allows_user = false;
                     continue;
                 }
-                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
-                if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE {
-                    only_allows_user = false;
-                    continue;
+                let sid_ptr = ace_ptr.cast::<u8>().add(sid_offset) as PSID;
+                let Ok(len) = crate::privilege::acl::validated_sid_length(sid_ptr) else {
+                    return Err(IpcError::Security("pipe DACL ACE has invalid SID"));
+                };
+                if sid_offset + len > ace_size {
+                    return Err(IpcError::Security("pipe DACL ACE SID exceeds AceSize"));
                 }
-                let sid_ptr = (ace_ptr as *const u8)
-                    .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
-                    as PSID;
-                if IsValidSid(sid_ptr) == 0 || sid_ptr.cast::<c_void>().is_null() {
-                    only_allows_user = false;
-                    continue;
-                }
-                let len = GetLengthSid(sid_ptr) as usize;
                 let sid_bytes = std::slice::from_raw_parts(sid_ptr.cast::<u8>(), len);
                 if sid_bytes != expected.as_slice() {
                     only_allows_user = false;
@@ -1149,6 +1171,21 @@ mod tests {
         let len = u32::from_le_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
         assert_eq!(len, encoded.len() - 4);
         assert_eq!(decode_frame_payload(&encoded[4..]).unwrap(), cmd);
+
+        let exit_json = serde_json::to_vec(&InstanceCommand::Exit).unwrap();
+        assert_eq!(exit_json, br#"{"type":"exit"}"#.to_vec());
+        assert_eq!(
+            decode_frame_payload(&exit_json).unwrap(),
+            InstanceCommand::Exit
+        );
+        assert_eq!(InstanceCommand::Exit.validate(), Ok(()));
+        assert_eq!(format!("{:?}", InstanceCommand::Exit), "Exit");
+        let exit_frame = encode_frame(&InstanceCommand::Exit).unwrap();
+        assert_eq!(
+            decode_frame_payload(&exit_frame[4..]).unwrap(),
+            InstanceCommand::Exit
+        );
+        assert!(decode_frame_payload(br#"{"type":"exit2"}"#).is_err());
 
         let base = serde_json::to_vec(&InstanceCommand::ShowWindow).unwrap();
         let mut exact_max = base.clone();

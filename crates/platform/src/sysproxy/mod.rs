@@ -133,10 +133,10 @@ pub fn ensure_local_bypass(bypass: &str) -> String {
 
     let has_local_tag = entries.iter().any(|e| e.eq_ignore_ascii_case("<local>"));
     let has_localhost = entries.iter().any(|e| e.eq_ignore_ascii_case("localhost"));
-    let has_loopback = entries.iter().any(|e| {
-        let lower = e.to_ascii_lowercase();
-        lower == "127.*" || lower.starts_with("127.") || lower == "127.0.0.0/8"
-    });
+    // Only `127.*` covers the whole 127/8 loopback range in WinINET bypass rules. A single IP such
+    // as `127.0.0.1`, CIDR text (`127.0.0.0/8` is unsupported by WinINET), or a hostname starting
+    // with `127.` must not suppress the loopback bypass entry.
+    let has_loopback = entries.iter().any(|e| e.eq_ignore_ascii_case("127.*"));
 
     if !has_local_tag {
         entries.push("<local>".to_string());
@@ -148,6 +148,25 @@ pub fn ensure_local_bypass(bypass: &str) -> String {
         entries.push("127.*".to_string());
     }
     entries.join(";")
+}
+
+/// Safe registry write order for three non-transactional keys: when the target enables the proxy,
+/// write `ProxyServer` and `ProxyOverride` before `ProxyEnable` so traffic never switches to a stale
+/// server/bypass; when the target disables the proxy, write `ProxyEnable` first to stop routing.
+pub fn proxy_write_order(target: &ProxySnapshot) -> [ProxyKey; 3] {
+    if matches!(target.proxy_enable, Some(RegistryValue::Dword(1))) {
+        [
+            ProxyKey::ProxyServer,
+            ProxyKey::ProxyOverride,
+            ProxyKey::ProxyEnable,
+        ]
+    } else {
+        [
+            ProxyKey::ProxyEnable,
+            ProxyKey::ProxyServer,
+            ProxyKey::ProxyOverride,
+        ]
+    }
 }
 
 pub trait ProxyBackend {
@@ -236,11 +255,17 @@ pub fn plan_intent_recovery(
         }
     }
 
-    if external_keys.is_empty() {
-        Ok(writes)
-    } else {
-        Err(external_keys)
+    if !external_keys.is_empty() {
+        return Err(external_keys);
     }
+
+    let desired_snapshot = match mode {
+        IntentRecoveryMode::Rollback => before,
+        IntentRecoveryMode::Complete => target,
+    };
+    let order = proxy_write_order(desired_snapshot);
+    writes.sort_by_key(|w| order.iter().position(|k| *k == w.key).unwrap_or(usize::MAX));
+    Ok(writes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,17 +334,32 @@ pub enum RecoveryOutcome {
 
 pub struct SysproxyManager {
     store: SysproxyStateStore,
+    operation_lock: std::sync::Mutex<()>,
 }
 
 impl SysproxyManager {
     pub fn under_home(app_home: impl AsRef<Path>) -> Self {
         Self {
             store: SysproxyStateStore::under_home(app_home),
+            operation_lock: std::sync::Mutex::new(()),
         }
     }
 
     pub fn with_store(store: SysproxyStateStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            operation_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn enter_exclusive(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        match self.operation_lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                bail!("concurrent or re-entrant sysproxy operation rejected")
+            }
+        }
     }
 
     pub fn store(&self) -> &SysproxyStateStore {
@@ -360,6 +400,7 @@ impl SysproxyManager {
         backend: &mut B,
         target: ProxySnapshot,
     ) -> Result<ApplyOutcome> {
+        let _guard = self.enter_exclusive()?;
         let mut state = self.store.load()?;
         if state.sysproxy_write_in_progress.is_some() {
             return Ok(ApplyOutcome::RecoveryRequired(Box::new(state)));
@@ -406,6 +447,7 @@ impl SysproxyManager {
     }
 
     pub fn restore<B: ProxyBackend>(&self, backend: &mut B) -> Result<RestoreOutcome> {
+        let _guard = self.enter_exclusive()?;
         let mut state = self.store.load()?;
         if state.sysproxy_write_in_progress.is_some() {
             return Ok(RestoreOutcome::RecoveryRequired(Box::new(state)));
@@ -440,9 +482,18 @@ impl SysproxyManager {
     /// provably at a known endpoint, otherwise compares `sysproxy_applied` before restoring
     /// `sysproxy_backup`. External values are never overwritten.
     pub fn recover_startup<B: ProxyBackend>(&self, backend: &mut B) -> Result<RecoveryOutcome> {
+        let _guard = self.enter_exclusive()?;
         let mut state = self.store.load()?;
 
-        if let Some(intent) = state.sysproxy_write_in_progress.clone() {
+        if let Some(mut intent) = state.sysproxy_write_in_progress.clone() {
+            if intent.kind == WriteIntentKind::Restore
+                && let Some(backup) = state.sysproxy_backup.as_ref()
+                && backup != &intent.target
+            {
+                bail!(
+                    "restore write intent target differs from sysproxy_backup; manual review required"
+                );
+            }
             let before = intent
                 .before
                 .clone()
@@ -471,14 +522,23 @@ impl SysproxyManager {
             };
 
             for write in writes {
-                backend
-                    .write_value(write.key, &write.value)
-                    .with_context(|| {
+                if let Err(err) = backend.write_value(write.key, &write.value) {
+                    let _ = backend.refresh();
+                    state.sysproxy_write_in_progress = Some(intent.clone());
+                    state.sysproxy_refresh_pending = true;
+                    let _ = self.store.save(&state);
+                    return Err(err).with_context(|| {
                         format!(
-                            "failed writing {} during intent recovery",
+                            "failed writing {} during intent recovery; intent retained for re-entry",
                             write.key.value_name()
                         )
-                    })?;
+                    });
+                }
+                if !intent.written_keys.contains(&write.key) {
+                    intent.written_keys.push(write.key);
+                }
+                state.sysproxy_write_in_progress = Some(intent.clone());
+                self.store.save(&state)?;
             }
             let readback = backend
                 .read_snapshot()
@@ -513,6 +573,11 @@ impl SysproxyManager {
                 WriteIntentKind::Apply => RecoveryOutcome::IntentRolledBack { snapshot: before },
                 WriteIntentKind::Restore => RecoveryOutcome::IntentCompleted { snapshot: desired },
             });
+        }
+
+        if state.sysproxy_refresh_pending {
+            self.retry_pending_refresh(backend, &mut state)?;
+            return Ok(RecoveryOutcome::Clean);
         }
 
         let Some(applied) = state.sysproxy_applied.clone() else {
@@ -576,13 +641,25 @@ impl SysproxyManager {
         state.sysproxy_write_in_progress = Some(intent.clone());
         self.store.save(&state)?;
 
-        for key in ProxyKey::ALL {
+        let mut wrote_any = false;
+        for key in proxy_write_order(target) {
             if before.get(key) == target.get(key) {
                 continue;
             }
-            backend.write_value(key, target.get(key)).with_context(|| {
-                format!("failed writing system proxy value {}", key.value_name())
-            })?;
+            if let Err(err) = backend.write_value(key, target.get(key)) {
+                if wrote_any {
+                    let _ = backend.refresh();
+                    state.sysproxy_refresh_pending = true;
+                    let _ = self.store.save(&state);
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed writing system proxy value {}; write intent retained",
+                        key.value_name()
+                    )
+                });
+            }
+            wrote_any = true;
             if !intent.written_keys.contains(&key) {
                 intent.written_keys.push(key);
             }
