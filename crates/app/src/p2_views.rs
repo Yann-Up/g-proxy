@@ -17,8 +17,9 @@ use crate::{
     p2::{
         ConnectionNetworkFilter, ConnectionSort, LogLevelFilter, RuleSort, chart_max_y,
         connection_chains, connection_process, connection_rule, filter_log_indices,
-        filter_sort_connections, filter_sort_rules, format_rate, normalize_log_level,
-        preview_share_links, rule_position, series_points, traffic_stats,
+        filter_sort_connections, filter_sort_rules, format_rate, log_drop_stats_text,
+        log_snapshot_needs_ui_update, normalize_log_level, preview_share_links, rule_position,
+        series_points, traffic_stats,
     },
     theme,
     ui::{
@@ -108,13 +109,7 @@ impl AppView {
     }
 
     pub(crate) fn on_log_snapshot_batch(&mut self, snapshot: LogSnapshot, cx: &mut Context<Self>) {
-        let changed = snapshot.epoch != self.log_display.epoch
-            || snapshot.received_total != self.log_display.received_total
-            || snapshot.entries.len() != self.log_display.entries.len()
-            || snapshot.evicted_oldest != self.log_display.evicted_oldest
-            || snapshot.dropped_frames != self.log_display.dropped_frames
-            || snapshot.status != self.log_display.status;
-        if !changed {
+        if !log_snapshot_needs_ui_update(&self.log_display, &snapshot) {
             return;
         }
         self.log_display = snapshot;
@@ -1865,15 +1860,9 @@ impl AppView {
                         .w_full()
                         .text_xs()
                         .text_color(rgb(theme::MUTED_TEXT))
-                        .child(format!(
-                            "缓冲 {} / {} 条 · 当前筛选显示 {} 条（隐藏 {} 条） · 累计接收 {} · 丢弃/淘汰合计 {} · 无效帧 {}",
-                            self.log_display.entries.len(),
-                            self.log_display.capacity,
+                        .child(log_drop_stats_text(
+                            &self.log_display,
                             self.log_filtered_cache.len(),
-                            self.log_display.entries.len().saturating_sub(self.log_filtered_cache.len()),
-                            self.log_display.received_total,
-                            dropped,
-                            self.log_display.invalid_frames
                         )),
                 ),
         );

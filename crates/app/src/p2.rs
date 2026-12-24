@@ -626,47 +626,64 @@ pub(crate) struct CoreResourceStatus {
     pub(crate) geodata: Vec<GeoResourceState>,
 }
 
+fn make_absolute_with_cwd(path: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if std::env::current_dir().ok().as_deref() == Some(cwd)
+        && let Ok(abs) = std::path::absolute(path)
+    {
+        return abs;
+    }
+    cwd.join(path)
+}
+
+// Mirrors AppActor's private `resolve_core_path` for the standard backend branch
+// (main.rs never sets `supervisor_options`): custom and explicit paths are returned
+// unconditionally, otherwise first `.exists()` candidate, else candidates[0].
 pub(crate) fn inspect_core_resources(
     custom_core: Option<&std::path::Path>,
-    env_core: Option<&std::path::Path>,
+    explicit_core: Option<&std::path::Path>,
     app_home: &std::path::Path,
-    exe_dir: &std::path::Path,
+    exe_dir: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+    repo_core: &std::path::Path,
 ) -> CoreResourceStatus {
     let user_core_dir = app_home.join("core");
-    let candidates: Vec<(std::path::PathBuf, &'static str)> = [
-        custom_core.map(|p| (p.to_path_buf(), "自定义内核路径")),
-        env_core.map(|p| (p.to_path_buf(), "环境变量指定内核")),
-        Some((
-            user_core_dir.join("mihomo.exe"),
-            "用户 Core 目录（安装器同步）",
-        )),
-        Some((
-            exe_dir.join("resources").join("core").join("mihomo.exe"),
-            "安装程序资源目录",
-        )),
-        Some((exe_dir.join("mihomo.exe"), "可执行文件同级目录")),
-        Some((
-            app_home.join("resources").join("core").join("mihomo.exe"),
-            "应用资源目录",
-        )),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let user_core_candidate = (
+        user_core_dir.join("mihomo.exe"),
+        "用户 Core 目录（安装器同步）",
+    );
 
-    let found = candidates
-        .iter()
-        .find(|(path, _)| path.is_file())
-        .cloned()
-        .unwrap_or_else(|| {
-            candidates.first().cloned().unwrap_or_else(|| {
-                (
-                    user_core_dir.join("mihomo.exe"),
-                    "用户 Core 目录（安装器同步）",
-                )
-            })
-        });
-    let (resolved_core, source_label) = found;
+    let forced: Option<(std::path::PathBuf, &'static str)> = custom_core
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| (make_absolute_with_cwd(p, cwd), "自定义内核路径"))
+        .or_else(|| explicit_core.map(|p| (make_absolute_with_cwd(p, cwd), "环境变量指定内核")));
+
+    let (resolved_core, source_label) = if let Some(pair) = forced {
+        pair
+    } else {
+        let mut candidates: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
+        candidates.push(user_core_candidate);
+        if let Some(dir) = exe_dir {
+            candidates.push((
+                dir.join("resources").join("core").join("mihomo.exe"),
+                "安装程序资源目录",
+            ));
+            candidates.push((dir.join("mihomo.exe"), "可执行文件同级目录"));
+        }
+        candidates.push((repo_core.to_path_buf(), "仓库内置资源"));
+        candidates.push((
+            make_absolute_with_cwd(std::path::Path::new("resources/core/mihomo.exe"), cwd),
+            "工作目录 resources/core",
+        ));
+        candidates
+            .iter()
+            .find(|(path, _)| path.exists())
+            .cloned()
+            .unwrap_or_else(|| candidates[0].clone())
+    };
+
     let core_bytes = std::fs::metadata(&resolved_core).map_or(0, |m| m.len());
     let mut geodata = Vec::new();
     for name in ["geoip.metadb", "geosite.dat", "country.mmdb"] {
@@ -691,6 +708,36 @@ pub(crate) fn inspect_core_resources(
         core_bytes,
         geodata,
     }
+}
+
+pub(crate) fn log_snapshot_needs_ui_update(
+    current: &gpui_proxy_app_service::LogSnapshot,
+    next: &gpui_proxy_app_service::LogSnapshot,
+) -> bool {
+    next.epoch != current.epoch
+        || next.received_total != current.received_total
+        || next.entries.len() != current.entries.len()
+        || next.evicted_oldest != current.evicted_oldest
+        || next.dropped_frames != current.dropped_frames
+        || next.invalid_frames != current.invalid_frames
+        || next.status != current.status
+}
+
+pub(crate) fn log_drop_stats_text(
+    snapshot: &gpui_proxy_app_service::LogSnapshot,
+    filtered_count: usize,
+) -> String {
+    let dropped = snapshot.total_dropped();
+    format!(
+        "缓冲 {} / {} 条 · 当前筛选显示 {} 条（隐藏 {} 条） · 累计接收 {} · 丢弃/淘汰合计 {} · 无效帧 {}",
+        snapshot.entries.len(),
+        snapshot.capacity,
+        filtered_count,
+        snapshot.entries.len().saturating_sub(filtered_count),
+        snapshot.received_total,
+        dropped,
+        snapshot.invalid_frames
+    )
 }
 
 #[derive(Default)]

@@ -147,3 +147,39 @@ Environment: `gpui-proxy.exe` debug app build (GPUI packages `opt-level = 3`), i
 - `gpui-kit/test-support` remains unavailable under the locked `Cargo.lock` (as recorded in M6), so UI verification used a real GPUI window with native mouse/keyboard input and UIA inspection rather than headless test contexts.
 - GPUI AccessKit currently reports offset `BoundingRectangle` for child buttons inside `uniform_list` rows (buttons appear offset relative to their visible row in UIA dumps, while rows and non-virtualized buttons match). Row action buttons were therefore clicked using verified screenshot pixel coordinates; all non-list buttons, switches, inputs, banners and modals were clicked by fresh UIA element index or verified coordinates.
 - 24-hour stability, 5-minute idle release WorkingSet, and NSIS installer UAC roundtrip benchmarks were not executed here (M9 covers packaging scripts and automated packaging tests). `GPUI_PROXY_FRAME_PROBE=1` remains opt-in and allocates nothing when disabled.
+
+
+---
+
+## Review round 1 rework (2 P2 fixes on 400adff)
+
+### 1. Resource status resolution parity with AppActor
+
+`inspect_core_resources` in `crates/app/src/p2.rs` now mirrors AppActor's private `resolve_core_path` (`actor.rs:5273-5298`, standard `supervisor_options == None` branch used by `main.rs`) instead of its previous independent search:
+
+- Non-empty `settings.custom_core_path` is returned via `make_absolute` semantics (`std::path::absolute` against process CWD, or `cwd.join` for injected test CWDs) **unconditionally**, even when the file does not exist; label `自定义内核路径`.
+- Otherwise explicit core path (from `GPUI_PROXY_CORE_PATH` in `main.rs`, i.e. `AppActorOptions::core_path`) is returned **unconditionally** via `make_absolute` even when missing; label `环境变量指定内核`.
+- Only when neither is set does it search first `.exists()` candidate in exact actor order: `<app_home>/core/mihomo.exe` (user Core dir), `<exe_dir>/resources/core/mihomo.exe` (when `current_exe` parent exists), `<exe_dir>/mihomo.exe`, compile-time `<CARGO_MANIFEST_DIR>/../../resources/core/mihomo.exe` (repository fallback), then `make_absolute("resources/core/mihomo.exe")` (CWD fallback). If none exists it falls back to `candidates[0]` (`<app_home>/core/mihomo.exe`).
+- `core_exists` still requires an existing non-empty file, so a missing explicit/custom path reports `resolved_core` matching the actor's choice and `未找到或为空文件` (`core_exists == false`) rather than claiming a fallback binary is ready. `AppActor` does not expose resolved core path in a public read-only snapshot today, so parity is kept exact in the UI mirror and covered by reference-comparison tests without modifying out-of-scope `app-service`.
+
+Regressions (`crates/app/src/tests.rs`):
+
+- `core_resource_status_matches_actor_resolution_exhaustively`: iterates all 32 existence combinations across the five fallback candidate locations (plus `exe_dir == None` variants) and asserts `resolved_core` equals an independent reference implementation of actor's `resolve_core_path`, including all-missing fallback to user Core `candidates[0]`.
+- `core_resource_status_missing_explicit_and_custom_never_fall_back`: missing `GPUI_PROXY_CORE_PATH` explicit path does not fall back to an existing user Core binary; relative and `..` relative explicit paths match `std::path::absolute`; missing custom path overrides explicit and user fallback; empty custom path is filtered like actor; repository fallback selects `repo_core` with label `仓库内置资源`.
+- Existing resource inspection assertions updated to the parity signature and still verify GeoIP detection and custom labels.
+
+### 2. Invalid-only log batches update the visible invalid-frame counter
+
+- Extracted the log batch change gate into pure `log_snapshot_needs_ui_update(current, next)` in `crates/app/src/p2.rs` and added `next.invalid_frames != current.invalid_frames`. `AppView::on_log_snapshot_batch` now uses this helper; an invalid-only WebSocket batch (where `invalid_frames` rises while `received_total`, entries and status stay unchanged) immediately updates `log_display` and triggers `cx.notify()` on the Logs page.
+- Extracted the visible stats line into pure `log_drop_stats_text(snapshot, filtered_count)` used directly by `render_logs` (`... · 无效帧 {invalid_frames}`), so tests assert the same string rendered in UI.
+
+Regressions:
+
+- `invalid_only_log_batches_update_ui_gate_and_invalid_counter_text`: identical batch returns `false`; an invalid-only batch (`invalid_frames` 0 -> 4 with unchanged `received_total == 50` and unchanged entries) passes the gate and produces stats text containing `无效帧 4` and unchanged `累计接收 50`; a second invalid-only change (4 -> 9) also passes and updates text to `无效帧 9`.
+
+### Rework checks (no real registry or external subscription contact)
+
+- `cargo fmt -p gpui-proxy` and `cargo fmt --all -- --check` — pass.
+- `cargo clippy -p gpui-proxy --all-targets --locked -- -D warnings` — passes with zero warnings.
+- `cargo check --workspace --all-targets --locked` — passes.
+- `GPUI_PROXY_TEST_CORE=D:/Work/g-proxy/resources/core/mihomo.exe cargo test --workspace --locked` — passes with 0 failures across all workspace suites (app **22/22**, app-service 38 + 2, core-api all suites, core-manager all suites, platform 53, doc-tests). Opt-in HKCU/sysproxy suites remained ignored.

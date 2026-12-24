@@ -3977,18 +3977,23 @@ pub(crate) fn compute_resource_status(
     settings: &SettingsSnapshot,
     app_home: &std::path::Path,
 ) -> crate::p2::CoreResourceStatus {
+    // main.rs sets AppActorOptions.core_path from GPUI_PROXY_CORE_PATH and leaves supervisor_options None.
     let env_core = std::env::var_os("GPUI_PROXY_CORE_PATH")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let repo_core = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../resources/core/mihomo.exe");
     crate::p2::inspect_core_resources(
         settings.custom_core_path.as_deref(),
         env_core.as_deref(),
         app_home,
-        &exe_dir,
+        exe_dir.as_deref(),
+        &cwd,
+        &repo_core,
     )
 }
 
