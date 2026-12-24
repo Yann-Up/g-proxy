@@ -62,6 +62,7 @@ impl ServiceHost {
         options.paths.prepare(options.enforce_protected_acl)?;
         options.verify_core_boundary()?;
         options.core_exe = canonical_path(&options.core_exe)?;
+        options.verify_runtime_core_boundary()?;
 
         let secret = Arc::new(ServiceSecret::load_or_create(
             &options.paths.secret_file,
@@ -203,6 +204,11 @@ impl ServiceHost {
 
     pub fn active_stream_count(&self) -> usize {
         self.inner.streams.active_count()
+    }
+
+    /// Generation IDs currently protected by a live/retained child instance against pruning.
+    pub fn protected_config_generations(&self) -> Vec<String> {
+        self.inner.runtime_store.protected_generations()
     }
 
     pub fn secret_file_path(&self) -> std::path::PathBuf {
