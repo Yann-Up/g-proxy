@@ -2932,8 +2932,18 @@ dependencies = [
 name = "gpui-proxy-app-service"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-channel",
+ "gpui-proxy-core-api",
+ "gpui-proxy-core-manager",
+ "gpui-proxy-platform",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
