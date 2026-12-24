@@ -1073,8 +1073,14 @@ impl CoreActor {
             )
         })?;
 
+        let safe_paths = format!(
+            "{};{}",
+            self.options.paths.providers_dir.display(),
+            self.options.paths.runtime_dir.display()
+        );
         let mut cmd = Command::new(&self.options.core_exe);
-        cmd.arg("-d")
+        cmd.env("SAFE_PATHS", safe_paths)
+            .arg("-d")
             .arg(core_home)
             .arg("-f")
             .arg(final_path)
