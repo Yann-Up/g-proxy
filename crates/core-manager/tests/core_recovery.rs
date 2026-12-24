@@ -577,3 +577,132 @@ async fn delay_tests_do_not_block_actor_loop_and_support_cancel_and_errors() {
 
     sup.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_hot_apply_with_successful_rollback_stays_running() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(
+        paths.clone(),
+        make_options(&bin, &s, 2000).with_hot_reload(true),
+    )
+    .unwrap();
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let gen0 = st0.active_config_generation.clone().unwrap();
+    let core_gen0 = st0.last_core_generation.clone().unwrap();
+    let pid0 = st0.pid.unwrap();
+
+    write_behavior(&paths, &json!({ "mode": "normal", "delay_put_ms": 350 }));
+    let mut input = candidate(&s);
+    input.settings.mode = "global".to_string();
+    let sup_apply = sup.clone();
+    let task = tokio::spawn(async move { sup_apply.apply(input).await });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sup.cancel_inflight_operation();
+    let res = tokio::time::timeout(Duration::from_secs(8), task)
+        .await
+        .expect("hot apply cancel+rollback timed out")
+        .unwrap();
+    assert!(matches!(res, Err(core_manager::SupervisorError::Cancelled)));
+
+    let st = sup.status();
+    assert!(
+        matches!(
+            &st.state,
+            CoreState::Running { core_generation } if core_generation == &core_gen0
+        ),
+        "rollback succeeded to live core; status must stay Running, got {st:?}"
+    );
+    assert_eq!(st.pid, Some(pid0));
+    assert!(st.desired_running);
+    assert_eq!(st.active_config_generation.as_deref(), Some(&gen0[..]));
+    assert!(process_alive(pid0));
+    assert!(sup.delay_test("A", "http://t.test", 2000).await.is_ok());
+
+    let client =
+        core_api::LocalTransport::new(st.controller_port.unwrap(), s.controller_secret.clone())
+            .unwrap();
+    assert_eq!(client.configs().await.unwrap().mode, "rule");
+
+    let stopped = sup.stop().await.unwrap();
+    assert_eq!(stopped.state, CoreState::Stopped);
+    assert!(!process_alive(pid0));
+    sup.shutdown().await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_during_auto_restart_backoff_is_not_cancelled() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 2000).with_auto_restart(true);
+    opts.restart_backoffs = vec![Duration::from_secs(15)];
+    opts.max_restarts_per_minute = 10;
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    let st0 = sup.start(candidate(&s)).await.unwrap();
+    let pid0 = st0.pid.unwrap();
+    terminate_pid(pid0);
+    assert!(
+        wait_until(Duration::from_secs(5), || matches!(
+            sup.status().state,
+            CoreState::Restarting { .. }
+        ))
+        .await
+    );
+
+    let sup_r = sup.clone();
+    let restart_task = tokio::spawn(async move { sup_r.restart().await });
+    let restarted = tokio::time::timeout(Duration::from_secs(8), restart_task)
+        .await
+        .expect("restart during backoff timed out")
+        .unwrap()
+        .expect("user restart must not be cancelled by auto-restart token");
+    assert!(matches!(restarted.state, CoreState::Running { .. }));
+    assert!(restarted.desired_running);
+    assert_ne!(restarted.pid, Some(pid0));
+    assert!(process_alive(restarted.pid.unwrap()));
+    sup.shutdown().await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_exit_and_queued_lifecycle_command_never_drop_command() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let mut opts = make_options(&bin, &s, 2000).with_auto_restart(true);
+    opts.restart_backoffs = vec![Duration::from_millis(30)];
+    opts.max_restarts_per_minute = 30;
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+    let mut st = sup.start(candidate(&s)).await.unwrap();
+    for round in 0..6 {
+        let pid_before = st.pid.unwrap();
+        let sup_r = sup.clone();
+        // Enqueue restart and external exit in immediate succession so both become
+        // ready for the actor without cancelling the enqueued user token R.
+        let restart_task = tokio::spawn(async move { sup_r.restart().await });
+        terminate_pid(pid_before);
+        let res = tokio::time::timeout(Duration::from_secs(8), restart_task)
+            .await
+            .expect("queued restart timed out")
+            .expect("restart task must not panic")
+            .expect("queued restart must succeed, not be cancelled");
+        assert!(
+            matches!(res.state, CoreState::Running { .. }),
+            "round {round}: expected Running after queued restart, got {:?}",
+            res.state
+        );
+        assert!(res.desired_running);
+        assert!(process_alive(res.pid.unwrap()));
+        assert_eq!(sup.status().pid, res.pid);
+        st = res;
+    }
+    sup.shutdown().await.unwrap();
+}

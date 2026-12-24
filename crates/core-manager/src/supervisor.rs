@@ -325,6 +325,71 @@ enum ActorCommand {
     },
 }
 
+#[derive(Clone, Default)]
+struct LifecycleTokens {
+    user: Arc<Mutex<Option<CancellationToken>>>,
+    auto_restart: Arc<Mutex<Option<CancellationToken>>>,
+    signal: Arc<Mutex<CancellationToken>>,
+}
+
+impl LifecycleTokens {
+    fn next_user_token(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        {
+            let mut slot = self.user.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = slot.take() {
+                prev.cancel();
+            }
+            *slot = Some(token.clone());
+        }
+        self.rotate_signal();
+        self.cancel_auto_restart();
+        token
+    }
+
+    fn register_auto_restart(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        let mut slot = self.auto_restart.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+        *slot = Some(token.clone());
+        token
+    }
+
+    fn cancel_inflight(&self) {
+        if let Some(token) = self.user.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            token.cancel();
+        }
+        self.cancel_auto_restart();
+        self.rotate_signal();
+    }
+
+    fn rotate_signal(&self) {
+        let mut slot = self.signal.lock().unwrap_or_else(|e| e.into_inner());
+        slot.cancel();
+        *slot = CancellationToken::new();
+    }
+
+    fn cancel_auto_restart(&self) {
+        if let Some(token) = self
+            .auto_restart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
+    }
+
+    fn delay_child_token(&self) -> CancellationToken {
+        self.signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
 #[derive(Clone)]
 pub struct CoreSupervisor {
     paths: AppPaths,
@@ -332,7 +397,7 @@ pub struct CoreSupervisor {
     cmd_tx: mpsc::Sender<ActorCommand>,
     status: Arc<RwLock<CoreStatus>>,
     events: async_channel::Receiver<CoreRuntimeEvent>,
-    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    tokens: LifecycleTokens,
     logs_slot: Arc<Mutex<Option<LogBuffer>>>,
     settings_slot: Arc<RwLock<CoreSettingsSnapshot>>,
     fault_hooks: Arc<SupervisorFaultHooks>,
@@ -382,7 +447,7 @@ impl CoreSupervisor {
         }));
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
-        let active_cancel = Arc::new(Mutex::new(None));
+        let tokens = LifecycleTokens::default();
         let logs_slot = Arc::new(Mutex::new(None));
         let settings_slot = Arc::new(RwLock::new(initial_snapshot.clone()));
 
@@ -403,7 +468,7 @@ impl CoreSupervisor {
             desired_running: false,
             logs_slot: logs_slot.clone(),
             settings_slot: settings_slot.clone(),
-            active_cancel: active_cancel.clone(),
+            tokens: tokens.clone(),
         };
 
         let task = tokio::spawn(run_actor(inner));
@@ -413,7 +478,7 @@ impl CoreSupervisor {
             cmd_tx,
             status,
             events: event_rx,
-            active_cancel,
+            tokens,
             logs_slot,
             settings_slot,
             fault_hooks,
@@ -443,10 +508,7 @@ impl CoreSupervisor {
 
     /// Cancels the currently running lifecycle operation token (used by UI cancellation and tests).
     pub fn cancel_inflight_operation(&self) {
-        let slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(token) = slot.as_ref() {
-            token.cancel();
-        }
+        self.tokens.cancel_inflight();
     }
 
     pub fn logs_tail(&self, max_lines: usize) -> Vec<String> {
@@ -463,13 +525,7 @@ impl CoreSupervisor {
     }
 
     fn next_token(&self) -> CancellationToken {
-        let mut slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = slot.take() {
-            prev.cancel();
-        }
-        let token = CancellationToken::new();
-        *slot = Some(token.clone());
-        token
+        self.tokens.next_user_token()
     }
 
     pub async fn start(&self, input: CandidateInput) -> Result<CoreStatus, SupervisorError> {
@@ -527,12 +583,7 @@ impl CoreSupervisor {
     }
 
     pub async fn stop(&self) -> Result<CoreStatus, SupervisorError> {
-        {
-            let slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(token) = slot.as_ref() {
-                token.cancel();
-            }
-        }
+        self.tokens.cancel_inflight();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::Stop { reply: reply_tx })
@@ -542,12 +593,7 @@ impl CoreSupervisor {
     }
 
     pub async fn shutdown(&self) -> Result<CoreStatus, SupervisorError> {
-        {
-            let slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(token) = slot.as_ref() {
-                token.cancel();
-            }
-        }
+        self.tokens.cancel_inflight();
         let (reply_tx, reply_rx) = oneshot::channel();
         let _ = self
             .cmd_tx
@@ -753,7 +799,7 @@ struct SupervisorInner {
     desired_running: bool,
     logs_slot: Arc<Mutex<Option<LogBuffer>>>,
     settings_slot: Arc<RwLock<CoreSettingsSnapshot>>,
-    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    tokens: LifecycleTokens,
 }
 
 fn ensure_status_running_generation(
@@ -973,7 +1019,6 @@ impl SupervisorInner {
     }
 
     fn restore_status_after_cancel(&mut self) {
-        self.desired_running = false;
         let state = self.runtime_store.load_state().ok();
         let pending_error = state
             .as_ref()
@@ -981,15 +1026,38 @@ impl SupervisorInner {
             .and_then(|p| p.recovery_error.as_ref())
             .is_some();
         if pending_error || !self.failed_cleanup.is_empty() {
+            self.desired_running = false;
+            let live_pid = self.running.as_ref().map(|i| i.pid);
             self.update_status(|s| {
                 s.state = CoreState::Crashed {
                     last_core_generation: s.last_core_generation.clone(),
                 };
                 s.desired_running = false;
-                s.pid = None;
+                s.pid = live_pid.or(s.pid);
             });
             return;
         }
+        if let Some(inst) = self.running.as_ref() {
+            let core_gen = inst.core_generation.to_string();
+            let pid = inst.pid;
+            let mixed = inst.mixed_port;
+            let ctrl = inst.controller_port;
+            let active_gen = state.and_then(|s| s.active_config_generation);
+            self.update_status(|s| {
+                s.state = CoreState::Running {
+                    core_generation: core_gen,
+                };
+                s.desired_running = true;
+                s.pid = Some(pid);
+                s.mixed_port = Some(mixed);
+                s.controller_port = Some(ctrl);
+                if active_gen.is_some() {
+                    s.active_config_generation = active_gen;
+                }
+            });
+            return;
+        }
+        self.desired_running = false;
         let active_gen = state.and_then(|s| s.active_config_generation);
         self.update_status(|s| {
             s.state = CoreState::Stopped;
@@ -1000,19 +1068,8 @@ impl SupervisorInner {
         });
     }
 
-    fn register_lifecycle_cancel(&self) -> CancellationToken {
-        let token = CancellationToken::new();
-        let mut slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = slot.take() {
-            prev.cancel();
-        }
-        *slot = Some(token.clone());
-        token
-    }
-
     fn delay_cancel_token(&self) -> CancellationToken {
-        let slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().map(|t| t.child_token()).unwrap_or_default()
+        self.tokens.delay_child_token()
     }
 
     fn spawn_delay_test(
@@ -2914,7 +2971,7 @@ impl SupervisorInner {
             return false;
         }
 
-        let cancel = self.register_lifecycle_cancel();
+        let cancel = self.tokens.register_auto_restart();
         let mut attempt: u32 = 1;
         loop {
             if cancel.is_cancelled() || !self.desired_running {
@@ -3133,4 +3190,41 @@ pub(crate) fn redact_for_error(text: &str, secret: &str) -> String {
         vec![secret]
     };
     crate::logs::redact_line(text, &secrets)
+}
+
+#[cfg(test)]
+mod token_order_tests {
+    use super::*;
+
+    #[test]
+    fn user_enqueued_before_auto_restart_keeps_user_token_alive() {
+        let tokens = LifecycleTokens::default();
+        let user = tokens.next_user_token();
+        let auto = tokens.register_auto_restart();
+        assert!(
+            !user.is_cancelled(),
+            "register_auto_restart must never cancel an already-issued user token"
+        );
+        assert!(!auto.is_cancelled());
+        tokens.cancel_inflight();
+        assert!(user.is_cancelled());
+        assert!(auto.is_cancelled());
+    }
+
+    #[test]
+    fn auto_restart_before_user_command_gets_cancelled_but_not_new_user_token() {
+        let tokens = LifecycleTokens::default();
+        let auto = tokens.register_auto_restart();
+        let user = tokens.next_user_token();
+        assert!(
+            auto.is_cancelled(),
+            "new user command supersedes auto-restart"
+        );
+        assert!(
+            !user.is_cancelled(),
+            "fresh user token must start uncancelled"
+        );
+        tokens.cancel_inflight();
+        assert!(user.is_cancelled());
+    }
 }
