@@ -64,6 +64,7 @@ struct FakeBackend {
     fail_refresh: bool,
     fail_refreshes_remaining: usize,
     write_calls: usize,
+    write_order: Vec<ProxyKey>,
     fail_before_write: Option<usize>,
     fail_after_write: Option<usize>,
     external_touch_on_write: Option<(ProxyKey, Option<RegistryValue>)>,
@@ -96,6 +97,7 @@ impl ProxyBackend for FakeBackend {
 
     fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()> {
         self.write_calls += 1;
+        self.write_order.push(key);
         let call = self.write_calls;
         if let Some(home) = &self.home_for_journal_check {
             let state = SysproxyStateStore::under_home(home).load()?;
@@ -177,14 +179,171 @@ fn bypass_ensures_required_entries_once() {
     assert_eq!(out, "foo.local;LOCALHOST;<local>;127.*");
     let out2 = ensure_local_bypass("");
     assert_eq!(out2, "<local>;localhost;127.*");
-    let out3 = ensure_local_bypass("<LOCAL>;localhost;127.0.0.1");
-    assert_eq!(out3, "<LOCAL>;localhost;127.0.0.1");
+    let out3 = ensure_local_bypass("<LOCAL>;localhost;127.*");
+    assert_eq!(out3, "<LOCAL>;localhost;127.*");
+    // Partial loopback, CIDR text (unsupported by WinINET), and 127.*-prefixed domains
+    // must never satisfy the full loopback wildcard requirement.
+    for partial in [
+        "127.0.0.1",
+        "127.0.0.2",
+        "127.0.0.0/8",
+        "127.evil.example.com",
+        "127.example.org",
+        "127.1.2.3.example.com",
+    ] {
+        let out = ensure_local_bypass(partial);
+        assert_eq!(
+            out,
+            format!("{partial};<local>;localhost;127.*"),
+            "{partial} must not count as 127.* loopback bypass"
+        );
+    }
     assert!(ProxySnapshot::for_local_proxy(0, "").is_err());
     let snap = ProxySnapshot::for_local_proxy(7890, "x").unwrap();
     assert_eq!(
         snap.proxy_server,
         Some(RegistryValue::RegSz("127.0.0.1:7890".to_string()))
     );
+}
+
+#[test]
+fn proxy_write_order_places_enable_last_and_disable_first() {
+    let enabled = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    assert_eq!(
+        proxy_write_order(&enabled),
+        [
+            ProxyKey::ProxyServer,
+            ProxyKey::ProxyOverride,
+            ProxyKey::ProxyEnable
+        ]
+    );
+    let disabled = original_snapshot();
+    assert_eq!(
+        proxy_write_order(&disabled),
+        [
+            ProxyKey::ProxyEnable,
+            ProxyKey::ProxyServer,
+            ProxyKey::ProxyOverride
+        ]
+    );
+    for nonzero in [2u32, 3, 0x8000_0000, u32::MAX] {
+        let mut snap = original_snapshot();
+        snap.proxy_enable = Some(RegistryValue::Dword(nonzero));
+        assert_eq!(
+            proxy_write_order(&snap),
+            [
+                ProxyKey::ProxyServer,
+                ProxyKey::ProxyOverride,
+                ProxyKey::ProxyEnable
+            ],
+            "Dword({nonzero}) is enabled and must write ProxyEnable last"
+        );
+    }
+
+    let before = original_snapshot();
+    let rollback_plan =
+        plan_intent_recovery(&before, &before, &enabled, IntentRecoveryMode::Complete).unwrap();
+    assert_eq!(rollback_plan[0].key, ProxyKey::ProxyServer);
+    assert_eq!(rollback_plan[2].key, ProxyKey::ProxyEnable);
+}
+
+#[test]
+fn reentrant_sysproxy_call_rejected_without_deadlock_or_interleave() {
+    struct ReentrantBackend {
+        inner: ProxySnapshot,
+        manager_ptr: *const SysproxyManager,
+        reentered: bool,
+    }
+    impl ProxyBackend for ReentrantBackend {
+        fn read_snapshot(&mut self) -> Result<ProxySnapshot> {
+            Ok(self.inner.clone())
+        }
+        fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()> {
+            self.inner.set(key, value.clone());
+            if !self.reentered {
+                self.reentered = true;
+                let mgr = unsafe { &*self.manager_ptr };
+                let mut other = FakeBackend::new(self.inner.clone());
+                assert!(mgr.apply(&mut other, self.inner.clone()).is_err());
+                assert!(mgr.restore(&mut other).is_err());
+                assert!(mgr.recover_startup(&mut other).is_err());
+            }
+            Ok(())
+        }
+        fn refresh(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = TestDir::new("reentrant");
+    let manager = SysproxyManager::under_home(dir.path());
+    let original = original_snapshot();
+    let target = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    let mut backend = ReentrantBackend {
+        inner: original,
+        manager_ptr: &manager,
+        reentered: false,
+    };
+    let out = manager.apply(&mut backend, target.clone()).unwrap();
+    assert_eq!(out, ApplyOutcome::Applied { snapshot: target });
+}
+
+#[test]
+fn recovery_rejects_restore_intent_mismatching_backup_and_reenters_after_partial_failure() {
+    let dir = TestDir::new("recover-reentry");
+    let original = original_snapshot();
+    let target = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    let mut backend = FakeBackend::new(original.clone());
+    let manager = SysproxyManager::under_home(dir.path());
+    manager.apply(&mut backend, target).unwrap();
+
+    // Restore intent whose target does not match sysproxy_backup must not write anything.
+    let tampered = SysproxyRecoveryState {
+        sysproxy_backup: Some(original.clone()),
+        sysproxy_applied: Some(ProxySnapshot::for_local_proxy(7890, "").unwrap()),
+        sysproxy_write_in_progress: Some(SysproxyWriteIntent {
+            target: ProxySnapshot::for_local_proxy(9999, "evil").unwrap(),
+            before: None,
+            written_keys: vec![],
+            kind: WriteIntentKind::Restore,
+        }),
+        sysproxy_archived_backup: None,
+        sysproxy_refresh_pending: false,
+    };
+    manager.store().save(&tampered).unwrap();
+    let writes_before = backend.write_calls;
+    assert!(manager.recover_startup(&mut backend).is_err());
+    assert_eq!(backend.write_calls, writes_before);
+
+    // Partial failure during recovery writes retains intent; a re-entered recover_startup
+    // finishes cleanly and preserves re-entrancy safety.
+    let dir2 = TestDir::new("recover-partial-reentry");
+    let manager2 = SysproxyManager::under_home(dir2.path());
+    let mut crashed = FakeBackend::new(original.clone());
+    crashed.fail_before_write = Some(2);
+    assert!(
+        manager2
+            .apply(
+                &mut crashed,
+                ProxySnapshot::for_local_proxy(7891, "").unwrap()
+            )
+            .is_err()
+    );
+    crashed.fail_before_write = Some(crashed.write_calls + 1);
+    assert!(manager2.recover_startup(&mut crashed).is_err());
+    assert!(
+        manager2
+            .recovery_state()
+            .unwrap()
+            .sysproxy_write_in_progress
+            .is_some()
+    );
+    crashed.fail_before_write = None;
+    assert!(matches!(
+        manager2.recover_startup(&mut crashed).unwrap(),
+        RecoveryOutcome::IntentRolledBack { .. }
+    ));
+    assert_eq!(crashed.current, original);
 }
 
 #[test]
@@ -224,7 +383,7 @@ fn apply_persists_backup_and_journal_before_writes() {
             .as_ref()
             .unwrap()
             .written_keys,
-        vec![ProxyKey::ProxyEnable]
+        vec![ProxyKey::ProxyServer]
     );
 
     let state = manager.recovery_state().unwrap();
@@ -433,9 +592,9 @@ fn crash_before_second_key_rolls_back_cleanly_on_restart() {
         .unwrap()
         .sysproxy_write_in_progress
         .unwrap();
-    assert_eq!(partial_intent.written_keys, vec![ProxyKey::ProxyEnable]);
-    assert_eq!(backend.current.proxy_enable, target.proxy_enable);
-    assert_eq!(backend.current.proxy_server, original.proxy_server);
+    assert_eq!(partial_intent.written_keys, vec![ProxyKey::ProxyServer]);
+    assert_eq!(backend.current.proxy_server, target.proxy_server);
+    assert_eq!(backend.current.proxy_enable, original.proxy_enable);
 
     let mut restarted_backend = FakeBackend::new(backend.current.clone());
     let restarted_manager = SysproxyManager::under_home(dir.path());
@@ -478,8 +637,9 @@ fn crash_after_write_before_journal_flush_still_rolls_back() {
         .unwrap()
         .sysproxy_write_in_progress
         .unwrap();
-    assert_eq!(intent.written_keys, vec![ProxyKey::ProxyEnable]);
+    assert_eq!(intent.written_keys, vec![ProxyKey::ProxyServer]);
     assert_eq!(backend.current.proxy_server, target.proxy_server);
+    assert_eq!(backend.current.proxy_override, target.proxy_override);
 
     let recovered = manager.recover_startup(&mut backend).unwrap();
     assert_eq!(
@@ -1021,4 +1181,157 @@ fn restore_recovers_noncanonical_sz_snapshot_bytes() {
         }
     }
     assert_eq!(simulated_disk, original);
+}
+
+#[test]
+fn apply_refresh_only_failure_then_recover_startup_restores_backup() {
+    let dir = TestDir::new("apply-refresh-only-fail");
+    let original = original_snapshot();
+    let target = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    let mut backend = FakeBackend::new(original.clone());
+    let manager = SysproxyManager::under_home(dir.path());
+
+    backend.fail_refreshes_remaining = 1;
+    assert!(manager.apply(&mut backend, target.clone()).is_err());
+    assert_eq!(backend.current, target);
+    let mid = manager.recovery_state().unwrap();
+    assert_eq!(mid.sysproxy_applied, Some(target.clone()));
+    assert_eq!(mid.sysproxy_backup, Some(original.clone()));
+    assert!(mid.sysproxy_write_in_progress.is_none());
+    assert!(mid.sysproxy_refresh_pending);
+
+    // Healthy backend (simulating restarted actor): recover_startup must retry refresh AND
+    // continue startup reconciliation to restore the original backup on this single call.
+    let mut restarted = FakeBackend::new(backend.current.clone());
+    let outcome = manager.recover_startup(&mut restarted).unwrap();
+    assert_eq!(
+        outcome,
+        RecoveryOutcome::BackupRestored {
+            snapshot: original.clone()
+        }
+    );
+    assert_eq!(restarted.current, original);
+    let after = manager.recovery_state().unwrap();
+    assert!(after.sysproxy_applied.is_none());
+    assert!(after.sysproxy_backup.is_none());
+    assert!(!after.sysproxy_refresh_pending);
+    assert!(after.sysproxy_write_in_progress.is_none());
+
+    assert_eq!(
+        manager.recover_startup(&mut restarted).unwrap(),
+        RecoveryOutcome::Clean
+    );
+
+    // Also when pending refresh itself fails once during recover_startup, state is kept and a
+    // subsequent healthy recover_startup still restores backup.
+    let dir2 = TestDir::new("apply-refresh-retry-fails-again");
+    let manager2 = SysproxyManager::under_home(dir2.path());
+    let mut backend2 = FakeBackend::new(original.clone());
+    backend2.fail_refreshes_remaining = 2;
+    assert!(manager2.apply(&mut backend2, target.clone()).is_err());
+    assert!(manager2.recover_startup(&mut backend2).is_err());
+    assert!(manager2.recovery_state().unwrap().sysproxy_refresh_pending);
+    assert_eq!(backend2.current, target);
+    let out2 = manager2.recover_startup(&mut backend2).unwrap();
+    assert_eq!(
+        out2,
+        RecoveryOutcome::BackupRestored {
+            snapshot: original.clone()
+        }
+    );
+    assert_eq!(backend2.current, original);
+}
+
+#[test]
+fn restore_intent_missing_or_mismatched_backup_or_before_rejected_with_zero_writes() {
+    let original = original_snapshot();
+    let applied = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    let other = ProxySnapshot::for_local_proxy(7891, "").unwrap();
+
+    for state in [
+        // Missing backup entirely.
+        SysproxyRecoveryState {
+            sysproxy_backup: None,
+            sysproxy_applied: Some(applied.clone()),
+            sysproxy_write_in_progress: Some(SysproxyWriteIntent {
+                target: original.clone(),
+                before: Some(applied.clone()),
+                written_keys: vec![],
+                kind: WriteIntentKind::Restore,
+            }),
+            ..SysproxyRecoveryState::default()
+        },
+        // Backup differs from intent target.
+        SysproxyRecoveryState {
+            sysproxy_backup: Some(other.clone()),
+            sysproxy_applied: Some(applied.clone()),
+            sysproxy_write_in_progress: Some(SysproxyWriteIntent {
+                target: original.clone(),
+                before: Some(applied.clone()),
+                written_keys: vec![],
+                kind: WriteIntentKind::Restore,
+            }),
+            ..SysproxyRecoveryState::default()
+        },
+        // before differs from sysproxy_applied.
+        SysproxyRecoveryState {
+            sysproxy_backup: Some(original.clone()),
+            sysproxy_applied: Some(applied.clone()),
+            sysproxy_write_in_progress: Some(SysproxyWriteIntent {
+                target: original.clone(),
+                before: Some(other),
+                written_keys: vec![],
+                kind: WriteIntentKind::Restore,
+            }),
+            ..SysproxyRecoveryState::default()
+        },
+    ] {
+        let dir = TestDir::new("restore-bad-intent");
+        let manager = SysproxyManager::under_home(dir.path());
+        manager.store().save(&state).unwrap();
+        let mut backend = FakeBackend::new(applied.clone());
+        let writes_before = backend.write_calls;
+        let refreshes_before = backend.refreshes;
+        assert!(manager.recover_startup(&mut backend).is_err());
+        assert_eq!(
+            backend.write_calls, writes_before,
+            "must not write registry"
+        );
+        assert_eq!(backend.refreshes, refreshes_before, "must not refresh");
+        assert_eq!(backend.current, applied);
+        assert!(
+            manager
+                .recovery_state()
+                .unwrap()
+                .sysproxy_write_in_progress
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn restore_to_nonzero_dword_proxy_enable_writes_enable_last() {
+    let dir = TestDir::new("restore-nonzero-enable-order");
+    let original = ProxySnapshot {
+        proxy_enable: Some(RegistryValue::Dword(2)),
+        proxy_server: Some(RegistryValue::RegSz("127.0.0.1:7777".to_string())),
+        proxy_override: Some(RegistryValue::RegSz("<local>".to_string())),
+    };
+    let target = ProxySnapshot::for_local_proxy(7890, "").unwrap();
+    let mut backend = FakeBackend::new(original.clone());
+    let manager = SysproxyManager::under_home(dir.path());
+    manager.apply(&mut backend, target).unwrap();
+
+    backend.write_order.clear();
+    manager.restore(&mut backend).unwrap();
+    assert_eq!(backend.current, original);
+    assert_eq!(
+        backend.write_order,
+        vec![
+            ProxyKey::ProxyServer,
+            ProxyKey::ProxyOverride,
+            ProxyKey::ProxyEnable
+        ],
+        "restoring Dword(2) ProxyEnable must enable after server and bypass"
+    );
 }

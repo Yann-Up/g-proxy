@@ -41,27 +41,48 @@ pub fn current_user_sid() -> anyhow::Result<String> {
 
         let mut needed = 0u32;
         let _ = GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
+        const MAX_TOKEN_INFO_BYTES: usize = 1024 * 1024;
+        if (needed as usize) < size_of::<TOKEN_USER>() || (needed as usize) > MAX_TOKEN_INFO_BYTES {
             return Err(io::Error::last_os_error())
-                .context("GetTokenInformation size query failed");
+                .context("GetTokenInformation size query returned out-of-bounds size");
         }
 
         let word_size = size_of::<usize>();
-        let mut buffer = vec![0usize; (needed as usize).div_ceil(word_size)];
+        let capacity_bytes = (needed as usize).div_ceil(word_size) * word_size;
+        let mut buffer = vec![0usize; capacity_bytes / word_size];
+        let mut returned = 0u32;
         if GetTokenInformation(
             token.0,
             TokenUser,
             buffer.as_mut_ptr().cast::<c_void>(),
-            (buffer.len() * word_size) as u32,
-            &mut needed,
+            capacity_bytes as u32,
+            &mut returned,
         ) == 0
         {
             return Err(io::Error::last_os_error()).context("GetTokenInformation failed");
         }
+        if (returned as usize) < size_of::<TOKEN_USER>() || (returned as usize) > capacity_bytes {
+            bail!("GetTokenInformation returned invalid byte count {returned}");
+        }
 
-        let sid = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-        if sid.is_null() {
-            bail!("token user SID is null");
+        let sid: windows_sys::Win32::Security::PSID = ptr::read(
+            (buffer.as_ptr() as *const u8)
+                .add(std::mem::offset_of!(TOKEN_USER, User.Sid))
+                .cast::<windows_sys::Win32::Security::PSID>(),
+        );
+        if sid.is_null()
+            || windows_sys::Win32::Security::IsValidSid(sid) == 0
+            || windows_sys::Win32::Security::GetLengthSid(sid) == 0
+        {
+            bail!("token user SID is null or invalid");
+        }
+        let sid_len =
+            crate::privilege::acl::validated_sid_length(sid).context("token user SID invalid")?;
+        let buf_start = buffer.as_ptr() as usize;
+        let buf_end = buf_start + (returned as usize).min(capacity_bytes);
+        let sid_start = sid as usize;
+        if sid_start < buf_start || sid_start > buf_end || sid_len > buf_end - sid_start {
+            bail!("token user SID lies outside token information buffer");
         }
 
         let mut sid_string: PWSTR = ptr::null_mut();
@@ -72,16 +93,22 @@ pub fn current_user_sid() -> anyhow::Result<String> {
             bail!("ConvertSidToStringSidW returned a null string");
         }
 
-        let converted = wide_to_string(sid_string);
+        let converted = wide_to_string(sid_string, 256);
         let _ = LocalFree(sid_string.cast::<c_void>());
         converted
     }
 }
 
-unsafe fn wide_to_string(ptr: PWSTR) -> anyhow::Result<String> {
+unsafe fn wide_to_string(ptr: PWSTR, max_units: usize) -> anyhow::Result<String> {
+    if ptr.is_null() {
+        bail!("wide string pointer is null");
+    }
     let mut len = 0usize;
-    while unsafe { *ptr.add(len) } != 0 {
+    while len < max_units && unsafe { *ptr.add(len) } != 0 {
         len += 1;
+    }
+    if len == max_units {
+        bail!("wide string is not NUL-terminated within {max_units} units");
     }
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     String::from_utf16(slice).context("SID string is not valid UTF-16")

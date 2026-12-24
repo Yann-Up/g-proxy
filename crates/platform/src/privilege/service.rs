@@ -343,6 +343,10 @@ impl ScmBackend for WindowsScmBackend {
     }
 
     fn query_service_config(&self, service_name: &str) -> Result<ServiceConfigInfo, u32> {
+        const MAX_SERVICE_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+        const ERROR_INVALID_DATA_CODE: u32 = 13;
+        const _: () =
+            assert!(std::mem::align_of::<QUERY_SERVICE_CONFIGW>() <= std::mem::align_of::<usize>());
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_QUERY_CONFIG)?;
         unsafe {
@@ -350,38 +354,59 @@ impl ScmBackend for WindowsScmBackend {
             let first = QueryServiceConfigW(service.0, ptr::null_mut(), 0, &mut needed);
             if first == 0 {
                 let code = GetLastError();
-                if code != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+                if code != ERROR_INSUFFICIENT_BUFFER
+                    || needed == 0
+                    || (needed as usize) > MAX_SERVICE_CONFIG_BYTES
+                {
                     return Err(code);
                 }
             }
-            let mut buf = vec![0u8; needed.max(1024) as usize];
-            loop {
+            let initial_bytes = (needed.max(1024) as usize)
+                .max(size_of::<QUERY_SERVICE_CONFIGW>())
+                .min(MAX_SERVICE_CONFIG_BYTES);
+            let word_size = size_of::<usize>();
+            let mut buf = vec![0usize; initial_bytes.div_ceil(word_size)];
+            let valid_bytes = loop {
+                let byte_capacity = buf.len() * word_size;
                 let mut required = 0u32;
                 let ok = QueryServiceConfigW(
                     service.0,
                     buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
-                    buf.len() as u32,
+                    byte_capacity as u32,
                     &mut required,
                 );
                 if ok != 0 {
-                    break;
+                    let valid = if required == 0 {
+                        byte_capacity
+                    } else {
+                        (required as usize).min(byte_capacity)
+                    };
+                    if valid < size_of::<QUERY_SERVICE_CONFIGW>() {
+                        return Err(ERROR_INVALID_DATA_CODE);
+                    }
+                    break valid;
                 }
                 let code = GetLastError();
+                let required_usize = required as usize;
                 if code == ERROR_INSUFFICIENT_BUFFER
-                    && required as usize > buf.len()
-                    && buf.len() < 16 * 1024 * 1024
+                    && required_usize > byte_capacity
+                    && required_usize <= MAX_SERVICE_CONFIG_BYTES
                 {
-                    buf.resize(required as usize, 0);
+                    buf.resize(required_usize.div_ceil(word_size), 0);
                     continue;
                 }
                 return Err(code);
-            }
-            let raw = &*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            };
+            let raw = ptr::read(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>());
+            let buf_start = buf.as_ptr() as usize;
+            let buf_end = buf_start + valid_bytes;
             Ok(ServiceConfigInfo {
-                binary_path: bounded_wide_to_string(raw.lpBinaryPathName).ok_or(13u32)?,
+                binary_path: bounded_wide_in_buffer(raw.lpBinaryPathName, buf_start, buf_end)
+                    .ok_or(ERROR_INVALID_DATA_CODE)?,
                 service_type: raw.dwServiceType,
                 start_type: raw.dwStartType,
-                display_name: bounded_wide_to_string(raw.lpDisplayName).unwrap_or_default(),
+                display_name: bounded_wide_in_buffer(raw.lpDisplayName, buf_start, buf_end)
+                    .unwrap_or_default(),
             })
         }
     }
@@ -425,6 +450,9 @@ impl ScmBackend for WindowsScmBackend {
             {
                 return Err(GetLastError());
             }
+            if (needed as usize) < size_of::<SERVICE_STATUS_PROCESS>() {
+                return Err(13);
+            }
             Ok(ServiceStatusInfo {
                 state: ServiceState::from_raw(raw.dwCurrentState),
                 process_id: raw.dwProcessId,
@@ -447,17 +475,23 @@ impl ScmBackend for WindowsScmBackend {
     }
 }
 
-unsafe fn bounded_wide_to_string(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
+fn bounded_wide_in_buffer(ptr: *const u16, buf_start: usize, buf_end: usize) -> Option<String> {
+    let addr = ptr as usize;
+    if ptr.is_null()
+        || !addr.is_multiple_of(std::mem::align_of::<u16>())
+        || addr < buf_start
+        || addr >= buf_end
+    {
         return None;
     }
-    let mut len = 0usize;
-    while len < 32768 {
-        if unsafe { *ptr.add(len) } == 0 {
-            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-            return String::from_utf16(slice).ok();
+    let max_units = ((buf_end - addr) / size_of::<u16>()).min(32768);
+    let mut units = Vec::with_capacity(max_units.min(256));
+    for i in 0..max_units {
+        let unit = unsafe { ptr.add(i).read() };
+        if unit == 0 {
+            return String::from_utf16(&units).ok();
         }
-        len += 1;
+        units.push(unit);
     }
     None
 }

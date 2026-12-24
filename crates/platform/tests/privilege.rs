@@ -9,12 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui_proxy_platform::current_user_sid;
 use gpui_proxy_platform::privilege::acl::LocalSecurityDescriptor;
 use gpui_proxy_platform::privilege::*;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_CANCELLED, GENERIC_READ, GENERIC_WRITE, LocalFree,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, LocalFree};
+use windows_sys::Win32::Security::{ACL, GetAce, GetSecurityDescriptorDacl, PSID};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_CREATE_PIPE_INSTANCE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Pipes::{
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -891,8 +890,11 @@ fn service_pipe_sddl_and_policy_enforce_user_admin_protected_and_local_only() {
     let sddl = service_pipe_sddl(USER_SID).unwrap();
     assert_eq!(
         sddl,
-        format!("D:P(A;;GA;;;{ADMINISTRATORS_SID})(A;;GA;;;{USER_SID})")
+        format!(
+            "D:P(A;;GA;;;{ADMINISTRATORS_SID})(A;;0x{AUTHORIZED_USER_PIPE_ACCESS:X};;;{USER_SID})"
+        )
     );
+    assert_eq!(AUTHORIZED_USER_PIPE_ACCESS, 0x120083);
 
     for bad_sid in [
         "",
@@ -911,11 +913,88 @@ fn service_pipe_sddl_and_policy_enforce_user_admin_protected_and_local_only() {
     }
 
     let sd = LocalSecurityDescriptor::from_sddl(&sddl).unwrap();
-    let snapshot = sd.snapshot().unwrap();
+    let mut snapshot = sd.snapshot().unwrap();
+    // ConvertStringSecurityDescriptor SDDL without O: leaves owner unset; set SYSTEM owner for
+    // the strict service pipe evaluation.
+    assert_eq!(snapshot.owner_sid, None);
+    snapshot.owner_sid = Some(SYSTEM_SID.to_string());
     let report =
         evaluate_service_pipe_security(&snapshot, PIPE_REJECT_REMOTE_CLIENTS, USER_SID).unwrap();
     assert!(report.protected_dacl && report.rejects_remote_clients);
     assert_eq!(report.allow_ace_count, 2);
+    let user_ace = snapshot.entries.iter().find(|a| a.sid == USER_SID).unwrap();
+    assert_eq!(user_ace.access_mask, AUTHORIZED_USER_PIPE_ACCESS);
+    assert_eq!(user_ace.access_mask & FILE_CREATE_PIPE_INSTANCE, 0);
+    assert_eq!(user_ace.access_mask & WRITE_DAC, 0);
+    assert_eq!(user_ace.access_mask & WRITE_OWNER, 0);
+    assert_eq!(user_ace.access_mask & 0x1000_0000, 0); // GENERIC_ALL
+
+    // Owner missing or user-owned pipe rejected by strict policy.
+    let mut no_owner = snapshot.clone();
+    no_owner.owner_sid = None;
+    assert!(matches!(
+        evaluate_service_pipe_security(&no_owner, PIPE_REJECT_REMOTE_CLIENTS, USER_SID),
+        Err(PipeSecurityError::UntrustedOwner { owner_sid: None })
+    ));
+    let mut user_owner = snapshot.clone();
+    user_owner.owner_sid = Some(USER_SID.to_string());
+    assert!(matches!(
+        evaluate_service_pipe_security(&user_owner, PIPE_REJECT_REMOTE_CLIENTS, USER_SID),
+        Err(PipeSecurityError::UntrustedOwner { .. })
+    ));
+    // Non-elevated unit-test policy can relax only the owner check.
+    assert!(
+        evaluate_service_pipe_security_with_policy(
+            &user_owner,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            USER_SID,
+            &ServicePipeSecurityPolicy {
+                require_trusted_owner: false
+            }
+        )
+        .is_ok()
+    );
+
+    // User ACE with GA / GW / GRGW / 0x4 / WRITE_DAC / WRITE_OWNER / DELETE must all be rejected.
+    for bad_mask in [
+        0x1000_0000u32, // GA
+        0x4000_0000,    // GW
+        0xC000_0000,    // GRGW
+        0x12019f,       // live expanded GRGW includes 0x4
+        0x0000_0004,    // FILE_CREATE_PIPE_INSTANCE
+        0x0004_0002,    // WRITE_DAC + write data
+        0x0008_0002,    // WRITE_OWNER
+        0x0001_0002,    // DELETE
+        0x120083 | 0x4, // minimal + pipe instance creation
+    ] {
+        let mut bad = snapshot.clone();
+        for entry in &mut bad.entries {
+            if entry.sid == USER_SID {
+                entry.access_mask = bad_mask;
+            }
+        }
+        assert!(
+            matches!(
+                evaluate_service_pipe_security(&bad, PIPE_REJECT_REMOTE_CLIENTS, USER_SID),
+                Err(PipeSecurityError::ExcessiveUserAccess { .. })
+            ),
+            "user pipe mask 0x{bad_mask:x} must be rejected as excessive"
+        );
+    }
+
+    // User ACE missing read or write data is insufficient.
+    for insufficient in [0x1u32, 0x2, 0x120081] {
+        let mut bad = snapshot.clone();
+        for entry in &mut bad.entries {
+            if entry.sid == USER_SID {
+                entry.access_mask = insufficient;
+            }
+        }
+        assert!(matches!(
+            evaluate_service_pipe_security(&bad, PIPE_REJECT_REMOTE_CLIENTS, USER_SID),
+            Err(PipeSecurityError::InsufficientUserAccess { .. })
+        ));
+    }
 
     // Remote clients allowed flag -> reject.
     assert_eq!(
@@ -925,7 +1004,7 @@ fn service_pipe_sddl_and_policy_enforce_user_admin_protected_and_local_only() {
 
     // Extra principal (Everyone WD) in DACL -> reject.
     let everyone_sd = LocalSecurityDescriptor::from_sddl(&format!(
-        "D:P(A;;GA;;;S-1-5-32-544)(A;;GA;;;{USER_SID})(A;;GR;;;WD)"
+        "O:SYD:P(A;;GA;;;S-1-5-32-544)(A;;0x120083;;;{USER_SID})(A;;GR;;;WD)"
     ))
     .unwrap();
     let ev_snap = everyone_sd.snapshot().unwrap();
@@ -936,7 +1015,7 @@ fn service_pipe_sddl_and_policy_enforce_user_admin_protected_and_local_only() {
 
     // Unprotected DACL -> reject.
     let unprot_sd = LocalSecurityDescriptor::from_sddl(&format!(
-        "D:(A;;GA;;;{ADMINISTRATORS_SID})(A;;GA;;;{USER_SID})"
+        "O:SYD:(A;;GA;;;{ADMINISTRATORS_SID})(A;;0x120083;;;{USER_SID})"
     ))
     .unwrap();
     assert_eq!(
@@ -950,7 +1029,7 @@ fn service_pipe_sddl_and_policy_enforce_user_admin_protected_and_local_only() {
 
     // Missing Administrators or missing authorized user -> reject.
     let no_admin_sd =
-        LocalSecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;{USER_SID})")).unwrap();
+        LocalSecurityDescriptor::from_sddl(&format!("O:SYD:P(A;;0x120083;;;{USER_SID})")).unwrap();
     assert_eq!(
         evaluate_service_pipe_security(
             &no_admin_sd.snapshot().unwrap(),
@@ -962,7 +1041,8 @@ fn service_pipe_sddl_and_policy_enforce_user_admin_protected_and_local_only() {
         ))
     );
     let no_user_sd =
-        LocalSecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;{ADMINISTRATORS_SID})")).unwrap();
+        LocalSecurityDescriptor::from_sddl(&format!("O:SYD:P(A;;GA;;;{ADMINISTRATORS_SID})"))
+            .unwrap();
     assert!(matches!(
         evaluate_service_pipe_security(
             &no_user_sd.snapshot().unwrap(),
@@ -994,7 +1074,27 @@ fn live_service_pipe_has_expected_acl_rejects_remote_and_accepts_local_authorize
         ..ServicePipeOptions::default()
     };
     let server = create_service_pipe_server(&pipe_name, &sid, &options).unwrap();
-    let report = unsafe { inspect_service_pipe_security(server.handle(), &sid) }.unwrap();
+    // Strict inspection checks owner and minimal DACL. A non-elevated test process owns its pipe
+    // (owner = user SID), which strict production policy must reject; with owner check relaxed
+    // only for the unit test, the DACL/remote policy must pass.
+    let strict = unsafe { inspect_service_pipe_security(server.handle(), &sid) };
+    let report = match strict {
+        Ok(report) => report,
+        Err(PipeSecurityError::UntrustedOwner { owner_sid }) => {
+            assert_eq!(owner_sid.as_deref(), Some(sid.as_str()));
+            unsafe {
+                inspect_service_pipe_security_with_policy(
+                    server.handle(),
+                    &sid,
+                    &ServicePipeSecurityPolicy {
+                        require_trusted_owner: false,
+                    },
+                )
+                .unwrap()
+            }
+        }
+        Err(other) => panic!("unexpected pipe security failure: {other:?}"),
+    };
     assert!(report.protected_dacl);
     assert!(report.rejects_remote_clients);
     assert!(
@@ -1004,23 +1104,9 @@ fn live_service_pipe_has_expected_acl_rejects_remote_and_accepts_local_authorize
             .any(|s| s.eq_ignore_ascii_case(&sid))
     );
 
-    // Authorized user can connect locally; handle is closed without exchanging frames.
-    let wide_name: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let client = CreateFileW(
-            wide_name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            ptr::null(),
-            OPEN_EXISTING,
-            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            ptr::null_mut(),
-        );
-        assert!(
-            !client.is_null() && client != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
-        );
-        let _ = CloseHandle(client);
-    }
+    // Authorized user can connect locally using minimal explicit read/write client helper.
+    let client = open_service_pipe_client(&pipe_name).expect("minimal client open");
+    let _ = client;
 
     // Remote pipe names rejected before creation.
     assert!(matches!(
@@ -1412,4 +1498,539 @@ fn uninstall_reports_deletion_pending_until_removal_is_confirmed() {
         uninstall_service_with(&backend, SERVICE_NAME),
         Err(ServiceError::Os { code: 5, .. })
     ));
+}
+
+#[test]
+fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
+    let sid = current_user_sid().unwrap();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let pipe_name = format!(r"\\.\pipe\gpui-proxy-svc-squat-{}-{id}", std::process::id());
+    let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // 1) Attacker squats pipe name with a plain pipe first.
+    unsafe {
+        let squatter = windows_sys::Win32::System::Pipes::CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            4,
+            4096,
+            4096,
+            1000,
+            ptr::null_mut(),
+        );
+        assert!(squatter != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
+
+        let err = match create_first_service_pipe_server(
+            &pipe_name,
+            &sid,
+            &ServicePipeOptions::default(),
+        ) {
+            Ok(_) => panic!("first-instance creation on squatted pipe must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, PipeSecurityError::Os { .. }),
+            "first-instance creation on squatted pipe name must fail, got {err:?}"
+        );
+        assert!(
+            create_first_service_pipe_server(&pipe_name, &sid, &ServicePipeOptions::default())
+                .is_err()
+        );
+        // Unmodified three-field literal construction still compiles and works.
+        let legacy_opts = ServicePipeOptions {
+            max_instances: 4,
+            io_timeout_ms: 5000,
+            overlapped: true,
+        };
+        assert!(create_first_service_pipe_server(&pipe_name, &sid, &legacy_opts).is_err());
+        let _ = CloseHandle(squatter);
+    }
+
+    // 2) First instance with FILE_FLAG_FIRST_PIPE_INSTANCE succeeds on clean name.
+    let first = create_first_service_pipe_server(&pipe_name, &sid, &ServicePipeOptions::default())
+        .expect("first instance on clean name");
+
+    // Ordinary user without FILE_CREATE_PIPE_INSTANCE cannot spawn extra instances on a pipe
+    // (Windows enforces 0x4 on instance creation); elevated admin/SYSTEM can. Either way no squat.
+    let second_minimal = create_service_pipe_server(
+        &pipe_name,
+        &sid,
+        &ServicePipeOptions {
+            overlapped: true,
+            ..ServicePipeOptions::default()
+        },
+    );
+    if unsafe { inspect_service_pipe_security(first.handle(), &sid) }.is_err() {
+        // Non-elevated test process: minimal DACL denies non-admin instance creation.
+        assert!(
+            matches!(&second_minimal, Err(PipeSecurityError::Os { code: 5, .. })),
+            "non-elevated user must lack FILE_CREATE_PIPE_INSTANCE: {:?}",
+            second_minimal.as_ref().err()
+        );
+    }
+
+    // Custom-SDDL first entry point also forces FIRST_PIPE_INSTANCE; subsequent instances with
+    // first=false succeed when the FIRST instance DACL grants the creator instance rights.
+    let pipe_name_b = format!("{pipe_name}-b");
+    let test_sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;{ADMINISTRATORS_SID})");
+    let first_b = create_first_service_pipe_server_with_sddl(
+        &pipe_name_b,
+        &test_sddl,
+        &ServicePipeOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        create_first_service_pipe_server_with_sddl(
+            &pipe_name_b,
+            &test_sddl,
+            &ServicePipeOptions::default()
+        )
+        .is_err(),
+        "second first-instance call with custom SDDL must fail"
+    );
+    let second = create_service_pipe_server_with_sddl(
+        &pipe_name_b,
+        &test_sddl,
+        &ServicePipeOptions {
+            overlapped: true,
+            ..ServicePipeOptions::default()
+        },
+    );
+    assert!(
+        second.is_ok(),
+        "subsequent instance on test DACL must succeed: {:?}",
+        second.as_ref().err()
+    );
+    drop(second);
+    drop(first_b);
+    drop(second_minimal);
+
+    let live_acl = unsafe { read_handle_acl(first.handle()) }.unwrap();
+    let user_aces: Vec<_> = live_acl
+        .entries
+        .iter()
+        .filter(|e| e.sid.eq_ignore_ascii_case(&sid) && !is_trusted_write_sid(&e.sid))
+        .collect();
+    assert_eq!(user_aces.len(), 1);
+    assert_eq!(user_aces[0].access_mask, AUTHORIZED_USER_PIPE_ACCESS);
+    assert_eq!(
+        user_aces[0].access_mask
+            & (FILE_CREATE_PIPE_INSTANCE | WRITE_DAC | WRITE_OWNER | 0x1000_0000),
+        0
+    );
+    let relaxed = ServicePipeSecurityPolicy {
+        require_trusted_owner: live_acl
+            .owner_sid
+            .as_deref()
+            .is_some_and(is_trusted_write_sid),
+    };
+    let insp = unsafe { inspect_service_pipe_security_with_policy(first.handle(), &sid, &relaxed) };
+    assert!(
+        insp.is_ok(),
+        "inspect failed: {insp:?}, snapshot={live_acl:?}"
+    );
+}
+
+#[test]
+fn acl_and_sid_parsers_reject_corrupt_sizes_and_sids_without_oob() {
+    use gpui_proxy_platform::privilege::acl::snapshot_from_security_descriptor;
+    unsafe {
+        assert_eq!(
+            snapshot_from_security_descriptor(ptr::null_mut()).unwrap_err(),
+            gpui_proxy_platform::privilege::SecurityDescriptorError::NullDescriptor
+        );
+        // Non-null garbage bytes are rejected by IsValidSecurityDescriptor, never parsed as SD.
+        let garbage = vec![u64::MAX; 64];
+        assert!(
+            snapshot_from_security_descriptor(garbage.as_ptr() as *mut std::ffi::c_void).is_err()
+        );
+    }
+
+    let user_sid = current_user_sid().unwrap();
+    let sd = LocalSecurityDescriptor::from_sddl(&service_pipe_sddl(&user_sid).unwrap()).unwrap();
+    let sd_bytes =
+        unsafe { windows_sys::Win32::Security::GetSecurityDescriptorLength(sd.as_ptr()) as usize };
+    assert!(sd_bytes > 64);
+
+    // Case A: ACE AceSize too small (< 8 bytes).
+    let mut aligned_copy = vec![0usize; sd_bytes.div_ceil(size_of::<usize>())];
+    unsafe {
+        ptr::copy_nonoverlapping(
+            sd.as_ptr().cast::<u8>(),
+            aligned_copy.as_mut_ptr().cast::<u8>(),
+            sd_bytes,
+        );
+        let sd_copy = aligned_copy.as_mut_ptr().cast::<std::ffi::c_void>();
+        let mut present = 0i32;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0i32;
+        assert_ne!(
+            GetSecurityDescriptorDacl(sd_copy, &mut present, &mut dacl, &mut defaulted),
+            0
+        );
+        let mut ace_ptr: *mut std::ffi::c_void = ptr::null_mut();
+        assert_ne!(GetAce(dacl, 0, &mut ace_ptr), 0);
+        let ace_off = (ace_ptr as usize) - (sd_copy as usize);
+        // AceSize field is at ACE offset 2 (u16). 4 is header-only size, invalid for allow ACE.
+        ptr::write_unaligned((sd_copy as *mut u8).add(ace_off + 2).cast::<u16>(), 4);
+        assert!(
+            snapshot_from_security_descriptor(sd_copy).is_err(),
+            "truncated AceSize must be rejected"
+        );
+
+        // Case B: restore original SD bytes then corrupt SID SubAuthorityCount beyond Windows max (15).
+        ptr::copy_nonoverlapping(
+            sd.as_ptr().cast::<u8>(),
+            aligned_copy.as_mut_ptr().cast::<u8>(),
+            sd_bytes,
+        );
+        assert_ne!(GetAce(dacl, 0, &mut ace_ptr), 0);
+        let sid_ptr = (ace_ptr as *mut u8).add(8) as PSID;
+        assert!(!sid_ptr.is_null());
+        sid_ptr.cast::<u8>().add(1).write(200u8);
+        assert!(
+            snapshot_from_security_descriptor(sd_copy).is_err(),
+            "oversized SubAuthorityCount must be rejected before SID serialization"
+        );
+    }
+}
+
+#[test]
+fn scm_query_config_live_uses_aligned_bounded_buffer() {
+    // Standard Windows EventLog service is readable without elevation and exercises the
+    // aligned buffer + bounded UTF-16 pointer readers in query_service_config.
+    let info = WindowsScmBackend
+        .query_service_config("EventLog")
+        .expect("query built-in EventLog service config");
+    assert!(
+        info.binary_path.contains(".exe"),
+        "binary path: {}",
+        info.binary_path
+    );
+    assert_ne!(info.service_type, 0);
+
+    let missing = WindowsScmBackend.query_service_config("gpui-proxy-no-such-svc-xyz");
+    assert_eq!(missing.unwrap_err(), 1060);
+}
+
+#[test]
+fn service_paths_discover_uses_known_folders_not_env_vars() {
+    let baseline = ServicePaths::discover().unwrap();
+    assert!(validate_absolute_disk_path(&baseline.program_files_root).is_ok());
+    assert!(validate_absolute_disk_path(&baseline.program_data_root).is_ok());
+
+    let old_pf = std::env::var_os("ProgramFiles");
+    let old_pd = std::env::var_os("ProgramData");
+    unsafe {
+        std::env::set_var("ProgramFiles", r"C:\spoofed-pf\evil");
+        std::env::set_var("ProgramData", r"C:\spoofed-pd\evil");
+    }
+    let spoofed = ServicePaths::discover();
+    unsafe {
+        match old_pf {
+            Some(v) => std::env::set_var("ProgramFiles", v),
+            None => std::env::remove_var("ProgramFiles"),
+        }
+        match old_pd {
+            Some(v) => std::env::set_var("ProgramData", v),
+            None => std::env::remove_var("ProgramData"),
+        }
+    }
+    assert_eq!(spoofed.unwrap(), baseline);
+}
+
+#[test]
+fn program_data_ancestor_policy_and_handle_chain_checks() {
+    // ProgramData root allows stock Users create-file/create-subdir (0x116) but rejects delete-child,
+    // WRITE_DAC, WRITE_OWNER, DELETE; child directories require strict admin/SYSTEM policy.
+    let pd_root = AclSnapshot {
+        owner_sid: Some(SYSTEM_SID.to_string()),
+        dacl_present: true,
+        dacl_protected: false,
+        dacl_defaulted: false,
+        entries: vec![
+            AceEntry::allowed(SYSTEM_SID, 0x1F01FF),
+            AceEntry::allowed(ADMINISTRATORS_SID, 0x1F01FF),
+            AceEntry::allowed(USERS_SID, 0x120089),
+            AceEntry {
+                sid: USERS_SID.to_string(),
+                access_mask: 0x116,
+                ace_type: 0,
+                ace_flags: 2, // CONTAINER_INHERIT_ACE, not INHERIT_ONLY
+            },
+            AceEntry {
+                sid: CREATOR_OWNER_SID.to_string(),
+                access_mask: 0x1F01FF,
+                ace_type: 0,
+                ace_flags: 0xB, // OI | CI | IO
+            },
+        ],
+    };
+    assert!(evaluate_program_data_root_acl(&pd_root).is_ok());
+    for bad_mask in [0x40u32, 0x10000, 0x40000, 0x80000, 0x4000_0000, 0x1000_0000] {
+        let mut bad = pd_root.clone();
+        bad.entries.push(AceEntry::allowed(USERS_SID, bad_mask));
+        assert!(
+            evaluate_program_data_root_acl(&bad).is_err(),
+            "mask {bad_mask:#x} must fail"
+        );
+    }
+
+    let strict_child = clean_acl(
+        ADMINISTRATORS_SID,
+        vec![
+            AceEntry::allowed(ADMINISTRATORS_SID, 0x1F01FF),
+            AceEntry::allowed(SYSTEM_SID, 0x1F01FF),
+        ],
+    );
+    let root = PathBuf::from(r"C:\");
+    let pd = PathBuf::from(r"C:\ProgramData");
+    let app = PathBuf::from(r"C:\ProgramData\gpui-proxy");
+    let svc = PathBuf::from(r"C:\ProgramData\gpui-proxy\service");
+    let mut c_root_acl = pd_root.clone();
+    c_root_acl.entries.retain(|e| e.access_mask != 0x116);
+    c_root_acl.owner_sid = Some(TRUSTED_INSTALLER_SID.to_string());
+    let chain = vec![
+        (root, c_root_acl),
+        (pd.clone(), pd_root.clone()),
+        (app.clone(), strict_child.clone()),
+        (svc.clone(), strict_child.clone()),
+    ];
+    assert!(
+        evaluate_ancestor_chain_with_policy(
+            &chain,
+            &pd,
+            ProtectedRootKind::ProgramData,
+            ProtectedAclPolicy::default()
+        )
+        .is_ok()
+    );
+
+    // Live handle-based ancestor chain on stock ProgramData root and ProgramFiles root.
+    validate_ancestor_chain_by_handle(
+        &pd,
+        &pd,
+        ProtectedRootKind::ProgramData,
+        ProtectedAclPolicy::default(),
+    )
+    .unwrap();
+    let pf = PathBuf::from(r"C:\Program Files");
+    validate_ancestor_chain_by_handle(
+        &pf,
+        &pf,
+        ProtectedRootKind::ProgramFiles,
+        ProtectedAclPolicy::default(),
+    )
+    .unwrap();
+
+    // Path outside trusted root rejected before opening.
+    assert!(matches!(
+        validate_ancestor_chain_by_handle(
+            &pd,
+            &app,
+            ProtectedRootKind::ProgramData,
+            ProtectedAclPolicy::default()
+        ),
+        Err(PathBoundaryError::OutsideTrustedRoot { .. })
+    ));
+}
+
+#[test]
+fn handle_bound_acl_apply_and_verified_file_read() {
+    let temp = TempDir::new("verified-read");
+    let file_path = temp.path.join("settings.json");
+    let secret = br#"{"version":1,"authorized_user_sid":"S-1-5-18"}"#;
+    std::fs::write(&file_path, secret).unwrap();
+    let sid = current_user_sid().unwrap();
+
+    let policy = ProtectedAclPolicy {
+        require_admin_owner: false,
+        require_protected_dacl: true,
+    };
+
+    // Untrusted user write DACL -> rejected before content read.
+    let bad_sddl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;{SYSTEM_SID})");
+    {
+        let pinned = open_pinned_file(&file_path, WRITE_DAC).unwrap();
+        unsafe { apply_file_handle_dacl(pinned.handle(), &bad_sddl) }.unwrap();
+    }
+    assert!(matches!(
+        read_verified_protected_file(&file_path, policy, 64 * 1024),
+        Err(PathBoundaryError::AclViolation(
+            AclViolation::UntrustedWriteAce { .. }
+        ))
+    ));
+
+    // Apply minimal DACL (admin/SYSTEM FA + user read-only) on a pinned handle and verify read.
+    let good_sddl =
+        format!("D:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMINISTRATORS_SID})(A;;0x120089;;;{sid})");
+    apply_protected_acl_by_handle(&file_path, &good_sddl, None, policy, AclTarget::File).unwrap();
+    let read_back = read_verified_protected_file(&file_path, policy, 64 * 1024).unwrap();
+    assert_eq!(read_back, secret);
+
+    // Bounded read rejects files larger than max_bytes.
+    assert!(matches!(
+        read_verified_protected_file(&file_path, policy, 4),
+        Err(PathBoundaryError::FileTooLarge { .. })
+    ));
+
+    // Apply DACL via pinned handle on a temp directory (non-elevated owner lacks explicit WRITE_OWNER
+    // open right, so owner_sid is None and owner already equals current user).
+    let dir_path = temp.path.join("protected-dir");
+    std::fs::create_dir_all(&dir_path).unwrap();
+    apply_protected_acl_by_handle(&dir_path, &good_sddl, None, policy, AclTarget::Directory)
+        .unwrap();
+    let snap = read_path_acl(&dir_path).unwrap();
+    assert_eq!(snap.owner_sid.as_deref(), Some(sid.as_str()));
+    assert!(evaluate_protected_acl(&snap, policy, AclTarget::Directory).is_ok());
+
+    // Pinned handle open rejects a junction reparse directory itself.
+    let real_dir = temp.path.join("real-dir");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = temp.path.join("link-dir");
+    let status = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link_dir)
+        .arg(&real_dir)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(matches!(
+        open_pinned_directory(&link_dir, 0),
+        Err(PathBoundaryError::ReparsePoint(_))
+    ));
+    // A file reached through a junction is caught by canonical-path or reparse checks.
+    let file_through_link = link_dir.join("settings.json");
+    std::fs::write(real_dir.join("settings.json"), b"x").unwrap();
+    assert!(read_verified_protected_file(&file_through_link, policy, 100).is_err());
+    std::fs::remove_dir(&link_dir).unwrap();
+}
+
+#[test]
+fn apply_protected_acl_precheck_rejects_invalid_inputs_without_any_modification() {
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorLength, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR,
+    };
+
+    fn raw_sd_bytes(path: &Path) -> Vec<u8> {
+        let w: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let mut owner = ptr::null_mut();
+            let mut dacl = ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let rc = GetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            );
+            assert_eq!(rc, 0, "GetNamedSecurityInfoW failed: {rc}");
+            assert!(!sd.is_null());
+            let len = GetSecurityDescriptorLength(sd) as usize;
+            assert!(len > 0);
+            let mut out = vec![0u8; len];
+            ptr::copy_nonoverlapping(sd.cast::<u8>(), out.as_mut_ptr(), len);
+            let _ = LocalFree(sd.cast::<c_void>());
+            out
+        }
+    }
+
+    let temp = TempDir::new("acl-precheck-zero-mod");
+    let file_path = temp.path.join("settings.json");
+    std::fs::write(&file_path, b"protected content").unwrap();
+    let dir_path = temp.path.join("data-dir");
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let sid = current_user_sid().unwrap();
+
+    let policy = ProtectedAclPolicy {
+        require_admin_owner: false,
+        require_protected_dacl: true,
+    };
+    let baseline_sddl =
+        format!("D:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMINISTRATORS_SID})(A;;0x120089;;;{sid})");
+
+    for (target_path, acl_target) in [
+        (file_path.as_path(), AclTarget::File),
+        (dir_path.as_path(), AclTarget::Directory),
+    ] {
+        // Positive baseline applies cleanly.
+        apply_protected_acl_by_handle(target_path, &baseline_sddl, None, policy, acl_target)
+            .unwrap();
+        let before_snapshot = read_path_acl(target_path).unwrap();
+        let before_bytes = raw_sd_bytes(target_path);
+
+        let bad_cases: Vec<(String, Option<String>, ProtectedAclPolicy)> = vec![
+            // Exact reviewer probe: Everyone full control must never be persisted.
+            ("D:P(A;;GA;;;WD)".to_string(), None, policy),
+            // Candidate owner Administrators would satisfy owner check, but DACL still fails DACL check
+            // before SetSecurityInfo (also proves non-admin test never reaches SetSecurityInfo).
+            (
+                "D:P(A;;GA;;;WD)".to_string(),
+                Some(ADMINISTRATORS_SID.to_string()),
+                ProtectedAclPolicy {
+                    require_admin_owner: true,
+                    require_protected_dacl: true,
+                },
+            ),
+            // Unprotected DACL rejected by protected-DACL policy.
+            (
+                format!("D:(A;;FA;;;{SYSTEM_SID})(A;;0x120089;;;{sid})"),
+                None,
+                policy,
+            ),
+            // User write ACE rejected.
+            (
+                format!("D:P(A;;FA;;;{sid})(A;;FA;;;{SYSTEM_SID})"),
+                None,
+                policy,
+            ),
+            // Malformed / empty SDDL rejected during pre-parse before SetSecurityInfo.
+            (String::new(), None, policy),
+            ("garbage-not-sddl".to_string(), None, policy),
+            ("D:P(A;;INVALID_MASK;;;S-1-5-18)".to_string(), None, policy),
+            // Expected owner violates require_admin_owner policy -> rejected pre-SetSecurityInfo.
+            (
+                baseline_sddl.clone(),
+                Some(sid.clone()),
+                ProtectedAclPolicy {
+                    require_admin_owner: true,
+                    require_protected_dacl: true,
+                },
+            ),
+            // Invalid owner SID string rejected pre-SetSecurityInfo.
+            (baseline_sddl.clone(), Some("BAD-SID".to_string()), policy),
+        ];
+
+        for (idx, (sddl, owner, pol)) in bad_cases.into_iter().enumerate() {
+            let res = apply_protected_acl_by_handle(
+                target_path,
+                &sddl,
+                owner.as_deref(),
+                pol,
+                acl_target,
+            );
+            assert!(res.is_err(), "case {idx} unexpectedly succeeded: {sddl}");
+            assert_eq!(
+                read_path_acl(target_path).unwrap(),
+                before_snapshot,
+                "case {idx} changed owner/DACL ACE snapshot"
+            );
+            assert_eq!(
+                raw_sd_bytes(target_path),
+                before_bytes,
+                "case {idx} changed raw security descriptor bytes"
+            );
+        }
+    }
 }
