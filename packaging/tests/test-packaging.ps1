@@ -799,6 +799,150 @@ if ($resolvedCore) {
         Assert-True ($r2.StdErr -match 'provenance|Missing Geo') "provenance failure explained: $($r2.StdErr)"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $outNoProv 'core-manifest.json'))) 'manifest not written without Geo source provenance'
     }
+
+    Invoke-TestCase 'GeoProvenance: asset URL exact binding and malformed entries return false without throwing' {
+        $pkgRaw = Get-Content -LiteralPath $packageScript -Raw -Encoding UTF8
+        $tokens = $null; $perr = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($pkgRaw, [ref]$tokens, [ref]$perr)
+        foreach ($fnName in @('Read-GeoProvenance', 'Test-GeoSourceVerified')) {
+            $fnAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true) | Select-Object -First 1
+            Invoke-Expression $fnAst.Extent.Text
+        }
+        $base = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+        $GeoSourceBaseUrl = $base
+        $h = 'a' * 64
+        $goodEntry = [pscustomobject]@{ sha256 = $h; size = 12345; url = "$base/geoip.metadb" }
+        $goodProv = [pscustomobject]@{ schemaVersion = 1; sourceBaseUrl = $base; files = [pscustomobject]@{ 'geoip.metadb' = $goodEntry } }
+        Assert-True (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $goodProv) 'valid exact provenance entry accepted'
+
+        $wrongAssetProv = [pscustomobject]@{ schemaVersion = 1; sourceBaseUrl = $base; files = [pscustomobject]@{ 'geoip.metadb' = [pscustomobject]@{ sha256 = $h; size = 12345; url = "$base/country.mmdb" } } }
+        Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $wrongAssetProv)) 'URL from same release for country.mmdb must NOT verify geoip.metadb'
+
+        foreach ($badUrl in @("$base/geoip.metadb/", "$base/GEOIP.METADB", "$base/geoip.metadb?x=1", "$base/geoip.metadb-extra")) {
+            $p = [pscustomobject]@{ files = [pscustomobject]@{ 'geoip.metadb' = [pscustomobject]@{ sha256 = $h; size = 12345; url = $badUrl } } }
+            Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $p)) "non-exact/case-different URL rejected: $badUrl"
+        }
+
+        foreach ($badSize in @('bad', '99999999999999999999999999', '-5', '0', '12345.5')) {
+            $p = [pscustomobject]@{ files = [pscustomobject]@{ 'geoip.metadb' = [pscustomobject]@{ sha256 = $h; size = $badSize; url = "$base/geoip.metadb" } } }
+            $threw = $false; $res = $true
+            try { $res = Test-GeoSourceVerified 'geoip.metadb' $h 12345 $p } catch { $threw = $true }
+            Assert-True (-not $threw) "malformed size '$badSize' must not throw"
+            Assert-True (-not $res) "malformed size '$badSize' must return false"
+        }
+        foreach ($weirdProv in @($null, [pscustomobject]@{ files = $null }, [pscustomobject]@{ files = 'not-an-object' }, 'scalar-json-string')) {
+            $threw = $false; $res = $true
+            try { $res = Test-GeoSourceVerified 'geoip.metadb' $h 12345 $weirdProv } catch { $threw = $true }
+            Assert-True (-not $threw -and -not $res) 'structurally malformed provenance returns false without throwing'
+        }
+        $missingFieldProv = [pscustomobject]@{ files = [pscustomobject]@{ 'geoip.metadb' = [pscustomobject]@{ sha256 = $h; size = 12345 } } }
+        Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $missingFieldProv)) 'entry missing url returns false without throwing'
+
+        $provDir = Join-Path $script:TempRoot 'malformed-prov-file'
+        New-Item -ItemType Directory -Force -Path $provDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $provDir 'geo-provenance.json'), '{not valid json')
+        Assert-True ($null -eq (Read-GeoProvenance $provDir)) 'broken JSON provenance returns null without throwing'
+        [IO.File]::WriteAllText((Join-Path $provDir 'geo-provenance.json'), '[]')
+        Assert-True ($null -eq (Read-GeoProvenance $provDir)) 'array JSON provenance returns null without throwing'
+
+        $mutCore = Join-Path $script:TempRoot 'geo-bad-size-core'
+        New-Item -ItemType Directory -Force -Path $mutCore | Out-Null
+        foreach ($n in @('mihomo.exe', 'geoip.metadb', 'geosite.dat', 'country.mmdb')) {
+            Copy-Item -LiteralPath (Join-Path $resolvedCore $n) -Destination (Join-Path $mutCore $n)
+        }
+        Write-TestGeoProvenance $mutCore
+        $provJson = Get-Content -LiteralPath (Join-Path $mutCore 'geo-provenance.json') -Raw | ConvertFrom-Json
+        $provJson.files.'geoip.metadb'.size = 'bad'
+        [IO.File]::WriteAllText((Join-Path $mutCore 'geo-provenance.json'), ($provJson | ConvertTo-Json -Depth 5))
+        $stubApp = Join-Path $script:TempRoot 'geo-bad-size-app\gpui-proxy.exe'
+        $stubSvc = Join-Path $script:TempRoot 'geo-bad-size-svc\gpui-proxy-service.exe'
+        $stubSetup = Join-Path $script:TempRoot 'geo-bad-size-setup\gpui-proxy-service-setup.exe'
+        New-StubPeExe $stubApp 24; New-StubPeExe $stubSvc 25; New-StubPeExe $stubSetup 26
+        $outMut = Join-Path $script:TempRoot 'geo-bad-size-out'
+        $rm = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp, '-ServiceBinaryPath', $stubSvc, '-ServiceSetupBinaryPath', $stubSetup, '-CoreDir', $mutCore, '-OutputDir', $outMut, '-MakensisPath', $resolvedMakensis)
+        Assert-True ($rm.ExitCode -ne 0) 'offline packaging with size="bad" provenance must fail closed'
+        Assert-True ($rm.StdErr -match 'Missing Geo|provenance' -and $rm.StdErr -notmatch 'Cannot convert value') "error is a clean provenance rejection, not an int conversion crash: $($rm.StdErr)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outMut 'core-manifest.json'))) 'manifest not written when provenance size malformed'
+
+        # Also wrong-asset URL in provenance must fail offline
+        Write-TestGeoProvenance $mutCore
+        $provJson2 = Get-Content -LiteralPath (Join-Path $mutCore 'geo-provenance.json') -Raw | ConvertFrom-Json
+        $provJson2.files.'geoip.metadb'.url = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb'
+        [IO.File]::WriteAllText((Join-Path $mutCore 'geo-provenance.json'), ($provJson2 | ConvertTo-Json -Depth 5))
+        $rm2 = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp, '-ServiceBinaryPath', $stubSvc, '-ServiceSetupBinaryPath', $stubSetup, '-CoreDir', $mutCore, '-OutputDir', (Join-Path $script:TempRoot 'geo-bad-url-out'), '-MakensisPath', $resolvedMakensis)
+        Assert-True ($rm2.ExitCode -ne 0 -and -not (Test-Path -LiteralPath (Join-Path $script:TempRoot 'geo-bad-url-out\core-manifest.json'))) 'wrong-asset official URL rejected offline'
+    }
+}
+
+if ($resolvedMakensis) {
+    Invoke-TestCase 'GeoProvenance: online mode triggers fetch recovery on malformed provenance (deterministic offline-network fake fetch)' {
+        $fakeRepo = Join-Path $script:TempRoot 'recovery-fake-repo'
+        New-Item -ItemType Directory -Force -Path (Join-Path $fakeRepo 'scripts'), (Join-Path $fakeRepo 'packaging\nsis') | Out-Null
+        Copy-Item -LiteralPath $packageScript -Destination (Join-Path $fakeRepo 'scripts\package.ps1')
+        Copy-Item -LiteralPath $nsiScriptPath -Destination (Join-Path $fakeRepo 'packaging\nsis\gpui-proxy.nsi')
+        foreach ($rel in @('sync-core.ps1', 'process-control.ps1', 'service-uninstall.ps1')) {
+            Copy-Item -LiteralPath (Join-Path $RepoRoot "packaging\$rel") -Destination (Join-Path $fakeRepo "packaging\$rel")
+        }
+        [IO.File]::WriteAllText((Join-Path $fakeRepo 'Cargo.toml'), "[workspace.package]`nversion = `"0.1.0`"`n")
+
+        $seedCore = Join-Path $script:TempRoot 'recovery-seed-core'
+        New-Item -ItemType Directory -Force -Path $seedCore | Out-Null
+        $mihomoBytes = New-Object byte[] 8192
+        $rng = New-Object System.Random(77); $rng.NextBytes($mihomoBytes)
+        [IO.File]::WriteAllBytes((Join-Path $seedCore 'mihomo.exe'), $mihomoBytes)
+        $mihomoSha = (Get-Sha256Hex (Join-Path $seedCore 'mihomo.exe'))
+        foreach ($n in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
+            [IO.File]::WriteAllBytes((Join-Path $seedCore $n), $mihomoBytes)
+        }
+        Write-TestGeoProvenance $seedCore
+        $provP = Join-Path $seedCore 'geo-provenance.json'
+        $provObj = Get-Content -LiteralPath $provP -Raw | ConvertFrom-Json
+        $provObj.files.'geoip.metadb'.size = 'bad'
+        [IO.File]::WriteAllText($provP, ($provObj | ConvertTo-Json -Depth 5))
+
+        $marker = Join-Path $fakeRepo 'fake-fetch-invoked.txt'
+        $fakeFetch = @"
+param([string]`$OutputDir = '', [switch]`$SkipGeoData, [int]`$TimeoutSec = 60)
+`$MihomoVersion = "v1.19.35"
+`$ExpectedExeSha256 = "$mihomoSha"
+if (`$SkipGeoData) { return }
+New-Item -ItemType Directory -Force -Path '$fakeRepo' | Out-Null
+[IO.File]::WriteAllText('$marker', "called")
+`$base = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+`$markerBytes = [byte[]]@(0xAB,0xCD,0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
+`$files = [ordered]@{}
+foreach (`$n in @('geoip.metadb','geosite.dat','country.mmdb')) {
+    `$buf = New-Object byte[] 8192
+    (New-Object System.Random(99)).NextBytes(`$buf)
+    if (`$n -eq 'geosite.dat') { `$buf[0] = 0x0A; `$buf[1] = 100 } else { [Array]::Copy(`$markerBytes, 0, `$buf, 8192 - 64, `$markerBytes.Length) }
+    `$target = Join-Path `$OutputDir `$n
+    [IO.File]::WriteAllBytes(`$target, `$buf)
+    `$files[`$n] = [ordered]@{ sha256 = (Get-FileHash -LiteralPath `$target -Algorithm SHA256).Hash.ToLowerInvariant(); size = [int64]`$buf.Length; url = "`$base/`$n" }
+}
+`$obj = [ordered]@{ schemaVersion = 1; sourceBaseUrl = `$base; files = `$files }
+[IO.File]::WriteAllText((Join-Path `$OutputDir 'geo-provenance.json'), (`$obj | ConvertTo-Json -Depth 5))
+"@
+        [IO.File]::WriteAllText((Join-Path $fakeRepo 'scripts\fetch-core.ps1'), $fakeFetch, (New-Object Text.UTF8Encoding($false)))
+
+        $stubApp = Join-Path $script:TempRoot 'recovery-app\gpui-proxy.exe'
+        $stubSvc = Join-Path $script:TempRoot 'recovery-svc\gpui-proxy-service.exe'
+        $stubSetup = Join-Path $script:TempRoot 'recovery-setup\gpui-proxy-service-setup.exe'
+        New-StubPeExe $stubApp 51; New-StubPeExe $stubSvc 52; New-StubPeExe $stubSetup 53
+
+        # Online mode (no -Offline): malformed size must enter fetch branch, not crash on cast.
+        $onlineOut = Join-Path $script:TempRoot 'recovery-online-out'
+        $ro = Invoke-ChildScript (Join-Path $fakeRepo 'scripts\package.ps1') @('-BinaryPath', $stubApp, '-ServiceBinaryPath', $stubSvc, '-ServiceSetupBinaryPath', $stubSetup, '-CoreDir', $seedCore, '-OutputDir', $onlineOut, '-MakensisPath', $resolvedMakensis, '-Version', '0.1.0') -TimeoutSec 180
+        Assert-Equal 0 $ro.ExitCode "online recovery failed: $($ro.StdOut) $($ro.StdErr)"
+        Assert-True ($ro.StdOut -match 'PACKAGE_BUILD_OK') 'online recovery reached PACKAGE_BUILD_OK'
+        Assert-True (Test-Path -LiteralPath $marker) 'online recovery invoked fetch-core.ps1'
+        Assert-True (Test-Path -LiteralPath (Join-Path $onlineOut 'core-manifest.json')) 'core-manifest.json written after recovered Geo verified'
+
+        # Offline mode on same malformed provenance refuses without invoking fetch.
+        Remove-Item -LiteralPath $marker -Force
+        $offOut = Join-Path $script:TempRoot 'recovery-offline-out'
+        $rf = Invoke-ChildScript (Join-Path $fakeRepo 'scripts\package.ps1') @('-Offline', '-BinaryPath', $stubApp, '-ServiceBinaryPath', $stubSvc, '-ServiceSetupBinaryPath', $stubSetup, '-CoreDir', $seedCore, '-OutputDir', $offOut, '-MakensisPath', $resolvedMakensis, '-Version', '0.1.0') -TimeoutSec 120
+        Assert-True ($rf.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $marker)) 'offline mode rejects malformed provenance without invoking fetch'
+    }
 }
 
 Invoke-TestCase 'NsisServiceScript: static elevated invariants, exact verbs and truthful failure exit' {
@@ -963,6 +1107,79 @@ Invoke-TestCase 'ServiceScripts: helper classification tests without UAC or SCM 
     $verified = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeUninstall', '-TestMode', '-SimulatedChildExit', '0', '-SimulatedServiceAfter', 'false')
     Assert-Equal 0 $verified.ExitCode 'child exit 0 and confirmed SCM absence returns 0'
     Assert-True ($verified.StdOut -match 'SERVICE_UNINSTALL_VERIFIED') 'verified uninstall marker printed only when SCM absent'
+}
+
+Invoke-TestCase 'ServiceQuery: fail-closed on query failure, empty path and unquoted paths with spaces' {
+    $uninstallRaw = Get-Content -LiteralPath $serviceUninstallScript -Raw -Encoding UTF8
+    $tokens = $null; $perr = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($uninstallRaw, [ref]$tokens, [ref]$perr)
+    Assert-True ($uninstallRaw -match 'QueryServiceConfigW') 'service path obtained from SCM QueryServiceConfigW rather than CIM'
+    $parserAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-ServiceExecutablePath' }, $true) | Select-Object -First 1
+    $detailsAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-GpServiceDetails' }, $true) | Select-Object -First 1
+    Invoke-Expression $parserAst.Extent.Text
+    Assert-True ($detailsAst.Extent.Text -notmatch 'Get-CimInstance') 'Get-GpServiceDetails does not rely on CIM PathName'
+
+    $u = 'C:\Users\Jane Doe\AppData\Local\Programs\gpui-proxy\gpui-proxy-service.exe'
+    Assert-Equal $u (Resolve-ServiceExecutablePath $u) 'unquoted path with spaces resolved in full, not truncated at first space'
+    Assert-Equal $u (Resolve-ServiceExecutablePath ('"' + $u + '" --flag value')) 'quoted path with arguments resolves exact quoted path'
+    Assert-Equal 'C:\tools\foo.exe\bar\svc.exe' (Resolve-ServiceExecutablePath 'C:\tools\foo.exe\bar\svc.exe') '.exe directory segment does not confuse unquoted boundary parser'
+
+    foreach ($badRaw in @('', '   ', $null, 'unavailable', 'relative-path\svc.exe', '"C:\unterminated.exe', 'C:\foo.exe bar\baz.exe')) {
+        Assert-True ([string]::IsNullOrWhiteSpace((Resolve-ServiceExecutablePath $badRaw))) "unparseable/ambiguous input returns null: '$badRaw'"
+    }
+
+    # Simulate underlying config query throwing (type absent in test process so native call fails) -> QueryFailed=$true
+    & {
+        param($detText, $ServiceName)
+        $TestMode = $false; $SimulatedConfigQueryFail = $false; $SimulatedBinaryPath = $null
+        Invoke-Expression $detText
+        $det = Get-GpServiceDetails
+        Assert-True ($det.QueryFailed -and [string]::IsNullOrWhiteSpace($det.RawBinaryPath)) 'native config query exception yields QueryFailed=true instead of unavailable pseudo-path'
+    } $detailsAst.Extent.Text 'gpui-proxy-service'
+
+    $childCases = @(
+        @{ exp = 2; args = @('-TestMode', '-SimulatedConfigQueryFail', '-InstallDir', 'C:\Users\Jane Doe\AppData\Local\Programs\gpui-proxy') },
+        @{ exp = 2; args = @('-TestMode', '-SimulatedBinaryPath', '', '-InstallDir', 'C:\Users\Jane Doe\AppData\Local\Programs\gpui-proxy') },
+        @{ exp = 2; args = @('-TestMode', '-SimulatedBinaryPath', '   ') },
+        @{ exp = 2; args = @('-TestMode', '-SimulatedBinaryPath', 'unavailable') },
+        @{ exp = 2; args = @('-TestMode', '-SimulatedBinaryPath', 'C:\foo.exe bar\baz.exe') }
+    )
+    foreach ($c in $childCases) {
+        $r = Invoke-ChildScript $serviceUninstallScript (@('-Action', 'QueryService') + $c.args) -TimeoutSec 60
+        Assert-Equal $c.exp $r.ExitCode "fail-closed QueryService case $($c.args -join ' ') exit: $($r.StdOut) $($r.StdErr)"
+    }
+
+    $unsafeDir = 'C:\Users\Jane Doe\AppData\Local\Programs\gpui-proxy'
+    $unquotedUnsafe = "$unsafeDir\gpui-proxy-service.exe"
+    $r4 = Invoke-ChildScript $serviceUninstallScript @('-Action', 'QueryService', '-TestMode', '-SimulatedBinaryPath', $unquotedUnsafe, '-InstallDir', $unsafeDir) -TimeoutSec 60
+    Assert-Equal 4 $r4.ExitCode "unquoted-with-spaces path under InstallDir must be exit 4: $($r4.StdOut) $($r4.StdErr)"
+    Assert-True (($r4.StdErr + $r4.StdOut) -match [regex]::Escape($unquotedUnsafe)) 'full untruncated unquoted path appears in unsafe report'
+
+    $coreUnsafe = Join-Path $script:TempRoot 'svc-core-dir'
+    $coreSvc = Join-Path $coreUnsafe 'svc\gpui-proxy-service.exe'
+    $rc4 = Invoke-ChildScript $serviceUninstallScript @('-Action', 'QueryService', '-TestMode', '-SimulatedBinaryPath', $coreSvc, '-CoreDir', $coreUnsafe) -TimeoutSec 60
+    Assert-Equal 4 $rc4.ExitCode 'unquoted service path under CoreDir must be exit 4'
+
+    $safeDir = 'C:\Users\Jane Doe\CustomBin'
+    $r0 = Invoke-ChildScript $serviceUninstallScript @('-Action', 'QueryService', '-TestMode', '-SimulatedBinaryPath', "$safeDir\gpui-proxy-service.exe", '-InstallDir', $unsafeDir) -TimeoutSec 60
+    Assert-Equal 0 $r0.ExitCode "unquoted-with-spaces path outside user install/core dirs still verified (got $($r0.ExitCode): $($r0.StdErr))"
+
+    # Simulation flags forbidden outside -TestMode
+    $ns1 = Invoke-ChildScript $serviceUninstallScript @('-Action', 'QueryService', '-SimulatedBinaryPath', $unquotedUnsafe) -TimeoutSec 60
+    Assert-Equal 64 $ns1.ExitCode 'SimulatedBinaryPath rejected outside TestMode'
+    $ns2 = Invoke-ChildScript $serviceUninstallScript @('-Action', 'QueryService', '-SimulatedConfigQueryFail') -TimeoutSec 60
+    Assert-Equal 64 $ns2.ExitCode 'SimulatedConfigQueryFail rejected outside TestMode'
+
+    # NSIS install gate must not treat query failure (exit 2) or unsafe path (exit 4) as safe.
+    $nsiRaw = Get-Content -LiteralPath $nsiScriptPath -Raw -Encoding UTF8
+    $installStart = $nsiRaw.IndexOf('Section "-Prepare" SecPrepare')
+    $installEnd = $nsiRaw.IndexOf('SectionEnd', $installStart)
+    $installSec = $nsiRaw.Substring($installStart, $installEnd - $installStart)
+    $qIdx = $installSec.IndexOf('service_query_retry:')
+    $qEnd = $installSec.IndexOf('SetOutPath "$INSTDIR"', $qIdx)
+    Assert-True ($qIdx -ge 0 -and $qEnd -gt $qIdx) 'install service query block located before INSTDIR writes'
+    $qBlock = $installSec.Substring($qIdx, $qEnd - $qIdx)
+    Assert-True ($qBlock.Contains('${If} $0 == 0') -and $qBlock.Contains('${ElseIf} $0 == 4') -and $qBlock.Contains('${Else}') -and $qBlock.Contains('IDRETRY service_query_retry') -and $qBlock.Contains('Abort ')) 'NSIS only proceeds on exit 0; exit 2/query failure falls into Retry-or-Abort branch'
 }
 
 $script:ServiceFixtureSeq = 0
@@ -1478,6 +1695,84 @@ if ($resolvedMakensis -and $resolvedCore) {
 } else {
     $script:Skipped += 2
     [Console]::Out.WriteLine("[SKIP] PackageBuild end-to-end/size tests skipped (makensis resolved: $($null -ne $resolvedMakensis), verified core resolved: $($null -ne $resolvedCore))")
+}
+
+Invoke-TestCase 'VerifyOnly: release mode enforces complete metadata and sibling setup; PeSmokeOnly explicit' {
+    $vRoot = Join-Path $script:TempRoot 'verify-only-metadata-gate'
+    New-Item -ItemType Directory -Force -Path $vRoot | Out-Null
+    $mainExe = Join-Path $vRoot 'gpui-proxy-0.1.0-win-x64.exe'
+    $bytes = New-Object byte[] 4096
+    $bytes[0] = 0x4D; $bytes[1] = 0x5A; $bytes[0x3C] = 0x80
+    $bytes[0x80] = 0x50; $bytes[0x81] = 0x45
+    $nsMarker = [Text.Encoding]::ASCII.GetBytes('NullsoftInst')
+    [Array]::Copy($nsMarker, 0, $bytes, 256, $nsMarker.Length)
+    [IO.File]::WriteAllBytes($mainExe, $bytes)
+    $mainSha = Get-Sha256Hex $mainExe
+
+    # 1. Reviewer reproduction: valid MZ/PE + NullsoftInst main only, no build-info.json, no setup -> must fail release VerifyOnly.
+    $rNoMeta = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $mainExe, '-OutputDir', $vRoot) -TimeoutSec 60
+    Assert-True ($rNoMeta.ExitCode -ne 0 -and $rNoMeta.StdOut -notmatch 'PACKAGE_VERIFY_OK') "missing build-info.json must fail release VerifyOnly (got $($rNoMeta.ExitCode))"
+    Assert-True ($rNoMeta.StdErr -match 'build-info.json') "missing metadata error named: $($rNoMeta.StdErr)"
+
+    # 2. Explicit low-assurance mode passes PE-only check and never prints PACKAGE_VERIFY_OK.
+    $rSmoke = Invoke-ChildScript $packageScript @('-PeSmokeOnly', '-InstallerPath', $mainExe, '-OutputDir', $vRoot) -TimeoutSec 60
+    Assert-Equal 0 $rSmoke.ExitCode "PeSmokeOnly on valid PE fixture should pass: $($rSmoke.StdErr)"
+    Assert-True ($rSmoke.StdOut -match 'PE_SMOKE_OK' -and $rSmoke.StdOut -notmatch 'PACKAGE_VERIFY_OK') 'PeSmokeOnly prints distinct marker and never PACKAGE_VERIFY_OK'
+    $rBoth = Invoke-ChildScript $packageScript @('-VerifyOnly', '-PeSmokeOnly', '-InstallerPath', $mainExe, '-OutputDir', $vRoot) -TimeoutSec 60
+    Assert-True ($rBoth.ExitCode -ne 0 -and $rBoth.StdOut -notmatch 'PACKAGE_VERIFY_OK') 'combining -VerifyOnly and -PeSmokeOnly rejected'
+
+    # 3. Empty or empty-object metadata fails.
+    foreach ($content in @('', '{}', 'null', '{not-json')) {
+        [IO.File]::WriteAllText((Join-Path $vRoot 'build-info.json'), $content)
+        $r = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $mainExe, '-OutputDir', $vRoot) -TimeoutSec 60
+        Assert-True ($r.ExitCode -ne 0 -and $r.StdOut -notmatch 'PACKAGE_VERIFY_OK') "build-info content '$content' must fail release VerifyOnly"
+    }
+
+    $sibSetup = Join-Path $vRoot 'gpui-proxy-service-setup.exe'
+    New-StubPeExe $sibSetup 61
+    $sibSha = Get-Sha256Hex $sibSetup
+    $fullMeta = [ordered]@{
+        installerFile = (Split-Path -Leaf $mainExe)
+        installerSha256 = $mainSha
+        serviceInstallerFile = 'gpui-proxy-service-setup.exe'
+        serviceInstallerSha256 = $sibSha
+    }
+
+    # 4. Missing individual required fields all fail even when other fields are valid.
+    foreach ($dropField in @('installerFile', 'installerSha256', 'serviceInstallerFile', 'serviceInstallerSha256')) {
+        $m = [ordered]@{}
+        foreach ($k in $fullMeta.Keys) { if ($k -ne $dropField) { $m[$k] = $fullMeta[$k] } }
+        [IO.File]::WriteAllText((Join-Path $vRoot 'build-info.json'), ($m | ConvertTo-Json))
+        $r = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $mainExe, '-OutputDir', $vRoot) -TimeoutSec 60
+        Assert-True ($r.ExitCode -ne 0 -and $r.StdOut -notmatch 'PACKAGE_VERIFY_OK') "missing field $dropField must fail release VerifyOnly"
+    }
+
+    # 5. Complete metadata with missing sibling setup fails; adding matching sibling setup passes.
+    [IO.File]::WriteAllText((Join-Path $vRoot 'build-info.json'), ($fullMeta | ConvertTo-Json))
+    Remove-Item -LiteralPath $sibSetup -Force
+    $rNoSib = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $mainExe, '-OutputDir', $vRoot) -TimeoutSec 60
+    Assert-True ($rNoSib.ExitCode -ne 0 -and $rNoSib.StdOut -notmatch 'PACKAGE_VERIFY_OK') 'complete metadata with missing sibling setup fails release VerifyOnly'
+
+    New-StubPeExe $sibSetup 61
+    $rOk = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $mainExe, '-OutputDir', $vRoot) -TimeoutSec 60
+    Assert-Equal 0 $rOk.ExitCode "complete metadata with matching sibling passes: $($rOk.StdErr)"
+    Assert-True ($rOk.StdOut -match 'PACKAGE_VERIFY_OK') 'valid release fixture prints PACKAGE_VERIFY_OK'
+
+    # 6. Sibling tampered while metadata has wrong expected hash fails.
+    [IO.File]::WriteAllText((Join-Path $vRoot 'build-info.json'), (([ordered]@{ installerFile = $fullMeta.installerFile; installerSha256 = $mainSha; serviceInstallerFile = 'gpui-proxy-service-setup.exe'; serviceInstallerSha256 = ('0' * 64) }) | ConvertTo-Json))
+    $rBadSibHash = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $mainExe, '-OutputDir', $vRoot) -TimeoutSec 60
+    Assert-True ($rBadSibHash.ExitCode -ne 0 -and $rBadSibHash.StdOut -notmatch 'PACKAGE_VERIFY_OK') 'sibling setup hash mismatch against metadata fails'
+
+    # 7. Verifying native service setup itself also requires metadata hash in release mode.
+    $soloDir = Join-Path $script:TempRoot 'verify-solo-setup-no-meta'
+    New-Item -ItemType Directory -Force -Path $soloDir | Out-Null
+    $soloSetup = Join-Path $soloDir 'gpui-proxy-service-setup.exe'
+    Copy-Item -LiteralPath $sibSetup -Destination $soloSetup
+    $rSvcNoMeta = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $soloSetup, '-OutputDir', $soloDir) -TimeoutSec 60
+    Assert-True ($rSvcNoMeta.ExitCode -ne 0 -and $rSvcNoMeta.StdOut -notmatch 'PACKAGE_VERIFY_OK') 'service target without metadata cannot pass release VerifyOnly'
+    [IO.File]::WriteAllText((Join-Path $soloDir 'build-info.json'), ([ordered]@{ serviceInstallerFile = 'gpui-proxy-service-setup.exe'; serviceInstallerSha256 = (Get-Sha256Hex $soloSetup) } | ConvertTo-Json))
+    $rSvcOk = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $soloSetup, '-OutputDir', $soloDir) -TimeoutSec 60
+    Assert-Equal 0 $rSvcOk.ExitCode "service target with matching metadata passes: $($rSvcOk.StdErr)"
 }
 
 if ($BuiltInstallerPath) {

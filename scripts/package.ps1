@@ -50,7 +50,14 @@ Output directory for the installer and verification metadata (default: <repo>\ta
 Forbid all network downloads; fail with an actionable error if any required file is missing or unverified.
 
 .PARAMETER VerifyOnly
-Only run non-executing verification on an existing installer (see -InstallerPath) instead of building.
+Release verification on an existing installer (see -InstallerPath): requires build-info.json beside the
+target with complete installer/serviceInstaller file and sha256 fields, matching target SHA-256 and a
+present, hash-matching native gpui-proxy-service-setup.exe sibling (or serviceInstallerSha256 match when
+verifying the service setup itself). Never passes without complete metadata.
+
+.PARAMETER PeSmokeOnly
+Explicit low-assurance standalone PE header check (MZ + PE signature) of -InstallerPath only, without
+metadata or sibling requirements. Prints PE_SMOKE_OK and never substitutes for release -VerifyOnly.
 
 .PARAMETER SelfTest
 After packaging and verification, run packaging/tests/test-packaging.ps1 in temporary directories.
@@ -73,6 +80,7 @@ param(
     [int]$TimeoutSec = 900,
     [switch]$SkipSizeCheck,
     [switch]$VerifyOnly,
+    [switch]$PeSmokeOnly,
     [string]$InstallerPath = '',
     [switch]$SelfTest,
     [string]$NsZipPath = '',
@@ -202,39 +210,69 @@ $GeoSourceBaseUrl = 'https://github.com/MetaCubeX/meta-rules-dat/releases/downlo
 $GeoFileNames = @('geoip.metadb', 'geosite.dat', 'country.mmdb')
 
 function Read-GeoProvenance([string]$Dir) {
-    $p = Join-Path $Dir 'geo-provenance.json'
-    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
     try {
+        $p = Join-Path $Dir 'geo-provenance.json'
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
         $obj = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($obj.schemaVersion -eq 1 -and $obj.sourceBaseUrl -eq $GeoSourceBaseUrl -and $null -ne $obj.files) { return $obj }
+        if ($null -eq $obj -or $obj -isnot [PSCustomObject]) { return $null }
+        $baseProp = $obj.PSObject.Properties['sourceBaseUrl']
+        $filesProp = $obj.PSObject.Properties['files']
+        if ($obj.schemaVersion -ne 1 -or $null -eq $baseProp -or $null -eq $filesProp -or $null -eq $filesProp.Value) { return $null }
+        if ([string]$baseProp.Value -ceq $GeoSourceBaseUrl) { return $obj }
     } catch { }
     return $null
 }
 
 function Test-GeoSourceVerified([string]$Name, [string]$Hash, [int64]$Size, $Provenance) {
-    if ($null -eq $Provenance -or $null -eq $Provenance.files) { return $false }
-    $prop = $Provenance.files.PSObject.Properties[$Name]
-    if ($null -eq $prop) { return $false }
-    $entry = $prop.Value
-    $entryHash = ([string]$entry.sha256).ToLowerInvariant()
-    $entryUrl = [string]$entry.url
-    if ($entryHash -ne $Hash -or [int64]$entry.size -ne $Size) { return $false }
-    return ($entryUrl.StartsWith("$GeoSourceBaseUrl/", [StringComparison]::Ordinal) -or $entryUrl -eq "$GeoSourceBaseUrl/$Name")
+    try {
+        if ($null -eq $Provenance -or $null -eq $Provenance.files) { return $false }
+        $prop = $Provenance.files.PSObject.Properties[$Name]
+        if ($null -eq $prop -or $null -eq $prop.Value) { return $false }
+        $entry = $prop.Value
+        if ($null -eq $entry.PSObject.Properties['sha256'] -or $null -eq $entry.PSObject.Properties['size'] -or $null -eq $entry.PSObject.Properties['url']) {
+            return $false
+        }
+        $entryHash = ([string]$entry.sha256).ToLowerInvariant()
+        if ($entryHash -notmatch '^[0-9a-f]{64}$' -or $entryHash -ne $Hash.ToLowerInvariant()) { return $false }
+        [int64]$parsedSize = 0
+        if (-not [int64]::TryParse([string]$entry.size, [ref]$parsedSize)) { return $false }
+        if ($parsedSize -le 0 -or $parsedSize -ne $Size) { return $false }
+        $entryUrl = $entry.url
+        if ($entryUrl -isnot [string]) { return $false }
+        return ([string]$entryUrl).Equals("$GeoSourceBaseUrl/$Name", [StringComparison]::Ordinal)
+    } catch {
+        return $false
+    }
 }
 
 function Get-UnverifiedGeoFiles([string]$Dir) {
     $prov = Read-GeoProvenance $Dir
     $bad = @()
     foreach ($name in $GeoFileNames) {
-        $p = Join-Path $Dir $name
-        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad += $name; continue }
-        $hash = Get-Sha256Hex $p
-        $size = [int64](Get-Item -LiteralPath $p -Force).Length
-        if (-not (Test-GeoFileFormat -Path $p -FileName $name) -or -not (Test-GeoSourceVerified $name $hash $size $prov)) {
+        try {
+            $p = Join-Path $Dir $name
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad += $name; continue }
+            $hash = Get-Sha256Hex $p
+            $size = [int64](Get-Item -LiteralPath $p -Force).Length
+            if (-not (Test-GeoFileFormat -Path $p -FileName $name) -or -not (Test-GeoSourceVerified $name $hash $size $prov)) {
+                $bad += $name
+            }
+        } catch {
             $bad += $name
         }
     }
     return $bad
+}
+
+function Get-BuildInfoStringField($Obj, [string]$Name) {
+    try {
+        if ($null -eq $Obj -or $Obj -isnot [PSCustomObject]) { return '' }
+        $prop = $Obj.PSObject.Properties[$Name]
+        if ($null -eq $prop -or $prop.Value -isnot [string]) { return '' }
+        return [string]$prop.Value
+    } catch {
+        return ''
+    }
 }
 
 function Test-InstallerArtifact {
@@ -497,51 +535,89 @@ foreach ($pathParam in @('BinaryPath', 'ServiceBinaryPath', 'ServiceSetupBinaryP
 }
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-if ($VerifyOnly) {
+if ($VerifyOnly -or $PeSmokeOnly) {
     try {
+        if ($VerifyOnly -and $PeSmokeOnly) {
+            throw "Specify either -VerifyOnly (release metadata/hash verification) or -PeSmokeOnly (low-assurance PE smoke), not both."
+        }
         $targetInstaller = $InstallerPath
         if ([string]::IsNullOrWhiteSpace($targetInstaller)) {
             $found = Get-ChildItem -LiteralPath $OutputDir -Filter 'gpui-proxy-*-win-x64.exe' -File |
                 Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
             if ($null -eq $found) {
-                throw "No gpui-proxy-*-win-x64.exe found in $OutputDir for -VerifyOnly."
+                throw "No gpui-proxy-*-win-x64.exe found in $OutputDir for verification."
             }
             $targetInstaller = $found.FullName
         }
         $targetInstaller = [System.IO.Path]::GetFullPath($targetInstaller)
+
+        if ($PeSmokeOnly) {
+            if (-not (Test-Path -LiteralPath $targetInstaller -PathType Leaf)) {
+                throw "Artifact not found for -PeSmokeOnly: $targetInstaller"
+            }
+            Assert-PeExecutableHeader -Path $targetInstaller
+            $item = Get-Item -LiteralPath $targetInstaller -Force
+            [Console]::Out.WriteLine("PE_SMOKE_OK path=$($item.FullName) bytes=$($item.Length) sha256=$(Get-Sha256Hex $item.FullName)")
+            exit 0
+        }
+
         $targetLeaf = Split-Path -Leaf $targetInstaller
-        $buildInfo = $null
         $buildInfoPath = Join-Path (Split-Path -Parent $targetInstaller) 'build-info.json'
+        $buildInfo = $null
         if (Test-Path -LiteralPath $buildInfoPath -PathType Leaf) {
-            $buildInfo = Get-Content -LiteralPath $buildInfoPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $rawInfo = Get-Content -LiteralPath $buildInfoPath -Raw -Encoding UTF8
+            if (-not [string]::IsNullOrWhiteSpace($rawInfo)) {
+                $buildInfo = $rawInfo | ConvertFrom-Json
+            }
+        }
+        if ($null -eq $buildInfo -or $buildInfo -isnot [PSCustomObject]) {
+            throw "Release VerifyOnly requires a non-empty build-info.json JSON object beside the target: $buildInfoPath"
         }
 
         $isServiceTarget = ($targetLeaf -eq 'gpui-proxy-service-setup.exe')
-        if ($buildInfo -and $null -ne $buildInfo.PSObject.Properties['serviceInstallerFile'] -and $buildInfo.serviceInstallerFile -and $targetLeaf -eq [string]$buildInfo.serviceInstallerFile) {
-            $isServiceTarget = $true
-        }
+        $metaSvcFile = Get-BuildInfoStringField $buildInfo 'serviceInstallerFile'
+        if ($metaSvcFile -ne '' -and $targetLeaf -eq $metaSvcFile) { $isServiceTarget = $true }
 
         if ($isServiceTarget) {
             $info = Test-ServiceSetupArtifact -Path $targetInstaller
-            if ($buildInfo -and $null -ne $buildInfo.serviceInstallerSha256 -and ([string]$buildInfo.serviceInstallerSha256).ToLowerInvariant() -ne $info.Sha256) {
+            $expectedSvcSha = Get-BuildInfoStringField $buildInfo 'serviceInstallerSha256'
+            if ($expectedSvcSha -notmatch '^[0-9a-fA-F]{64}$') {
+                throw "build-info.json is missing a valid 64-hex serviceInstallerSha256 field."
+            }
+            if ($metaSvcFile -ne $targetLeaf) {
+                throw "build-info.json serviceInstallerFile '$metaSvcFile' does not match verified file '$targetLeaf'."
+            }
+            if ($info.Sha256 -ne $expectedSvcSha.ToLowerInvariant()) {
                 throw "Service installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
             }
         } else {
             $info = Test-InstallerArtifact -Path $targetInstaller -CheckSize:(-not $SkipSizeCheck)
-            if ($buildInfo -and $null -ne $buildInfo.installerSha256 -and ([string]$buildInfo.installerSha256).ToLowerInvariant() -ne $info.Sha256) {
+            $metaInstallerFile = Get-BuildInfoStringField $buildInfo 'installerFile'
+            $expectedInstallerSha = Get-BuildInfoStringField $buildInfo 'installerSha256'
+            $expectedSibSha = Get-BuildInfoStringField $buildInfo 'serviceInstallerSha256'
+
+            if ($metaInstallerFile -eq '' -or $metaInstallerFile -ne $targetLeaf) {
+                throw "build-info.json missing installerFile or installerFile '$metaInstallerFile' does not match '$targetLeaf'."
+            }
+            if ($expectedInstallerSha -notmatch '^[0-9a-fA-F]{64}$') {
+                throw "build-info.json is missing a valid 64-hex installerSha256 field."
+            }
+            if ($info.Sha256 -ne $expectedInstallerSha.ToLowerInvariant()) {
                 throw "Installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
             }
-            if ($buildInfo -and $null -ne $buildInfo.PSObject.Properties['serviceInstallerFile'] -and $buildInfo.serviceInstallerFile) {
-                $sibName = [string]$buildInfo.serviceInstallerFile
-                $siblingService = Join-Path (Split-Path -Parent $targetInstaller) $sibName
-                if (-not (Test-Path -LiteralPath $siblingService -PathType Leaf)) {
-                    throw "Required bundled service installer missing beside main installer: $siblingService"
-                }
-                Test-ServiceSetupArtifact -Path $siblingService | Out-Null
-                $sibHash = Get-Sha256Hex $siblingService
-                if ($null -ne $buildInfo.serviceInstallerSha256 -and ([string]$buildInfo.serviceInstallerSha256).ToLowerInvariant() -ne $sibHash) {
-                    throw "Bundled service installer $sibName SHA-256 does not match build-info.json."
-                }
+            if ($metaSvcFile -eq '' -or $metaSvcFile -match '[\\/]' -or $metaSvcFile -eq '.' -or $metaSvcFile -eq '..' -or $metaSvcFile -notmatch '(?i)\.exe$') {
+                throw "build-info.json is missing a valid leaf serviceInstallerFile field."
+            }
+            if ($expectedSibSha -notmatch '^[0-9a-fA-F]{64}$') {
+                throw "build-info.json is missing a valid 64-hex serviceInstallerSha256 field."
+            }
+            $siblingService = Join-Path (Split-Path -Parent $targetInstaller) $metaSvcFile
+            if (-not (Test-Path -LiteralPath $siblingService -PathType Leaf)) {
+                throw "Required bundled service installer missing beside main installer: $siblingService"
+            }
+            $sibInfo = Test-ServiceSetupArtifact -Path $siblingService
+            if ($sibInfo.Sha256 -ne $expectedSibSha.ToLowerInvariant()) {
+                throw "Bundled service installer $metaSvcFile SHA-256 does not match build-info.json."
             }
         }
 

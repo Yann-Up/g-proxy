@@ -3,8 +3,10 @@
 Non-elevated helper used by the per-user NSIS uninstaller to coordinate privileged service removal.
 
 .DESCRIPTION
-QueryService performs a read-only SCM query for gpui-proxy-service:
-  exit 0 = service present (state printed), exit 3 = not installed, exit 2 = query failed.
+QueryService performs a read-only SCM query for gpui-proxy-service (via QueryServiceConfigW):
+  exit 0 = service present and binary path resolved outside InstallDir/CoreDir, exit 3 = not installed,
+  exit 2 = SCM/config query failed or binary path missing/unparseable (fail closed),
+  exit 4 = service binary path resolves under InstallDir/CoreDir (unsafe user-writable location).
 
 InvokeServiceSetup optionally launches an elevated install/upgrade verb for NSIS opt-in setup.
 InvokeUninstall launches sibling gpui-proxy-service-setup.exe --uninstall-service via
@@ -27,7 +29,9 @@ param(
     [switch]$TestMode,
     [ValidateRange(0, 65535)][int]$SimulatedLaunchError = 0,
     [ValidateRange(0, 65535)][int]$SimulatedChildExit = 0,
-    [ValidateSet('', 'true', 'false')][string]$SimulatedServiceAfter = ''
+    [ValidateSet('', 'true', 'false')][string]$SimulatedServiceAfter = '',
+    [string]$SimulatedBinaryPath = $null,
+    [switch]$SimulatedConfigQueryFail
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,6 +53,24 @@ public static class SvcQueryNative {
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool CloseServiceHandle(IntPtr handle);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct QUERY_SERVICE_CONFIG {
+        public uint dwServiceType;
+        public uint dwStartType;
+        public uint dwErrorControl;
+        public IntPtr lpBinaryPathName;
+        public IntPtr lpLoadOrderGroup;
+        public uint dwTagId;
+        public IntPtr lpDependencies;
+        public IntPtr lpServiceStartName;
+        public IntPtr lpDisplayName;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryServiceConfigW(IntPtr service, IntPtr buf, uint cbBufSize, out uint bytesNeeded);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatusEx(IntPtr service, uint level, IntPtr buf, uint cbBufSize, out uint bytesNeeded);
+
     public static string QueryStateText(string name) {
         IntPtr scm = OpenSCManagerW(null, null, 1);
         if (scm == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -58,6 +80,62 @@ public static class SvcQueryNative {
             if (svc == IntPtr.Zero) return "ERROR:" + Marshal.GetLastWin32Error();
             return "PRESENT";
         } finally {
+            if (svc != IntPtr.Zero) CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+        }
+    }
+
+    private static string StateName(uint state) {
+        switch (state) {
+            case 1: return "Stopped";
+            case 2: return "StartPending";
+            case 3: return "StopPending";
+            case 4: return "Running";
+            case 5: return "ContinuePending";
+            case 6: return "PausePending";
+            case 7: return "Paused";
+            default: return "Unknown(" + state + ")";
+        }
+    }
+
+    public static string QueryBinaryPathAndState(string name, out string stateText) {
+        stateText = "Unknown";
+        IntPtr scm = OpenSCManagerW(null, null, 1);
+        if (scm == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        IntPtr svc = IntPtr.Zero;
+        IntPtr cfgBuf = IntPtr.Zero;
+        IntPtr stBuf = IntPtr.Zero;
+        try {
+            svc = OpenServiceW(scm, name, 0x0001 | 0x0004);
+            if (svc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            stBuf = Marshal.AllocHGlobal(64);
+            for (int i = 0; i < 64; i++) Marshal.WriteByte(stBuf, i, 0);
+            uint neededStatus = 0;
+            if (!QueryServiceStatusEx(svc, 0, stBuf, 64, out neededStatus)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            stateText = StateName((uint)Marshal.ReadInt32(stBuf, 4));
+
+            uint neededCfg = 0;
+            QueryServiceConfigW(svc, IntPtr.Zero, 0, out neededCfg);
+            uint firstErr = (uint)Marshal.GetLastWin32Error();
+            if (neededCfg == 0) {
+                if (firstErr != 122) throw new Win32Exception((int)firstErr);
+                neededCfg = 4096;
+            }
+            uint bufSize = neededCfg;
+            cfgBuf = Marshal.AllocHGlobal((int)bufSize);
+            if (!QueryServiceConfigW(svc, cfgBuf, bufSize, out neededCfg)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            QUERY_SERVICE_CONFIG cfg = (QUERY_SERVICE_CONFIG)Marshal.PtrToStructure(cfgBuf, typeof(QUERY_SERVICE_CONFIG));
+            if (cfg.lpBinaryPathName == IntPtr.Zero) return "";
+            string bin = Marshal.PtrToStringUni(cfg.lpBinaryPathName);
+            return bin == null ? "" : bin;
+        } finally {
+            if (stBuf != IntPtr.Zero) Marshal.FreeHGlobal(stBuf);
+            if (cfgBuf != IntPtr.Zero) Marshal.FreeHGlobal(cfgBuf);
             if (svc != IntPtr.Zero) CloseServiceHandle(svc);
             CloseServiceHandle(scm);
         }
@@ -79,15 +157,43 @@ function Query-GpService {
 }
 
 function Get-GpServiceDetails {
-    if ($TestMode) { return [pscustomobject]@{ State = 'Running'; BinaryPath = '' } }
+    if ($TestMode) {
+        if ($SimulatedConfigQueryFail) {
+            return [pscustomobject]@{ State = 'Unknown'; RawBinaryPath = ''; QueryFailed = $true }
+        }
+        if ($null -ne $SimulatedBinaryPath) {
+            return [pscustomobject]@{ State = 'Running'; RawBinaryPath = [string]$SimulatedBinaryPath; QueryFailed = $false }
+        }
+        return [pscustomobject]@{ State = 'Running'; RawBinaryPath = 'C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe'; QueryFailed = $false }
+    }
     try {
-        $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$ServiceName'" -ErrorAction Stop
-        if ($null -eq $svc) { return [pscustomobject]@{ State = 'Unknown'; BinaryPath = '' } }
-        $bin = [string]$svc.PathName
-        if ([string]::IsNullOrWhiteSpace($bin)) { $bin = 'unknown' }
-        return [pscustomobject]@{ State = [string]$svc.State; BinaryPath = $bin }
+        $stateText = ''
+        $rawBin = [SvcQueryNative]::QueryBinaryPathAndState($ServiceName, [ref]$stateText)
+        return [pscustomobject]@{ State = $stateText; RawBinaryPath = [string]$rawBin; QueryFailed = $false }
     } catch {
-        return [pscustomobject]@{ State = 'Unknown'; BinaryPath = 'unavailable' }
+        return [pscustomobject]@{ State = 'Unknown'; RawBinaryPath = ''; QueryFailed = $true }
+    }
+}
+
+function Resolve-ServiceExecutablePath([string]$RawBinaryPath) {
+    try {
+        if ([string]::IsNullOrWhiteSpace($RawBinaryPath)) { return $null }
+        $s = $RawBinaryPath.Trim()
+        if ($s.StartsWith('"')) {
+            $endQuote = $s.IndexOf('"', 1)
+            if ($endQuote -lt 2) { return $null }
+            $p = $s.Substring(1, $endQuote - 1).Trim()
+            if ($p.Length -eq 0 -or $p.Contains('"')) { return $null }
+            if (-not [IO.Path]::IsPathRooted($p)) { return $null }
+            return $p
+        }
+        $bounds = @([regex]::Matches($s, '(?i)\.exe(?=\s|$)'))
+        if ($bounds.Count -ne 1) { return $null }
+        $p = $s.Substring(0, $bounds[0].Index + 4).Trim()
+        if ($p.Length -eq 0 -or -not [IO.Path]::IsPathRooted($p)) { return $null }
+        return $p
+    } catch {
+        return $null
     }
 }
 
@@ -113,8 +219,8 @@ function Test-PathUnderDirectory([string]$Candidate, [string]$Root) {
     } catch { return $false }
 }
 
-if (-not $TestMode -and ($SimulatedLaunchError -ne 0 -or $SimulatedChildExit -ne 0 -or $SimulatedServiceAfter -ne '')) {
-    [Console]::Error.WriteLine('Simulated launch parameters are only valid in -TestMode.')
+if (-not $TestMode -and ($SimulatedLaunchError -ne 0 -or $SimulatedChildExit -ne 0 -or $SimulatedServiceAfter -ne '' -or $SimulatedConfigQueryFail -or $PSBoundParameters.ContainsKey('SimulatedBinaryPath'))) {
+    [Console]::Error.WriteLine('Simulated parameters are only valid in -TestMode.')
     exit 64
 }
 
@@ -122,9 +228,16 @@ if ($Action -eq 'QueryService') {
     $q = Query-GpService
     if ($q -eq 'PRESENT') {
         $details = Get-GpServiceDetails
-        [Console]::Out.WriteLine("SERVICE_QUERY present=true state=$($details.State) binaryPath=$($details.BinaryPath)")
-        $svcExe = [string]$details.BinaryPath
-        if ($svcExe -match '^"([^"]+)"') { $svcExe = $Matches[1] } elseif ($svcExe -match '^(\S+)') { $svcExe = $Matches[1] }
+        if ($null -eq $details -or $details.QueryFailed) {
+            [Console]::Error.WriteLine('SERVICE_QUERY_CONFIG_FAILED present=true; refusing to assume service binary path is outside user directories (fail closed).')
+            exit 2
+        }
+        $svcExe = Resolve-ServiceExecutablePath ([string]$details.RawBinaryPath)
+        if ([string]::IsNullOrWhiteSpace($svcExe)) {
+            [Console]::Error.WriteLine("SERVICE_QUERY_PATH_PARSE_FAILED present=true; binary path missing or cannot be parsed unambiguously (fail closed).")
+            exit 2
+        }
+        [Console]::Out.WriteLine("SERVICE_QUERY present=true state=$($details.State) binaryPath=$svcExe")
         if ((Test-PathUnderDirectory $svcExe $InstallDir) -or (Test-PathUnderDirectory $svcExe $CoreDir)) {
             [Console]::Error.WriteLine("SERVICE_QUERY_UNSAFE_PATH binaryPath=$svcExe")
             exit 4
