@@ -221,6 +221,7 @@ fn app_actor_profile_proxy_settings_and_shutdown_integration() {
             let ports = free_ports(3);
             let (mixed_port, controller_port, delay_node_a) = (ports[0], ports[1], ports[2]);
             let mut options = AppActorOptions::default();
+            options.download_options.allow_private_addresses = true;
             options.paths = Some(AppPaths::new(&home));
             options.core_path = core_path.clone();
             options.auto_recover_on_start = false;
@@ -1090,6 +1091,7 @@ fn app_actor_p2_live_streams_visibility_deep_link_and_close() {
                 .with_deep_link_backend(MemoryDeepLinkBackend::default())
                 .with_platform_exe_path(r"C:\fixture\gpui-proxy.exe");
             options.core_path = Some(core_bin.clone());
+            options.download_options.allow_private_addresses = true;
             options.connection_poll_interval = Duration::from_millis(150);
             options.auto_refresh_initial_delay = Duration::from_secs(30);
             let actor = AppActor::spawn(&handle, options).expect("spawn P2 AppActor");

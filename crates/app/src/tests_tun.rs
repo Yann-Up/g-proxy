@@ -109,9 +109,11 @@ fn base_snapshot() -> AppSnapshot {
         .with_service_installed(false)
         .with_service_pipe_name(unique_pipe_name("snap"));
     let actor = AppActor::spawn(&rt, opts).unwrap();
-    let snap = actor.snapshot();
+    let mut snap = actor.snapshot();
     let _ = rt.tokio_handle().block_on(actor.shutdown());
     drop(runtime);
+    snap.recoverable_error = None;
+    snap.service.recoverable_error = None;
     snap
 }
 
