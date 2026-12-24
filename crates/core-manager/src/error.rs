@@ -15,6 +15,10 @@ pub enum TimeoutKind {
 pub enum DownloadError {
     #[error("subscription URL is invalid")]
     InvalidUrl,
+    #[error(
+        "subscription target resolves to a blocked loopback, private, link-local, or metadata address"
+    )]
+    BlockedAddress,
     #[error("unsupported URL scheme '{scheme}' (only http and https are allowed)")]
     UnsupportedScheme { scheme: String },
     #[error("subscription request failed with HTTP status {status}")]
@@ -247,6 +251,8 @@ pub enum SupervisorError {
     Unhealthy { detail: String },
     #[error("core entered Crashed state: {detail}")]
     Crashed { detail: String },
+    #[error("no available port for core listener: {detail}")]
+    NoAvailablePort { detail: String },
     #[error("core cleanup failed: {detail}")]
     CleanupFailed { detail: String },
     #[error("supervisor actor has stopped")]

@@ -34,6 +34,7 @@ pub use error::{
 pub use link_parse::{ShareLinkBatch, SkippedEntry, parse_share_links};
 pub use metadata::{SubscriptionMetadata, UserInfo};
 pub use paths::{AppPaths, GPUI_PROXY_HOME_ENV};
+pub use ports::PortError;
 pub use profile::{ProfileEntry, ProfileKind, ProfileStore, ProfilesFile, StoredSourceRevision};
 pub use service::{ProfileFetchOutcome, ProfileService, RemoteFetchRequest};
 pub use settings::{AppSettings, CoreSettingsSnapshot, SettingsStore, generate_local_secret};
@@ -45,5 +46,6 @@ pub use supervisor::{
     DelayOutcome, SelectionOutcome, SupervisorFaultHooks, SupervisorOptions,
 };
 pub use transaction::{
-    CommittedMetadata, LastOperation, OperationStatus, PendingOperation, RuntimeState, RuntimeStore,
+    CommittedMetadata, CommittedMetadataHost, LastOperation, OperationStatus, PendingOperation,
+    RuntimeState, RuntimeStore, reconcile_committed_metadata_for_host,
 };

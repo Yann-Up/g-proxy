@@ -186,6 +186,38 @@ fn handle_conn(mut stream: TcpStream, dir: &Path, state: &Arc<Mutex<FakeState>>)
             respond(stream, 200, b.to_string().as_bytes());
         }
         ("GET", "/proxies") => respond(stream, 200, br#"{"proxies":{}}"#),
+        ("GET", p) if p.starts_with("/proxies/") && p.ends_with("/delay") => {
+            let b = load_behavior(dir);
+            let delay_ms = b.get("delay_ms").and_then(JsonValue::as_u64).unwrap_or(0);
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if b.get("fail_delay").and_then(JsonValue::as_bool) == Some(true) {
+                respond(stream, 503, br#"{"message":"injected delay failure"}"#);
+            } else {
+                let value = b
+                    .get("delay_value")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(42);
+                respond(stream, 200, json!({"delay": value}).to_string().as_bytes());
+            }
+        }
+        ("GET", p) if p.starts_with("/group/") && p.ends_with("/delay") => {
+            let b = load_behavior(dir);
+            let delay_ms = b.get("delay_ms").and_then(JsonValue::as_u64).unwrap_or(0);
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if b.get("fail_delay").and_then(JsonValue::as_bool) == Some(true) {
+                respond(
+                    stream,
+                    503,
+                    br#"{"message":"injected group delay failure"}"#,
+                );
+            } else {
+                respond(stream, 200, br#"{"A": 42}"#);
+            }
+        }
         ("GET", "/rules") => {
             let b = {
                 let st = state.lock().unwrap();

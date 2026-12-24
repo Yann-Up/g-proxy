@@ -213,8 +213,15 @@ fn assert_no_temp_files(root: &Path) {
     walk(root);
 }
 
+fn local_opts() -> DownloadOptions {
+    DownloadOptions {
+        allow_private_addresses: true,
+        ..DownloadOptions::default()
+    }
+}
+
 fn default_service(root: &Path) -> ProfileService {
-    let downloader = SubscriptionDownloader::new(DownloadOptions::default()).unwrap();
+    let downloader = SubscriptionDownloader::new(local_opts()).unwrap();
     ProfileService::new(ProfileStore::new(root), downloader)
 }
 
@@ -456,7 +463,7 @@ async fn failure_preservation_across_http_empty_malformed_size_timeout_and_redir
         total_timeout: Duration::from_millis(200),
         max_redirects: 2,
         max_body_bytes: 1024 * 1024,
-        ..DownloadOptions::default()
+        ..local_opts()
     };
     let constrained_downloader = SubscriptionDownloader::new(fast_opts).unwrap();
     let service = ProfileService::new(store.clone(), constrained_downloader);
@@ -633,7 +640,7 @@ async fn explicit_redirect_status_url_scheme_errors() {
 
     let opts = DownloadOptions {
         max_redirects: 5,
-        ..DownloadOptions::default()
+        ..local_opts()
     };
     let dl = SubscriptionDownloader::new(opts).unwrap();
 
@@ -698,7 +705,7 @@ async fn decompressed_gzip_and_plain_and_default_5mib_size_limits() {
 
     let small_limit_dl = SubscriptionDownloader::new(DownloadOptions {
         max_body_bytes: 1024 * 1024,
-        ..DownloadOptions::default()
+        ..local_opts()
     })
     .unwrap();
 
@@ -719,7 +726,7 @@ async fn decompressed_gzip_and_plain_and_default_5mib_size_limits() {
         DownloadError::BodyTooLarge { limit, .. } if limit == 1024 * 1024
     ));
 
-    let default_dl = SubscriptionDownloader::new(DownloadOptions::default()).unwrap();
+    let default_dl = SubscriptionDownloader::new(local_opts()).unwrap();
     let default_err = default_dl
         .download(&format!("{}/five-mib", server.base_url))
         .await
@@ -753,7 +760,7 @@ async fn timeout_trickle_and_cancellation_and_proxy_fallback() {
     let dl = SubscriptionDownloader::new(DownloadOptions {
         total_timeout: Duration::from_millis(250),
         connect_timeout: Duration::from_millis(200),
-        ..DownloadOptions::default()
+        ..local_opts()
     })
     .unwrap();
 
@@ -770,7 +777,7 @@ async fn timeout_trickle_and_cancellation_and_proxy_fallback() {
 
     let cancel = CancellationToken::new();
     let cancel_for_task = cancel.clone();
-    let dl_for_task = SubscriptionDownloader::new(DownloadOptions::default()).unwrap();
+    let dl_for_task = SubscriptionDownloader::new(local_opts()).unwrap();
     let url = format!("{}/delayed", slow_server.base_url);
     let handle = tokio::spawn(async move {
         dl_for_task
@@ -789,7 +796,7 @@ async fn timeout_trickle_and_cancellation_and_proxy_fallback() {
     let fallback_dl = SubscriptionDownloader::via_local_proxy(
         DownloadOptions {
             total_timeout: Duration::from_secs(5),
-            ..DownloadOptions::default()
+            ..local_opts()
         },
         proxy_server.port,
     )
@@ -941,7 +948,7 @@ async fn refresh_by_profile_survives_store_reopen_without_caller_holding_url() {
     let rev1: String;
     {
         let store1 = ProfileStore::new(&home);
-        let dl1 = SubscriptionDownloader::new(DownloadOptions::default()).unwrap();
+        let dl1 = SubscriptionDownloader::new(local_opts()).unwrap();
         let service1 = ProfileService::new(store1, dl1);
         let url = format!("{}/sub?token=restart-secret-token", server.base_url);
         {
@@ -980,7 +987,7 @@ async fn refresh_by_profile_survives_store_reopen_without_caller_holding_url() {
     }
 
     let store2 = ProfileStore::new(&home);
-    let dl2 = SubscriptionDownloader::new(DownloadOptions::default()).unwrap();
+    let dl2 = SubscriptionDownloader::new(local_opts()).unwrap();
     let service2 = ProfileService::new(store2.clone(), dl2);
 
     let second = service2.refresh_profile(&profile_id, None).await.unwrap();

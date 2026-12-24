@@ -17,19 +17,31 @@ pub const EXTENSION_KEYS: [&str; 6] = [
     "append-proxy-groups",
 ];
 
-pub const APP_OWNED_MERGE_FIELDS: [&str; 11] = [
+pub const APP_OWNED_MERGE_FIELDS: [&str; 19] = [
     "mixed-port",
     "port",
     "socks-port",
+    "redir-port",
+    "tproxy-port",
     "allow-lan",
     "bind-address",
     "mode",
     "log-level",
     "external-controller",
+    "external-controller-tls",
     "external-controller-unix",
     "external-controller-pipe",
+    "external-ui",
+    "external-ui-name",
+    "external-ui-url",
+    "external-ui-path",
+    "listeners",
     "secret",
 ];
+
+fn is_app_owned_merge_key(key: &str) -> bool {
+    APP_OWNED_MERGE_FIELDS.contains(&key) || key.starts_with("external-ui")
+}
 
 const BUILTIN_POLICIES: [&str; 6] = [
     "DIRECT",
@@ -126,9 +138,7 @@ pub fn apply_merge_layer(
 
     let mut filtered_merge = Mapping::new();
     for (k, v) in merge_map {
-        let skip_owned = k
-            .as_str()
-            .is_some_and(|s| APP_OWNED_MERGE_FIELDS.contains(&s));
+        let skip_owned = k.as_str().is_some_and(is_app_owned_merge_key);
         let is_ext = k.as_str().is_some_and(|s| EXTENSION_KEYS.contains(&s));
         if !skip_owned && !is_ext {
             filtered_merge.insert(k.clone(), v.clone());
@@ -461,6 +471,8 @@ fn apply_app_owned_fields(
     );
     map.insert(Value::String("port".into()), Value::Number(0.into()));
     map.insert(Value::String("socks-port".into()), Value::Number(0.into()));
+    map.insert(Value::String("redir-port".into()), Value::Number(0.into()));
+    map.insert(Value::String("tproxy-port".into()), Value::Number(0.into()));
     notices.push(ConfigNotice::DisabledNonMixedPorts);
 
     map.insert(
@@ -478,10 +490,20 @@ fn apply_app_owned_fields(
     for key in [
         "external-controller",
         "secret",
+        "external-controller-tls",
         "external-controller-unix",
         "external-controller-pipe",
+        "listeners",
     ] {
         map.remove(Value::String(key.to_string()));
+    }
+    let external_ui_keys: Vec<Value> = map
+        .keys()
+        .filter(|k| k.as_str().is_some_and(|s| s.starts_with("external-ui")))
+        .cloned()
+        .collect();
+    for k in external_ui_keys {
+        map.remove(k);
     }
     notices.push(ConfigNotice::ForcedOrdinaryLoopbackController);
 
@@ -529,6 +551,7 @@ pub fn inject_host_runtime(
     );
     map.remove(Value::String("external-controller-unix".into()));
     map.remove(Value::String("external-controller-pipe".into()));
+    map.remove(Value::String("external-controller-tls".into()));
     let text = serde_norway::to_string(&Value::Mapping(map.clone())).map_err(|err| {
         ParseError::InvalidYaml {
             line: err.location().map(|l| l.line()),
@@ -718,5 +741,86 @@ mod tests {
             Some("local-secret-64")
         );
         assert_eq!(fv.get("mixed-port").and_then(Value::as_u64), Some(17890));
+    }
+
+    #[test]
+    fn dangerous_merge_fields_are_sanitized_from_merge_and_source() {
+        let source = v(
+            "external-controller-tls: 0.0.0.0:9443\nexternal-ui: /tmp/ui\nredir-port: 7892\ntproxy-port: 7893\nlisteners:\n  - {name: extra, type: http, port: 18080}\nproxies: []\n",
+        );
+        let merge = v(
+            "external-controller-tls: 127.0.0.1:9443\nexternal-ui: ./evil\nexternal-ui-name: custom\nexternal-ui-url: https://evil.example/ui.zip\nexternal-ui-custom: extra\nredir-port: 17892\ntproxy-port: 17893\nlisteners:\n  - {name: m, type: socks, port: 11080, listen: 0.0.0.0}\n",
+        );
+        let (merge_only_layered, _) = apply_merge_layer(&v("proxies: []\n"), &merge).unwrap();
+        let mol = merge_only_layered.as_mapping().unwrap();
+        for key in [
+            "external-controller-tls",
+            "external-ui",
+            "external-ui-name",
+            "external-ui-url",
+            "external-ui-custom",
+            "redir-port",
+            "tproxy-port",
+            "listeners",
+        ] {
+            assert!(
+                !mol.contains_key(Value::String(key.to_string())),
+                "merge layer kept {key}"
+            );
+        }
+
+        let (_, notices) = apply_merge_layer(&source, &merge).unwrap();
+        for key in [
+            "external-controller-tls",
+            "external-ui",
+            "external-ui-name",
+            "external-ui-url",
+            "redir-port",
+            "tproxy-port",
+            "listeners",
+        ] {
+            assert!(notices.contains(&ConfigNotice::IgnoredMergeOwnedField { field: key }));
+        }
+
+        let settings = CoreSettingsSnapshot {
+            mixed_port: 17890,
+            controller_port: 19090,
+            allow_lan: false,
+            mode: "rule".to_string(),
+            log_level: "info".to_string(),
+        };
+        let (semantic, _, _) = generate_semantic_candidate(
+            Some(&serde_norway::to_string(&source).unwrap()),
+            Some(&serde_norway::to_string(&merge).unwrap()),
+            &settings,
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let sv: Value = serde_norway::from_str(&semantic).unwrap();
+        let sm = sv.as_mapping().unwrap();
+        for key in [
+            "external-controller-tls",
+            "external-ui",
+            "external-ui-name",
+            "external-ui-url",
+            "listeners",
+            "secret",
+            "external-controller",
+        ] {
+            assert!(sm.get(key).is_none(), "semantic candidate kept {key}");
+        }
+        assert_eq!(sm.get("redir-port").and_then(Value::as_u64), Some(0));
+        assert_eq!(sm.get("tproxy-port").and_then(Value::as_u64), Some(0));
+        assert_eq!(sm.get("port").and_then(Value::as_u64), Some(0));
+        assert_eq!(sm.get("socks-port").and_then(Value::as_u64), Some(0));
+
+        let host = inject_host_runtime(&semantic, 29090, "s3cr3t").unwrap();
+        let hv: Value = serde_norway::from_slice(&host).unwrap();
+        assert!(hv.get("external-controller-tls").is_none());
+        assert!(hv.get("external-ui").is_none());
+        assert_eq!(
+            hv.get("external-controller").and_then(Value::as_str),
+            Some("127.0.0.1:29090")
+        );
     }
 }

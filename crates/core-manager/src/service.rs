@@ -230,6 +230,7 @@ impl ProfileService {
 fn download_error_kind(err: &DownloadError) -> &'static str {
     match err {
         DownloadError::InvalidUrl => "invalid_url",
+        DownloadError::BlockedAddress => "blocked_address",
         DownloadError::UnsupportedScheme { .. } => "unsupported_scheme",
         DownloadError::HttpStatus { .. } => "http_status",
         DownloadError::Timeout { .. } => "timeout",
