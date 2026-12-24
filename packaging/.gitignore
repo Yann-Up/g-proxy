@@ -1,0 +1,9 @@
+# Keep local packaging outputs, staged binaries and tool caches out of Git.
+# Default package output goes to /target/package (also ignored by root .gitignore).
+build/
+dist/
+out/
+*.exe
+*.msi
+*.nsis-bin
+*.ico
