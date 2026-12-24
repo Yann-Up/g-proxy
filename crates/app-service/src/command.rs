@@ -93,6 +93,7 @@ pub enum CommandKind {
     SetSystemProxy,
     ToggleSystemProxy,
     Shutdown,
+    ForceShutdown,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -146,6 +147,7 @@ pub enum AppCommand {
     },
     ToggleSystemProxy,
     Shutdown,
+    ForceShutdown,
 }
 
 impl AppCommand {
@@ -169,6 +171,7 @@ impl AppCommand {
             Self::SetSystemProxy { .. } => CommandKind::SetSystemProxy,
             Self::ToggleSystemProxy => CommandKind::ToggleSystemProxy,
             Self::Shutdown => CommandKind::Shutdown,
+            Self::ForceShutdown => CommandKind::ForceShutdown,
         }
     }
 

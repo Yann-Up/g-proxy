@@ -115,6 +115,11 @@ pub struct GroupDelayResult {
     pub core_generation: String,
 }
 
+/// Result payload for a completed command.
+///
+/// Raw `AppActorHandle::submit` / `try_submit` / `execute` return `Coalesced` when a queued request
+/// was superseded before starting. Typed helpers (`set_mode`, `select_node`) instead resolve with
+/// the winning operation's outcome (`ModeChanged` / `NodeSelected` or the winner's `Err`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandOutcome {
     StartupRecovered(RecoveryReport),
@@ -166,6 +171,8 @@ pub enum AppEvent {
 /// `operation_id` is available immediately; `selection_seq` is `Some` for `SelectNode` submissions
 /// so UI can apply an optimistic click right away. Awaiting this value yields the single lossless
 /// [`CommandCompletion`] (or an explicit `ActorClosed` error completion if the actor stopped).
+/// Raw `submit`/`try_submit`/`submit_select_node` return `CommandOutcome::Coalesced` when merged;
+/// typed helpers use internal follow-winner submissions and never surface `Coalesced` as success.
 pub struct Submission {
     pub operation_id: String,
     pub selection_seq: Option<u64>,

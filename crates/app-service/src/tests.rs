@@ -139,6 +139,7 @@ struct MockCoreShared {
     apply_delay_ms: u64,
     switch_delay_ms: u64,
     delay_test_delay_ms: u64,
+    group_delay_delay_ms: u64,
     delay_test_error: Option<SupervisorError>,
     group_delay_fail: bool,
     fail_proxies: Option<String>,
@@ -184,6 +185,7 @@ impl MockCore {
                 apply_delay_ms: 0,
                 switch_delay_ms: 0,
                 delay_test_delay_ms: 0,
+                group_delay_delay_ms: 0,
                 delay_test_error: None,
                 group_delay_fail: false,
                 fail_proxies: None,
@@ -379,6 +381,10 @@ impl CoreBackend for MockCore {
     ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
         Box::pin(async move {
             let _guard = self.enter();
+            let delay_ms = self.shared.lock().unwrap().group_delay_delay_ms;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
             let g = self.shared.lock().unwrap();
             if g.group_delay_fail {
                 return Err(SupervisorError::Api(ApiError::new(
@@ -490,6 +496,15 @@ fn clone_sup_error(err: &SupervisorError) -> SupervisorError {
                 message: message.clone(),
             },
             ApiErrorKind::Timeout => ApiErrorKind::Timeout,
+            ApiErrorKind::Transport { detail } => ApiErrorKind::Transport {
+                detail: detail.clone(),
+            },
+            ApiErrorKind::InvalidResponse { detail } => ApiErrorKind::InvalidResponse {
+                detail: detail.clone(),
+            },
+            ApiErrorKind::ResponseTooLarge { limit } => {
+                ApiErrorKind::ResponseTooLarge { limit: *limit }
+            }
             _ => ApiErrorKind::Timeout,
         })),
         _ => SupervisorError::ChannelClosed,
@@ -1662,4 +1677,543 @@ async fn toggle_system_proxy_serializes_and_updates_both_flags() {
     );
     assert_eq!(env.proxy.snapshot(), original_proxy_snapshot());
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_active_profile_while_stopped_clears_committed_refs_and_survives_restart() {
+    use core_manager::transaction::{CommittedMetadata, RuntimeStore};
+
+    let env = make_env(original_proxy_snapshot(), true);
+    let settings = SettingsStore::from_paths(env.paths.clone()).load().unwrap();
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let profile = handle
+        .import_local_links(
+            "DeleteWhileStopped",
+            "proxies:\n  - {name: N1, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [N1]}\nrules:\n  - MATCH,Proxy\n",
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(handle.snapshot().core.is_running());
+
+    // Simulate the committed runtime metadata left by a real supervisor commit for this profile.
+    RuntimeStore::from_paths(env.paths.clone())
+        .update_state(|state| {
+            state.active_config_generation = Some(Uuid::new_v4().to_string());
+            state.committed_metadata = Some(CommittedMetadata {
+                operation_id: Uuid::new_v4().to_string(),
+                op_seq: 1,
+                profile_id: Some(profile.profile_id.clone()),
+                source_revision: profile.active_revision.clone(),
+                settings_revision: 1,
+                core_settings_snapshot: settings.core_settings_snapshot(),
+                actual_mixed_port: settings.mixed_port,
+                actual_controller_port: settings.controller_port,
+                merge_hash: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+
+    handle.stop_core().await.unwrap();
+    assert!(!handle.snapshot().core.is_running());
+    handle
+        .delete_subscription(&profile.profile_id)
+        .await
+        .unwrap();
+
+    assert!(handle.snapshot().profiles.profiles.is_empty());
+    assert_eq!(handle.snapshot().profiles.active_profile_id, None);
+    assert!(!env.paths.profile_dir(&profile.profile_id).unwrap().exists());
+    let state = RuntimeStore::from_paths(env.paths.clone())
+        .load_state()
+        .unwrap();
+    assert_eq!(state.committed_metadata.unwrap().profile_id, None);
+    assert!(core_manager::transaction::reconcile_committed_metadata(&env.paths).is_ok());
+    assert_eq!(
+        core_manager::ProfileStore::new(env.paths.root().to_path_buf())
+            .load_profiles()
+            .unwrap()
+            .active_profile_id,
+        None
+    );
+
+    handle.shutdown().await.unwrap();
+
+    // Fresh actor on the same AppPaths; startup reconciliation must succeed and StartCore uses DIRECT.
+    assert!(core_manager::transaction::reconcile_committed_metadata(&env.paths).is_ok());
+    let restarted_core = MockCore::new(Uuid::new_v4());
+    restarted_core.force_stopped();
+    let core_for_factory = restarted_core.clone();
+    let mut opts2 = AppActorOptions {
+        paths: Some(env.paths.clone()),
+        ..AppActorOptions::default()
+    }
+    .with_sysproxy_backend(env.proxy.clone());
+    opts2.core_factory = Some(Arc::new(move |_p, _s, _o| {
+        Ok(Box::new(core_for_factory.clone()) as Box<dyn crate::backend::CoreBackend>)
+    }));
+    let handle2 = AppActor::spawn(&runtime.handle(), opts2).unwrap();
+    let started = handle2.start_core().await.unwrap();
+    assert_eq!(started.state, CoreLifecycleState::Running);
+    let last_cand = restarted_core
+        .shared
+        .lock()
+        .unwrap()
+        .candidate_modes
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(last_cand.1, None, "profile_id must be None (bootstrap)");
+    assert_eq!(
+        last_cand.2, None,
+        "source_revision must be None (bootstrap)"
+    );
+    handle2.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_success() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    // 1. Typed set_mode with failing winner: both calls must return Err, never fake Ok or ActorClosed.
+    env.core.shared.lock().unwrap().delay_test_delay_ms = 250;
+    let blocker = handle
+        .submit(AppCommand::TestNodeDelay {
+            name: "NodeA".into(),
+            test_url: None,
+            timeout_ms: Some(1000),
+        })
+        .await;
+    assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight == 1, 2000).await);
+    env.core
+        .shared
+        .lock()
+        .unwrap()
+        .apply_queue
+        .push_back(Err(SupervisorError::Config(
+            core_manager::ConfigError::InvalidSettings("winner mode rejected"),
+        )));
+    let h1 = handle.clone();
+    let t1 = tokio::spawn(async move { h1.set_mode(ProxyMode::Global).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let h2 = handle.clone();
+    let t2 = tokio::spawn(async move { h2.set_mode(ProxyMode::Direct).await });
+    let r1 = t1.await.unwrap();
+    let r2 = t2.await.unwrap();
+    let e1 = r1.unwrap_err();
+    let e2 = r2.unwrap_err();
+    assert_ne!(e1.kind, AppErrorKind::ActorClosed);
+    assert_ne!(e2.kind, AppErrorKind::ActorClosed);
+    assert_eq!(handle.snapshot().settings.mode, ProxyMode::Rule);
+    assert_eq!(
+        SettingsStore::from_paths(env.paths.clone())
+            .load()
+            .unwrap()
+            .mode,
+        "rule"
+    );
+    assert!(blocker.await.result.is_ok());
+    env.core.shared.lock().unwrap().delay_test_delay_ms = 200;
+
+    // 2. Typed set_mode with succeeding winner: both resolve Ok once winner commits Direct.
+    let blocker2 = handle
+        .submit(AppCommand::TestNodeDelay {
+            name: "NodeA".into(),
+            test_url: None,
+            timeout_ms: Some(1000),
+        })
+        .await;
+    assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight >= 1, 2000).await);
+    let h3 = handle.clone();
+    let t3 = tokio::spawn(async move { h3.set_mode(ProxyMode::Global).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let h4 = handle.clone();
+    let t4 = tokio::spawn(async move { h4.set_mode(ProxyMode::Direct).await });
+    assert!(t3.await.unwrap().is_ok());
+    assert!(t4.await.unwrap().is_ok());
+    assert_eq!(handle.snapshot().settings.mode, ProxyMode::Direct);
+    assert!(blocker2.await.result.is_ok());
+
+    // 3. Typed select_node with failing winner: both return Err, never ActorClosed or fake success.
+    let blocker3 = handle
+        .submit(AppCommand::TestNodeDelay {
+            name: "NodeA".into(),
+            test_url: None,
+            timeout_ms: Some(1000),
+        })
+        .await;
+    assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight >= 1, 2000).await);
+    env.core
+        .shared
+        .lock()
+        .unwrap()
+        .switch_queue
+        .push_back(SupervisorError::Api(ApiError::new(
+            ApiErrorKind::HttpStatus {
+                status: 400,
+                message: Some("winner node rejected".into()),
+            },
+        )));
+    let hn1 = handle.clone();
+    let tn1 = tokio::spawn(async move { hn1.select_node("Proxy", "DIRECT").await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let hn2 = handle.clone();
+    let tn2 = tokio::spawn(async move { hn2.select_node("Proxy", "NodeB").await });
+    let sr1 = tn1.await.unwrap().unwrap_err();
+    let sr2 = tn2.await.unwrap().unwrap_err();
+    assert_eq!(sr1.kind, AppErrorKind::SelectionFailed);
+    assert_eq!(sr2.kind, AppErrorKind::SelectionFailed);
+    assert!(blocker3.await.result.is_ok());
+
+    // 4. Typed select_node with succeeding winner: superseded call gets winner's SelectionResult.
+    let blocker4 = handle
+        .submit(AppCommand::TestNodeDelay {
+            name: "NodeA".into(),
+            test_url: None,
+            timeout_ms: Some(1000),
+        })
+        .await;
+    assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight >= 1, 2000).await);
+    let hn3 = handle.clone();
+    let tn3 = tokio::spawn(async move { hn3.select_node("Proxy", "DIRECT").await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let hn4 = handle.clone();
+    let tn4 = tokio::spawn(async move { hn4.select_node("Proxy", "NodeB").await });
+    let sel1 = tn3.await.unwrap().unwrap();
+    let sel2 = tn4.await.unwrap().unwrap();
+    assert_eq!(
+        sel1.node, "NodeB",
+        "superseded call follows winner's applied target"
+    );
+    assert_eq!(sel2.node, "NodeB");
+    assert_eq!(sel1.selection_seq, sel2.selection_seq);
+    assert!(blocker4.await.result.is_ok());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_shutdown_is_retryable_and_force_shutdown_is_terminal() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+    handle.set_system_proxy(true).await.unwrap();
+    let applied = env.proxy.snapshot();
+
+    let mut external = applied.clone();
+    external.proxy_server = Some(RegistryValue::RegSz("10.9.8.7:3128".into()));
+    env.proxy.set_snapshot(external.clone());
+
+    let r1 = handle.shutdown().await.unwrap();
+    assert!(!r1.clean_exit && !r1.sysproxy_restored);
+    assert!(!r1.errors.is_empty());
+    assert!(r1.core_stopped);
+    assert_eq!(
+        handle.snapshot().phase,
+        ActorPhase::Ready,
+        "actor must stay alive after failed shutdown"
+    );
+    assert_eq!(
+        env.core.shared.lock().unwrap().shutdown_calls,
+        0,
+        "core supervisor must not be prematurely joined on a retryable shutdown"
+    );
+    assert_eq!(env.proxy.snapshot(), external);
+    let ui_after_fail: Value =
+        serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(ui_after_fail["last_exit_clean"], Value::Bool(false));
+
+    // Actor remains usable and accepts commands after a failed shutdown.
+    handle.set_mode(ProxyMode::Global).await.unwrap();
+    assert_eq!(handle.snapshot().settings.mode, ProxyMode::Global);
+
+    // External condition resolved (registry restored to app-applied values) -> retry succeeds.
+    env.proxy.set_snapshot(applied);
+    let r2 = handle.shutdown().await.unwrap();
+    assert!(
+        r2.clean_exit,
+        "retry after fixing cause must succeed: {r2:?}"
+    );
+    assert_eq!(handle.snapshot().phase, ActorPhase::Stopped);
+    assert_eq!(env.core.shared.lock().unwrap().shutdown_calls, 1);
+    assert_eq!(env.proxy.snapshot(), original_proxy_snapshot());
+    let ui_after_clean: Value =
+        serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(ui_after_clean["last_exit_clean"], Value::Bool(true));
+    assert_eq!(handle.shutdown().await.unwrap(), r2);
+    let after = handle.set_mode(ProxyMode::Rule).await.unwrap_err();
+    assert_eq!(after.kind, AppErrorKind::ShuttingDown);
+
+    // Scenario B: explicit force quit terminates and caches even when external edit blocks restore.
+    let env2 = make_env(original_proxy_snapshot(), true);
+    let h2 = AppActor::spawn(&runtime.handle(), actor_options(&env2)).unwrap();
+    h2.set_system_proxy(true).await.unwrap();
+    let mut ext2 = env2.proxy.snapshot();
+    ext2.proxy_server = Some(RegistryValue::RegSz("10.7.7.7:9000".into()));
+    env2.proxy.set_snapshot(ext2.clone());
+    let fr = h2.force_shutdown().await.unwrap();
+    assert!(!fr.clean_exit && !fr.sysproxy_restored);
+    assert_eq!(
+        env2.proxy.snapshot(),
+        ext2,
+        "force shutdown must still preserve external proxy values"
+    );
+    assert_eq!(h2.snapshot().phase, ActorPhase::Stopped);
+    assert_eq!(h2.force_shutdown().await.unwrap(), fr);
+    assert_eq!(h2.shutdown().await.unwrap(), fr);
+    let err_after = h2.start_core().await.unwrap_err();
+    assert_eq!(err_after.kind, AppErrorKind::ShuttingDown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_delay_distinguishes_probe_timeouts_from_system_api_errors() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+    let initial_delay = handle
+        .snapshot()
+        .proxies
+        .find_node("NodeA")
+        .and_then(|n| n.delay_ms);
+    assert_eq!(initial_delay, Some(80));
+
+    let system_errors = [
+        ApiErrorKind::Transport {
+            detail: "connection reset by peer".into(),
+        },
+        ApiErrorKind::HttpStatus {
+            status: 401,
+            message: Some("unauthorized".into()),
+        },
+        ApiErrorKind::InvalidResponse {
+            detail: "unexpected html body".into(),
+        },
+        ApiErrorKind::HttpStatus {
+            status: 500,
+            message: Some("internal server error".into()),
+        },
+    ];
+    for kind in system_errors {
+        env.core.shared.lock().unwrap().delay_test_error =
+            Some(SupervisorError::Api(ApiError::new(kind)));
+        let err = handle
+            .test_node_delay("NodeA", None, Some(5000))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            AppErrorKind::DelayTestFailed,
+            "system error must propagate: {err:?}"
+        );
+        assert!(!handle.snapshot().busy.testing_nodes.contains("NodeA"));
+        assert_eq!(
+            handle
+                .snapshot()
+                .proxies
+                .find_node("NodeA")
+                .and_then(|n| n.delay_ms),
+            initial_delay,
+            "system error must not overwrite node delay with fake timeout"
+        );
+        let notif = handle.snapshot().last_notification.unwrap();
+        assert_eq!(notif.level, NotificationLevel::Error);
+        assert_eq!(notif.error_kind, Some(AppErrorKind::DelayTestFailed));
+    }
+
+    for kind in [
+        ApiErrorKind::HttpStatus {
+            status: 504,
+            message: Some("timeout".into()),
+        },
+        ApiErrorKind::HttpStatus {
+            status: 408,
+            message: Some("timeout".into()),
+        },
+        ApiErrorKind::Timeout,
+    ] {
+        env.core.shared.lock().unwrap().delay_test_error =
+            Some(SupervisorError::Api(ApiError::new(kind)));
+        let res = handle
+            .test_node_delay("NodeA", None, Some(5000))
+            .await
+            .unwrap();
+        assert!(!res.usable && res.delay_ms.is_none());
+        assert_eq!(
+            res.core_generation,
+            handle.snapshot().core.core_generation.unwrap()
+        );
+        assert_eq!(
+            handle
+                .snapshot()
+                .proxies
+                .find_node("NodeA")
+                .unwrap()
+                .delay_ms,
+            None
+        );
+        assert!(handle.snapshot().proxies.find_node("NodeA").unwrap().tested);
+    }
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_group_delay_never_relabels_delays_with_new_generation() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let gen1 = Uuid::new_v4();
+    let gen2 = Uuid::new_v4();
+    env.core.set_running_gen(gen1);
+    env.core.shared.lock().unwrap().group_delay_delay_ms = 200;
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+    let before_delay = handle
+        .snapshot()
+        .proxies
+        .find_node("NodeA")
+        .unwrap()
+        .delay_ms;
+
+    let core_for_flip = env.core.clone();
+    let flip = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        core_for_flip.set_running_gen(gen2);
+    });
+    let res = handle
+        .test_group_delay("Proxy", None, Some(3000))
+        .await
+        .unwrap();
+    flip.await.unwrap();
+    assert_eq!(
+        res.core_generation,
+        gen1.to_string(),
+        "stale group delays must be labeled with the request generation, not gen_after"
+    );
+    assert_ne!(res.core_generation, gen2.to_string());
+    assert_eq!(
+        handle
+            .snapshot()
+            .proxies
+            .find_node("NodeA")
+            .unwrap()
+            .delay_ms,
+        before_delay,
+        "stale group delays must not overwrite snapshot for new generation"
+    );
+
+    env.core.shared.lock().unwrap().group_delay_delay_ms = 0;
+    let fresh = handle
+        .test_group_delay("Proxy", None, Some(3000))
+        .await
+        .unwrap();
+    assert_eq!(fresh.core_generation, gen2.to_string());
+    assert_eq!(
+        handle
+            .snapshot()
+            .proxies
+            .find_node("NodeA")
+            .unwrap()
+            .delay_ms,
+        Some(55)
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_backlog_is_capped_and_excess_stays_bounded_in_channel() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let mut opts = actor_options(&env);
+    opts.command_capacity = 4;
+    let handle = AppActor::spawn(&runtime.handle(), opts).unwrap();
+
+    env.core.shared.lock().unwrap().delay_test_delay_ms = 400;
+    let first = handle
+        .submit(AppCommand::TestNodeDelay {
+            name: "NodeA".into(),
+            test_url: None,
+            timeout_ms: Some(1000),
+        })
+        .await;
+    assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight == 1, 2000).await);
+
+    let mut accepted = Vec::new();
+    let mut queue_full_count = 0usize;
+    for _ in 0..100 {
+        let sub = handle.try_submit(AppCommand::TestNodeDelay {
+            name: "NodeA".into(),
+            test_url: None,
+            timeout_ms: Some(1000),
+        });
+        accepted.push(sub);
+    }
+    let mut completed_ok = 0usize;
+    for sub in accepted {
+        let completion = tokio::time::timeout(Duration::from_secs(10), sub)
+            .await
+            .unwrap();
+        match completion.result {
+            Ok(CommandOutcome::NodeDelayTested(_)) => completed_ok += 1,
+            Err(err) if err.kind == AppErrorKind::QueueFull => queue_full_count += 1,
+            other => panic!("unexpected completion in backlog test: {other:?}"),
+        }
+    }
+    let first_res = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .unwrap();
+    assert!(first_res.result.is_ok());
+    assert!(
+        queue_full_count >= 20,
+        "excess submissions must be rejected with bounded QueueFull instead of unbounded pending growth (queue_full={queue_full_count}, ok={completed_ok})"
+    );
+    assert_eq!(env.core.shared.lock().unwrap().max_in_flight, 1);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clean_exit_false_when_last_exit_clean_write_fails_and_retry_succeeds() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let fault = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut opts = actor_options(&env);
+    opts.fail_last_exit_clean_write = fault.clone();
+    let handle = AppActor::spawn(&runtime.handle(), opts).unwrap();
+    handle.set_system_proxy(true).await.unwrap();
+
+    fault.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r1 = handle.shutdown().await.unwrap();
+    assert!(
+        !r1.clean_exit,
+        "clean_exit must be recomputed after last_exit_clean write failure"
+    );
+    assert!(
+        r1.errors
+            .iter()
+            .any(|e| e.kind == AppErrorKind::StorageFailed)
+    );
+    assert!(r1.core_stopped && r1.sysproxy_restored);
+    assert_eq!(
+        handle.snapshot().phase,
+        ActorPhase::Ready,
+        "failed persistence leaves actor retryable"
+    );
+    let main_json: Value =
+        serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(main_json["last_exit_clean"], Value::Bool(false));
+
+    let r2 = handle.shutdown().await.unwrap();
+    assert!(
+        r2.clean_exit,
+        "retry after removing persistence fault must be clean: {r2:?}"
+    );
+    assert_eq!(handle.snapshot().phase, ActorPhase::Stopped);
+    let main_after: Value =
+        serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(main_after["last_exit_clean"], Value::Bool(true));
 }

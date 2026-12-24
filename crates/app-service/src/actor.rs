@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_api::ProxiesResponse;
+use core_api::{ApiErrorKind, ProxiesResponse};
 use core_manager::atomic_write::{atomic_write_bytes_with_backup, backup_path};
 use core_manager::download::{DownloadOptions, SubscriptionDownloader};
 use core_manager::profile::ProfileStore;
@@ -63,6 +63,8 @@ pub struct AppActorOptions {
     pub auto_recover_on_start: bool,
     pub(crate) core_factory: Option<CoreFactory>,
     pub(crate) sysproxy_backend: Option<Box<dyn ProxyBackend + Send>>,
+    #[cfg(test)]
+    pub(crate) fail_last_exit_clean_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for AppActorOptions {
@@ -77,6 +79,10 @@ impl Default for AppActorOptions {
             auto_recover_on_start: false,
             core_factory: None,
             sysproxy_backend: None,
+            #[cfg(test)]
+            fail_last_exit_clean_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
         }
     }
 }
@@ -297,6 +303,8 @@ impl AppActorHandle {
     /// Synchronous non-blocking submission for optimistic node clicks. Returns `Submission`
     /// immediately with `selection_seq: Some(_)` so UI can update its local selection and track
     /// staleness; a full queue yields a completed `Submission` with `AppErrorKind::QueueFull`.
+    /// Coalesced raw submissions return `CommandOutcome::Coalesced`; use typed `select_node`
+    /// to follow the winning selection's outcome instead.
     pub fn submit_select_node(
         &self,
         group: impl Into<String>,
@@ -309,12 +317,16 @@ impl AppActorHandle {
     }
 
     pub async fn submit(&self, command: AppCommand) -> Submission {
+        self.submit_with(command, false).await
+    }
+
+    async fn submit_with(&self, command: AppCommand, follow_winner: bool) -> Submission {
         let operation_id = Uuid::new_v4().to_string();
         let selection_seq = match &command {
             AppCommand::SelectNode { group, .. } => Some(self.inner.next_selection_seq(group)),
             _ => None,
         };
-        if self.inner.shut_down.load(Ordering::SeqCst) && !matches!(command, AppCommand::Shutdown) {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
             return Submission::completed(operation_id, Err(AppError::shutting_down()));
         }
         let (reply_tx, receiver) = oneshot::channel();
@@ -324,6 +336,8 @@ impl AppActorHandle {
             selection_seq,
             reply: reply_tx,
             op_seq: None,
+            follow_winner,
+            followers: Vec::new(),
         };
         match self.inner.cmd_tx.send(env).await {
             Ok(()) => Submission {
@@ -336,12 +350,16 @@ impl AppActorHandle {
     }
 
     pub fn try_submit(&self, command: AppCommand) -> Submission {
+        self.try_submit_with(command, false)
+    }
+
+    fn try_submit_with(&self, command: AppCommand, follow_winner: bool) -> Submission {
         let operation_id = Uuid::new_v4().to_string();
         let selection_seq = match &command {
             AppCommand::SelectNode { group, .. } => Some(self.inner.next_selection_seq(group)),
             _ => None,
         };
-        if self.inner.shut_down.load(Ordering::SeqCst) && !matches!(command, AppCommand::Shutdown) {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
             return Submission::completed(operation_id, Err(AppError::shutting_down()));
         }
         let (reply_tx, receiver) = oneshot::channel();
@@ -351,6 +369,8 @@ impl AppActorHandle {
             selection_seq,
             reply: reply_tx,
             op_seq: None,
+            follow_winner,
+            followers: Vec::new(),
         };
         match self.inner.cmd_tx.try_send(env) {
             Ok(()) => Submission {
@@ -367,8 +387,16 @@ impl AppActorHandle {
         }
     }
 
+    /// Raw command submission returning the explicit `CommandOutcome` (a superseded coalesced
+    /// submission returns `Ok(CommandOutcome::Coalesced { .. })`). Typed helpers such as
+    /// [`Self::set_mode`] and [`Self::select_node`] instead follow the winning operation's outcome.
     pub async fn execute(&self, command: AppCommand) -> Result<CommandOutcome, AppError> {
         let submission = self.submit(command).await;
+        submission.await.result
+    }
+
+    async fn execute_for_typed(&self, command: AppCommand) -> Result<CommandOutcome, AppError> {
+        let submission = self.submit_with(command, true).await;
         submission.await.result
     }
 
@@ -376,7 +404,7 @@ impl AppActorHandle {
     where
         F: FnOnce(CommandOutcome) -> Option<T>,
     {
-        let outcome = self.execute(command).await?;
+        let outcome = self.execute_for_typed(command).await?;
         extract(outcome).ok_or_else(|| {
             AppError::new(
                 AppErrorKind::ActorClosed,
@@ -472,7 +500,7 @@ impl AppActorHandle {
     }
 
     pub async fn delete_subscription(&self, profile_id: &str) -> Result<(), AppError> {
-        self.execute(AppCommand::DeleteSubscription {
+        self.execute_for_typed(AppCommand::DeleteSubscription {
             profile_id: profile_id.to_string(),
         })
         .await
@@ -511,6 +539,9 @@ impl AppActorHandle {
         .await
     }
 
+    /// Selects `node` in `group` through the serialized core queue. If superseded by a newer
+    /// queued selection on the same group before starting, resolves with the winning selection's
+    /// `SelectionResult` (and `Ok` only when that winner succeeded) instead of an error.
     pub async fn select_node(&self, group: &str, node: &str) -> Result<SelectionResult, AppError> {
         self.execute_typed(
             AppCommand::SelectNode {
@@ -565,20 +596,26 @@ impl AppActorHandle {
         .await
     }
 
+    /// Persists `mode` via a candidate commit. If a queued `SetMode` is superseded by a newer mode
+    /// request before starting, this resolves with the winning request's outcome: `Ok(())` only
+    /// after the winner commits, or `Err` if the winner fails (never fake success).
     pub async fn set_mode(&self, mode: ProxyMode) -> Result<(), AppError> {
-        self.execute(AppCommand::SetMode { mode }).await.map(|_| ())
+        self.execute_for_typed(AppCommand::SetMode { mode })
+            .await
+            .map(|_| ())
     }
 
     pub async fn update_settings(
         &self,
         patch: SettingsPatch,
     ) -> Result<SettingsSnapshot, AppError> {
-        self.execute(AppCommand::UpdateSettings { patch }).await?;
+        self.execute_for_typed(AppCommand::UpdateSettings { patch })
+            .await?;
         Ok(self.snapshot().settings)
     }
 
     pub async fn set_system_proxy(&self, enabled: bool) -> Result<(), AppError> {
-        self.execute(AppCommand::SetSystemProxy { enabled })
+        self.execute_for_typed(AppCommand::SetSystemProxy { enabled })
             .await
             .map(|_| ())
     }
@@ -591,31 +628,29 @@ impl AppActorHandle {
         .await
     }
 
-    /// Graceful serialized shutdown: stops and joins the ordinary core, runs platform compare-and-
-    /// restore of application-owned system proxy settings (external modifications are preserved),
-    /// persists `system_proxy_enabled=false` and `last_exit_clean` on success, and rejects any
-    /// remaining unexecuted commands with explicit `ShuttingDown` completions. Returns
-    /// `Ok(ShutdownReport)` even when cleanup is partially incomplete so UI can inspect
-    /// `report.clean_exit` and offer retry vs. force-quit (`clean_exit == false`).
+    /// Graceful serialized shutdown: stops the ordinary core and runs platform compare-and-restore
+    /// of application-owned system proxy settings (external modifications are preserved).
+    /// When `report.clean_exit == true`, also joins the core supervisor, persists
+    /// `last_exit_clean=true`, caches the report, and terminates the actor (remaining unexecuted
+    /// commands receive explicit `ShuttingDown` completions). When `report.clean_exit == false`,
+    /// the report is NOT cached and the actor stays alive in `Ready` phase so UI can fix external
+    /// modifications/transient errors and call `shutdown()` again to retry, or call
+    /// [`Self::force_shutdown`] to exit without further retry.
     pub async fn shutdown(&self) -> Result<ShutdownReport, AppError> {
         let _guard = self.inner.shutdown_lock.lock().await;
-        if let Some(report) = self
-            .inner
-            .shutdown_report
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
+        if let Some(report) = self.cached_shutdown_report() {
             return Ok(report);
         }
-        self.inner.shut_down.store(true, Ordering::SeqCst);
-        match self.execute(AppCommand::Shutdown).await {
+        match self.execute_for_typed(AppCommand::Shutdown).await {
             Ok(CommandOutcome::Shutdown(report)) => {
-                *self
-                    .inner
-                    .shutdown_report
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report.clone());
+                if report.clean_exit {
+                    *self
+                        .inner
+                        .shutdown_report
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report.clone());
+                    self.inner.shut_down.store(true, Ordering::SeqCst);
+                }
                 Ok(report)
             }
             Ok(_) => Err(AppError::new(
@@ -625,6 +660,40 @@ impl AppActorHandle {
             Err(err) => Err(err),
         }
     }
+
+    /// Explicit force quit after a failed shutdown (design §6.3/§10.2): performs best-effort core
+    /// stop and app-owned system proxy restore, then terminates and caches the report even if
+    /// `report.clean_exit` is `false` (and never rewrites `last_exit_clean` to `true` on failure).
+    pub async fn force_shutdown(&self) -> Result<ShutdownReport, AppError> {
+        let _guard = self.inner.shutdown_lock.lock().await;
+        if let Some(report) = self.cached_shutdown_report() {
+            return Ok(report);
+        }
+        match self.execute_for_typed(AppCommand::ForceShutdown).await {
+            Ok(CommandOutcome::Shutdown(report)) => {
+                *self
+                    .inner
+                    .shutdown_report
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report.clone());
+                self.inner.shut_down.store(true, Ordering::SeqCst);
+                Ok(report)
+            }
+            Ok(_) => Err(AppError::new(
+                AppErrorKind::ActorClosed,
+                "actor exited without returning a force shutdown report",
+            )),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn cached_shutdown_report(&self) -> Option<ShutdownReport> {
+        self.inner
+            .shutdown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 struct Envelope {
@@ -633,6 +702,14 @@ struct Envelope {
     selection_seq: Option<u64>,
     reply: oneshot::Sender<CommandCompletion>,
     op_seq: Option<u64>,
+    follow_winner: bool,
+    followers: Vec<FollowerReply>,
+}
+
+struct FollowerReply {
+    operation_id: String,
+    op_seq: u64,
+    reply: oneshot::Sender<CommandCompletion>,
 }
 
 struct ActorState {
@@ -919,12 +996,11 @@ impl ActorState {
     }
 
     async fn run_loop(&mut self, cmd_rx: async_channel::Receiver<Envelope>) {
+        let max_backlog = self.options.command_capacity.max(1);
         let mut pending: VecDeque<Envelope> = VecDeque::new();
 
         loop {
-            while let Ok(env) = cmd_rx.try_recv() {
-                pending.push_back(env);
-            }
+            drain_bounded(&cmd_rx, &mut pending, max_backlog);
 
             if pending.is_empty() {
                 tokio::select! {
@@ -955,17 +1031,11 @@ impl ActorState {
                     }
                 }
             }
-            while let Ok(env) = cmd_rx.try_recv() {
-                pending.push_back(env);
-            }
+            drain_bounded(&cmd_rx, &mut pending, max_backlog);
 
-            let superseded = coalesce_pending(&mut pending);
-            let unassigned_count = pending.iter().filter(|e| e.op_seq.is_none()).count()
-                + superseded
-                    .iter()
-                    .filter(|(e, _)| e.op_seq.is_none())
-                    .count();
-            let mut superseded = superseded;
+            // Assign and persist op_seq for all queued envelopes before coalescing/executing so
+            // follower replies also carry a concrete, monotonic sequence number.
+            let unassigned_count = pending.iter().filter(|e| e.op_seq.is_none()).count();
             if unassigned_count > 0 {
                 let first_seq = self.next_op_seq;
                 self.next_op_seq = self.next_op_seq.saturating_add(unassigned_count as u64);
@@ -977,43 +1047,32 @@ impl ActorState {
                     ],
                 );
                 if let Err(err) = persist_res {
-                    let all_failed: Vec<Envelope> = pending
-                        .drain(..)
-                        .chain(superseded.into_iter().map(|(e, _)| e))
-                        .collect();
-                    for env in all_failed {
-                        let _ = env.reply.send(CommandCompletion {
-                            operation_id: env.operation_id,
-                            op_seq: 0,
-                            result: Err(err.clone()),
-                        });
+                    let mut kept = VecDeque::new();
+                    for env in pending.drain(..) {
+                        if env.op_seq.is_none() {
+                            send_envelope_completion(env, 0, Err(err.clone()));
+                        } else {
+                            kept.push_back(env);
+                        }
                     }
+                    pending = kept;
                     continue;
                 }
-                let mut next = first_seq;
-                for env in pending.iter_mut().filter(|e| e.op_seq.is_none()) {
-                    env.op_seq = Some(next);
-                    next += 1;
-                }
-                for (env, _) in superseded.iter_mut() {
-                    env.op_seq = Some(next);
-                    next += 1;
+                for (seq, env) in
+                    (first_seq..).zip(pending.iter_mut().filter(|e| e.op_seq.is_none()))
+                {
+                    env.op_seq = Some(seq);
                 }
             }
 
-            for (env, superseded_by_operation_id) in superseded {
-                let op_seq = env.op_seq.unwrap_or(0);
-                let _ = env.reply.send(CommandCompletion {
-                    operation_id: env.operation_id,
-                    op_seq,
+            for item in coalesce_pending(&mut pending) {
+                let _ = item.reply.send(CommandCompletion {
+                    operation_id: item.operation_id,
+                    op_seq: item.op_seq,
                     result: Ok(CommandOutcome::Coalesced {
-                        superseded_by_operation_id,
+                        superseded_by_operation_id: item.superseded_by_operation_id,
                     }),
                 });
-            }
-
-            if pending.is_empty() {
-                continue;
             }
 
             let Some(env) = pending.pop_front() else {
@@ -1021,73 +1080,100 @@ impl ActorState {
             };
             let op_seq = env.op_seq.unwrap_or(0);
 
-            if matches!(env.command, AppCommand::Shutdown) {
-                cmd_rx.close();
-                let mut rejected: Vec<Envelope> = pending.drain(..).collect();
-                while let Ok(extra) = cmd_rx.try_recv() {
-                    rejected.push(extra);
-                }
-                let rejected_seq_start = self.next_op_seq;
-                let rejected_count = rejected.len() as u64;
-                self.next_op_seq = self.next_op_seq.saturating_add(rejected_count);
-                let rejected_persisted = write_ui_state_fields(
-                    self.sysproxy_mgr.store().path(),
-                    &[
-                        ("last_exit_clean", json!(false)),
-                        ("next_op_seq", json!(self.next_op_seq)),
-                    ],
-                )
-                .is_ok();
-
+            if matches!(
+                env.command,
+                AppCommand::Shutdown | AppCommand::ForceShutdown
+            ) {
+                let is_force = matches!(env.command, AppCommand::ForceShutdown);
                 self.snapshot.phase = ActorPhase::ShuttingDown;
                 self.snapshot.busy.active = None;
                 self.snapshot.busy.queued = 0;
                 self.publish();
 
-                let report = self.run_shutdown_cleanup().await;
+                let mut report = self.run_shutdown_cleanup(is_force).await;
+                if !is_force
+                    && report.clean_exit
+                    && let Err(err) = self.join_core_supervisor().await
+                {
+                    report.errors.push(err);
+                    report.clean_exit = false;
+                    let _ = write_ui_state_fields(
+                        self.sysproxy_mgr.store().path(),
+                        &[("last_exit_clean", json!(false))],
+                    );
+                }
+
+                if report.clean_exit || is_force {
+                    cmd_rx.close();
+                    let mut rejected: Vec<Envelope> = pending.drain(..).collect();
+                    while let Ok(extra) = cmd_rx.try_recv() {
+                        rejected.push(extra);
+                    }
+                    let rejected_seq_start = self.next_op_seq;
+                    let rejected_count = rejected.len() as u64;
+                    self.next_op_seq = self.next_op_seq.saturating_add(rejected_count);
+                    let rejected_persisted = write_ui_state_fields(
+                        self.sysproxy_mgr.store().path(),
+                        &[("next_op_seq", json!(self.next_op_seq))],
+                    )
+                    .is_ok();
+
+                    self.push_notification(
+                        if report.clean_exit {
+                            NotificationLevel::Success
+                        } else {
+                            NotificationLevel::Warning
+                        },
+                        if report.clean_exit {
+                            "应用退出清理完成"
+                        } else {
+                            "应用退出清理未完全成功，按强制退出处理"
+                        },
+                        None,
+                        Some(env.operation_id.clone()),
+                        Some(op_seq),
+                        None,
+                    );
+                    self.snapshot.phase = ActorPhase::Stopped;
+                    let dropped = self.snapshot.busy.dropped_events;
+                    self.snapshot.busy = BusySnapshot {
+                        dropped_events: dropped,
+                        ..BusySnapshot::default()
+                    };
+                    self.publish();
+
+                    for (idx, item) in rejected.into_iter().enumerate() {
+                        let seq = if rejected_persisted {
+                            rejected_seq_start + idx as u64
+                        } else {
+                            0
+                        };
+                        send_envelope_completion(item, seq, Err(AppError::shutting_down()));
+                    }
+
+                    send_envelope_completion(env, op_seq, Ok(CommandOutcome::Shutdown(report)));
+                    return;
+                }
+
+                let first_error = report
+                    .errors
+                    .first()
+                    .map(|e| e.message.clone())
+                    .unwrap_or_else(|| "cleanup incomplete".to_string());
                 self.push_notification(
-                    if report.clean_exit {
-                        NotificationLevel::Success
-                    } else {
-                        NotificationLevel::Warning
-                    },
-                    if report.clean_exit {
-                        "应用退出清理完成"
-                    } else {
-                        "应用退出清理未完全成功，请查看错误详情"
-                    },
-                    None,
+                    NotificationLevel::Warning,
+                    format!("应用退出清理未完成（可修复后重试或强制退出）：{first_error}"),
+                    report.errors.first().map(|e| e.kind),
                     Some(env.operation_id.clone()),
                     Some(op_seq),
                     None,
                 );
-                self.snapshot.phase = ActorPhase::Stopped;
-                let dropped = self.snapshot.busy.dropped_events;
-                self.snapshot.busy = BusySnapshot {
-                    dropped_events: dropped,
-                    ..BusySnapshot::default()
-                };
+                self.snapshot.phase = ActorPhase::Ready;
+                self.snapshot.busy.active = None;
+                self.snapshot.busy.queued = pending.len().min(u32::MAX as usize) as u32;
                 self.publish();
-
-                for (idx, item) in rejected.into_iter().enumerate() {
-                    let seq = if rejected_persisted {
-                        rejected_seq_start + idx as u64
-                    } else {
-                        0
-                    };
-                    let _ = item.reply.send(CommandCompletion {
-                        operation_id: item.operation_id,
-                        op_seq: seq,
-                        result: Err(AppError::shutting_down()),
-                    });
-                }
-
-                let _ = env.reply.send(CommandCompletion {
-                    operation_id: env.operation_id,
-                    op_seq,
-                    result: Ok(CommandOutcome::Shutdown(report)),
-                });
-                return;
+                send_envelope_completion(env, op_seq, Ok(CommandOutcome::Shutdown(report)));
+                continue;
             }
 
             self.snapshot.busy.active = Some(BusyOperation {
@@ -1110,14 +1196,10 @@ impl ActorState {
             self.emit_completion_notification(&env.command, &result, &env.operation_id, op_seq);
             self.publish();
 
-            let _ = env.reply.send(CommandCompletion {
-                operation_id: env.operation_id,
-                op_seq,
-                result,
-            });
+            send_envelope_completion(env, op_seq, result);
         }
 
-        let _ = self.run_shutdown_cleanup().await;
+        let _ = self.run_shutdown_cleanup(true).await;
         self.snapshot.phase = ActorPhase::Stopped;
         self.publish();
     }
@@ -1451,12 +1533,13 @@ impl ActorState {
         })
     }
 
-    async fn run_shutdown_cleanup(&mut self) -> ShutdownReport {
+    async fn run_shutdown_cleanup(&mut self, finalize_core: bool) -> ShutdownReport {
         let mut errors = Vec::new();
         self.snapshot.phase = ActorPhase::ShuttingDown;
         self.publish();
 
         let mut core_stopped = true;
+        let mut stop_failed = false;
         if self.core.is_some() {
             let secret = self.settings.controller_secret.clone();
             let (stop_res, stop_events) = {
@@ -1467,32 +1550,38 @@ impl ActorState {
             for ev in stop_events {
                 self.handle_core_event(ev).await;
             }
-            if let Err(e) = stop_res
+            if let Err(e) = &stop_res
                 && !matches!(e, SupervisorError::NotRunning)
             {
-                errors.push(AppError::from_supervisor(&e, &secret));
+                stop_failed = true;
+                errors.push(AppError::from_supervisor(e, &secret));
             }
-            let (shutdown_res, shutdown_events) = {
-                let core = self.core.as_ref().unwrap().as_ref();
-                let events_rx = self.core_events_rx.clone();
-                run_with_core_events(events_rx, core.shutdown()).await
-            };
-            for ev in shutdown_events {
-                self.handle_core_event(ev).await;
-            }
-            match shutdown_res {
-                Ok(status) => {
-                    core_stopped = !matches!(
-                        status.state,
-                        CoreState::Running { .. }
-                            | CoreState::Starting { .. }
-                            | CoreState::Restarting { .. }
-                    );
+            if finalize_core {
+                let (shutdown_res, shutdown_events) = {
+                    let core = self.core.as_ref().unwrap().as_ref();
+                    let events_rx = self.core_events_rx.clone();
+                    run_with_core_events(events_rx, core.shutdown()).await
+                };
+                for ev in shutdown_events {
+                    self.handle_core_event(ev).await;
                 }
-                Err(e) => {
-                    core_stopped = false;
-                    errors.push(AppError::from_supervisor(&e, &secret));
+                match shutdown_res {
+                    Ok(status) => {
+                        core_stopped = !matches!(
+                            status.state,
+                            CoreState::Running { .. }
+                                | CoreState::Starting { .. }
+                                | CoreState::Restarting { .. }
+                        );
+                    }
+                    Err(e) => {
+                        core_stopped = false;
+                        errors.push(AppError::from_supervisor(&e, &secret));
+                    }
                 }
+            } else {
+                let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+                core_stopped = !stop_failed && matches!(status.state, CoreState::Stopped);
             }
         }
 
@@ -1519,12 +1608,12 @@ impl ActorState {
             self.snapshot.proxies = ProxiesSnapshot::default();
         }
 
-        let clean_exit = core_stopped && sysproxy_restored && errors.is_empty();
-        let _ = write_ui_state_fields(
-            self.sysproxy_mgr.store().path(),
-            &[("last_exit_clean", json!(clean_exit))],
-        )
-        .map_err(|err| errors.push(err));
+        let pre_clean = core_stopped && sysproxy_restored && errors.is_empty();
+        let write_res = self.write_last_exit_clean(pre_clean);
+        if let Err(err) = write_res {
+            errors.push(err);
+        }
+        let clean_exit = pre_clean && errors.is_empty();
 
         ShutdownReport {
             core_stopped,
@@ -1532,6 +1621,41 @@ impl ActorState {
             clean_exit,
             errors,
         }
+    }
+
+    fn write_last_exit_clean(&self, clean: bool) -> Result<(), AppError> {
+        #[cfg(test)]
+        if self
+            .options
+            .fail_last_exit_clean_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::new(
+                AppErrorKind::StorageFailed,
+                "injected last_exit_clean persistence failure",
+            ));
+        }
+        write_ui_state_fields(
+            self.sysproxy_mgr.store().path(),
+            &[("last_exit_clean", json!(clean))],
+        )
+    }
+
+    async fn join_core_supervisor(&mut self) -> Result<(), AppError> {
+        if self.core.is_none() {
+            return Ok(());
+        }
+        let secret = self.settings.controller_secret.clone();
+        let (res, events) = {
+            let core_ref = self.core.as_ref().unwrap().as_ref();
+            let events_rx = self.core_events_rx.clone();
+            run_with_core_events(events_rx, core_ref.shutdown()).await
+        };
+        for ev in events {
+            self.handle_core_event(ev).await;
+        }
+        res.map(|_| ())
+            .map_err(|e| AppError::from_supervisor(&e, &secret))
     }
 
     async fn restore_owned_system_proxy(&mut self, errors: &mut Vec<AppError>) -> bool {
@@ -1894,7 +2018,9 @@ impl ActorState {
                 self.set_system_proxy_inner(target).await?;
                 Ok(CommandOutcome::SystemProxyChanged { enabled: target })
             }
-            AppCommand::Shutdown => Ok(CommandOutcome::Shutdown(self.run_shutdown_cleanup().await)),
+            AppCommand::Shutdown | AppCommand::ForceShutdown => Ok(CommandOutcome::Shutdown(
+                self.run_shutdown_cleanup(true).await,
+            )),
         }
     }
 
@@ -2367,6 +2493,21 @@ impl ActorState {
                 .map_err(|e| AppError::from_store(&e, &secret))?;
             self.snapshot.proxies = ProxiesSnapshot::default();
         }
+        if was_active {
+            // Clear committed profile references before removing profile files so a later
+            // reconcile_committed_metadata on actor restart never tries to restore deleted files.
+            self.runtime_store
+                .update_state(|state| {
+                    if let Some(committed) = state.committed_metadata.as_mut() {
+                        committed.profile_id = None;
+                        committed.source_revision = None;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| {
+                    AppError::with_secrets(AppErrorKind::StorageFailed, e.to_string(), &[&secret])
+                })?;
+        }
 
         let target_path = self.paths.profiles_json();
         let previous_bytes = std::fs::read(&target_path).ok();
@@ -2623,23 +2764,28 @@ impl ActorState {
                 })
             }
             Err(e) => {
-                if gen_at_start == gen_after {
-                    self.tested_nodes.insert(name.to_string());
-                    self.set_node_delay_in_snapshot(name, None);
-                }
-                if matches!(e, SupervisorError::Api(_))
-                    && gen_after.is_some()
-                    && gen_at_start == gen_after
-                {
+                let start_gen = gen_at_start.clone().unwrap_or_default();
+                if is_expected_node_probe_failure(&e) {
+                    if gen_at_start == gen_after && gen_after.is_some() {
+                        self.tested_nodes.insert(name.to_string());
+                        self.set_node_delay_in_snapshot(name, None);
+                    }
                     return Ok(NodeDelayResult {
                         name: name.to_string(),
                         delay_ms: None,
                         usable: false,
-                        core_generation: gen_after.unwrap_or_default(),
+                        core_generation: start_gen,
                     });
                 }
+                // System/control-plane errors (transport, auth, decode, HTTP 5xx) must surface as
+                // errors without fabricating a node-timeout delay entry in the snapshot.
                 let mut err = AppError::from_supervisor(&e, &self.settings.controller_secret);
-                if err.kind == AppErrorKind::CoreLifecycle {
+                if !matches!(
+                    err.kind,
+                    AppErrorKind::CoreNotRunning
+                        | AppErrorKind::CoreCrashed
+                        | AppErrorKind::ActorClosed
+                ) {
                     err.kind = AppErrorKind::DelayTestFailed;
                 }
                 Err(err)
@@ -2709,7 +2855,9 @@ impl ActorState {
                 Ok(GroupDelayResult {
                     group: group.to_string(),
                     delays,
-                    core_generation: gen_after.unwrap_or_default(),
+                    // Label with the generation that actually ran the probe, never a newer
+                    // post-call generation that may have started while the call returned.
+                    core_generation: gen_at_start.unwrap_or_default(),
                 })
             }
             Err(e) => {
@@ -3078,10 +3226,61 @@ async fn next_core_event(
     }
 }
 
-fn coalesce_pending(pending: &mut VecDeque<Envelope>) -> Vec<(Envelope, String)> {
+fn is_expected_node_probe_failure(err: &SupervisorError) -> bool {
+    match err {
+        SupervisorError::Api(api) => matches!(
+            &api.kind,
+            ApiErrorKind::Timeout
+                | ApiErrorKind::HttpStatus { status: 408, .. }
+                | ApiErrorKind::HttpStatus { status: 504, .. }
+        ),
+        _ => false,
+    }
+}
+
+struct CoalescedCompletion {
+    operation_id: String,
+    op_seq: u64,
+    superseded_by_operation_id: String,
+    reply: oneshot::Sender<CommandCompletion>,
+}
+
+fn drain_bounded(
+    cmd_rx: &async_channel::Receiver<Envelope>,
+    pending: &mut VecDeque<Envelope>,
+    max_backlog: usize,
+) {
+    while pending.len() < max_backlog {
+        match cmd_rx.try_recv() {
+            Ok(env) => pending.push_back(env),
+            Err(_) => break,
+        }
+    }
+}
+
+fn send_followers(followers: Vec<FollowerReply>, result: &Result<CommandOutcome, AppError>) {
+    for follower in followers {
+        let _ = follower.reply.send(CommandCompletion {
+            operation_id: follower.operation_id,
+            op_seq: follower.op_seq,
+            result: result.clone(),
+        });
+    }
+}
+
+fn send_envelope_completion(env: Envelope, op_seq: u64, result: Result<CommandOutcome, AppError>) {
+    send_followers(env.followers, &result);
+    let _ = env.reply.send(CommandCompletion {
+        operation_id: env.operation_id,
+        op_seq,
+        result,
+    });
+}
+
+fn coalesce_pending(pending: &mut VecDeque<Envelope>) -> Vec<CoalescedCompletion> {
     let items: Vec<Envelope> = pending.drain(..).collect();
     let mut out: VecDeque<Envelope> = VecDeque::with_capacity(items.len());
-    let mut superseded: Vec<(Envelope, String)> = Vec::new();
+    let mut superseded: Vec<CoalescedCompletion> = Vec::new();
 
     let mut iter = items.into_iter().peekable();
     while let Some(first) = iter.next() {
@@ -3095,19 +3294,65 @@ fn coalesce_pending(pending: &mut VecDeque<Envelope>) -> Vec<(Envelope, String)>
                 run.push(next);
             }
         }
-        let mut last_by_key: HashMap<String, (usize, String)> = HashMap::new();
+        let len = run.len();
+        let mut last_by_key: HashMap<String, usize> = HashMap::new();
         for (offset, env) in run.iter().enumerate() {
             if let Some(key) = env.command.coalesce_key() {
-                last_by_key.insert(key, (offset, env.operation_id.clone()));
+                last_by_key.insert(key, offset);
             }
         }
-        for (offset, env) in run.into_iter().enumerate() {
-            let key = env.command.coalesce_key().unwrap_or_default();
-            match last_by_key.get(&key) {
-                Some((last_offset, winner_op_id)) if *last_offset != offset => {
-                    superseded.push((env, winner_op_id.clone()));
+        let winner_offsets: Vec<usize> = (0..len)
+            .map(|offset| {
+                let key = run[offset].command.coalesce_key().unwrap_or_default();
+                last_by_key.get(&key).copied().unwrap_or(offset)
+            })
+            .collect();
+
+        let winner_op_ids: Vec<String> = winner_offsets
+            .iter()
+            .map(|winner_offset| run[*winner_offset].operation_id.clone())
+            .collect();
+        let mut slots: Vec<Option<Envelope>> = run.into_iter().map(Some).collect();
+        let mut forwarded_followers: HashMap<usize, Vec<FollowerReply>> = HashMap::new();
+
+        for offset in 0..len {
+            let winner_offset = winner_offsets[offset];
+            if winner_offset != offset {
+                let env = slots[offset].take().unwrap();
+                let Envelope {
+                    operation_id,
+                    reply,
+                    op_seq,
+                    follow_winner,
+                    followers,
+                    ..
+                } = env;
+                let seq = op_seq.unwrap_or(0);
+                let target = forwarded_followers.entry(winner_offset).or_default();
+                target.extend(followers);
+                if follow_winner {
+                    target.push(FollowerReply {
+                        operation_id,
+                        op_seq: seq,
+                        reply,
+                    });
+                } else {
+                    superseded.push(CoalescedCompletion {
+                        operation_id,
+                        op_seq: seq,
+                        superseded_by_operation_id: winner_op_ids[offset].clone(),
+                        reply,
+                    });
                 }
-                _ => out.push_back(env),
+            }
+        }
+
+        for (offset, slot) in slots.iter_mut().enumerate().take(len) {
+            if let Some(mut env) = slot.take() {
+                if let Some(mut extra) = forwarded_followers.remove(&offset) {
+                    env.followers.append(&mut extra);
+                }
+                out.push_back(env);
             }
         }
     }

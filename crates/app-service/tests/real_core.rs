@@ -245,3 +245,116 @@ fn real_core_end_to_end_opt_in() {
     });
     drop(runtime);
 }
+
+#[test]
+#[ignore = "opt-in real mihomo.exe test: run with --ignored and GPUI_PROXY_APP_ACTOR_REAL_CORE_TEST=1"]
+fn real_core_delete_active_while_stopped_restart_opt_in() {
+    if std::env::var(REAL_CORE_OPT_IN_ENV).ok().as_deref() != Some("1") {
+        eprintln!("skipping: set {REAL_CORE_OPT_IN_ENV}=1 to opt into the real mihomo test");
+        return;
+    }
+    let Some(core_exe) = find_mihomo_exe() else {
+        panic!("mihomo.exe not found; pass GPUI_PROXY_TEST_CORE_PATH");
+    };
+    let core_exe = std::fs::canonicalize(&core_exe).unwrap_or(core_exe);
+
+    let runtime = AppRuntime::new(2).unwrap();
+    let rt_handle = runtime.handle();
+    let rt_handle_inner = rt_handle.clone();
+    rt_handle.tokio_handle().block_on(async move {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("home"));
+        let (mixed_port, ctrl_port) = distinct_free_ports();
+
+        let settings_store = core_manager::settings::SettingsStore::from_paths(paths.clone());
+        let mut settings = settings_store.load().unwrap();
+        settings.mixed_port = mixed_port;
+        settings.controller_port = ctrl_port;
+        settings_store.save(&settings).unwrap();
+
+        let initial_sysproxy = ProxySnapshot {
+            proxy_enable: Some(RegistryValue::Dword(0)),
+            proxy_server: None,
+            proxy_override: None,
+        };
+        let sysproxy = InMemorySysproxy {
+            current: Arc::new(Mutex::new(initial_sysproxy.clone())),
+            writes: Arc::new(Mutex::new(0)),
+        };
+
+        let mut options = AppActorOptions::default()
+            .with_paths(paths.clone())
+            .with_core_path(&core_exe)
+            .with_sysproxy_backend(sysproxy.clone());
+        options.supervisor_options = Some({
+            let mut s = core_manager::supervisor::SupervisorOptions::new(
+                core_exe.clone(),
+                settings_store.load().unwrap(),
+            );
+            s.startup_timeout = std::time::Duration::from_secs(15);
+            s
+        });
+
+        let handle = AppActor::spawn(&rt_handle_inner, options).expect("first actor spawn");
+        let profile = handle
+            .import_local_links(
+                "RealDeleteRestart",
+                "proxies:\n  - {name: NodeA, type: direct}\n  - {name: NodeB, type: direct}\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [NodeA, NodeB]\nrules:\n  - MATCH,Proxy\n",
+                true,
+            )
+            .await
+            .expect("activate profile on real core");
+        assert!(handle.snapshot().core.is_running());
+
+        handle.stop_core().await.expect("stop real core");
+        assert!(!handle.snapshot().core.is_running());
+        handle
+            .delete_subscription(&profile.profile_id)
+            .await
+            .expect("delete active profile while stopped");
+        assert!(handle.snapshot().profiles.profiles.is_empty());
+        assert!(!paths.profile_dir(&profile.profile_id).unwrap().exists());
+
+        let runtime_state = core_manager::transaction::RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap();
+        assert_eq!(
+            runtime_state.committed_metadata.and_then(|m| m.profile_id),
+            None,
+            "committed runtime metadata must not reference deleted profile"
+        );
+
+        let r1 = handle.shutdown().await.unwrap();
+        assert!(r1.clean_exit, "first shutdown clean: {r1:?}");
+
+        // Respawn: CoreSupervisor::new runs reconcile_committed_metadata; it must not fail on deleted profile.
+        let mut options2 = AppActorOptions::default()
+            .with_paths(paths.clone())
+            .with_core_path(&core_exe)
+            .with_sysproxy_backend(sysproxy.clone());
+        options2.supervisor_options = Some({
+            let mut s = core_manager::supervisor::SupervisorOptions::new(
+                core_exe.clone(),
+                settings_store.load().unwrap(),
+            );
+            s.startup_timeout = std::time::Duration::from_secs(15);
+            s
+        });
+        let handle2 = AppActor::spawn(&rt_handle_inner, options2).expect("respawn actor");
+        handle2.recover_startup().await.expect("startup recovery");
+        let started = handle2
+            .start_core()
+            .await
+            .expect("start core after deleting active profile while stopped");
+        assert_eq!(started.state, CoreLifecycleState::Running);
+        assert_eq!(handle2.snapshot().profiles.active_profile_id, None);
+
+        let r2 = handle2.shutdown().await.unwrap();
+        assert!(r2.clean_exit, "second shutdown clean: {r2:?}");
+        assert_eq!(
+            *sysproxy.current.lock().unwrap(),
+            initial_sysproxy
+        );
+    });
+    drop(runtime);
+}

@@ -46,7 +46,8 @@
 //!    never dropped or faked. Typed convenience methods (`add_subscription`, `set_mode`, etc.)
 //!    return `Result<T, AppError>` directly. [`AppCommand::Shutdown`] / [`AppActorHandle::shutdown`]
 //!    runs graceful cleanup and returns [`ShutdownReport`]; `clean_exit == false` keeps the error
-//!    list so UI can offer retry vs. force-quit.
+//!    list and keeps the actor alive so UI can fix the issue and retry `shutdown()`, or call
+//!    [`AppActorHandle::force_shutdown`] to exit explicitly.
 //! 4. Optimistic node selection: read `group.selection_seq` from `AppSnapshot.proxies.groups`.
 //!    [`AppActorHandle::submit_select_node`] returns `selection_seq` synchronously inside
 //!    `Submission`; results and snapshots bind `{ selection_seq, core_generation }`. Stale
