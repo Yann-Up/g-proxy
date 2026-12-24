@@ -206,31 +206,51 @@ fn safe_host_summary(raw_link: &str, require_port: bool) -> Option<String> {
     ))
 }
 
+fn skip_ws(text: &str, mut i: usize) -> usize {
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 fn redact_bearer_tokens(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while let Some(rel) = lower[cursor..].find("bearer") {
-        let bearer_pos = cursor + rel;
-        if bearer_pos > 0 && {
-            let b = bytes[bearer_pos - 1];
-            b.is_ascii_alphanumeric() || b == b'_'
-        } {
-            cursor = bearer_pos + 6;
+    let mut search = 0;
+    while search < text.len() {
+        let Some(rel) = lower[search..].find("bearer") else {
+            break;
+        };
+        let bearer_pos = search + rel;
+        search = bearer_pos + 6;
+
+        if bearer_pos > 0 {
+            let prev = text[..bearer_pos].chars().next_back().unwrap();
+            if prev.is_ascii_alphanumeric() || prev == '_' {
+                continue;
+            }
+        }
+        let ws_start = bearer_pos + 6;
+        if ws_start >= text.len() {
             continue;
         }
-        let mut start = bearer_pos + 6;
-        if start >= bytes.len() || !bytes[start].is_ascii_whitespace() {
-            cursor = bearer_pos + 6;
+        if !text[ws_start..].chars().next().unwrap().is_whitespace() {
             continue;
         }
-        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
-            start += 1;
+        let start = skip_ws(text, ws_start);
+        if start >= text.len() {
+            break;
         }
         out.push_str(&text[cursor..start]);
 
-        if bytes.get(start).is_some_and(|b| *b == b'"' || *b == b'\'') {
+        if bytes[start] == b'"' || bytes[start] == b'\'' {
             let quote = bytes[start];
             out.push(quote as char);
             let close = quoted_close(bytes, start + 1, quote);
@@ -243,15 +263,17 @@ fn redact_bearer_tokens(text: &str) -> String {
             }
         } else {
             let mut end = start;
-            while end < bytes.len()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b',' | b')' | b']' | b'}' | b';' | b'"' | b'\'')
-            {
-                end += 1;
+            for (off, ch) in text[start..].char_indices() {
+                if ch.is_whitespace() || matches!(ch, ',' | ')' | ']' | '}' | ';' | '"' | '\'') {
+                    end = start + off;
+                    break;
+                }
+                end = start + off + ch.len_utf8();
             }
             out.push_str(REDACTED_PLACEHOLDER);
             cursor = end;
         }
+        search = search.max(cursor);
     }
     out.push_str(&text[cursor..]);
     out
@@ -277,14 +299,9 @@ fn redact_assignments(text: &str) -> String {
                 if q < bytes.len() && (bytes[q] == b'"' || bytes[q] == b'\'') {
                     q += 1;
                 }
-                while q < bytes.len() && bytes[q].is_ascii_whitespace() {
-                    q += 1;
-                }
+                q = skip_ws(text, q);
                 if boundary_ok && q < bytes.len() && (bytes[q] == b'=' || bytes[q] == b':') {
-                    q += 1;
-                    while q < bytes.len() && bytes[q].is_ascii_whitespace() {
-                        q += 1;
-                    }
+                    q = skip_ws(text, q + 1);
                     if best.is_none_or(|(b, _)| pos < b) {
                         best = Some((pos, q));
                     }
@@ -315,14 +332,14 @@ fn redact_assignments(text: &str) -> String {
             cursor = p;
         } else {
             let start_val = p;
-            while p < bytes.len()
-                && !bytes[p].is_ascii_whitespace()
-                && !matches!(
-                    bytes[p],
-                    b'&' | b',' | b'}' | b'"' | b'\'' | b';' | b']' | b')'
-                )
-            {
-                p += 1;
+            for (off, ch) in text[p..].char_indices() {
+                if ch.is_whitespace()
+                    || matches!(ch, '&' | ',' | '}' | '"' | '\'' | ';' | ']' | ')')
+                {
+                    p = start_val + off;
+                    break;
+                }
+                p = start_val + off + ch.len_utf8();
             }
             if p > start_val {
                 out.push_str(REDACTED_PLACEHOLDER);
@@ -533,6 +550,93 @@ mod tests {
         assert!(
             json_escaped.ends_with('}'),
             "json structure tail lost: {json_escaped}"
+        );
+    }
+
+    #[test]
+    fn unicode_whitespace_bearer_and_assignments_redact_secrets() {
+        for ws in ["\u{00A0}", "\u{2003}", "\u{2028}", "\u{3000}", "\u{2009}"] {
+            let bearer = format!("prefix Bearer{ws}UnicodeSpaceSecret tail");
+            let out = redact_log_line(&bearer, &[]);
+            assert!(
+                !out.contains("UnicodeSpaceSecret"),
+                "bearer leaked with {ws:?}: {out}"
+            );
+            assert!(
+                out.starts_with("prefix ") && out.ends_with(" tail"),
+                "context lost: {out}"
+            );
+
+            for key_form in [
+                format!("password{ws}={ws}AssignSecret1"),
+                format!("password{ws}:{ws}\"AssignSecret2\""),
+                format!("access_token{ws}={ws}AssignSecret3"),
+                format!("\"api_key\"{ws}:{ws}\"AssignSecret4\""),
+            ] {
+                let line = format!("before {key_form} after");
+                let clean = redact_log_line(&line, &[]);
+                for bad in [
+                    "AssignSecret1",
+                    "AssignSecret2",
+                    "AssignSecret3",
+                    "AssignSecret4",
+                ] {
+                    assert!(
+                        !clean.contains(bad),
+                        "assignment leaked {bad} with {ws:?}: {clean}"
+                    );
+                }
+                assert!(
+                    clean.starts_with("before ") && clean.ends_with(" after"),
+                    "context lost: {clean}"
+                );
+            }
+        }
+
+        let nbsp_exact = redact_text("Bearer\u{00A0}UnicodeSpaceSecret", &[], 2048);
+        assert_eq!(nbsp_exact, "Bearer\u{00A0}<redacted>");
+        let assign_exact = redact_text("password\u{00A0}=UnicodeSpaceSecret", &[], 2048);
+        assert_eq!(assign_exact, "password\u{00A0}=<redacted>");
+    }
+
+    #[test]
+    fn non_matching_bearer_candidates_preserve_all_original_text() {
+        for unchanged in [
+            "prefix notbearer suffix",
+            "prefix embearer_token suffix",
+            "bearerized value and bearer_nope text",
+            "start bearer123 mid bearer:end next",
+            "standalone bearer",
+            "trailing Bearer   ",
+            "纯文本日志没有需要脱敏的内容",
+        ] {
+            assert_eq!(
+                redact_log_line(unchanged, &[]),
+                unchanged,
+                "altered {unchanged}"
+            );
+            assert_eq!(redact_text(unchanged, &[], 2048), unchanged);
+        }
+
+        let mixed = "head notbearer keep1 bearer_nope keep2 Bearer\u{2003}RealSecretToken keep3 _bearer keep4 bearer";
+        let out = redact_log_line(mixed, &[]);
+        assert!(!out.contains("RealSecretToken"), "leaked token: {out}");
+        for kept in [
+            "head notbearer keep1 bearer_nope keep2",
+            "keep3 _bearer keep4 bearer",
+        ] {
+            assert!(out.contains(kept), "lost segment {kept:?} in {out}");
+        }
+
+        let quoted = r#"pre notbearer Authorization: Bearer "quoted bearer words" post"#;
+        let qout = redact_log_line(quoted, &[]);
+        assert!(
+            !qout.contains("quoted") && !qout.contains("words"),
+            "quoted bearer leaked: {qout}"
+        );
+        assert!(
+            qout.starts_with("pre notbearer ") && qout.ends_with(" post"),
+            "quoted context lost: {qout}"
         );
     }
 }

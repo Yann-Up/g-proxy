@@ -402,6 +402,53 @@ mod tests {
     }
 
     #[test]
+    fn unicode_whitespace_and_non_matching_bearer_match_shared_redactor() {
+        let cases = [
+            "Bearer\u{00A0}UnicodeSpaceSecret",
+            "Bearer\u{2003}EmSpaceSecret password\u{00A0}=\u{2003}AfterNbspSecret tail",
+            "\"access_token\"\u{2003}:\u{00A0}\"TokenAfterUnicodeSpace\"",
+            "prefix notbearer suffix embearer_token bearer_nope",
+            "head notbearer keep Bearer\u{00A0}SecretInside\u{3000}tail-end",
+            "password\u{3000}=\u{00A0}IdeographicSpaceSecret after",
+        ];
+        for input in cases {
+            let clean = redact_line(input, &[]);
+            assert_eq!(clean, service_ipc::redact::redact_log_line(input, &[]));
+            assert_eq!(
+                clean,
+                service_ipc::redact::redact_text(
+                    input,
+                    &[],
+                    service_ipc::redact::MAX_LOG_LINE_CHARS
+                )
+            );
+            for bad in [
+                "UnicodeSpaceSecret",
+                "EmSpaceSecret",
+                "AfterNbspSecret",
+                "TokenAfterUnicodeSpace",
+                "SecretInside",
+                "IdeographicSpaceSecret",
+            ] {
+                assert!(!clean.contains(bad), "leaked {bad} in {clean}");
+            }
+        }
+        assert_eq!(
+            redact_line("prefix notbearer suffix", &[]),
+            "prefix notbearer suffix"
+        );
+        let mixed = redact_line(
+            "head notbearer Bearer\u{2003}SecretA end1 embearer end2",
+            &[],
+        );
+        assert!(
+            mixed.starts_with("head notbearer Bearer") && mixed.ends_with("end1 embearer end2"),
+            "{mixed}"
+        );
+        assert!(!mixed.contains("SecretA"));
+    }
+
+    #[test]
     fn framer_caps_unbroken_lines() {
         let mut framer = LineFramer::new();
         let mut out = Vec::new();

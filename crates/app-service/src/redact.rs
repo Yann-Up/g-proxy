@@ -69,6 +69,55 @@ mod tests {
     }
 
     #[test]
+    fn unicode_whitespace_and_non_matching_bearer_consistent_across_modules() {
+        let cases = [
+            "Bearer\u{00A0}UnicodeSpaceSecret",
+            "password\u{2003}=\u{00A0}AssignUnicodeSecret after",
+            "prefix notbearer suffix embearer bearer_nope",
+            "log notbearer keep Bearer\u{2003}RealToken keep password\u{00A0}=PwTail end",
+        ];
+        for input in cases {
+            let out = redact_text(input, &[]);
+            let collapsed = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(
+                out,
+                collapsed(service_ipc::redact::redact_text(
+                    input,
+                    &[],
+                    MAX_ERROR_CHARS
+                )),
+                "service-ipc mismatch for {input}"
+            );
+            assert_eq!(
+                out,
+                collapsed(core_manager::logs::redact_line(input, &[])),
+                "core-manager logs mismatch for {input}"
+            );
+            assert_eq!(
+                core_manager::logs::redact_line(input, &[]),
+                service_ipc::redact::redact_log_line(input, &[])
+            );
+            for bad in [
+                "UnicodeSpaceSecret",
+                "AssignUnicodeSecret",
+                "RealToken",
+                "PwTail",
+            ] {
+                assert!(!out.contains(bad), "leaked {bad} in {out}");
+            }
+        }
+        assert_eq!(
+            redact_text("prefix notbearer suffix", &[]),
+            "prefix notbearer suffix"
+        );
+        let mixed = redact_text("a notbearer b Bearer\u{2003}TokSecret c", &[]);
+        assert!(
+            mixed.contains("a notbearer b ") && mixed.ends_with(" c"),
+            "{mixed}"
+        );
+    }
+
+    #[test]
     fn url_display_redacts_userinfo_path_query_and_fragment() {
         let d = url_display("trojan://passSecret@example.com:443/sub?q=secret#frag");
         assert!(!d.contains("passSecret") && !d.contains("q=secret"));
