@@ -175,12 +175,24 @@ fn temp_home(label: &str) -> PathBuf {
 }
 
 fn free_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<_> = (0..count)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind free port"))
-        .collect();
-    listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
+    let mut bound: Vec<(TcpListener, std::net::UdpSocket)> = Vec::with_capacity(count);
+    let max_attempts = count.saturating_mul(256).max(256);
+    let mut attempts = 0;
+    while bound.len() < count {
+        attempts += 1;
+        assert!(
+            attempts <= max_attempts,
+            "unable to allocate {count} ports free on both TCP and UDP"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind free TCP port");
+        let port = listener.local_addr().unwrap().port();
+        if let Ok(udp) = std::net::UdpSocket::bind(("0.0.0.0", port)) {
+            bound.push((listener, udp));
+        }
+    }
+    bound
+        .into_iter()
+        .map(|(listener, _udp)| listener.local_addr().unwrap().port())
         .collect()
 }
 
