@@ -471,21 +471,14 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(mapped);
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4() {
+        return is_blocked_ipv4(v4);
     }
     let seg = ip.segments();
-    if seg[..6] == [0, 0, 0, 0, 0, 0] && seg[7] != 0 && seg[7] != 1 {
-        let low = Ipv4Addr::from(((seg[6] as u32) << 16) | u32::from(seg[7]));
-        if is_blocked_ipv4(low) {
-            return true;
-        }
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg[0] & 0xfe00) == 0xfc00
-        || (seg[0] & 0xffc0) == 0xfe80
+    (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80
 }
 
 fn validate_url_syntax(url: &Url, initial: bool) -> Result<(), DownloadError> {
@@ -540,7 +533,13 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
             "http://100.64.1.2/sub",
             "http://0.0.0.0/sub",
+            "http://[::]/sub",
             "http://[::1]/sub",
+            "http://[::127.0.0.1]/sub",
+            "http://[::127.0.0.2]/sub",
+            "http://[::10.0.0.1]/sub",
+            "http://[::192.168.1.1]/sub",
+            "http://[::169.254.169.254]/sub",
             "http://[::ffff:127.0.0.1]/sub",
             "http://[::ffff:10.0.0.1]/sub",
             "http://[fd00:ec2::254]/latest/meta-data",
@@ -763,5 +762,65 @@ mod tests {
         let map = per_domain_calls.lock().unwrap();
         assert_eq!(map.get("first.example.test").copied(), Some(1));
         assert_eq!(map.get("second.example.test").copied(), Some(1));
+    }
+
+    #[test]
+    fn ipv4_compatible_ipv6_literals_are_classified_by_embedded_v4() {
+        let blocked = [
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::127.0.0.2",
+            "::10.0.0.1",
+            "::172.16.0.1",
+            "::192.168.1.1",
+            "::169.254.169.254",
+            "::100.64.0.1",
+            "::0.0.0.1",
+            "::ffff:10.0.0.1",
+        ];
+        for s in blocked {
+            let ip: Ipv6Addr = s.parse().unwrap();
+            assert!(is_blocked_ipv6(ip), "expected blocked IPv6 for {s} ({ip})");
+        }
+        for s in [
+            "::93.184.216.34",
+            "::ffff:93.184.216.34",
+            "2001:4860:4860::8888",
+        ] {
+            let ip: Ipv6Addr = s.parse().unwrap();
+            assert!(
+                !is_blocked_ipv6(ip),
+                "public address must not be blocked: {s}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_aaaa_ipv4_compatible_and_literal_urls_are_blocked() {
+        let mut dl = unit_downloader(false);
+        dl.target_lookup = Arc::new(|host, port| {
+            let ip: Ipv6Addr = if host.starts_with("v4compat-loop") {
+                "::127.0.0.1".parse().unwrap()
+            } else {
+                "::10.0.0.1".parse().unwrap()
+            };
+            Box::pin(async move { Ok(vec![SocketAddr::new(IpAddr::V6(ip), port)]) })
+        });
+
+        for url in [
+            "http://v4compat-loop.example.test/sub",
+            "http://v4compat-private.example.test:8080/sub",
+            "http://[::127.0.0.1]:8080/sub",
+            "http://[::10.0.0.1]:8080/sub",
+        ] {
+            let err = dl.download(url).await.unwrap_err();
+            assert!(
+                matches!(err, DownloadError::BlockedAddress),
+                "{url} -> {err:?}"
+            );
+        }
+        let aaaa_url = Url::parse("http://v4compat-loop.example.test/sub").unwrap();
+        assert!(dl.validate_target(&aaaa_url, false, false).await.is_err());
     }
 }
