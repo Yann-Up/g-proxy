@@ -1,0 +1,405 @@
+//! Monotonic operation high-water and bounded 64-entry idempotency journal (design §10.4).
+//!
+//! Admission order: known `operation_id` is resolved before sequence comparison (same hash replays
+//! stored result / InProgress / Interrupted; different hash is `IdempotencyConflict`). Unknown IDs
+//! require `op_seq > highest_received_op_seq` and atomically raise the watermark; older or evicted
+//! sequence numbers return `StaleOperation`. Restart marks ordinary `InProgress` records as
+//! `Interrupted` while preserving config-pending operations for §5.4 recovery.
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::envelope::ServiceRequest;
+use crate::error::{ServiceError, ServiceErrorCode};
+use crate::types::{OperationState, OperationStatusReport};
+
+pub const MAX_TRACKED_OPERATIONS: usize = 64;
+pub const OPERATION_JOURNAL_VERSION: u32 = 1;
+pub const MAX_STORED_RESULT_BYTES: usize = 1024 * 1024;
+const MAX_REQUEST_HASH_CHARS: usize = 128;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationRecord {
+    pub operation_id: Uuid,
+    pub op_seq: u64,
+    pub request_hash: String,
+    pub state: OperationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ServiceError>,
+}
+
+impl fmt::Debug for OperationRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OperationRecord")
+            .field("operation_id", &self.operation_id)
+            .field("op_seq", &self.op_seq)
+            .field("request_hash", &self.request_hash)
+            .field("state", &self.state)
+            .field("has_result", &self.result.is_some())
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationJournalSnapshot {
+    #[serde(default = "default_journal_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub highest_received_op_seq: u64,
+    #[serde(default)]
+    pub last_completed_op_seq: u64,
+    #[serde(default)]
+    pub entries: Vec<OperationRecord>,
+}
+
+fn default_journal_version() -> u32 {
+    OPERATION_JOURNAL_VERSION
+}
+
+impl Default for OperationJournalSnapshot {
+    fn default() -> Self {
+        Self {
+            version: OPERATION_JOURNAL_VERSION,
+            highest_received_op_seq: 0,
+            last_completed_op_seq: 0,
+            entries: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum AdmissionDecision {
+    Execute,
+    Replay(OperationRecord),
+    InProgress(OperationRecord),
+    Interrupted(OperationRecord),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdmissionError {
+    StaleOperation {
+        operation_id: Uuid,
+        op_seq: u64,
+        highest_received_op_seq: u64,
+        last_completed_op_seq: u64,
+    },
+    IdempotencyConflict {
+        operation_id: Uuid,
+        recorded_op_seq: u64,
+        incoming_op_seq: u64,
+    },
+    InvalidRequestHash,
+}
+
+impl AdmissionError {
+    pub fn to_service_error(&self, status: Option<crate::types::ServiceStatus>) -> ServiceError {
+        let err = ServiceError::new(self.code(), self.to_string());
+        match status {
+            Some(s) => err.with_status(s),
+            None => err,
+        }
+    }
+
+    pub fn code(&self) -> ServiceErrorCode {
+        match self {
+            Self::StaleOperation { .. } => ServiceErrorCode::StaleOperation,
+            Self::IdempotencyConflict { .. } => ServiceErrorCode::IdempotencyConflict,
+            Self::InvalidRequestHash => ServiceErrorCode::InvalidRequest,
+        }
+    }
+}
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleOperation {
+                op_seq,
+                highest_received_op_seq,
+                ..
+            } => write!(
+                f,
+                "stale operation op_seq {op_seq} <= highest_received_op_seq {highest_received_op_seq}"
+            ),
+            Self::IdempotencyConflict {
+                recorded_op_seq,
+                incoming_op_seq,
+                ..
+            } => write!(
+                f,
+                "operation idempotency conflict (recorded op_seq {recorded_op_seq}, incoming op_seq {incoming_op_seq})"
+            ),
+            Self::InvalidRequestHash => f.write_str("request_hash must be non-empty and bounded"),
+        }
+    }
+}
+
+impl std::error::Error for AdmissionError {}
+
+impl From<AdmissionError> for ServiceError {
+    fn from(err: AdmissionError) -> Self {
+        ServiceError::new(err.code(), err.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartRecovery {
+    pub interrupted_operation_ids: Vec<Uuid>,
+    pub pending_config_operation_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OperationJournal {
+    highest_received_op_seq: u64,
+    last_completed_op_seq: u64,
+    entries: VecDeque<OperationRecord>,
+}
+
+impl OperationJournal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_snapshot(snapshot: OperationJournalSnapshot) -> Result<Self, ServiceError> {
+        if snapshot.version != OPERATION_JOURNAL_VERSION {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "unsupported operation journal version",
+            ));
+        }
+        if snapshot.entries.len() > MAX_TRACKED_OPERATIONS {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "operation journal snapshot exceeds 64 entries",
+            ));
+        }
+        for entry in &snapshot.entries {
+            validate_request_hash(&entry.request_hash).map_err(ServiceError::from)?;
+        }
+        let mut highest = snapshot.highest_received_op_seq;
+        let mut completed = snapshot.last_completed_op_seq;
+        for entry in &snapshot.entries {
+            highest = highest.max(entry.op_seq);
+            if entry.state.is_terminal() {
+                completed = completed.max(entry.op_seq);
+            }
+        }
+        Ok(Self {
+            highest_received_op_seq: highest,
+            last_completed_op_seq: completed,
+            entries: snapshot.entries.into(),
+        })
+    }
+
+    pub fn snapshot(&self) -> OperationJournalSnapshot {
+        OperationJournalSnapshot {
+            version: OPERATION_JOURNAL_VERSION,
+            highest_received_op_seq: self.highest_received_op_seq,
+            last_completed_op_seq: self.last_completed_op_seq,
+            entries: self.entries.iter().cloned().collect(),
+        }
+    }
+
+    pub fn highest_received_op_seq(&self) -> u64 {
+        self.highest_received_op_seq
+    }
+
+    pub fn last_completed_op_seq(&self) -> u64 {
+        self.last_completed_op_seq
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, operation_id: Uuid) -> Option<&OperationRecord> {
+        self.entries.iter().find(|r| r.operation_id == operation_id)
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &OperationRecord> {
+        self.entries.iter()
+    }
+
+    pub fn admit(
+        &mut self,
+        operation_id: Uuid,
+        op_seq: u64,
+        request_hash: &str,
+    ) -> Result<AdmissionDecision, AdmissionError> {
+        validate_request_hash(request_hash)?;
+
+        if let Some(existing) = self.get(operation_id) {
+            if existing.request_hash != request_hash {
+                return Err(AdmissionError::IdempotencyConflict {
+                    operation_id,
+                    recorded_op_seq: existing.op_seq,
+                    incoming_op_seq: op_seq,
+                });
+            }
+            let decision = match existing.state {
+                OperationState::InProgress => AdmissionDecision::InProgress(existing.clone()),
+                OperationState::Interrupted => AdmissionDecision::Interrupted(existing.clone()),
+                _ => AdmissionDecision::Replay(existing.clone()),
+            };
+            return Ok(decision);
+        }
+
+        if op_seq <= self.highest_received_op_seq {
+            return Err(AdmissionError::StaleOperation {
+                operation_id,
+                op_seq,
+                highest_received_op_seq: self.highest_received_op_seq,
+                last_completed_op_seq: self.last_completed_op_seq,
+            });
+        }
+
+        self.highest_received_op_seq = op_seq;
+        self.entries.push_back(OperationRecord {
+            operation_id,
+            op_seq,
+            request_hash: request_hash.to_string(),
+            state: OperationState::InProgress,
+            result: None,
+            error: None,
+        });
+        while self.entries.len() > MAX_TRACKED_OPERATIONS {
+            self.entries.pop_front();
+        }
+        Ok(AdmissionDecision::Execute)
+    }
+
+    pub fn admit_request(
+        &mut self,
+        request: &ServiceRequest,
+    ) -> Result<Option<AdmissionDecision>, AdmissionError> {
+        let (Some(operation_id), Some(op_seq)) = (request.operation_id(), request.op_seq()) else {
+            return Ok(None);
+        };
+        let hash = request
+            .request_hash()
+            .map_err(|_| AdmissionError::InvalidRequestHash)?;
+        self.admit(operation_id, op_seq, &hash).map(Some)
+    }
+
+    pub fn complete(
+        &mut self,
+        operation_id: Uuid,
+        result: Option<Value>,
+    ) -> Result<(), ServiceError> {
+        self.finish(operation_id, OperationState::Completed, result, None)
+    }
+
+    pub fn fail(&mut self, operation_id: Uuid, error: ServiceError) -> Result<(), ServiceError> {
+        self.finish(operation_id, OperationState::Failed, None, Some(error))
+    }
+
+    pub fn finish(
+        &mut self,
+        operation_id: Uuid,
+        state: OperationState,
+        result: Option<Value>,
+        error: Option<ServiceError>,
+    ) -> Result<(), ServiceError> {
+        if !state.is_terminal() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "finish state must be terminal",
+            ));
+        }
+        let mut effective_result = result;
+        let mut effective_error = error;
+        let mut effective_state = state;
+        if let Some(ref value) = effective_result {
+            let too_large = serde_json::to_vec(value)
+                .map(|v| v.len() > MAX_STORED_RESULT_BYTES)
+                .unwrap_or(true);
+            if too_large {
+                effective_result = None;
+                effective_error = Some(ServiceError::new(
+                    ServiceErrorCode::Overloaded,
+                    "operation result exceeded stored result size limit",
+                ));
+                effective_state = OperationState::Failed;
+            }
+        }
+
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|r| r.operation_id == operation_id)
+        else {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "cannot finish unknown operation_id",
+            ));
+        };
+        entry.state = effective_state;
+        entry.result = effective_result;
+        entry.error = effective_error;
+        self.last_completed_op_seq = self.last_completed_op_seq.max(entry.op_seq);
+        Ok(())
+    }
+
+    pub fn recover_after_restart(&mut self, pending_config_ids: &[Uuid]) -> RestartRecovery {
+        let mut report = RestartRecovery::default();
+        for entry in self.entries.iter_mut() {
+            if entry.state != OperationState::InProgress {
+                continue;
+            }
+            if pending_config_ids.contains(&entry.operation_id) {
+                report.pending_config_operation_ids.push(entry.operation_id);
+            } else {
+                entry.state = OperationState::Interrupted;
+                report.interrupted_operation_ids.push(entry.operation_id);
+            }
+        }
+        report
+    }
+
+    pub fn mark_all_in_progress_interrupted(&mut self) -> Vec<Uuid> {
+        self.recover_after_restart(&[]).interrupted_operation_ids
+    }
+
+    pub fn operation_status(&self, operation_id: Uuid) -> OperationStatusReport {
+        match self.get(operation_id) {
+            Some(entry) => OperationStatusReport {
+                operation_id,
+                op_seq: Some(entry.op_seq),
+                state: entry.state,
+                result: entry.result.clone(),
+                error: entry.error.clone(),
+                highest_received_op_seq: self.highest_received_op_seq,
+                last_completed_op_seq: self.last_completed_op_seq,
+            },
+            None => OperationStatusReport {
+                operation_id,
+                op_seq: None,
+                state: OperationState::NotFound,
+                result: None,
+                error: None,
+                highest_received_op_seq: self.highest_received_op_seq,
+                last_completed_op_seq: self.last_completed_op_seq,
+            },
+        }
+    }
+}
+
+fn validate_request_hash(hash: &str) -> Result<(), AdmissionError> {
+    if hash.is_empty() || hash.chars().count() > MAX_REQUEST_HASH_CHARS {
+        Err(AdmissionError::InvalidRequestHash)
+    } else {
+        Ok(())
+    }
+}

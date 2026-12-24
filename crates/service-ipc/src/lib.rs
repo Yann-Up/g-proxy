@@ -1,0 +1,50 @@
+//! Shared platform-agnostic UI/service IPC protocol for P3 (design §10.4).
+//!
+//! This crate contains wire envelopes, typed commands/results/events/status/errors with redacted
+//! `Debug`, bounded 4-byte little-endian JSON framing (64 KiB normal, 32 MiB config JSON, 5 MiB raw
+//! semantic YAML checked separately), strict `core_request` route/method/path/query/body whitelist
+//! validation, and monotonic high-water + 64-entry idempotency journal semantics. It performs no
+//! Windows SCM, elevation, pipe ACL or installation operations and never accepts `exe_path`,
+//! `config_dir` or `config_path` from IPC. After an IPC timeout or disconnect, callers must reconcile
+//! via `operation_status` / `status` before retrying an operation.
+
+pub mod envelope;
+pub mod error;
+pub mod framing;
+pub mod idempotency;
+pub mod redact;
+pub mod route;
+pub mod stream;
+pub mod types;
+
+pub use envelope::{
+    Envelope, EventEnvelope, EventFrame, ResponseEnvelope, ServerFrame, ServiceCommand,
+    ServiceRequest, sha256_hex,
+};
+pub use error::{ServiceError, ServiceErrorCode};
+pub use framing::{
+    DEFAULT_IO_TIMEOUT, FrameDecoder, FrameError, LENGTH_PREFIX_BYTES, MAX_CONFIG_FRAME_BYTES,
+    MAX_NORMAL_FRAME_BYTES, MAX_SEMANTIC_YAML_BYTES, decode_event_frame, decode_event_payload,
+    decode_json_payload, decode_length_prefix, decode_request_frame, decode_request_payload,
+    decode_response_frame, decode_response_payload, decode_server_frame, decode_server_payload,
+    encode_event_frame, encode_frame, encode_json_payload, encode_length_prefix,
+    encode_request_frame, encode_request_payload, encode_response_frame, encode_server_frame,
+    read_frame_payload, read_request, read_server_frame, request_max_frame_bytes, write_event,
+    write_frame_payload, write_request, write_response, write_server_frame,
+};
+pub use idempotency::{
+    AdmissionDecision, AdmissionError, MAX_TRACKED_OPERATIONS, OperationJournal,
+    OperationJournalSnapshot, OperationRecord, RestartRecovery,
+};
+pub use route::{CoreRoute, ValidatedCoreRequest, validate_core_request};
+pub use stream::EventStreamBuffer;
+pub use types::{
+    ApplyConfigCommand, ApplyConfigResult, CommittedMetadata, CoreMethod, CoreRequestCommand,
+    CoreResponseResult, CoreSettingsSnapshot, EventStreamKind, EventStreamSpec, GetLogTailCommand,
+    LastOperation, LogLevel, LogTailResult, OperationState, OperationStatusReport,
+    PendingOperation, ServiceCoreState, ServiceEvent, ServiceResult, ServiceStatus,
+    StartCoreCommand, StartCoreResult, StreamEndReason, StreamSpec, SubscribeEventsCommand,
+    SubscribeEventsResult, SubscribedStream, UnsubscribeEventsCommand, UnsubscribeEventsResult,
+};
+
+pub const SERVICE_PIPE_NAME: &str = r"\\.\pipe\gpui-proxy-service";

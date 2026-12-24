@@ -1,0 +1,555 @@
+//! Bounded 4-byte little-endian u32 length-prefixed JSON UTF-8 framing (design §10.4).
+//!
+//! - Normal frames: at most 64 KiB.
+//! - Configuration requests (`start_core` / `apply_config`): full JSON frame at most 32 MiB,
+//!   and `semantic_yaml` raw UTF-8 bytes checked separately against 5 MiB.
+//! - Length prefixes are validated before any payload allocation.
+
+use std::fmt;
+use std::io;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::timeout;
+
+use crate::envelope::{
+    EventEnvelope, ResponseEnvelope, ServerFrame, ServiceCommand, ServiceRequest,
+};
+use crate::error::{ServiceError, ServiceErrorCode};
+
+pub const LENGTH_PREFIX_BYTES: usize = 4;
+pub const MAX_NORMAL_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_SEMANTIC_YAML_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_CONFIG_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, PartialEq)]
+pub enum FrameError {
+    EmptyFrame,
+    FrameTooLarge {
+        size: usize,
+        limit: usize,
+    },
+    InvalidLengthPrefix,
+    LengthMismatch {
+        declared: usize,
+        actual: usize,
+    },
+    InvalidUtf8,
+    MalformedJson {
+        line: usize,
+        column: usize,
+    },
+    InvalidSchema {
+        line: usize,
+        column: usize,
+    },
+    RequestValidation(ServiceError),
+    Io {
+        operation: &'static str,
+        kind: io::ErrorKind,
+    },
+    Timeout(&'static str),
+    Disconnected,
+    TruncatedFrame,
+}
+
+impl fmt::Debug for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyFrame => f.write_str("IPC frame is empty"),
+            Self::FrameTooLarge { size, limit } => {
+                write!(f, "IPC frame of {size} bytes exceeds {limit} byte limit")
+            }
+            Self::InvalidLengthPrefix => f.write_str("invalid 4-byte little-endian length prefix"),
+            Self::LengthMismatch { declared, actual } => write!(
+                f,
+                "frame length mismatch: prefix declares {declared} bytes, buffer holds {actual}"
+            ),
+            Self::InvalidUtf8 => f.write_str("IPC frame payload is not valid UTF-8"),
+            Self::MalformedJson { line, column } => {
+                write!(
+                    f,
+                    "IPC frame JSON syntax error at line {line} column {column}"
+                )
+            }
+            Self::InvalidSchema { line, column } => {
+                write!(
+                    f,
+                    "IPC frame schema/validation mismatch at line {line} column {column}"
+                )
+            }
+            Self::RequestValidation(err) => write!(f, "request validation failed: {err}"),
+            Self::Io { operation, kind } => write!(f, "IPC {operation} I/O error ({kind:?})"),
+            Self::Timeout(op) => write!(f, "IPC {op} timed out"),
+            Self::Disconnected => f.write_str("IPC peer closed connection before next frame"),
+            Self::TruncatedFrame => f.write_str("IPC peer closed connection mid-frame"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+impl From<ServiceError> for FrameError {
+    fn from(value: ServiceError) -> Self {
+        Self::RequestValidation(value)
+    }
+}
+
+pub fn request_max_frame_bytes(command: &ServiceCommand) -> usize {
+    if command.is_config_command() {
+        MAX_CONFIG_FRAME_BYTES
+    } else {
+        MAX_NORMAL_FRAME_BYTES
+    }
+}
+
+pub fn encode_length_prefix(
+    payload_len: usize,
+    max_frame_bytes: usize,
+) -> Result<[u8; 4], FrameError> {
+    if payload_len == 0 {
+        return Err(FrameError::EmptyFrame);
+    }
+    if payload_len > max_frame_bytes || payload_len > u32::MAX as usize {
+        return Err(FrameError::FrameTooLarge {
+            size: payload_len,
+            limit: max_frame_bytes.min(u32::MAX as usize),
+        });
+    }
+    Ok((payload_len as u32).to_le_bytes())
+}
+
+pub fn decode_length_prefix(prefix: &[u8], max_frame_bytes: usize) -> Result<usize, FrameError> {
+    if prefix.len() != LENGTH_PREFIX_BYTES {
+        return Err(FrameError::InvalidLengthPrefix);
+    }
+    let raw = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+    if raw == 0 {
+        return Err(FrameError::EmptyFrame);
+    }
+    let len = raw as usize;
+    if len > max_frame_bytes || len > MAX_CONFIG_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge {
+            size: len,
+            limit: max_frame_bytes.min(MAX_CONFIG_FRAME_BYTES),
+        });
+    }
+    Ok(len)
+}
+
+pub fn encode_json_payload<T: Serialize>(
+    value: &T,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, FrameError> {
+    let payload =
+        serde_json::to_vec(value).map_err(|_| FrameError::InvalidSchema { line: 0, column: 0 })?;
+    if payload.is_empty() {
+        return Err(FrameError::EmptyFrame);
+    }
+    if payload.len() > max_frame_bytes {
+        return Err(FrameError::FrameTooLarge {
+            size: payload.len(),
+            limit: max_frame_bytes,
+        });
+    }
+    Ok(payload)
+}
+
+pub fn encode_frame<T: Serialize>(
+    value: &T,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, FrameError> {
+    let payload = encode_json_payload(value, max_frame_bytes)?;
+    let prefix = encode_length_prefix(payload.len(), max_frame_bytes)?;
+    let mut frame = Vec::with_capacity(LENGTH_PREFIX_BYTES + payload.len());
+    frame.extend_from_slice(&prefix);
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+pub fn decode_json_payload<T: DeserializeOwned>(
+    payload: &[u8],
+    max_frame_bytes: usize,
+) -> Result<T, FrameError> {
+    if payload.is_empty() {
+        return Err(FrameError::EmptyFrame);
+    }
+    if payload.len() > max_frame_bytes {
+        return Err(FrameError::FrameTooLarge {
+            size: payload.len(),
+            limit: max_frame_bytes,
+        });
+    }
+    std::str::from_utf8(payload).map_err(|_| FrameError::InvalidUtf8)?;
+    serde_json::from_slice(payload).map_err(map_serde_error)
+}
+
+fn map_serde_error(err: serde_json::Error) -> FrameError {
+    let pos = || FrameError::MalformedJson {
+        line: err.line(),
+        column: err.column(),
+    };
+    let data = || FrameError::InvalidSchema {
+        line: err.line(),
+        column: err.column(),
+    };
+    if err.is_syntax() || err.is_eof() {
+        pos()
+    } else {
+        data()
+    }
+}
+
+pub fn encode_request_payload(request: &ServiceRequest) -> Result<Vec<u8>, FrameError> {
+    request.validate().map_err(FrameError::RequestValidation)?;
+    encode_json_payload(request, request_max_frame_bytes(&request.command))
+}
+
+pub fn encode_request_frame(request: &ServiceRequest) -> Result<Vec<u8>, FrameError> {
+    request.validate().map_err(FrameError::RequestValidation)?;
+    encode_frame(request, request_max_frame_bytes(&request.command))
+}
+
+pub fn decode_request_payload(payload: &[u8]) -> Result<ServiceRequest, FrameError> {
+    let request: ServiceRequest = decode_json_payload(payload, MAX_CONFIG_FRAME_BYTES)?;
+    request.validate().map_err(FrameError::RequestValidation)?;
+    if let ServiceCommand::StartCore(c) = &request.command
+        && c.semantic_yaml.len() > MAX_SEMANTIC_YAML_BYTES
+    {
+        return Err(FrameError::RequestValidation(ServiceError::new(
+            ServiceErrorCode::SemanticYamlTooLarge,
+            "semantic_yaml exceeds 5 MiB raw UTF-8 limit",
+        )));
+    }
+    if let ServiceCommand::ApplyConfig(c) = &request.command
+        && c.semantic_yaml.len() > MAX_SEMANTIC_YAML_BYTES
+    {
+        return Err(FrameError::RequestValidation(ServiceError::new(
+            ServiceErrorCode::SemanticYamlTooLarge,
+            "semantic_yaml exceeds 5 MiB raw UTF-8 limit",
+        )));
+    }
+    let limit = request_max_frame_bytes(&request.command);
+    if payload.len() > limit {
+        return Err(FrameError::FrameTooLarge {
+            size: payload.len(),
+            limit,
+        });
+    }
+    Ok(request)
+}
+
+pub fn decode_request_frame(frame: &[u8]) -> Result<ServiceRequest, FrameError> {
+    if frame.len() < LENGTH_PREFIX_BYTES {
+        return Err(FrameError::InvalidLengthPrefix);
+    }
+    let len = decode_length_prefix(&frame[..4], MAX_CONFIG_FRAME_BYTES)?;
+    if frame.len() - LENGTH_PREFIX_BYTES != len {
+        return Err(FrameError::LengthMismatch {
+            declared: len,
+            actual: frame.len() - LENGTH_PREFIX_BYTES,
+        });
+    }
+    decode_request_payload(&frame[LENGTH_PREFIX_BYTES..])
+}
+
+pub fn encode_response_frame(envelope: &ResponseEnvelope) -> Result<Vec<u8>, FrameError> {
+    envelope.validate().map_err(FrameError::RequestValidation)?;
+    encode_frame(envelope, MAX_NORMAL_FRAME_BYTES)
+}
+
+pub fn encode_event_frame(envelope: &EventEnvelope) -> Result<Vec<u8>, FrameError> {
+    envelope.validate().map_err(FrameError::RequestValidation)?;
+    encode_frame(envelope, MAX_NORMAL_FRAME_BYTES)
+}
+
+pub fn encode_server_frame(frame: &ServerFrame) -> Result<Vec<u8>, FrameError> {
+    match frame {
+        ServerFrame::Response(r) => encode_response_frame(r),
+        ServerFrame::Event(e) => encode_event_frame(e),
+    }
+}
+
+pub fn decode_response_payload(payload: &[u8]) -> Result<ResponseEnvelope, FrameError> {
+    decode_json_payload(payload, MAX_NORMAL_FRAME_BYTES)
+}
+
+pub fn decode_event_payload(payload: &[u8]) -> Result<EventEnvelope, FrameError> {
+    let env: EventEnvelope = decode_json_payload(payload, MAX_NORMAL_FRAME_BYTES)?;
+    env.validate().map_err(FrameError::RequestValidation)?;
+    Ok(env)
+}
+
+pub fn decode_server_payload(payload: &[u8]) -> Result<ServerFrame, FrameError> {
+    decode_json_payload(payload, MAX_NORMAL_FRAME_BYTES)
+}
+
+pub fn decode_response_frame(frame: &[u8]) -> Result<ResponseEnvelope, FrameError> {
+    decode_framed_normal(frame).and_then(decode_response_payload)
+}
+
+pub fn decode_event_frame(frame: &[u8]) -> Result<EventEnvelope, FrameError> {
+    decode_framed_normal(frame).and_then(decode_event_payload)
+}
+
+pub fn decode_server_frame(frame: &[u8]) -> Result<ServerFrame, FrameError> {
+    decode_framed_normal(frame).and_then(decode_server_payload)
+}
+
+fn decode_framed_normal(frame: &[u8]) -> Result<&[u8], FrameError> {
+    if frame.len() < LENGTH_PREFIX_BYTES {
+        return Err(FrameError::InvalidLengthPrefix);
+    }
+    let len = decode_length_prefix(&frame[..4], MAX_NORMAL_FRAME_BYTES)?;
+    if frame.len() - LENGTH_PREFIX_BYTES != len {
+        return Err(FrameError::LengthMismatch {
+            declared: len,
+            actual: frame.len() - LENGTH_PREFIX_BYTES,
+        });
+    }
+    Ok(&frame[LENGTH_PREFIX_BYTES..])
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameDecoder {
+    buffer: Vec<u8>,
+    consumed: usize,
+    max_frame_bytes: usize,
+}
+
+impl FrameDecoder {
+    pub fn new(max_frame_bytes: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            consumed: 0,
+            max_frame_bytes: max_frame_bytes.min(MAX_CONFIG_FRAME_BYTES),
+        }
+    }
+
+    pub fn normal() -> Self {
+        Self::new(MAX_NORMAL_FRAME_BYTES)
+    }
+
+    pub fn config() -> Self {
+        Self::new(MAX_CONFIG_FRAME_BYTES)
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffer.len() - self.consumed
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        if self.consumed == self.buffer.len() {
+            self.buffer.clear();
+            self.consumed = 0;
+        } else if self.consumed > 0 {
+            self.buffer.drain(..self.consumed);
+            self.consumed = 0;
+        }
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    pub fn next_payload(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
+        let remaining = &self.buffer[self.consumed..];
+        if remaining.len() < LENGTH_PREFIX_BYTES {
+            return Ok(None);
+        }
+        let len = decode_length_prefix(&remaining[..4], self.max_frame_bytes)?;
+        if remaining.len() < LENGTH_PREFIX_BYTES + len {
+            return Ok(None);
+        }
+        let payload = remaining[4..4 + len].to_vec();
+        self.consumed += 4 + len;
+        if self.consumed == self.buffer.len() {
+            self.buffer.clear();
+            self.consumed = 0;
+        }
+        Ok(Some(payload))
+    }
+
+    pub fn next_request(&mut self) -> Result<Option<ServiceRequest>, FrameError> {
+        match self.next_payload()? {
+            Some(payload) => decode_request_payload(&payload).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn next_server_frame(&mut self) -> Result<Option<ServerFrame>, FrameError> {
+        match self.next_payload()? {
+            Some(payload) => decode_server_payload(&payload).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+pub async fn read_frame_payload<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+    io_timeout: Duration,
+) -> Result<Vec<u8>, FrameError> {
+    let op = async {
+        let mut first = [0u8; 1];
+        loop {
+            match reader.read(&mut first).await {
+                Ok(0) => return Err(FrameError::Disconnected),
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(FrameError::Io {
+                        operation: "read",
+                        kind: e.kind(),
+                    });
+                }
+            }
+        }
+        let mut prefix = [0u8; 4];
+        prefix[0] = first[0];
+        let _ = reader.read_exact(&mut prefix[1..]).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                FrameError::TruncatedFrame
+            } else {
+                FrameError::Io {
+                    operation: "read_prefix",
+                    kind: e.kind(),
+                }
+            }
+        })?;
+        let len = decode_length_prefix(&prefix, max_frame_bytes)?;
+        let mut payload = vec![0u8; len];
+        let _ = reader.read_exact(&mut payload).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                FrameError::TruncatedFrame
+            } else {
+                FrameError::Io {
+                    operation: "read_payload",
+                    kind: e.kind(),
+                }
+            }
+        })?;
+        Ok(payload)
+    };
+    timeout(io_timeout, op)
+        .await
+        .unwrap_or(Err(FrameError::Timeout("read_frame")))
+}
+
+pub async fn write_frame_payload<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    max_frame_bytes: usize,
+    io_timeout: Duration,
+) -> Result<(), FrameError> {
+    let prefix = encode_length_prefix(payload.len(), max_frame_bytes)?;
+    let op = async {
+        writer
+            .write_all(&prefix)
+            .await
+            .map_err(|e| FrameError::Io {
+                operation: "write_prefix",
+                kind: e.kind(),
+            })?;
+        writer
+            .write_all(payload)
+            .await
+            .map_err(|e| FrameError::Io {
+                operation: "write_payload",
+                kind: e.kind(),
+            })?;
+        writer.flush().await.map_err(|e| FrameError::Io {
+            operation: "flush",
+            kind: e.kind(),
+        })?;
+        Ok(())
+    };
+    timeout(io_timeout, op)
+        .await
+        .unwrap_or(Err(FrameError::Timeout("write_frame")))
+}
+
+async fn write_full_encoded<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    encoded_frame: &[u8],
+    io_timeout: Duration,
+) -> Result<(), FrameError> {
+    if encoded_frame.len() < LENGTH_PREFIX_BYTES {
+        return Err(FrameError::InvalidLengthPrefix);
+    }
+    let op = async {
+        writer
+            .write_all(encoded_frame)
+            .await
+            .map_err(|e| FrameError::Io {
+                operation: "write",
+                kind: e.kind(),
+            })?;
+        writer.flush().await.map_err(|e| FrameError::Io {
+            operation: "flush",
+            kind: e.kind(),
+        })?;
+        Ok(())
+    };
+    timeout(io_timeout, op)
+        .await
+        .unwrap_or(Err(FrameError::Timeout("write_frame")))
+}
+
+pub async fn read_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    io_timeout: Duration,
+) -> Result<ServiceRequest, FrameError> {
+    let payload = read_frame_payload(reader, MAX_CONFIG_FRAME_BYTES, io_timeout).await?;
+    decode_request_payload(&payload)
+}
+
+pub async fn write_request<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request: &ServiceRequest,
+    io_timeout: Duration,
+) -> Result<(), FrameError> {
+    let frame = encode_request_frame(request)?;
+    write_full_encoded(writer, &frame, io_timeout).await
+}
+
+pub async fn write_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    envelope: &ResponseEnvelope,
+    io_timeout: Duration,
+) -> Result<(), FrameError> {
+    let frame = encode_response_frame(envelope)?;
+    write_full_encoded(writer, &frame, io_timeout).await
+}
+
+pub async fn write_event<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    envelope: &EventEnvelope,
+    io_timeout: Duration,
+) -> Result<(), FrameError> {
+    let frame = encode_event_frame(envelope)?;
+    write_full_encoded(writer, &frame, io_timeout).await
+}
+
+pub async fn write_server_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &ServerFrame,
+    io_timeout: Duration,
+) -> Result<(), FrameError> {
+    let encoded = encode_server_frame(frame)?;
+    write_full_encoded(writer, &encoded, io_timeout).await
+}
+
+pub async fn read_server_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    io_timeout: Duration,
+) -> Result<ServerFrame, FrameError> {
+    let payload = read_frame_payload(reader, MAX_NORMAL_FRAME_BYTES, io_timeout).await?;
+    decode_server_payload(&payload)
+}
