@@ -627,3 +627,956 @@ fn selected_overview_distinguishes_tested_timeout_from_untested() {
     assert_eq!(measured.value, "68");
     assert_eq!(measured.caption, "ms 延迟");
 }
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use gpui_proxy_app_service::{
+    ConnectionEntry, LogLevel, LogLine, MAX_LOG_ENTRIES, RuleEntry, StreamConnectionStatus,
+    StreamKind, TRAFFIC_SAMPLE_CAPACITY,
+};
+use gpui_proxy_platform::autolaunch::AutoLaunchBackend;
+use gpui_proxy_platform::deeplink::DeepLinkBackend;
+use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+
+use crate::p2::{
+    ConnectionNetworkFilter, ConnectionSort, LogLevelFilter, MemoryAutoLaunchBackend,
+    MemoryDeepLinkBackend, MemoryProxyBackend, RuleSort, chart_max_y, filter_log_indices,
+    filter_sort_connections, filter_sort_rules, inspect_core_resources, log_drop_stats_text,
+    log_snapshot_needs_ui_update, normalize_log_level, preview_share_links,
+    reconcile_connection_selection, rule_position, series_points, traffic_stats,
+};
+
+fn fixture_connection(index: usize) -> ConnectionEntry {
+    let host = if index.is_multiple_of(7) {
+        format!("special-{index}.example.test")
+    } else {
+        format!("node-{index}.example.test")
+    };
+    ConnectionEntry {
+        id: format!("conn-id-{index:04}"),
+        network: if index.is_multiple_of(3) {
+            "udp"
+        } else {
+            "tcp"
+        }
+        .to_owned(),
+        connection_type: "HTTP".to_owned(),
+        host,
+        destination_ip: format!("127.0.0.{}", (index % 250) + 1),
+        destination_port: Some((8000 + index % 1000).to_string()),
+        source_ip: "127.0.0.1".to_owned(),
+        source_port: Some("53000".to_owned()),
+        process: if index.is_multiple_of(2) {
+            "chrome.exe"
+        } else {
+            "curl.exe"
+        }
+        .to_owned(),
+        process_path: String::new(),
+        rule: "DomainSuffix".to_owned(),
+        rule_payload: "example.test".to_owned(),
+        chains: vec!["Fixture-Node-A".to_owned(), "FixtureGroup".to_owned()],
+        provider_chains: Vec::new(),
+        upload: (index as u64 % 500) * 1024,
+        download: (3000 - index as u64) * 1024,
+        start: String::new(),
+    }
+}
+
+#[test]
+fn p2_connections_3000_filter_sort_and_selection_retention() {
+    let rows: Vec<ConnectionEntry> = (0..3000).map(fixture_connection).collect();
+
+    let start = Instant::now();
+    let iterations = 50;
+    let mut last_indices = Vec::new();
+    for _ in 0..iterations {
+        last_indices = filter_sort_connections(
+            &rows,
+            "",
+            ConnectionNetworkFilter::All,
+            ConnectionSort::Download,
+            false,
+        );
+    }
+    let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+    println!("P2_3000_FILTER_SORT_AVG_MS={avg_ms:.3}");
+    assert_eq!(last_indices.len(), 3000);
+    assert!(avg_ms < 25.0, "filter/sort too slow: {avg_ms:.3}ms");
+    assert_eq!(last_indices[0], 0, "highest download must sort first");
+    assert_eq!(rows[last_indices[0]].id, "conn-id-0000");
+
+    let filtered = filter_sort_connections(
+        &rows,
+        "special-2100",
+        ConnectionNetworkFilter::All,
+        ConnectionSort::Target,
+        true,
+    );
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(rows[filtered[0]].id, "conn-id-2100");
+
+    let tcp_chrome = filter_sort_connections(
+        &rows,
+        "chrome",
+        ConnectionNetworkFilter::Tcp,
+        ConnectionSort::Upload,
+        true,
+    );
+    assert!(!tcp_chrome.is_empty());
+    assert!(
+        tcp_chrome.iter().all(
+            |&i| rows[i].network == "tcp" && rows[i].process.eq_ignore_ascii_case("chrome.exe")
+        )
+    );
+
+    let mut selected = Some("conn-id-1500".to_owned());
+    let mut reordered = rows.clone();
+    reordered.reverse();
+    assert!(!reconcile_connection_selection(&mut selected, &reordered));
+    assert_eq!(selected.as_deref(), Some("conn-id-1500"));
+
+    let filtered_indices = filter_sort_connections(
+        &reordered,
+        "conn-id-1500",
+        ConnectionNetworkFilter::All,
+        ConnectionSort::Target,
+        true,
+    );
+    assert_eq!(filtered_indices.len(), 1, "filter by exact id finds row");
+    reordered.retain(|r| r.id != "conn-id-1500");
+    assert!(reconcile_connection_selection(&mut selected, &reordered));
+    assert_eq!(selected, None);
+}
+
+#[test]
+fn p2_rules_filter_sort_and_position() {
+    let rules: Vec<RuleEntry> = (0..120)
+        .map(|i| RuleEntry {
+            position: i,
+            index: if i == 0 { None } else { Some(i as u64) },
+            rule_type: if i % 2 == 0 { "DomainSuffix" } else { "IpCidr" }.to_owned(),
+            payload: format!("domain-{i}.example.test"),
+            proxy: if i % 10 == 0 { "DIRECT" } else { "Proxy" }.to_owned(),
+        })
+        .collect();
+    assert_eq!(rule_position(&rules[0]), 1);
+    let by_proxy = filter_sort_rules(&rules, "DIRECT", RuleSort::Payload, true);
+    assert_eq!(by_proxy.len(), 12);
+    assert_eq!(rule_position(&rules[by_proxy[0]]), 1);
+    let by_type_desc = filter_sort_rules(&rules, "ipcidr", RuleSort::Position, false);
+    assert_eq!(by_type_desc.len(), 60);
+    assert!(rule_position(&rules[by_type_desc[0]]) > rule_position(&rules[by_type_desc[1]]));
+}
+
+#[test]
+fn p2_traffic_60_sample_trend_and_points() {
+    let rising: Vec<(f64, f64)> = (0..60)
+        .map(|i| (10_000.0 + i as f64 * 5_000.0, 20_000.0))
+        .collect();
+    let stats = traffic_stats(&rising);
+    assert_eq!(stats.up_trend, "上升 ↑");
+    assert_eq!(stats.down_trend, "平稳 →");
+    assert_eq!(stats.current_up, rising[59].0);
+
+    let falling: Vec<(f64, f64)> = rising.iter().rev().copied().collect();
+    assert_eq!(traffic_stats(&falling).up_trend, "下降 ↓");
+
+    let mut sixty = rising;
+    sixty.extend(vec![(1.0, 2.0); 20]);
+    let window: Vec<_> = sixty
+        .iter()
+        .rev()
+        .take(TRAFFIC_SAMPLE_CAPACITY)
+        .rev()
+        .copied()
+        .collect();
+    assert_eq!(window.len(), TRAFFIC_SAMPLE_CAPACITY);
+    let max_y = chart_max_y(&window);
+    let pts = series_points(&window, true, max_y, 10.0, 12.0, 400.0, 150.0);
+    assert_eq!(pts.len(), 60);
+    assert!(pts.windows(2).all(|w| w[0].0 < w[1].0));
+    assert!(pts.iter().all(|(_, y)| *y >= 11.9 && *y <= 162.1));
+    assert!(series_points(&[], true, max_y, 0.0, 0.0, 100.0, 100.0).is_empty());
+}
+
+#[test]
+fn p2_logs_level_search_and_drop_accounting() {
+    let entries: Vec<LogLine> = vec![
+        LogLine {
+            seq: 1,
+            log_type: "info".into(),
+            payload: "outbound tcp connected".into(),
+        },
+        LogLine {
+            seq: 2,
+            log_type: "warning".into(),
+            payload: "dns timeout retry".into(),
+        },
+        LogLine {
+            seq: 3,
+            log_type: "error".into(),
+            payload: "dial failed tcp".into(),
+        },
+        LogLine {
+            seq: 4,
+            log_type: "debug".into(),
+            payload: "matcher tcp detail".into(),
+        },
+    ];
+    assert_eq!(
+        filter_log_indices(&entries, LogLevelFilter::All, "tcp").len(),
+        3
+    );
+    let warns = filter_log_indices(&entries, LogLevelFilter::Warning, "");
+    assert_eq!(warns, vec![1]);
+    assert_eq!(normalize_log_level("warning"), "WARN");
+    let snap = gpui_proxy_app_service::LogSnapshot {
+        evicted_oldest: 120,
+        dropped_frames: 7,
+        capacity: MAX_LOG_ENTRIES,
+        ..Default::default()
+    };
+    assert_eq!(snap.total_dropped(), 127);
+    assert_eq!(snap.capacity, 2000);
+}
+
+fn encode_base64_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[test]
+fn p2_share_link_preview_never_leaks_credentials_or_query() {
+    let vmess_json =
+        r#"{"ps":"VMess-Alpha","add":"127.0.0.1","port":443,"id":"fixture-uuid-secret-901"}"#;
+    let text = format!(
+        "trojan://fixture-trojan-password@example.test:443?sni=x&token=fixture-query-token#Trojan%20Alpha\n\
+         vless://fixture-uuid-secret-002@example.test:443?type=ws#VLESS-Node\n\
+         ss://YWVzLTEyOC1nY206c2VjcmV0LXB3QDEyNy4wLjAuMTo4Mzgw#SS-Node\n\
+         vmess://{}\n\
+         hysteria2://fixture-hy-secret@example.test:443\n\
+         not-a-link\n",
+        encode_base64_test(vmess_json.as_bytes())
+    );
+    let preview = preview_share_links(&text);
+    assert_eq!(preview.items.len(), 4);
+    assert_eq!(preview.skipped.len(), 2);
+    assert_eq!(preview.items[0].display_name, "Trojan Alpha");
+    assert_eq!(preview.items[1].display_name, "VLESS-Node");
+    assert_eq!(preview.items[3].display_name, "VMess-Alpha");
+
+    let rendered = format!("{preview:?}");
+    for secret in [
+        "fixture-trojan-password",
+        "fixture-uuid-secret",
+        "fixture-query-token",
+        "fixture-hy-secret",
+        "sni=x",
+        "c2VjcmV0LXB3",
+    ] {
+        assert!(!rendered.contains(secret), "preview leaked secret {secret}");
+    }
+}
+
+#[test]
+fn p2_memory_registry_backends_and_resource_inspection() {
+    let mut autolaunch = MemoryAutoLaunchBackend::default();
+    assert!(
+        AutoLaunchBackend::read_entry(&mut autolaunch, "GProxy")
+            .unwrap()
+            .is_none()
+    );
+    AutoLaunchBackend::write_sz_entry(&mut autolaunch, "GProxy", "\"C:\\fixture\\app.exe\"")
+        .unwrap();
+    assert!(
+        AutoLaunchBackend::read_entry(&mut autolaunch, "GProxy")
+            .unwrap()
+            .is_some()
+    );
+    AutoLaunchBackend::delete_entry(&mut autolaunch, "GProxy").unwrap();
+    assert!(
+        AutoLaunchBackend::read_entry(&mut autolaunch, "GProxy")
+            .unwrap()
+            .is_none()
+    );
+
+    let mut dl = MemoryDeepLinkBackend::default();
+    let mut registrar = gpui_proxy_platform::deeplink::DeepLinkRegistrar::for_scheme(
+        MemoryDeepLinkBackend::default(),
+        "clash",
+        r"C:\Program Files\fixture\gpui-proxy.exe",
+    )
+    .unwrap();
+    assert!(!registrar.status().unwrap().registered);
+    registrar.register().unwrap();
+    let st = registrar.status().unwrap();
+    assert!(st.registered && st.matches_current_exe);
+    registrar.unregister().unwrap();
+    assert!(!registrar.status().unwrap().registered);
+
+    DeepLinkBackend::write_sz_value(&mut dl, r"HKCU\Software\Fixture", "", "v").unwrap();
+    DeepLinkBackend::delete_key_if_empty(&mut dl, r"HKCU\Software\Fixture").unwrap();
+    assert!(
+        DeepLinkBackend::read_value(&mut dl, r"HKCU\Software\Fixture", "")
+            .unwrap()
+            .is_some()
+    );
+    DeepLinkBackend::delete_value(&mut dl, r"HKCU\Software\Fixture", "").unwrap();
+    DeepLinkBackend::delete_key_if_empty(&mut dl, r"HKCU\Software\Fixture").unwrap();
+
+    let mut proxy = MemoryProxyBackend::default();
+    assert!(proxy.read_snapshot().unwrap().proxy_enable.is_none());
+    proxy
+        .write_value(ProxyKey::ProxyEnable, &Some(RegistryValue::Dword(1)))
+        .unwrap();
+    assert_eq!(
+        proxy.read_snapshot().unwrap().proxy_enable,
+        Some(RegistryValue::Dword(1))
+    );
+    let empty = ProxySnapshot::default();
+    proxy.write_value(ProxyKey::ProxyEnable, &None).unwrap();
+    assert_eq!(
+        proxy.read_snapshot().unwrap().proxy_enable,
+        empty.proxy_enable
+    );
+
+    let base = temp_home("resource-status");
+    let _ = std::fs::remove_dir_all(&base);
+    let user_core = base.join("core");
+    std::fs::create_dir_all(&user_core).unwrap();
+    std::fs::write(user_core.join("mihomo.exe"), b"fixture-binary").unwrap();
+    std::fs::write(user_core.join("geoip.metadb"), vec![0u8; 1024]).unwrap();
+    let exe_dir = base.join("empty-bin");
+    let cwd = base.join("cwd");
+    let repo_core = base.join("repo-core").join("mihomo.exe");
+    let status = inspect_core_resources(None, None, &base, Some(&exe_dir), &cwd, &repo_core);
+    assert!(status.core_exists);
+    assert_eq!(status.source_label, "用户 Core 目录（安装器同步）");
+    assert!(status.geodata[0].present && status.geodata[0].bytes == 1024);
+    assert!(!status.geodata[1].present);
+
+    let custom = base.join("custom-mihomo.exe");
+    std::fs::write(&custom, b"custom-binary").unwrap();
+    let with_custom =
+        inspect_core_resources(Some(&custom), None, &base, Some(&exe_dir), &cwd, &repo_core);
+    assert_eq!(with_custom.source_label, "自定义内核路径");
+    assert_eq!(with_custom.resolved_core, custom);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+struct BlackholeServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BlackholeServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind blackhole listener");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let stop_thread = stop.clone();
+        let held_thread = held.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        held_thread.lock().unwrap().push(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            held,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for BlackholeServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.held.lock().unwrap().clear();
+    }
+}
+
+fn open_proxy_tunnels(mixed_port: u16, target_port: u16, count: usize) -> Vec<std::net::TcpStream> {
+    let mut streams = Vec::with_capacity(count);
+    for _ in 0..count {
+        match std::net::TcpStream::connect(("127.0.0.1", mixed_port)) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let req = format!(
+                    "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
+                );
+                let mut buf = [0u8; 64];
+                if stream.write_all(req.as_bytes()).is_ok() {
+                    let _ = stream.read(&mut buf);
+                }
+                streams.push(stream);
+            }
+            Err(_) => break,
+        }
+    }
+    streams
+}
+
+#[test]
+fn app_actor_p2_live_streams_visibility_deep_link_and_close() {
+    let Some(core_bin) = pinned_core_path() else {
+        eprintln!("skipping pinned-core P2 integration: mihomo binary not found");
+        return;
+    };
+    let runtime = AppRuntime::new(4).expect("create runtime");
+    let handle = runtime.handle();
+    let home = temp_home("p2-live-ui-it");
+    let server = FixtureServer::start();
+    let blackhole = BlackholeServer::start();
+
+    handle.tokio_handle().block_on(async {
+        tokio::time::timeout(Duration::from_secs(150), async {
+            let ports = free_ports(2);
+            let (mixed_port, controller_port) = (ports[0], ports[1]);
+            let mut options = AppActorOptions::default()
+                .with_paths(AppPaths::new(&home))
+                .with_sysproxy_backend(MemoryProxyBackend::default())
+                .with_auto_launch_backend(MemoryAutoLaunchBackend::default())
+                .with_deep_link_backend(MemoryDeepLinkBackend::default())
+                .with_platform_exe_path(r"C:\fixture\gpui-proxy.exe");
+            options.core_path = Some(core_bin.clone());
+            options.connection_poll_interval = Duration::from_millis(150);
+            options.auto_refresh_initial_delay = Duration::from_secs(30);
+            let actor = AppActor::spawn(&handle, options).expect("spawn P2 AppActor");
+            actor.recover_startup().await.expect("recover startup");
+            actor
+                .update_settings(SettingsPatch {
+                    mixed_port: Some(mixed_port),
+                    controller_port: Some(controller_port),
+                    ..Default::default()
+                })
+                .await
+                .expect("set ports");
+
+            let al = actor.set_auto_launch(true).await.expect("enable auto launch");
+            assert!(al.enabled && al.entry_present && al.matches_current_exe);
+            assert!(actor.snapshot().settings.auto_launch);
+            let al_off = actor.set_auto_launch(false).await.expect("disable auto launch");
+            assert!(!al_off.enabled && !al_off.entry_present);
+
+            let dl = actor.set_deep_link_registration(true).await.expect("register deep link");
+            assert!(dl.registered && dl.matches_current_exe);
+            let dl_off = actor.set_deep_link_registration(false).await.expect("unregister");
+            assert!(!dl_off.registered);
+
+            let marker = "fixture-redaction-check";
+            let prompt = actor
+                .request_import_url(&server.url)
+                .await
+                .expect("stage url confirmation prompt");
+            assert!(!prompt.url_display.contains(marker));
+            assert_eq!(actor.snapshot().profiles.profiles.len(), 0, "no download before confirm");
+            assert!(actor.snapshot().deep_link.pending_import.is_some());
+
+            actor
+                .dismiss_deep_link_import(&prompt.request_id)
+                .await
+                .expect("dismiss staged prompt");
+            assert!(actor.snapshot().deep_link.pending_import.is_none());
+            assert_eq!(actor.snapshot().profiles.profiles.len(), 0);
+
+            let deep_link = format!(
+                "clash://install-config?url={}",
+                percent_encode_url_for_test(&server.url)
+            );
+            let staged = actor
+                .request_deep_link_import(&deep_link)
+                .await
+                .expect("stage clash:// deep link");
+            assert!(!staged.url_display.contains(marker));
+            let confirmed = actor
+                .confirm_deep_link_import(&staged.request_id, Some("深链确认配置".to_owned()), true)
+                .await
+                .expect("confirm deep link import");
+            assert_eq!(confirmed.name, "深链确认配置");
+            assert!(confirmed.imported_count >= 1);
+            assert!(actor.snapshot().deep_link.pending_import.is_none());
+            let replay = actor
+                .confirm_deep_link_import(&staged.request_id, None, false)
+                .await;
+            assert!(replay.is_err(), "replayed request_id must be rejected");
+
+            let local_text = "trojan://fixture-local-pw@127.0.0.1:18090?sni=example.test#LocalFixtureNode\nnot-a-link\n";
+            let local_added = actor
+                .import_local_links("本地链接测试", local_text, false)
+                .await
+                .expect("import local share links");
+            assert_eq!(local_added.imported_count, 1);
+            assert!(local_added.skipped_count >= 1);
+            assert!(!format!("{local_added:?}").contains("fixture-local-pw"));
+
+            let profile_id = confirmed.profile_id.clone();
+            actor
+                .set_subscription_auto_update(&profile_id, false)
+                .await
+                .expect("disable per-profile auto update");
+            let updated_profile = actor
+                .set_subscription_interval(&profile_id, Some(12))
+                .await
+                .expect("set interval");
+            assert_eq!(updated_profile.interval_hours, Some(12));
+            assert!(!updated_profile.auto_update);
+
+            if actor.snapshot().core.state != CoreLifecycleState::Stopped {
+                let _ = actor.stop_core().await;
+                for _ in 0..40 {
+                    if actor.snapshot().core.state == CoreLifecycleState::Stopped {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            assert_eq!(actor.snapshot().core.state, CoreLifecycleState::Stopped);
+            actor
+                .set_custom_core_path(Some(core_bin.clone()))
+                .await
+                .expect("set custom core path while stopped");
+            assert_eq!(actor.snapshot().settings.custom_core_path.as_deref(), Some(core_bin.as_path()));
+            actor
+                .set_custom_core_path(None)
+                .await
+                .expect("clear custom core path");
+
+            let vis0 = actor
+                .set_connections_visibility(true, true)
+                .await
+                .expect("set visibility visible");
+            assert!(vis0.connections_page_visible && vis0.window_visible);
+
+            actor
+                .start_stream(StreamKind::Traffic, None)
+                .await
+                .expect("enable traffic stream (waiting or running)");
+            actor
+                .start_stream(StreamKind::Logs, Some(LogLevel::Debug))
+                .await
+                .expect("enable logs stream");
+
+            let mut status = actor.start_core().await.expect("start pinned core");
+            for _ in 0..60 {
+                if status.is_running() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                status = actor.snapshot().core;
+            }
+            assert!(status.is_running(), "core must be Running");
+            assert!(actor.set_custom_core_path(Some(core_bin.clone())).await.is_err());
+
+            let rules = actor.refresh_rules().await.expect("fetch rules");
+            assert_eq!(rules.core_generation.as_deref(), status.core_generation.as_deref());
+            assert!(rules.total_count >= 1);
+
+            actor.select_node("FixtureGroup", "DIRECT").await.expect("select DIRECT");
+
+            let polls_before = actor.snapshot().visibility.polls_completed;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let polls_after = actor.snapshot().visibility.polls_completed;
+            assert!(polls_after > polls_before, "polling should advance while visible");
+            assert!(actor.snapshot().visibility.connection_polling);
+
+            actor.set_connections_visibility(false, true).await.unwrap();
+            assert!(!actor.snapshot().visibility.connection_polling);
+            let stopped_at = actor.snapshot().visibility.polls_completed;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                actor.snapshot().visibility.polls_completed,
+                stopped_at,
+                "hidden connections page must not complete polls"
+            );
+            actor.set_connections_visibility(true, true).await.unwrap();
+
+            let tunnels = open_proxy_tunnels(mixed_port, blackhole.port, 64);
+            assert!(tunnels.len() >= 40, "opened {} tunnels", tunnels.len());
+
+            let mut conns = actor.refresh_connections().await.expect("refresh connections");
+            for _ in 0..20 {
+                if conns.total_count >= 40 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                conns = actor.refresh_connections().await.expect("poll connections");
+            }
+            assert!(conns.total_count >= 40, "expected >=40 real connections, got {}", conns.total_count);
+
+            let victim_id = conns.connections[0].id.clone();
+            let close_res = actor.close_connection(&victim_id).await.expect("close one connection");
+            assert!(close_res.applied_to_current);
+            let after_one_close = actor.refresh_connections().await.unwrap();
+            assert!(!after_one_close.connections.iter().any(|c| c.id == victim_id));
+
+            actor.set_window_visible(false).await.unwrap();
+            assert!(!actor.snapshot().visibility.connection_polling);
+            actor.set_window_visible(true).await.unwrap();
+            assert!(actor.snapshot().visibility.connection_polling);
+
+            let all_close = actor.close_all_connections().await.expect("close all connections");
+            assert!(all_close.applied_to_current);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let after_all = actor.refresh_connections().await.unwrap();
+            assert!(after_all.total_count < after_one_close.total_count);
+
+            let mut traffic_samples_seen = false;
+            for _ in 0..30 {
+                let t = actor.traffic_snapshot();
+                if !t.samples.is_empty() && t.samples.len() <= TRAFFIC_SAMPLE_CAPACITY {
+                    traffic_samples_seen = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(traffic_samples_seen, "traffic stream should deliver samples");
+
+            let mut logs_seen = false;
+            for _ in 0..25 {
+                let logs = actor.logs_snapshot();
+                assert_eq!(logs.capacity, MAX_LOG_ENTRIES);
+                if !logs.entries.is_empty() || matches!(logs.status, StreamConnectionStatus::Connected) {
+                    logs_seen = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            assert!(logs_seen);
+            actor.clear_logs().await.expect("clear logs");
+
+            actor.stop_stream(StreamKind::Traffic).await.unwrap();
+            actor.stop_stream(StreamKind::Logs).await.unwrap();
+            drop(tunnels);
+            let report = actor.shutdown().await.expect("clean shutdown");
+            assert!(report.clean_exit, "expected clean exit: {:?}", report.errors);
+            assert_eq!(actor.snapshot().core.state, CoreLifecycleState::Stopped);
+            let _ = std::fs::remove_dir_all(&home);
+        })
+        .await
+        .expect("P2 live integration timed out");
+    });
+}
+
+fn percent_encode_url_for_test(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn actor_resolve_core_reference(
+    custom_core: Option<&std::path::Path>,
+    explicit_core: Option<&std::path::Path>,
+    app_home: &std::path::Path,
+    exe_dir: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+    repo_core: &std::path::Path,
+) -> std::path::PathBuf {
+    let abs = |p: &std::path::Path| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    };
+    if let Some(custom) = custom_core.filter(|p| !p.as_os_str().is_empty()) {
+        return abs(custom);
+    }
+    if let Some(explicit) = explicit_core {
+        return abs(explicit);
+    }
+    let mut candidates = vec![app_home.join("core").join("mihomo.exe")];
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("resources").join("core").join("mihomo.exe"));
+        candidates.push(dir.join("mihomo.exe"));
+    }
+    candidates.push(repo_core.to_path_buf());
+    candidates.push(abs(std::path::Path::new("resources/core/mihomo.exe")));
+    candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone())
+}
+
+#[test]
+fn core_resource_status_matches_actor_resolution_exhaustively() {
+    let base = temp_home("core-resolution-parity");
+    let _ = std::fs::remove_dir_all(&base);
+    let app_home = base.join("home");
+    let exe_dir = base.join("bin");
+    let cwd = base.join("work");
+    let repo_core = base
+        .join("checkout-repo")
+        .join("resources")
+        .join("core")
+        .join("mihomo.exe");
+    std::fs::create_dir_all(&app_home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let user_core = app_home.join("core").join("mihomo.exe");
+    let exe_resources_core = exe_dir.join("resources").join("core").join("mihomo.exe");
+    let exe_sibling_core = exe_dir.join("mihomo.exe");
+    let cwd_core = cwd.join("resources").join("core").join("mihomo.exe");
+    let five_paths = [
+        &user_core,
+        &exe_resources_core,
+        &exe_sibling_core,
+        &repo_core,
+        &cwd_core,
+    ];
+
+    for mask in 0u32..32 {
+        for (i, p) in five_paths.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, b"fixture-mihomo").unwrap();
+            } else if p.exists() {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        let expected =
+            actor_resolve_core_reference(None, None, &app_home, Some(&exe_dir), &cwd, &repo_core);
+        let got = inspect_core_resources(None, None, &app_home, Some(&exe_dir), &cwd, &repo_core);
+        assert_eq!(
+            got.resolved_core, expected,
+            "mask {mask:#07b} path mismatch"
+        );
+        if mask == 0 {
+            assert!(!got.core_exists);
+            assert_eq!(
+                got.resolved_core, user_core,
+                "all-missing falls back to actor candidates[0]"
+            );
+        } else {
+            assert!(got.core_exists, "mask {mask:#07b} expected found core");
+        }
+
+        let expected_no_exe =
+            actor_resolve_core_reference(None, None, &app_home, None, &cwd, &repo_core);
+        let got_no_exe = inspect_core_resources(None, None, &app_home, None, &cwd, &repo_core);
+        assert_eq!(
+            got_no_exe.resolved_core, expected_no_exe,
+            "exe_dir None mask {mask:#07b}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn core_resource_status_missing_explicit_and_custom_never_fall_back() {
+    let base = temp_home("core-resolution-missing-explicit");
+    let _ = std::fs::remove_dir_all(&base);
+    let app_home = base.join("home");
+    let exe_dir = base.join("bin");
+    let cwd = base.join("work");
+    let user_core = app_home.join("core").join("mihomo.exe");
+    std::fs::create_dir_all(user_core.parent().unwrap()).unwrap();
+    std::fs::write(&user_core, b"valid-user-core").unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let no_repo = base.join("nonexistent-repo-core.exe");
+
+    // Valid fallback exists in user core, but actor tries explicit path unconditionally.
+    let missing_explicit = base.join("missing-explicit").join("mihomo.exe");
+    let st_explicit = inspect_core_resources(
+        None,
+        Some(&missing_explicit),
+        &app_home,
+        Some(&exe_dir),
+        &cwd,
+        &no_repo,
+    );
+    assert_eq!(st_explicit.resolved_core, missing_explicit);
+    assert_eq!(st_explicit.source_label, "环境变量指定内核");
+    assert!(
+        !st_explicit.core_exists,
+        "card must not report fallback ready when explicit path is missing"
+    );
+    assert_eq!(
+        st_explicit.resolved_core,
+        actor_resolve_core_reference(
+            None,
+            Some(&missing_explicit),
+            &app_home,
+            Some(&exe_dir),
+            &cwd,
+            &no_repo
+        )
+    );
+
+    // Relative explicit path is made absolute against cwd even when missing.
+    let rel_explicit = std::path::Path::new("rel-missing-mihomo.exe");
+    let st_rel = inspect_core_resources(
+        None,
+        Some(rel_explicit),
+        &app_home,
+        Some(&exe_dir),
+        &cwd,
+        &no_repo,
+    );
+    assert_eq!(st_rel.resolved_core, cwd.join("rel-missing-mihomo.exe"));
+    assert!(!st_rel.core_exists);
+
+    // Dot-dot relative explicit path matches std::path::absolute normalization under real cwd.
+    if let Ok(real_cwd) = std::env::current_dir() {
+        let dotdot_rel = std::path::Path::new("../fixture-missing-core.exe");
+        let st_dotdot = inspect_core_resources(
+            None,
+            Some(dotdot_rel),
+            &app_home,
+            Some(&exe_dir),
+            &real_cwd,
+            &no_repo,
+        );
+        assert_eq!(
+            st_dotdot.resolved_core,
+            std::path::absolute(dotdot_rel).unwrap()
+        );
+    }
+
+    // Missing custom path overrides valid explicit and existing user core.
+    let missing_custom = base.join("missing-custom").join("mihomo.exe");
+    let st_custom = inspect_core_resources(
+        Some(&missing_custom),
+        Some(&missing_explicit),
+        &app_home,
+        Some(&exe_dir),
+        &cwd,
+        &no_repo,
+    );
+    assert_eq!(st_custom.resolved_core, missing_custom);
+    assert_eq!(st_custom.source_label, "自定义内核路径");
+    assert!(!st_custom.core_exists);
+
+    // Empty custom path is filtered out like actor, so explicit is used.
+    let st_empty_custom = inspect_core_resources(
+        Some(std::path::Path::new("")),
+        Some(&missing_explicit),
+        &app_home,
+        Some(&exe_dir),
+        &cwd,
+        &no_repo,
+    );
+    assert_eq!(st_empty_custom.resolved_core, missing_explicit);
+    assert_eq!(st_empty_custom.source_label, "环境变量指定内核");
+
+    // Repository fallback label when only repo_core exists.
+    let repo_only_dir = base.join("repo-only-home");
+    let repo_only_cwd = base.join("repo-only-cwd");
+    let repo_only_exe = base.join("repo-only-exe");
+    let repo_core_file = base.join("repo-only").join("mihomo.exe");
+    std::fs::create_dir_all(&repo_only_cwd).unwrap();
+    std::fs::create_dir_all(&repo_only_exe).unwrap();
+    std::fs::create_dir_all(repo_core_file.parent().unwrap()).unwrap();
+    std::fs::write(&repo_core_file, b"repo-core").unwrap();
+    let repo_status = inspect_core_resources(
+        None,
+        None,
+        &repo_only_dir,
+        Some(&repo_only_exe),
+        &repo_only_cwd,
+        &repo_core_file,
+    );
+    assert_eq!(repo_status.resolved_core, repo_core_file);
+    assert_eq!(repo_status.source_label, "仓库内置资源");
+    assert!(repo_status.core_exists);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn invalid_only_log_batches_update_ui_gate_and_invalid_counter_text() {
+    let base = gpui_proxy_app_service::LogSnapshot {
+        epoch: 7,
+        core_generation: Some("gen-invalid-test".to_owned()),
+        status: StreamConnectionStatus::Connected,
+        entries: vec![LogLine {
+            seq: 41,
+            log_type: "info".to_owned(),
+            payload: "valid line".to_owned(),
+        }],
+        capacity: MAX_LOG_ENTRIES,
+        evicted_oldest: 3,
+        dropped_frames: 1,
+        invalid_frames: 0,
+        received_total: 50,
+    };
+    assert!(!log_snapshot_needs_ui_update(&base, &base.clone()));
+
+    let mut invalid_only = base.clone();
+    invalid_only.invalid_frames = 4;
+    assert!(
+        log_snapshot_needs_ui_update(&base, &invalid_only),
+        "invalid_frames-only batch must pass UI change gate"
+    );
+
+    let mut displayed = base.clone();
+    if log_snapshot_needs_ui_update(&displayed, &invalid_only) {
+        displayed = invalid_only.clone();
+    }
+    assert_eq!(displayed.invalid_frames, 4);
+    assert_eq!(displayed.received_total, 50);
+    assert_eq!(displayed.entries.len(), 1);
+    let line = log_drop_stats_text(&displayed, 1);
+    assert!(
+        line.contains("无效帧 4"),
+        "stats text must show updated invalid count: {line}"
+    );
+    assert!(
+        line.contains("累计接收 50"),
+        "valid received_total must stay unchanged: {line}"
+    );
+
+    let mut second_invalid_only = invalid_only.clone();
+    second_invalid_only.invalid_frames = 9;
+    assert!(log_snapshot_needs_ui_update(
+        &displayed,
+        &second_invalid_only
+    ));
+    displayed = second_invalid_only;
+    assert!(log_drop_stats_text(&displayed, 1).contains("无效帧 9"));
+}

@@ -1,13 +1,13 @@
 use std::{ffi::c_void, ptr};
 
-use gpui_kit::{Window, WindowVisibility};
+use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::HWND,
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
-        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SW_HIDE, SW_SHOW,
-        SendMessageW, ShowWindow, WM_SETICON,
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
+        LoadImageW, SW_HIDE, SW_SHOW, SendMessageW, ShowWindow, WM_SETICON,
     },
 };
 
@@ -59,8 +59,16 @@ pub fn show_and_activate(window: &mut Window) {
 }
 
 pub fn toggle(window: &mut Window) {
-    match window.visibility() {
-        WindowVisibility::Visible => hide_to_tray(window),
-        WindowVisibility::Hidden => show_and_activate(window),
+    if is_presentable(window) {
+        hide_to_tray(window);
+    } else {
+        show_and_activate(window);
+    }
+}
+
+pub fn is_presentable(window: &Window) -> bool {
+    match hwnd(window) {
+        Some(hwnd) => unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 },
+        None => window.is_visible(),
     }
 }
