@@ -1,32 +1,48 @@
 use std::{
-    sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::theme;
+use crate::{theme, tray::AppTray};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Selectable, Sizable};
+use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_proxy_app_service::{RuntimeHandle, UiEvent};
+use gpui_proxy_app_service::{
+    ActorPhase, AppActorHandle, AppSnapshot, CommandOutcome, CoreLifecycleState, NotificationLevel,
+    ProfileKind, ProfileSummary, ProxyGroupSnapshot, ProxyMode, ProxyNodeSnapshot, SettingsPatch,
+    SettingsSnapshot, SystemProxyOwnership, UiEvent,
+};
 
-fn app_logo() -> Arc<Image> {
-    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
-    LOGO.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../assets/gpui-proxy-logo.png").to_vec(),
-        ))
-    })
-    .clone()
-}
+gpui_kit::actions!(
+    gproxy,
+    [
+        QuitApp,
+        NavProxies,
+        NavConnections,
+        NavProfiles,
+        NavRules,
+        NavLogs,
+        NavSettings
+    ]
+);
+
+const MAX_UI_LOGS: usize = 200;
+const COLOR_TEXT: u32 = 0xffffff;
+const LATENCY_COLORS: u32 = 0xdbe7f3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
+pub(crate) enum Page {
     Proxies,
     Connections,
     Profiles,
@@ -59,11 +75,11 @@ impl Page {
     fn subtitle(self) -> &'static str {
         match self {
             Self::Proxies => "选择出站节点，查看当前代理状态",
-            Self::Connections => "查看活动连接与流量去向",
-            Self::Profiles => "管理远程订阅与本地节点",
-            Self::Rules => "检查流量分流规则与匹配顺序",
-            Self::Logs => "排查内核与网络运行状态",
-            Self::Settings => "调整端口、系统代理与更新偏好",
+            Self::Connections => "内核运行概览与控制器数据可用性",
+            Self::Profiles => "管理远程订阅与本地配置",
+            Self::Rules => "查看出站模式与策略组走向",
+            Self::Logs => "查看本次界面会话的真实事件记录",
+            Self::Settings => "调整端口、系统代理与运行偏好",
         }
     }
 
@@ -80,193 +96,1076 @@ impl Page {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ProxyMode {
-    Rule,
-    Global,
-    Direct,
-}
-
-impl ProxyMode {
-    const ALL: [Self; 3] = [Self::Rule, Self::Global, Self::Direct];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Rule => "规则",
-            Self::Global => "全局",
-            Self::Direct => "直连",
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::Rule => "按分流规则自动选择出站线路",
-            Self::Global => "所有流量统一使用当前代理节点",
-            Self::Direct => "所有流量绕过代理直接连接",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NodeFilter {
+pub(crate) enum NodeDelayFilter {
     All,
-    HongKong,
-    Japan,
-    Singapore,
-    UnitedStates,
+    Available,
+    Pending,
 }
 
-impl NodeFilter {
-    const ALL: [Self; 5] = [
-        Self::All,
-        Self::HongKong,
-        Self::Japan,
-        Self::Singapore,
-        Self::UnitedStates,
-    ];
+impl NodeDelayFilter {
+    const ALL: [Self; 3] = [Self::All, Self::Available, Self::Pending];
 
     fn label(self) -> &'static str {
         match self {
             Self::All => "全部",
-            Self::HongKong => "香港",
-            Self::Japan => "日本",
-            Self::Singapore => "新加坡",
-            Self::UnitedStates => "美国",
+            Self::Available => "有延迟",
+            Self::Pending => "未测/超时",
         }
     }
+}
 
-    fn count(self) -> usize {
-        NODES
-            .iter()
-            .filter(|node| self == Self::All || node.group == self)
-            .count()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoreAction {
+    Start,
+    Stop,
+    Restart,
+    Recover,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileActionKind {
+    Activate,
+    Refresh,
+    Delete,
+}
+
+impl ProfileActionKind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Activate => "activate",
+            Self::Refresh => "refresh",
+            Self::Delete => "delete",
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-struct Node {
-    name: &'static str,
-    region: &'static str,
-    protocol: &'static str,
-    transport: &'static str,
-    latency: u16,
-    group: NodeFilter,
+struct OptimisticSelection {
+    node: String,
+    selection_seq: u64,
+    core_generation: Option<String>,
 }
 
-const NODES: [Node; 6] = [
-    Node {
-        name: "香港 01 · IPLC",
-        region: "HK",
-        protocol: "VLESS",
-        transport: "Reality",
-        latency: 68,
-        group: NodeFilter::HongKong,
-    },
-    Node {
-        name: "香港 02 · BGP",
-        region: "HK",
-        protocol: "Trojan",
-        transport: "WebSocket",
-        latency: 126,
-        group: NodeFilter::HongKong,
-    },
-    Node {
-        name: "日本 01 · CN2",
-        region: "JP",
-        protocol: "VLESS",
-        transport: "gRPC",
-        latency: 94,
-        group: NodeFilter::Japan,
-    },
-    Node {
-        name: "日本 02 · Premium",
-        region: "JP",
-        protocol: "VMess",
-        transport: "WebSocket",
-        latency: 212,
-        group: NodeFilter::Japan,
-    },
-    Node {
-        name: "新加坡 01 · BGP",
-        region: "SG",
-        protocol: "VLESS",
-        transport: "Reality",
-        latency: 156,
-        group: NodeFilter::Singapore,
-    },
-    Node {
-        name: "美国 01 · CN2",
-        region: "US",
-        protocol: "Trojan",
-        transport: "TLS",
-        latency: 238,
-        group: NodeFilter::UnitedStates,
-    },
-];
+struct LogEntry {
+    stamp: String,
+    level: &'static str,
+    message: String,
+}
 
 pub struct AppView {
-    page: Page,
-    mode: ProxyMode,
-    filter: NodeFilter,
-    selected_node: usize,
-    system_proxy: bool,
-    auto_update: bool,
-    testing: bool,
-    status: String,
-    runtime: RuntimeHandle,
-    events: async_channel::Sender<UiEvent>,
+    pub(crate) page: Page,
+    pub(crate) filter: NodeDelayFilter,
+    pub(crate) selected_group: Option<String>,
+    pub(crate) snapshot: AppSnapshot,
+    pub(crate) status: String,
+    pub(crate) status_level: NotificationLevel,
+    pub(crate) subscription_error: Option<String>,
+    pub(crate) settings_error: Option<String>,
+    pub(crate) action_error: Option<String>,
+    pub(crate) profile_errors: HashMap<String, String>,
+    pub(crate) settings_dirty: bool,
+    pub(crate) activate_on_add: bool,
+    pub(crate) confirm_delete: Option<String>,
+    pub(crate) shutdown_in_progress: bool,
+    pub(crate) exit_failed: bool,
+    pub(crate) log_filter: Option<&'static str>,
+    pub(crate) testing_all: bool,
+    pub(crate) pending_mode: Option<ProxyMode>,
+    pub(crate) pending_core_action: Option<CoreAction>,
+    optimistic: HashMap<String, OptimisticSelection>,
+    local_busy: BTreeSet<String>,
+    ui_logs: VecDeque<LogEntry>,
+    last_notification_seq: u64,
+    last_seen_core_state: CoreLifecycleState,
+    actor: AppActorHandle,
+    tray: AppTray,
+    window_handle: AnyWindowHandle,
+    url_input: Entity<InputState>,
+    name_input: Entity<InputState>,
+    search_input: Entity<InputState>,
+    mixed_port_input: Entity<InputState>,
+    controller_port_input: Entity<InputState>,
+    test_url_input: Entity<InputState>,
+    bypass_input: Entity<InputState>,
+    nav_focus: FocusHandle,
+    ui_events: async_channel::Sender<UiEvent>,
+    close_to_tray_flag: Arc<AtomicBool>,
+    exit_done_flag: Arc<AtomicBool>,
+    _subscriptions: Vec<Subscription>,
     started_at: Instant,
     first_render_logged: bool,
 }
 
 impl AppView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        runtime: RuntimeHandle,
-        events: async_channel::Sender<UiEvent>,
+        window: &mut Window,
+        actor: AppActorHandle,
+        tray: AppTray,
+        close_to_tray_flag: Arc<AtomicBool>,
+        exit_done_flag: Arc<AtomicBool>,
+        ui_events: async_channel::Sender<UiEvent>,
         started_at: Instant,
+        cx: &mut Context<Self>,
     ) -> Self {
-        Self {
+        let mut snap_rx = actor.subscribe_snapshots();
+        let initial = snap_rx.borrow_and_update().clone();
+        let initial_notification_seq = initial.last_notification.as_ref().map_or(0, |n| n.seq);
+        let initial_core_state = initial.core.state;
+
+        let url_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("粘贴 http:// 或 https:// 订阅地址"));
+        let name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空则使用订阅返回的名称"));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入节点名称或协议关键字"));
+        let mixed_port_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(initial.settings.mixed_port.to_string())
+        });
+        let controller_port_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(initial.settings.controller_port.to_string())
+        });
+        let test_url_input = cx
+            .new(|cx| InputState::new(window, cx).default_value(initial.settings.test_url.clone()));
+        let bypass_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(initial.settings.system_proxy_bypass.clone())
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(&url_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_subscription(cx);
+            } else if matches!(event, InputEvent::Change)
+                && this.subscription_error.take().is_some()
+            {
+                cx.notify();
+            }
+        }));
+        subscriptions.push(
+            cx.subscribe(&name_input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_subscription(cx);
+                }
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.cx_notify_search(cx);
+                }
+            }),
+        );
+        for input in [
+            &mixed_port_input,
+            &controller_port_input,
+            &test_url_input,
+            &bypass_input,
+        ] {
+            subscriptions.push(cx.subscribe(
+                input,
+                |this, _, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
+                        this.settings_dirty = true;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.submit_settings_form(cx),
+                    _ => {}
+                },
+            ));
+        }
+
+        close_to_tray_flag.store(initial.settings.close_to_tray, Ordering::SeqCst);
+        let window_handle = window.window_handle();
+        tray.update_state(&initial, false, false);
+        let selected_group = initial
+            .proxies
+            .groups
+            .first()
+            .map(|group| group.name.clone());
+
+        let mut view = Self {
             page: Page::Proxies,
-            mode: ProxyMode::Rule,
-            filter: NodeFilter::All,
-            selected_node: 0,
-            system_proxy: false,
-            auto_update: true,
-            testing: false,
-            status: "界面预览已就绪，所有数据均为演示内容".to_owned(),
-            runtime,
-            events,
+            filter: NodeDelayFilter::All,
+            selected_group,
+            snapshot: initial,
+            status: "已连接 AppActor 状态通道，正在检查运行环境…".to_owned(),
+            status_level: NotificationLevel::Info,
+            subscription_error: None,
+            settings_error: None,
+            action_error: None,
+            profile_errors: HashMap::new(),
+            settings_dirty: false,
+            activate_on_add: true,
+            confirm_delete: None,
+            shutdown_in_progress: false,
+            exit_failed: false,
+            log_filter: None,
+            testing_all: false,
+            pending_mode: None,
+            pending_core_action: None,
+            optimistic: HashMap::new(),
+            local_busy: BTreeSet::new(),
+            ui_logs: VecDeque::with_capacity(MAX_UI_LOGS),
+            last_notification_seq: initial_notification_seq,
+            last_seen_core_state: initial_core_state,
+            actor,
+            tray,
+            window_handle,
+            url_input,
+            name_input,
+            search_input,
+            mixed_port_input,
+            controller_port_input,
+            test_url_input,
+            bypass_input,
+            nav_focus: cx.focus_handle(),
+            ui_events,
+            close_to_tray_flag,
+            exit_done_flag,
+            _subscriptions: subscriptions,
             started_at,
             first_render_logged: false,
-        }
+        };
+        view.push_log("INFO", "界面已启动，加载 AppActor 初始快照".to_owned());
+        view.local_busy.insert("recover".to_owned());
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                if snap_rx.changed().await.is_err() {
+                    break;
+                }
+                let snapshot = snap_rx.borrow_and_update().clone();
+                if this
+                    .update(cx, |this, cx| this.apply_snapshot(snapshot, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let startup_actor = view.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = startup_actor.recover_startup().await;
+            let _ = this.update(cx, |this, cx| {
+                this.local_busy.remove("recover");
+                match result {
+                    Ok(report) => {
+                        if !report.is_clean() || report.unclean_exit_detected {
+                            this.apply_status(
+                                "启动恢复已执行：存在需要留意的上次会话或外部系统代理状态"
+                                    .to_owned(),
+                                NotificationLevel::Warning,
+                                cx,
+                            );
+                        } else {
+                            this.apply_status(
+                                "启动恢复检查完成，运行环境就绪".to_owned(),
+                                NotificationLevel::Success,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        this.action_error = Some(format!("启动恢复失败：{}", err.message));
+                        this.apply_status(
+                            format!("启动恢复失败：{}", err.message),
+                            NotificationLevel::Error,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+
+        view
+    }
+
+    pub fn initial_focus_handle(&self, _cx: &App) -> Option<FocusHandle> {
+        Some(self.nav_focus.clone())
     }
 
     pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
-        self.status = status;
-        self.testing = false;
+        self.apply_status(status, NotificationLevel::Info, cx);
+    }
+
+    fn cx_notify_search(&mut self, cx: &mut Context<Self>) {
         cx.notify();
     }
 
-    fn start_probe(&mut self, cx: &mut Context<Self>) {
-        if self.testing {
-            return;
-        }
-        self.testing = true;
-        self.status = "正在更新节点延迟…".to_owned();
+    fn apply_status(&mut self, message: String, level: NotificationLevel, cx: &mut Context<Self>) {
+        self.push_log(log_level_tag(level), message.clone());
+        self.status = message;
+        self.status_level = level;
         cx.notify();
+    }
 
-        let events = self.events.clone();
-        self.runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            let _ = events
-                .send(UiEvent::BackgroundCompleted(format!(
-                    "测速完成：{} 个节点已更新（演示数据）",
-                    NODES.len()
-                )))
-                .await;
+    fn push_log(&mut self, level: &'static str, message: String) {
+        if self.ui_logs.len() >= MAX_UI_LOGS {
+            self.ui_logs.pop_front();
+        }
+        self.ui_logs.push_back(LogEntry {
+            stamp: utc_hms_now(),
+            level,
+            message,
         });
     }
 
+    fn push_toast(&self, level: NotificationLevel, message: String, cx: &mut App) {
+        let handle = self.window_handle;
+        let _ = handle.update(cx, move |_, window, app| {
+            let note = match level {
+                NotificationLevel::Info => Notification::info(message.clone()),
+                NotificationLevel::Success => Notification::success(message.clone()),
+                NotificationLevel::Warning => Notification::warning(message.clone()),
+                NotificationLevel::Error => Notification::error(message.clone()),
+            }
+            .autohide(true)
+            .closable(true);
+            window.push_notification(note, app);
+        });
+    }
+
+    pub(crate) fn apply_snapshot(&mut self, snapshot: AppSnapshot, cx: &mut Context<Self>) {
+        if snapshot.core.state != self.last_seen_core_state {
+            self.last_seen_core_state = snapshot.core.state;
+            let detail = match &snapshot.core.last_error {
+                Some(err) if snapshot.core.state == CoreLifecycleState::Crashed => {
+                    format!(
+                        "内核状态变为 {}：{err}",
+                        core_state_label(snapshot.core.state)
+                    )
+                }
+                _ => format!("内核状态变为 {}", core_state_label(snapshot.core.state)),
+            };
+            let level = if snapshot.core.state == CoreLifecycleState::Crashed {
+                "WARN"
+            } else {
+                "INFO"
+            };
+            self.push_log(level, detail);
+        }
+
+        self.optimistic.retain(|group_name, opt| {
+            if opt.core_generation != snapshot.proxies.core_generation {
+                return false;
+            }
+            snapshot
+                .proxies
+                .find_group(group_name)
+                .is_some_and(|group| group.selection_seq < opt.selection_seq)
+        });
+
+        let group_still_exists = self
+            .selected_group
+            .as_deref()
+            .is_some_and(|name| snapshot.proxies.find_group(name).is_some());
+        if !group_still_exists {
+            self.selected_group = snapshot
+                .proxies
+                .groups
+                .first()
+                .map(|group| group.name.clone());
+        }
+
+        if !self.settings_dirty {
+            self.sync_settings_inputs_from(&snapshot.settings, cx);
+        }
+        self.close_to_tray_flag
+            .store(snapshot.settings.close_to_tray, Ordering::SeqCst);
+
+        if let Some(note) = &snapshot.last_notification
+            && note.seq > self.last_notification_seq
+        {
+            self.last_notification_seq = note.seq;
+            let level = note.level;
+            let message = note.message.clone();
+            self.status = message.clone();
+            self.status_level = level;
+            self.push_log(log_level_tag(level), message.clone());
+            self.push_toast(level, message, cx);
+        }
+
+        self.tray.update_state(
+            &snapshot,
+            self.local_busy.contains("core"),
+            self.local_busy.contains("sysproxy"),
+        );
+        self.snapshot = snapshot;
+        cx.notify();
+    }
+
+    fn sync_settings_inputs_from(&self, settings: &SettingsSnapshot, cx: &mut App) {
+        let mixed_port = self.mixed_port_input.clone();
+        let controller_port = self.controller_port_input.clone();
+        let test_url = self.test_url_input.clone();
+        let bypass = self.bypass_input.clone();
+        let mixed_value = settings.mixed_port.to_string();
+        let controller_value = settings.controller_port.to_string();
+        let test_url_value = settings.test_url.clone();
+        let bypass_value = settings.system_proxy_bypass.clone();
+        let _ = self.window_handle.update(cx, move |_, window, app| {
+            sync_input_value(&mixed_port, &mixed_value, window, app);
+            sync_input_value(&controller_port, &controller_value, window, app);
+            sync_input_value(&test_url, &test_url_value, window, app);
+            sync_input_value(&bypass, &bypass_value, window, app);
+        });
+    }
+
+    fn clear_pending_core(&mut self) {
+        self.local_busy.remove("core");
+        self.pending_core_action.take();
+        self.tray
+            .update_state(&self.snapshot, false, self.local_busy.contains("sysproxy"));
+    }
+
+    pub(crate) fn submit_subscription(&mut self, cx: &mut Context<Self>) {
+        if self.local_busy.contains("add-sub") {
+            return;
+        }
+        let url = self.url_input.read(cx).value().trim().to_string();
+        if let Err(error) = validate_subscription_url(&url) {
+            let message = error.to_owned();
+            self.subscription_error = Some(message.clone());
+            self.apply_status(message, NotificationLevel::Error, cx);
+            return;
+        }
+        let name_value = self.name_input.read(cx).value().trim().to_string();
+        let name = if name_value.is_empty() {
+            None
+        } else {
+            Some(name_value)
+        };
+        let activate = self.activate_on_add;
+        self.subscription_error = None;
+        self.local_busy.insert("add-sub".to_owned());
+        self.status = "正在下载、解析并应用订阅配置…".to_owned();
+        self.status_level = NotificationLevel::Info;
+        self.push_log("INFO", "开始提交添加订阅请求（地址不写入日志）".to_owned());
+        cx.notify();
+
+        let actor = self.actor.clone();
+        let url_input = self.url_input.clone();
+        let name_input = self.name_input.clone();
+        let window_handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let result = actor.add_subscription(url, name, activate).await;
+            let _ = this.update(cx, |this, cx| {
+                this.local_busy.remove("add-sub");
+                match result {
+                    Ok(added) => {
+                        let message = if added.skipped_count > 0 {
+                            format!(
+                                "已添加订阅「{}」：导入 {} 个节点，跳过 {} 个不兼容项",
+                                added.name, added.imported_count, added.skipped_count
+                            )
+                        } else {
+                            format!(
+                                "已添加订阅「{}」：导入 {} 个节点",
+                                added.name, added.imported_count
+                            )
+                        };
+                        let _ = window_handle.update(cx, |_, window, app| {
+                            url_input.update(app, |state, cx| {
+                                state.set_value("", window, cx);
+                            });
+                            name_input.update(app, |state, cx| {
+                                state.set_value("", window, cx);
+                            });
+                        });
+                        this.subscription_error = None;
+                        this.apply_status(message, NotificationLevel::Success, cx);
+                    }
+                    Err(err) => {
+                        let message = format!("添加订阅失败：{}", err.message);
+                        this.subscription_error = Some(message.clone());
+                        this.apply_status(message, NotificationLevel::Error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn run_profile_action(
+        &mut self,
+        profile_id: String,
+        kind: ProfileActionKind,
+        cx: &mut Context<Self>,
+    ) {
+        let key = profile_busy_key(&profile_id, kind);
+        if self.profile_action_busy(&profile_id) {
+            return;
+        }
+        if kind == ProfileActionKind::Delete {
+            self.confirm_delete = None;
+        }
+        self.local_busy.insert(key.clone());
+        self.profile_errors.remove(&profile_id);
+        let label = match kind {
+            ProfileActionKind::Activate => "启用配置",
+            ProfileActionKind::Refresh => "更新订阅",
+            ProfileActionKind::Delete => "删除配置",
+        };
+        self.status = format!("正在{label}…");
+        self.status_level = NotificationLevel::Info;
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = match kind {
+                ProfileActionKind::Activate => actor
+                    .activate_subscription(&profile_id)
+                    .await
+                    .map(|r| format!("已启用配置「{}」", r.name)),
+                ProfileActionKind::Refresh => {
+                    actor.refresh_subscription(&profile_id).await.map(|r| {
+                        format!(
+                            "订阅「{}」更新完成：导入 {} 个节点",
+                            r.name, r.imported_count
+                        )
+                    })
+                }
+                ProfileActionKind::Delete => actor
+                    .delete_subscription(&profile_id)
+                    .await
+                    .map(|_| "订阅配置已删除".to_owned()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.local_busy.remove(&key);
+                match result {
+                    Ok(message) => {
+                        this.apply_status(message, NotificationLevel::Success, cx);
+                    }
+                    Err(err) => {
+                        let detail = format!("{label}失败：{}", err.message);
+                        this.profile_errors.insert(profile_id, detail.clone());
+                        this.apply_status(detail, NotificationLevel::Error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn profile_action_busy(&self, profile_id: &str) -> bool {
+        let prefix = format!("profile:{profile_id}:");
+        self.local_busy.iter().any(|key| key.starts_with(&prefix))
+            || self.snapshot.busy.refreshing_profiles.contains(profile_id)
+            || self
+                .snapshot
+                .busy
+                .active
+                .as_ref()
+                .and_then(|active| active.profile_id.as_deref())
+                == Some(profile_id)
+    }
+
+    fn profile_specific_busy(&self, profile_id: &str, kind: ProfileActionKind) -> bool {
+        self.local_busy
+            .contains(&profile_busy_key(profile_id, kind))
+            || (kind == ProfileActionKind::Refresh
+                && self.snapshot.busy.refreshing_profiles.contains(profile_id))
+    }
+
+    pub(crate) fn run_core_action(&mut self, action: CoreAction, cx: &mut Context<Self>) {
+        if self.local_busy.contains("core") || self.snapshot.phase != ActorPhase::Ready {
+            return;
+        }
+        self.local_busy.insert("core".to_owned());
+        self.pending_core_action = Some(action);
+        self.action_error = None;
+        let loading = match action {
+            CoreAction::Start => "正在启动 Mihomo 内核…",
+            CoreAction::Stop => "正在停止 Mihomo 内核…",
+            CoreAction::Restart => "正在重启 Mihomo 内核…",
+            CoreAction::Recover => "正在恢复 Mihomo 内核…",
+        };
+        self.status = loading.to_owned();
+        self.status_level = NotificationLevel::Info;
+        self.tray
+            .update_state(&self.snapshot, true, self.local_busy.contains("sysproxy"));
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = match action {
+                CoreAction::Start => actor.start_core().await,
+                CoreAction::Stop => actor.stop_core().await,
+                CoreAction::Restart => actor.restart_core().await,
+                CoreAction::Recover => actor.recover_core().await,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.clear_pending_core();
+                match result {
+                    Ok(status) => {
+                        let message =
+                            format!("内核操作完成：当前状态 {}", core_state_label(status.state));
+                        this.apply_status(message, NotificationLevel::Success, cx);
+                    }
+                    Err(err) => {
+                        let message = format!("内核操作失败：{}", err.message);
+                        this.action_error = Some(message.clone());
+                        this.apply_status(message, NotificationLevel::Error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_core(&mut self, cx: &mut Context<Self>) {
+        let action = if self.snapshot.core.is_running() {
+            CoreAction::Stop
+        } else {
+            CoreAction::Start
+        };
+        self.run_core_action(action, cx);
+    }
+
+    pub(crate) fn toggle_system_proxy_from_tray(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.snapshot.system_proxy.enabled;
+        self.set_system_proxy(enabled, cx);
+    }
+
+    pub(crate) fn set_system_proxy(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.local_busy.contains("sysproxy") || self.snapshot.phase != ActorPhase::Ready {
+            return;
+        }
+        self.local_busy.insert("sysproxy".to_owned());
+        self.status = if enabled {
+            "正在开启系统代理…"
+        } else {
+            "正在关闭并恢复系统代理…"
+        }
+        .to_owned();
+        self.status_level = NotificationLevel::Info;
+        self.tray
+            .update_state(&self.snapshot, self.local_busy.contains("core"), true);
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = actor.set_system_proxy(enabled).await;
+            let _ = this.update(cx, |this, cx| {
+                this.local_busy.remove("sysproxy");
+                this.tray
+                    .update_state(&this.snapshot, this.local_busy.contains("core"), false);
+                match result {
+                    Ok(()) => {
+                        let message = if enabled {
+                            "系统代理已开启".to_owned()
+                        } else {
+                            "系统代理已关闭并恢复原设置".to_owned()
+                        };
+                        this.apply_status(message, NotificationLevel::Success, cx);
+                    }
+                    Err(err) => {
+                        let message = format!("系统代理操作失败：{}", err.message);
+                        this.action_error = Some(message.clone());
+                        this.apply_status(message, NotificationLevel::Error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_proxy_mode(&mut self, mode: ProxyMode, cx: &mut Context<Self>) {
+        if self.local_busy.contains("mode") || mode == self.snapshot.settings.mode {
+            return;
+        }
+        self.local_busy.insert("mode".to_owned());
+        self.pending_mode = Some(mode);
+        self.status = format!("正在切换为{}模式…", mode_label(mode));
+        self.status_level = NotificationLevel::Info;
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = actor.set_mode(mode).await;
+            let _ = this.update(cx, |this, cx| {
+                this.local_busy.remove("mode");
+                this.pending_mode = None;
+                match result {
+                    Ok(()) => this.apply_status(
+                        format!("已切换为{}模式", mode_label(mode)),
+                        NotificationLevel::Success,
+                        cx,
+                    ),
+                    Err(err) => {
+                        let message = format!("模式切换失败：{}", err.message);
+                        this.action_error = Some(message.clone());
+                        this.apply_status(message, NotificationLevel::Error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_proxy_node(&mut self, group: &str, node: &str, cx: &mut Context<Self>) {
+        let submission = self
+            .actor
+            .submit_select_node(group.to_string(), node.to_string());
+        let seq = submission.selection_seq;
+        if let Some(seq) = seq {
+            self.optimistic.insert(
+                group.to_string(),
+                OptimisticSelection {
+                    node: node.to_string(),
+                    selection_seq: seq,
+                    core_generation: self.snapshot.proxies.core_generation.clone(),
+                },
+            );
+        }
+        self.status = format!("正在切换 {group} 到 {node}…");
+        self.status_level = NotificationLevel::Info;
+        self.action_error = None;
+        cx.notify();
+
+        let group = group.to_string();
+        let node = node.to_string();
+        cx.spawn(async move |this, cx| {
+            let completion = submission.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(entry) = this.optimistic.get(&group)
+                    && seq.is_some_and(|value| entry.selection_seq == value)
+                {
+                    this.optimistic.remove(&group);
+                }
+                match completion.result {
+                    Ok(CommandOutcome::NodeSelected(selected)) => {
+                        this.apply_status(
+                            format!("已切换 {} → {}", selected.group, selected.node),
+                            NotificationLevel::Success,
+                            cx,
+                        );
+                    }
+                    Ok(_) => {
+                        this.apply_status(
+                            format!("{group} 的节点选择已合并到较新的请求"),
+                            NotificationLevel::Info,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let message = format!("切换到 {node} 失败：{}", err.message);
+                        this.action_error = Some(message.clone());
+                        this.apply_status(message, NotificationLevel::Error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn group_delay_busy(&self, group: &str) -> bool {
+        self.local_busy.contains(&group_test_key(group))
+            || self.snapshot.busy.testing_groups.contains(group)
+    }
+
+    pub(crate) fn test_group_delay(&mut self, group: String, cx: &mut Context<Self>) {
+        if self.group_delay_busy(&group) || self.testing_all {
+            return;
+        }
+        if !self.snapshot.core.is_running() {
+            let message = "内核未运行，请先启动内核再测试节点延迟".to_owned();
+            self.action_error = Some(message.clone());
+            self.apply_status(message, NotificationLevel::Warning, cx);
+            return;
+        }
+        let total_nodes = self
+            .snapshot
+            .proxies
+            .find_group(&group)
+            .map_or(0, |g| g.nodes.len());
+        self.local_busy.insert(group_test_key(&group));
+        self.status = format!("正在测试策略组「{group}」的节点延迟…");
+        self.status_level = NotificationLevel::Info;
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = actor.test_group_delay(&group, None, None).await;
+            let _ = this.update(cx, |this, cx| {
+                this.local_busy.remove(&group_test_key(&group));
+                match result {
+                    Ok(delay) => {
+                        let message = format!(
+                            "策略组「{group}」测速完成：{} / {total_nodes} 个节点返回延迟",
+                            delay.delays.len()
+                        );
+                        this.apply_status(message, NotificationLevel::Success, cx);
+                    }
+                    Err(err) => {
+                        let message = format!("策略组「{group}」测速失败：{}", err.message);
+                        this.action_error = Some(message.clone());
+                        this.apply_status(message, NotificationLevel::Error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn test_all_delays(&mut self, cx: &mut Context<Self>) {
+        if self.testing_all {
+            return;
+        }
+        if !self.snapshot.core.is_running() || self.snapshot.proxies.groups.is_empty() {
+            let message = "内核未运行或暂无策略组，无法批量测速".to_owned();
+            self.action_error = Some(message.clone());
+            self.apply_status(message, NotificationLevel::Warning, cx);
+            return;
+        }
+        let groups: Vec<String> = self
+            .snapshot
+            .proxies
+            .groups
+            .iter()
+            .map(|group| group.name.clone())
+            .collect();
+        self.testing_all = true;
+        self.status = format!("正在依次测试 {} 个策略组延迟…", groups.len());
+        self.status_level = NotificationLevel::Info;
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let mut succeeded = 0usize;
+            let mut failed = 0usize;
+            for group in &groups {
+                match actor.test_group_delay(group, None, None).await {
+                    Ok(_) => succeeded += 1,
+                    Err(_) => failed += 1,
+                }
+                let finished = succeeded + failed;
+                let _ = this.update(cx, |this, _cx| {
+                    this.status = format!("正在批量测速：{finished} / {} 组已完成", groups.len());
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.testing_all = false;
+                let level = if failed == 0 {
+                    NotificationLevel::Success
+                } else {
+                    NotificationLevel::Warning
+                };
+                this.apply_status(
+                    format!("批量测速完成：{succeeded} 组成功，{failed} 组失败"),
+                    level,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn update_settings_patch(&mut self, patch: SettingsPatch, cx: &mut Context<Self>) {
+        if self.settings_busy() {
+            return;
+        }
+        self.local_busy.insert("settings".to_owned());
+        self.settings_error = None;
+        self.status = "正在校验并保存设置…".to_owned();
+        self.status_level = NotificationLevel::Info;
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = actor.update_settings(patch).await;
+            let _ = this.update(cx, |this, cx| {
+                this.local_busy.remove("settings");
+                match result {
+                    Ok(settings) => {
+                        this.settings_dirty = false;
+                        this.sync_settings_inputs_from(&settings, cx);
+                        this.apply_status(
+                            "设置已保存并提交生效".to_owned(),
+                            NotificationLevel::Success,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let message = format!("保存设置失败：{}", err.message);
+                        this.settings_error = Some(message.clone());
+                        this.apply_status(message, NotificationLevel::Error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn settings_busy(&self) -> bool {
+        self.local_busy.contains("settings")
+            || self.snapshot.busy.active.as_ref().is_some_and(|active| {
+                matches!(
+                    active.kind,
+                    gpui_proxy_app_service::CommandKind::UpdateSettings
+                )
+            })
+    }
+
+    pub(crate) fn submit_settings_form(&mut self, cx: &mut Context<Self>) {
+        if self.settings_busy() {
+            return;
+        }
+        let mixed_raw = self.mixed_port_input.read(cx).value().to_string();
+        let controller_raw = self.controller_port_input.read(cx).value().to_string();
+        let test_url = self.test_url_input.read(cx).value().trim().to_string();
+        let bypass = self.bypass_input.read(cx).value().trim().to_string();
+
+        let mixed_port = match validate_port(&mixed_raw) {
+            Ok(port) => port,
+            Err(err) => {
+                self.settings_form_error(format!("混合代理端口：{err}"), cx);
+                return;
+            }
+        };
+        let controller_port = match validate_port(&controller_raw) {
+            Ok(port) => port,
+            Err(err) => {
+                self.settings_form_error(format!("控制器端口：{err}"), cx);
+                return;
+            }
+        };
+        if mixed_port == controller_port {
+            self.settings_form_error("混合代理端口与外部控制器端口不能相同".to_owned(), cx);
+            return;
+        }
+        if test_url.is_empty() || validate_http_url(&test_url).is_err() {
+            self.settings_form_error(
+                "延迟测试 URL 必须是有效的 http:// 或 https:// 地址".to_owned(),
+                cx,
+            );
+            return;
+        }
+        if bypass.is_empty() {
+            self.settings_form_error("系统代理绕过列表不能为空".to_owned(), cx);
+            return;
+        }
+
+        self.update_settings_patch(
+            SettingsPatch {
+                mixed_port: Some(mixed_port),
+                controller_port: Some(controller_port),
+                test_url: Some(test_url),
+                system_proxy_bypass: Some(bypass),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    fn settings_form_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.settings_error = Some(message.clone());
+        self.apply_status(message, NotificationLevel::Error, cx);
+    }
+
+    pub(crate) fn request_exit(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.shutdown_in_progress {
+            return;
+        }
+        self.shutdown_in_progress = true;
+        self.exit_failed = false;
+        self.status = if force {
+            "正在强制退出并执行可完成的清理…".to_owned()
+        } else {
+            "正在安全退出：停止内核并恢复系统代理…".to_owned()
+        };
+        self.status_level = NotificationLevel::Info;
+        self.push_log("INFO", self.status.clone());
+        cx.notify();
+
+        let actor = self.actor.clone();
+        let exit_done = self.exit_done_flag.clone();
+        cx.spawn(async move |this, cx| {
+            let result = if force {
+                actor.force_shutdown().await
+            } else {
+                actor.shutdown().await
+            };
+            let mut should_quit = false;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(report) if report.clean_exit => {
+                    should_quit = true;
+                    exit_done.store(true, Ordering::SeqCst);
+                }
+                Ok(report) => {
+                    this.shutdown_in_progress = false;
+                    this.exit_failed = true;
+                    let detail = report
+                        .errors
+                        .first()
+                        .map(|err| err.message.clone())
+                        .unwrap_or_else(|| "部分资源未能确认恢复".to_owned());
+                    this.apply_status(
+                        format!("退出清理未完成：{detail}（可重试安全退出，或确认后强制退出）"),
+                        NotificationLevel::Error,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    this.shutdown_in_progress = false;
+                    this.exit_failed = true;
+                    this.apply_status(
+                        format!("退出清理请求失败：{}（可重试安全退出）", err.message),
+                        NotificationLevel::Error,
+                        cx,
+                    );
+                }
+            });
+            if should_quit {
+                cx.update(|app| app.quit());
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.status = format!("已打开{}页面", page.title());
+        self.status_level = NotificationLevel::Info;
+        cx.notify();
+    }
+
+    fn selected_group_name(&self) -> Option<&str> {
+        self.selected_group.as_deref().or_else(|| {
+            self.snapshot
+                .proxies
+                .groups
+                .first()
+                .map(|group| group.name.as_str())
+        })
+    }
+
+    fn selected_group_snapshot(&self) -> Option<&ProxyGroupSnapshot> {
+        self.selected_group_name()
+            .and_then(|name| self.snapshot.proxies.find_group(name))
+    }
+
+    fn display_selected_node<'a>(&'a self, group: &'a ProxyGroupSnapshot) -> Option<&'a str> {
+        if let Some(opt) = self.optimistic.get(&group.name)
+            && opt.core_generation == self.snapshot.proxies.core_generation
+            && group.selection_seq < opt.selection_seq
+        {
+            return Some(opt.node.as_str());
+        }
+        group.selected.as_deref()
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.snapshot.core.is_running();
+        let active_profile = self
+            .snapshot
+            .profiles
+            .active_profile()
+            .map_or("默认直连模板", |profile| profile.name.as_str())
+            .to_owned();
+
         v_flex()
             .w(px(216.))
             .h_full()
@@ -290,7 +1189,7 @@ impl AppView {
                                 div()
                                     .text_lg()
                                     .font_semibold()
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(rgb(COLOR_TEXT))
                                     .child("GProxy"),
                             )
                             .child(
@@ -339,21 +1238,25 @@ impl AppView {
                                     .text_sm()
                                     .font_medium()
                                     .text_color(rgb(theme::SIDEBAR_TEXT))
-                                    .child("设计预览"),
+                                    .child(core_state_label(self.snapshot.core.state)),
                             )
-                            .child(dot(theme::ACCENT_BRIGHT)),
+                            .child(dot(if running {
+                                theme::ACCENT_BRIGHT
+                            } else {
+                                theme::SIDEBAR_MUTED
+                            })),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child("P0 界面原型 · 演示数据"),
+                            .child(format!("当前配置：{active_profile}")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child("Rust + GPUI"),
+                            .child("Ctrl+1~6 切换页面 · Ctrl+Q 退出"),
                     ),
             )
             .into_any_element()
@@ -361,7 +1264,7 @@ impl AppView {
 
     fn nav_item(&self, page: Page, cx: &mut Context<Self>) -> Button {
         let selected = self.page == page;
-        Button::new(("nav", page as usize))
+        let button = Button::new(("nav", page as usize))
             .custom(
                 ButtonCustomVariant::new(cx)
                     .color(rgb(theme::PRIMARY).into())
@@ -375,11 +1278,7 @@ impl AppView {
             .rounded_lg()
             .h_11()
             .w_full()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.page = page;
-                this.status = format!("已打开{}页面", page.title());
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
             .child(
                 h_flex()
                     .w_full()
@@ -388,10 +1287,17 @@ impl AppView {
                     .px_2()
                     .child(Icon::new(page.icon()).size_4())
                     .child(div().text_sm().font_medium().child(page.title())),
-            )
+            );
+        if page == Page::Proxies {
+            button.track_focus(&self.nav_focus)
+        } else {
+            button
+        }
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sysproxy_busy = self.local_busy.contains("sysproxy")
+            || self.snapshot.system_proxy.ownership == SystemProxyOwnership::WriteInProgress;
         h_flex()
             .h(px(80.))
             .w_full()
@@ -422,7 +1328,19 @@ impl AppView {
                 h_flex()
                     .items_center()
                     .gap_4()
-                    .child(pill("UI PREVIEW", theme::ACCENT_SOFT, theme::ACCENT_TEXT))
+                    .child(pill(
+                        format!("内核：{}", core_state_label(self.snapshot.core.state)),
+                        if self.snapshot.core.is_running() {
+                            theme::ACCENT_SOFT
+                        } else {
+                            theme::HOVER
+                        },
+                        if self.snapshot.core.is_running() {
+                            theme::ACCENT_TEXT
+                        } else {
+                            theme::MUTED_TEXT
+                        },
+                    ))
                     .child(
                         h_flex()
                             .items_center()
@@ -435,18 +1353,13 @@ impl AppView {
                             )
                             .child(
                                 Switch::new("system-proxy")
-                                    .checked(self.system_proxy)
+                                    .checked(self.snapshot.system_proxy.enabled)
                                     .small()
                                     .color(rgb(theme::ACCENT))
-                                    .accessibility_label("切换系统代理预览状态")
+                                    .disabled(sysproxy_busy)
+                                    .accessibility_label("切换系统代理")
                                     .on_click(cx.listener(|this, checked, _, cx| {
-                                        this.system_proxy = *checked;
-                                        this.status = if this.system_proxy {
-                                            "系统代理预览状态：已开启".to_owned()
-                                        } else {
-                                            "系统代理预览状态：已关闭".to_owned()
-                                        };
-                                        cx.notify();
+                                        this.set_system_proxy(*checked, cx);
                                     })),
                             ),
                     )
@@ -458,7 +1371,7 @@ impl AppView {
                             .accessibility_label("最小化到托盘")
                             .tooltip("最小化到托盘")
                             .on_click({
-                                let events = self.events.clone();
+                                let events = self.ui_events.clone();
                                 move |_, _, _| {
                                     let _ = events.try_send(UiEvent::HideWindow);
                                 }
@@ -471,23 +1384,104 @@ impl AppView {
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let page = match self.page {
             Page::Proxies => self.render_proxies(cx),
-            Page::Connections => self.render_connections(cx),
+            Page::Connections => self.render_connections(),
             Page::Profiles => self.render_profiles(cx),
             Page::Rules => self.render_rules(),
-            Page::Logs => self.render_logs(),
+            Page::Logs => self.render_logs(cx),
             Page::Settings => self.render_settings(cx),
         };
 
         v_flex()
-            .id("main-scroll")
+            .id(("main-scroll", self.page as usize))
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
             .p_6()
             .gap_5()
+            .when(self.exit_failed, |this| {
+                this.child(self.render_exit_recovery(cx))
+            })
+            .when(
+                self.action_error.is_some() && self.page != Page::Profiles,
+                |this| this.child(self.render_action_error(cx)),
+            )
             .child(page)
-            .child(self.render_preview_footer())
+            .child(self.render_status_footer())
+            .into_any_element()
+    }
+
+    fn render_action_error(&self, cx: &mut Context<Self>) -> AnyElement {
+        let message = self.action_error.clone().unwrap_or_default();
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme::DANGER))
+            .bg(rgb(theme::DANGER_SOFT))
+            .px_4()
+            .py_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(theme::DANGER))
+                    .child(message),
+            )
+            .child(
+                Button::new("dismiss-action-error")
+                    .ghost()
+                    .small()
+                    .label("关闭")
+                    .accessibility_label("关闭错误提示")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.action_error = None;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_exit_recovery(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme::WARNING))
+            .bg(rgb(theme::WARNING_SOFT))
+            .px_4()
+            .py_3()
+            .child(div().text_sm().text_color(rgb(theme::TEXT)).child(
+                "安全退出清理未完成。可修复系统代理后重试，或强制退出（内核由 Job 兜底终止）。",
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("retry-clean-exit")
+                            .primary()
+                            .small()
+                            .label("重试安全退出")
+                            .accessibility_label("重试安全退出")
+                            .disabled(self.shutdown_in_progress)
+                            .loading(self.shutdown_in_progress)
+                            .on_click(cx.listener(|this, _, _, cx| this.request_exit(false, cx))),
+                    )
+                    .child(
+                        Button::new("force-exit")
+                            .outline()
+                            .small()
+                            .label("仍然强制退出")
+                            .accessibility_label("强制退出应用")
+                            .disabled(self.shutdown_in_progress)
+                            .on_click(cx.listener(|this, _, _, cx| this.request_exit(true, cx))),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -496,13 +1490,52 @@ impl AppView {
             .w_full()
             .gap_4()
             .child(self.render_overview())
+            .child(self.render_core_controls(cx))
             .child(self.render_mode_bar(cx))
             .child(self.render_nodes(cx))
             .into_any_element()
     }
 
     fn render_overview(&self) -> AnyElement {
-        let node = NODES[self.selected_node];
+        let group = self.selected_group_snapshot();
+        let selected_name = group.and_then(|g| self.display_selected_node(g));
+        let node = selected_name
+            .and_then(|name| group.and_then(|g| g.nodes.iter().find(|n| n.name == name)));
+        let title = selected_name.unwrap_or(if group.is_some() {
+            "未选择节点"
+        } else {
+            "暂无可用策略组"
+        });
+        let subtitle = match (group, node) {
+            (Some(group), Some(node)) => {
+                format!(
+                    "{} · {} · 类型 {}",
+                    group.name, group.group_type, node.proxy_type
+                )
+            }
+            (Some(group), None) => format!("{} · {}", group.name, group.group_type),
+            (None, _) => "内核运行后自动加载策略组与节点".to_owned(),
+        };
+        let delay_ms = node.and_then(|n| n.delay_ms);
+        let delay_text = delay_ms.map_or("—".to_owned(), |ms| format!("{ms}"));
+        let delay_color = if delay_ms.is_some() {
+            theme::ACCENT_BRIGHT
+        } else {
+            0x94a3b8
+        };
+        let group_count = self.snapshot.proxies.groups.len();
+        let selected_group_nodes = group.map_or(0, |g| g.nodes.len());
+        let profile_name = self
+            .snapshot
+            .profiles
+            .active_profile()
+            .map_or("内置直连模板", |profile| profile.name.as_str())
+            .to_owned();
+        let actual_port = self.snapshot.settings.actual_mixed_port.map_or_else(
+            || format!("未监听（配置 {}）", self.snapshot.settings.mixed_port),
+            |port| port.to_string(),
+        );
+
         h_flex()
             .w_full()
             .gap_4()
@@ -520,35 +1553,35 @@ impl AppView {
                         h_flex()
                             .items_center()
                             .justify_between()
-                            .child(pill("当前出站", theme::PRIMARY_HOVER, 0xffffff))
+                            .child(pill("当前出站", theme::PRIMARY_HOVER, COLOR_TEXT))
                             .child(
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(dot(theme::ACCENT_BRIGHT))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0xdbe7f3))
-                                            .child("优选线路 · 演示"),
-                                    ),
+                                    .child(dot(if self.snapshot.core.is_running() {
+                                        theme::ACCENT_BRIGHT
+                                    } else {
+                                        theme::SIDEBAR_MUTED
+                                    }))
+                                    .child(div().text_xs().text_color(rgb(LATENCY_COLORS)).child(
+                                        format!(
+                                            "内核 {} · {} 模式",
+                                            core_state_label(self.snapshot.core.state),
+                                            mode_label(self.snapshot.settings.mode)
+                                        ),
+                                    )),
                             ),
                     )
                     .child(
                         v_flex()
                             .gap_1()
                             .child(
-                                Label::new(node.name)
+                                Label::new(title.to_owned())
                                     .text_2xl()
                                     .font_semibold()
-                                    .text_color(rgb(0xffffff)),
+                                    .text_color(rgb(COLOR_TEXT)),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(0xc5d4e4))
-                                    .child(format!("{} · {}", node.protocol, node.transport)),
-                            ),
+                            .child(div().text_sm().text_color(rgb(0xc5d4e4)).child(subtitle)),
                     )
                     .child(
                         h_flex()
@@ -562,105 +1595,173 @@ impl AppView {
                                         div()
                                             .text_2xl()
                                             .font_semibold()
-                                            .text_color(rgb(theme::ACCENT_BRIGHT))
-                                            .child(node.latency.to_string()),
+                                            .text_color(rgb(delay_color))
+                                            .child(delay_text),
                                     )
-                                    .child(
-                                        div().text_xs().text_color(rgb(0xc5d4e4)).child("ms 延迟"),
-                                    ),
+                                    .child(div().text_xs().text_color(rgb(LATENCY_COLORS)).child(
+                                        if delay_ms.is_some() {
+                                            "ms 延迟"
+                                        } else {
+                                            "尚未测速"
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0xc5d4e4))
-                                    .child(format!("{} 模式", self.mode.label())),
+                                    .text_color(rgb(LATENCY_COLORS))
+                                    .child(format!("当前组 {selected_group_nodes} 个候选")),
                             ),
                     ),
             )
-            .child(self.render_traffic_card())
+            .child(
+                v_flex()
+                    .w(px(320.))
+                    .h(px(164.))
+                    .flex_shrink_0()
+                    .justify_between()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::SURFACE))
+                    .p_5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(rgb(theme::TEXT))
+                                    .child("运行概览"),
+                            )
+                            .child(pill(
+                                format!("{group_count} 个策略组"),
+                                theme::HOVER,
+                                theme::MUTED_TEXT,
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(overview_line("混合端口", actual_port))
+                            .child(overview_line("活动配置", profile_name))
+                            .child(overview_line(
+                                "控制器",
+                                self.snapshot
+                                    .settings
+                                    .actual_controller_port
+                                    .map_or("未连接".to_owned(), |port| {
+                                        format!("127.0.0.1:{port}")
+                                    }),
+                            )),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
+                        if let Some(pid) = self.snapshot.core.pid {
+                            format!("内核进程 PID {pid}")
+                        } else {
+                            "内核未运行".to_owned()
+                        },
+                    )),
+            )
             .into_any_element()
     }
 
-    fn render_traffic_card(&self) -> AnyElement {
-        const BARS: [f32; 22] = [
-            12., 18., 15., 27., 22., 34., 25., 39., 31., 28., 42., 35., 30., 46., 38., 33., 44.,
-            40., 48., 43., 50., 46.,
-        ];
-
-        v_flex()
-            .w(px(280.))
-            .h(px(164.))
-            .flex_shrink_0()
+    fn render_core_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        card()
+            .w_full()
+            .h_flex()
+            .items_center()
             .justify_between()
-            .rounded_xl()
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::SURFACE))
-            .p_5()
+            .px_5()
+            .py_3()
+            .gap_4()
             .child(
                 h_flex()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
+                    .child(dot(if self.snapshot.core.is_running() {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED_TEXT
+                    }))
                     .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(rgb(theme::TEXT))
-                            .child("实时速率"),
-                    )
-                    .child(pill("演示", theme::HOVER, theme::MUTED_TEXT)),
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(format!(
+                                        "Mihomo 内核：{}",
+                                        core_state_label(self.snapshot.core.state)
+                                    )),
+                            )
+                            .child(
+                                div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
+                                    self.snapshot
+                                        .core
+                                        .version
+                                        .clone()
+                                        .unwrap_or_else(|| "版本信息将在启动后读取".to_owned()),
+                                ),
+                            ),
+                    ),
             )
             .child(
                 h_flex()
-                    .items_baseline()
+                    .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_semibold()
-                            .text_color(rgb(theme::TEXT))
-                            .child("2.84"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED_TEXT))
-                            .child("MB/s 下载"),
-                    ),
-            )
-            .child(h_flex().h(px(52.)).items_end().gap_1().children(
-                BARS.into_iter().enumerate().map(|(index, height)| {
-                    div()
-                        .w(px(6.))
-                        .h(px(height))
-                        .rounded_sm()
-                        .bg(rgb(if index >= BARS.len() - 5 {
-                            theme::ACCENT
-                        } else {
-                            theme::BORDER
-                        }))
-                }),
-            ))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED_TEXT))
-                            .child("↑ 386 KB/s"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED_TEXT))
-                            .child("128 个连接"),
-                    ),
+                    .children(self.core_action_buttons(cx)),
             )
             .into_any_element()
     }
 
+    fn core_action_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
+        let core_busy = self.local_busy.contains("core") || self.pending_core_action.is_some();
+        let running = self.snapshot.core.is_running();
+        let ready = self.snapshot.phase == ActorPhase::Ready;
+        [
+            (CoreAction::Start, "启动内核", true, !running),
+            (CoreAction::Stop, "停止内核", false, running),
+            (CoreAction::Restart, "重启内核", false, true),
+            (
+                CoreAction::Recover,
+                "恢复内核",
+                false,
+                running || self.snapshot.core.state == CoreLifecycleState::Crashed,
+            ),
+        ]
+        .into_iter()
+        .map(|(action, label, primary, allowed)| {
+            let is_pending = self.pending_core_action == Some(action);
+            let button = Button::new(("core-action", action as usize))
+                .small()
+                .h_9()
+                .px_3()
+                .label(if is_pending {
+                    format!("{label}…")
+                } else {
+                    label.to_owned()
+                })
+                .icon(Icon::new(IconName::RefreshCw).size_4())
+                .loading(is_pending)
+                .accessibility_label(label)
+                .disabled(!allowed || !ready || core_busy)
+                .on_click(cx.listener(move |this, _, _, cx| this.run_core_action(action, cx)));
+            if primary {
+                button.primary()
+            } else {
+                button.secondary()
+            }
+        })
+        .collect()
+    }
+
     fn render_mode_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current_mode = self.snapshot.settings.mode;
         h_flex()
             .w_full()
             .items_center()
@@ -684,7 +1785,7 @@ impl AppView {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::MUTED_TEXT))
-                            .child(self.mode.description()),
+                            .child(mode_description(current_mode)),
                     ),
             )
             .child(
@@ -703,19 +1804,19 @@ impl AppView {
     }
 
     fn mode_button(&self, mode: ProxyMode, cx: &mut Context<Self>) -> Button {
-        let selected = self.mode == mode;
+        let selected = self.snapshot.settings.mode == mode;
+        let mode_busy = self.local_busy.contains("mode");
         let button = Button::new(("mode", mode as usize))
             .small()
             .h_9()
             .w(px(96.))
-            .label(mode.label())
+            .label(mode_label(mode))
             .selected(selected)
             .aria_selected(selected)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.mode = mode;
-                this.status = format!("已切换为{}模式（预览）", mode.label());
-                cx.notify();
-            }));
+            .accessibility_label(format!("切换为{}模式", mode_label(mode)))
+            .loading(self.pending_mode == Some(mode))
+            .disabled(mode_busy)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_proxy_mode(mode, cx)));
         if selected {
             button.primary().icon(Icon::new(IconName::Check).size_3p5())
         } else {
@@ -724,31 +1825,62 @@ impl AppView {
     }
 
     fn render_nodes(&self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
+        let groups = &self.snapshot.proxies.groups;
+        let group_header = h_flex()
             .w_full()
-            .gap_3()
+            .items_center()
+            .justify_between()
             .child(
                 h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
+                    .items_baseline()
+                    .gap_2()
                     .child(
-                        h_flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_semibold()
-                                    .text_color(rgb(theme::TEXT))
-                                    .child("代理节点"),
+                        div()
+                            .text_lg()
+                            .font_semibold()
+                            .text_color(rgb(theme::TEXT))
+                            .child("代理策略组与节点"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED_TEXT))
+                            .child(format!("{} 个策略组", groups.len())),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("probe-selected-group")
+                            .secondary()
+                            .small()
+                            .h_10()
+                            .px_4()
+                            .label(
+                                if self
+                                    .selected_group_name()
+                                    .is_some_and(|name| self.group_delay_busy(name))
+                                {
+                                    "当前组测速中…"
+                                } else {
+                                    "当前组测速"
+                                },
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED_TEXT))
-                                    .child(format!("{} 个节点", self.filter.count())),
-                            ),
+                            .icon(Icon::new(IconName::RefreshCw).size_4())
+                            .loading(
+                                self.selected_group_name()
+                                    .is_some_and(|name| self.group_delay_busy(name)),
+                            )
+                            .disabled(self.selected_group_name().is_none() || self.testing_all)
+                            .accessibility_label("测试当前策略组节点延迟")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(group) = this.selected_group_name() {
+                                    let group = group.to_owned();
+                                    this.test_group_delay(group, cx);
+                                }
+                            })),
                     )
                     .child(
                         Button::new("probe-nodes")
@@ -756,65 +1888,235 @@ impl AppView {
                             .small()
                             .h_10()
                             .px_4()
-                            .label(if self.testing {
-                                "测速中…"
+                            .label(if self.testing_all {
+                                "全部测速中…"
                             } else {
                                 "全部测速"
                             })
                             .icon(Icon::new(IconName::RefreshCw).size_4())
-                            .loading(self.testing)
-                            .accessibility_label("测试全部节点延迟")
-                            .on_click(cx.listener(|this, _, _, cx| this.start_probe(cx))),
+                            .loading(self.testing_all)
+                            .disabled(self.snapshot.proxies.groups.is_empty())
+                            .accessibility_label("测试全部策略组节点延迟")
+                            .on_click(cx.listener(|this, _, _, cx| this.test_all_delays(cx))),
+                    ),
+            );
+
+        let group_tabs =
+            h_flex()
+                .w_full()
+                .gap_2()
+                .flex_wrap()
+                .children(groups.iter().enumerate().map(|(index, group)| {
+                    let selected = self.selected_group_name() == Some(group.name.as_str());
+                    let busy = self.snapshot.busy.selecting_groups.contains(&group.name)
+                        || self.optimistic.contains_key(&group.name);
+                    let group_name = group.name.clone();
+                    let button = Button::new(format!("proxy-group-{index}"))
+                        .small()
+                        .h_9()
+                        .px_3()
+                        .label(if busy {
+                            format!("{} · 切换中", group.name)
+                        } else {
+                            format!("{} ({})", group.name, group.nodes.len())
+                        })
+                        .selected(selected)
+                        .aria_selected(selected)
+                        .accessibility_label(format!(
+                            "选择策略组 {}，类型 {}，共 {} 个节点",
+                            group.name,
+                            group.group_type,
+                            group.nodes.len()
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_group = Some(group_name.clone());
+                            this.filter = NodeDelayFilter::All;
+                            this.status = format!("已切换到策略组「{group_name}」");
+                            this.status_level = NotificationLevel::Info;
+                            cx.notify();
+                        }));
+                    if selected {
+                        button.primary()
+                    } else {
+                        button.secondary()
+                    }
+                }));
+
+        let mut body = v_flex().w_full().gap_4().child(group_header);
+        if groups.is_empty() {
+            body = body.child(
+                card()
+                    .v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .py_12()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_medium()
+                            .text_color(rgb(theme::TEXT))
+                            .child("暂无实时策略组数据"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme::MUTED_TEXT))
+                            .child("请先在「订阅」页添加订阅并启动内核；控制器连接成功后会显示真实策略组与节点。"),
+                    ),
+            );
+            return body.into_any_element();
+        }
+
+        body = body
+            .child(group_tabs)
+            .child(self.render_group_filter_bar(cx))
+            .child(self.render_node_grid(cx));
+        body.into_any_element()
+    }
+
+    fn render_group_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let group = self.selected_group_snapshot();
+        let search = self.search_input.read(cx).value().trim().to_lowercase();
+        let (total, visible) = if let Some(group) = group {
+            let total = group.nodes.len();
+            let visible = group
+                .nodes
+                .iter()
+                .filter(|node| self.node_matches_filter(group, node, &search))
+                .count();
+            (total, visible)
+        } else {
+            (0, 0)
+        };
+
+        h_flex()
+            .w_full()
+            .items_end()
+            .justify_between()
+            .gap_4()
+            .child(
+                v_flex()
+                    .w(px(360.))
+                    .gap_1p5()
+                    .child(label_caption("搜索节点（按名称或协议过滤）"))
+                    .child(
+                        Input::new(&self.search_input)
+                            .id("node-search-input")
+                            .aria_label("搜索节点")
+                            .accessibility_id("node-search-input")
+                            .cleanable(true)
+                            .h(px(38.)),
                     ),
             )
             .child(
-                h_flex().w_full().gap_2().flex_wrap().children(
-                    NodeFilter::ALL
-                        .into_iter()
-                        .map(|filter| self.filter_button(filter, cx).into_any_element()),
-                ),
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED_TEXT))
+                            .child(format!("显示 {visible} / {total} 个节点")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .children(NodeDelayFilter::ALL.into_iter().map(|filter| {
+                                let selected = self.filter == filter;
+                                let button = Button::new(("node-filter", filter as usize))
+                                    .small()
+                                    .h_9()
+                                    .px_3()
+                                    .label(filter.label())
+                                    .selected(selected)
+                                    .aria_selected(selected)
+                                    .accessibility_label(format!("筛选节点：{}", filter.label()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.filter = filter;
+                                        cx.notify();
+                                    }));
+                                if selected {
+                                    button.primary()
+                                } else {
+                                    button.secondary()
+                                }
+                            })),
+                    ),
             )
-            .child(self.render_node_grid(cx))
             .into_any_element()
     }
 
-    fn filter_button(&self, filter: NodeFilter, cx: &mut Context<Self>) -> Button {
-        let selected = self.filter == filter;
-        let button = Button::new(("filter", filter as usize))
-            .small()
-            .h_8()
-            .px_3()
-            .label(format!("{} {}", filter.label(), filter.count()))
-            .selected(selected)
-            .aria_selected(selected)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.filter = filter;
-                this.status = format!("已筛选：{}节点", filter.label());
-                cx.notify();
-            }));
-        if selected {
-            button.primary()
-        } else {
-            button.secondary()
+    fn node_matches_filter(
+        &self,
+        _group: &ProxyGroupSnapshot,
+        node: &ProxyNodeSnapshot,
+        search: &str,
+    ) -> bool {
+        if !search.is_empty()
+            && !node.name.to_lowercase().contains(search)
+            && !node.proxy_type.to_lowercase().contains(search)
+        {
+            return false;
+        }
+        match self.filter {
+            NodeDelayFilter::All => true,
+            NodeDelayFilter::Available => node.delay_ms.is_some(),
+            NodeDelayFilter::Pending => node.delay_ms.is_none(),
         }
     }
 
     fn render_node_grid(&self, cx: &mut Context<Self>) -> AnyElement {
-        let visible: Vec<_> = NODES
+        let Some(group) = self.selected_group_snapshot() else {
+            return div().into_any_element();
+        };
+        let search = self.search_input.read(cx).value().trim().to_lowercase();
+        let visible: Vec<(usize, &ProxyNodeSnapshot)> = group
+            .nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| self.filter == NodeFilter::All || node.group == self.filter)
+            .filter(|(_, node)| self.node_matches_filter(group, node, &search))
             .collect();
+
+        if visible.is_empty() {
+            return card()
+                .v_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .py_10()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(rgb(theme::TEXT))
+                        .child("没有匹配当前筛选条件的节点"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED_TEXT))
+                        .child("可清空搜索关键字或切换延迟筛选条件"),
+                )
+                .into_any_element();
+        }
+
+        let group_name = group.name.clone();
+        let selected_name = self.display_selected_node(group).map(str::to_owned);
+        let selecting = self.snapshot.busy.selecting_groups.contains(&group_name);
         let mut rows = Vec::new();
         for row in visible.chunks(3) {
             let mut row_element = h_flex().w_full().gap_3();
-            for (index, node) in row.iter().copied() {
-                row_element = row_element.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.node_card(index, node, cx)),
-                );
+            for (node_index, node) in row.iter().copied() {
+                let node_snapshot = node.clone();
+                row_element = row_element.child(div().flex_1().min_w_0().child(self.node_card(
+                    node_index,
+                    group_name.clone(),
+                    node_snapshot,
+                    selected_name.as_deref(),
+                    selecting,
+                    cx,
+                )));
             }
             for _ in row.len()..3 {
                 row_element = row_element.child(div().flex_1());
@@ -824,14 +2126,33 @@ impl AppView {
         v_flex().w_full().gap_3().children(rows).into_any_element()
     }
 
-    fn node_card(&self, index: usize, node: &Node, cx: &mut Context<Self>) -> Button {
-        let node = *node;
-        let selected = self.selected_node == index;
-        let (latency_background, latency_foreground) = if node.latency < 150 {
-            (theme::ACCENT_SOFT, theme::ACCENT_TEXT)
-        } else {
-            (theme::WARNING_SOFT, theme::WARNING)
+    fn node_card(
+        &self,
+        index: usize,
+        group_name: String,
+        node: ProxyNodeSnapshot,
+        selected_name: Option<&str>,
+        selecting_group: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let selected = selected_name == Some(node.name.as_str());
+        let (latency_text, latency_background, latency_foreground) = match node.delay_ms {
+            Some(ms) if ms < 200 => (format!("{ms} ms"), theme::ACCENT_SOFT, theme::ACCENT_TEXT),
+            Some(ms) => (format!("{ms} ms"), theme::WARNING_SOFT, theme::WARNING),
+            None if node.tested => ("超时".to_owned(), theme::DANGER_SOFT, theme::DANGER),
+            None => ("未测速".to_owned(), theme::HOVER, theme::MUTED_TEXT),
         };
+        let badge: String = node.name.chars().take(2).collect();
+        let delay_ms_label = node
+            .delay_ms
+            .map_or("未测速".to_owned(), |ms| format!("{ms} 毫秒"));
+        let status_note = if selected && selecting_group {
+            " · 正在应用切换".to_owned()
+        } else {
+            String::new()
+        };
+        let target_node = node.name.clone();
+
         Button::new(("proxy-node", index))
             .custom(
                 ButtonCustomVariant::new(cx)
@@ -843,8 +2164,8 @@ impl AppView {
             .selected(selected)
             .aria_selected(selected)
             .accessibility_label(format!(
-                "选择节点 {}，{}，延迟 {} 毫秒",
-                node.name, node.protocol, node.latency
+                "选择节点 {}，{}，延迟 {}{}",
+                node.name, node.proxy_type, delay_ms_label, status_note
             ))
             .rounded_xl()
             .border_1()
@@ -854,13 +2175,11 @@ impl AppView {
                 theme::BORDER
             }))
             .bg(rgb(theme::SURFACE))
-            .h(px(108.))
+            .h(px(112.))
             .w_full()
             .p_4()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.selected_node = index;
-                this.status = format!("已选择 {}（预览）", node.name);
-                cx.notify();
+                this.select_proxy_node(&group_name, &target_node, cx);
             }))
             .child(
                 v_flex()
@@ -885,18 +2204,17 @@ impl AppView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_sm()
+                                            .text_xs()
                                             .font_semibold()
-                                            .text_color(rgb(0xffffff))
-                                            .child(node.region),
+                                            .text_color(rgb(COLOR_TEXT))
+                                            .child(badge),
                                     )
                                     .child(
                                         v_flex()
                                             .min_w_0()
                                             .gap_1()
                                             .child(
-                                                Label::new(node.name)
-                                                    .id(("node-name", index))
+                                                Label::new(node.name.clone())
                                                     .text_sm()
                                                     .font_semibold()
                                                     .text_color(rgb(theme::TEXT)),
@@ -905,7 +2223,7 @@ impl AppView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(rgb(theme::MUTED_TEXT))
-                                                    .child(node.protocol),
+                                                    .child(node.proxy_type.clone()),
                                             ),
                                     ),
                             )
@@ -922,52 +2240,39 @@ impl AppView {
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED_TEXT))
-                                    .child(node.transport),
-                            )
-                            .child(pill(
-                                format!("{} ms", node.latency),
-                                latency_background,
-                                latency_foreground,
-                            )),
+                            .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
+                                if selecting_group && selected {
+                                    "切换中…"
+                                } else if node.tested {
+                                    "延迟已测"
+                                } else {
+                                    "延迟未测"
+                                },
+                            ))
+                            .child(pill(latency_text, latency_background, latency_foreground)),
                     ),
             )
     }
 
-    fn render_connections(&self, cx: &mut Context<Self>) -> AnyElement {
-        const ROWS: [[&str; 5]; 4] = [
-            [
-                "www.gstatic.com:443",
-                "Chrome",
-                "DOMAIN-SUFFIX",
-                "香港 01",
-                "00:42",
-            ],
-            [
-                "api.github.com:443",
-                "git",
-                "DOMAIN-SUFFIX",
-                "日本 01",
-                "01:18",
-            ],
-            [
-                "cdn.jsdelivr.net:443",
-                "Kimi Code",
-                "GEOIP",
-                "香港 02",
-                "02:06",
-            ],
-            [
-                "www.microsoft.com:443",
-                "System",
-                "MATCH",
-                "DIRECT",
-                "03:54",
-            ],
-        ];
+    fn render_connections(&self) -> AnyElement {
+        let groups = &self.snapshot.proxies.groups;
+        let port_value = self
+            .snapshot
+            .settings
+            .actual_mixed_port
+            .map_or("未监听".to_owned(), |port| port.to_string());
+        let rows: Vec<Vec<String>> = groups
+            .iter()
+            .map(|group| {
+                vec![
+                    group.name.clone(),
+                    group.group_type.clone(),
+                    group.selected.clone().unwrap_or_else(|| "—".to_owned()),
+                    group.nodes.len().to_string(),
+                ]
+            })
+            .collect();
+
         v_flex()
             .w_full()
             .gap_4()
@@ -975,70 +2280,22 @@ impl AppView {
                 h_flex()
                     .w_full()
                     .gap_4()
-                    .child(stat_card("活动连接", "128", "较上次采样 +12"))
-                    .child(stat_card("累计下载", "1.82 GB", "本次运行"))
-                    .child(stat_card("累计上传", "246 MB", "本次运行")),
-            )
-            .child(section_heading("最近连接", "连接明细为静态演示数据"))
-            .child(data_table(["目标", "进程", "规则", "出站", "时长"], &ROWS))
-            .child(
-                Button::new("close-all-connections")
-                    .secondary()
-                    .small()
-                    .h_9()
-                    .px_4()
-                    .label("关闭全部连接")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_status("连接管理将在内核接入后启用".to_owned(), cx);
-                    })),
-            )
-            .into_any_element()
-    }
-
-    fn render_profiles(&self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(section_heading("订阅管理", "2 个配置 · 演示内容"))
-                    .child(
-                        Button::new("add-profile")
-                            .primary()
-                            .small()
-                            .h_10()
-                            .px_4()
-                            .label("添加订阅")
-                            .icon(Icon::new(IconName::Plus).size_4())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_status("订阅导入将在配置模块接入后启用".to_owned(), cx);
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .child(profile_card(
-                        "GProxy 演示订阅",
-                        "远程订阅",
-                        "6 个节点 · 每 24 小时自动更新",
-                        "刚刚更新",
-                        true,
+                    .child(stat_card(
+                        "内核运行状态",
+                        core_state_label(self.snapshot.core.state),
+                        "来自 AppActor 实时快照",
                     ))
-                    .child(profile_card(
-                        "本地节点",
-                        "手动导入",
-                        "3 个节点 · 不自动更新",
-                        "昨天更新",
-                        false,
+                    .child(stat_card("当前混合端口", port_value, "内核实际监听端口"))
+                    .child(stat_card(
+                        "策略组数量",
+                        groups.len().to_string(),
+                        "实时控制器策略组",
                     )),
             )
             .child(
                 card()
                     .v_flex()
+                    .w_full()
                     .gap_2()
                     .p_5()
                     .child(
@@ -1046,54 +2303,542 @@ impl AppView {
                             .text_sm()
                             .font_semibold()
                             .text_color(rgb(theme::TEXT))
-                            .child("配置安全"),
+                            .child("连接明细与实时速率接口说明"),
                     )
                     .child(
                         div()
                             .text_sm()
                             .text_color(rgb(theme::MUTED_TEXT))
-                            .child("订阅地址和节点凭据仅保存在本地；正式配置流程将使用候选版本与健康检查提交。"),
+                            .child("M5 AppActor 快照暂未暴露控制器 /connections 与流量采样流，因此这里不展示模拟连接或伪造速率。下方列出当前真实策略组路由概览。"),
                     ),
             )
-            .into_any_element()
-    }
-
-    fn render_rules(&self) -> AnyElement {
-        const ROWS: [[&str; 5]; 5] = [
-            ["DOMAIN-SUFFIX", "company.com", "DIRECT", "内置", "启用"],
-            ["DOMAIN-SUFFIX", "github.com", "Proxy", "订阅", "启用"],
-            ["GEOIP", "CN", "DIRECT", "订阅", "启用"],
-            ["MATCH", "*", "Proxy", "订阅", "启用"],
-            ["FINAL", "*", "香港 01", "预览", "启用"],
-        ];
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(section_heading("分流规则", "规则按匹配顺序从上到下执行"))
-            .child(data_table(
-                ["类型", "匹配内容", "策略", "来源", "状态"],
-                &ROWS,
+            .child(simple_table(
+                &["策略组", "类型", "当前选中", "候选数"],
+                &rows,
             ))
             .into_any_element()
     }
 
-    fn render_logs(&self) -> AnyElement {
-        const LOGS: [(&str, &str, &str); 6] = [
-            ("13:20:01", "INFO", "GProxy interface preview initialized"),
-            ("13:20:01", "INFO", "Tokio runtime ready with 2 workers"),
-            ("13:20:02", "INFO", "Tray icon registered successfully"),
-            (
-                "13:20:04",
-                "DEBUG",
-                "Proxy snapshot refreshed with demo data",
-            ),
-            (
-                "13:20:08",
-                "WARN",
-                "Mihomo core is not connected in UI preview",
-            ),
-            ("13:20:12", "INFO", "UI event channel capacity set to 64"),
+    fn render_profiles(&self, cx: &mut Context<Self>) -> AnyElement {
+        let adding = self.local_busy.contains("add-sub");
+        let profiles = &self.snapshot.profiles.profiles;
+        let mut list = v_flex().w_full().gap_4().child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(section_heading(
+                    "订阅管理",
+                    format!(
+                        "{} 个已保存配置 · 元数据来自本地配置库与控制器快照",
+                        profiles.len()
+                    ),
+                ))
+                .child(pill(
+                    if self.snapshot.core.is_running() {
+                        "内核运行中"
+                    } else {
+                        "内核已停止"
+                    },
+                    if self.snapshot.core.is_running() {
+                        theme::ACCENT_SOFT
+                    } else {
+                        theme::HOVER
+                    },
+                    if self.snapshot.core.is_running() {
+                        theme::ACCENT_TEXT
+                    } else {
+                        theme::MUTED_TEXT
+                    },
+                )),
+        );
+
+        list = list.child(self.render_subscription_form(cx, adding));
+
+        if profiles.is_empty() {
+            list = list.child(
+                card()
+                    .v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .py_10()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(theme::TEXT))
+                            .child("尚未添加订阅配置"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme::MUTED_TEXT))
+                            .child("添加远程订阅后，可在这里刷新、切换启用或删除配置。"),
+                    ),
+            );
+        } else {
+            let mut rows = Vec::new();
+            for chunk in profiles.chunks(2) {
+                let mut row = h_flex().w_full().gap_4().items_stretch();
+                for profile in chunk {
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.profile_card(profile, cx)),
+                    );
+                }
+                for _ in chunk.len()..2 {
+                    row = row.child(div().flex_1());
+                }
+                rows.push(row.into_any_element());
+            }
+            list = list.child(v_flex().w_full().gap_4().children(rows));
+        }
+        list.into_any_element()
+    }
+
+    fn render_subscription_form(&self, cx: &mut Context<Self>, adding: bool) -> AnyElement {
+        card()
+            .v_flex()
+            .w_full()
+            .gap_4()
+            .p_5()
+            .child(section_heading(
+                "导入远程订阅",
+                "支持 http:// 与 https://；失败后保留输入内容，订阅地址不会写入日志。",
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_end()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(label_caption("订阅地址 URL（必填）"))
+                            .child(
+                                Input::new(&self.url_input)
+                                    .id("subscription-url-input")
+                                    .aria_label("订阅地址 URL")
+                                    .accessibility_id("subscription-url-input")
+                                    .disabled(adding)
+                                    .cleanable(true)
+                                    .h(px(40.)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(260.))
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .child(label_caption("订阅名称（可选）"))
+                            .child(
+                                Input::new(&self.name_input)
+                                    .id("subscription-name-input")
+                                    .aria_label("订阅名称（可选）")
+                                    .disabled(adding)
+                                    .h(px(40.)),
+                            ),
+                    )
+                    .child(
+                        Button::new("add-subscription")
+                            .primary()
+                            .h_10()
+                            .px_5()
+                            .label(if adding {
+                                "正在添加…"
+                            } else {
+                                "添加订阅"
+                            })
+                            .icon(Icon::new(IconName::Plus).size_4())
+                            .loading(adding)
+                            .disabled(adding)
+                            .accessibility_label("添加订阅")
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_subscription(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
+                        "地址或名称输入框按 Enter 均可提交；「添加后立即启用」会提交并应用配置。",
+                    ))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme::TEXT))
+                                    .child("添加后立即启用"),
+                            )
+                            .child(
+                                Switch::new("activate-on-add")
+                                    .checked(self.activate_on_add)
+                                    .small()
+                                    .color(rgb(theme::ACCENT))
+                                    .disabled(adding)
+                                    .accessibility_label("添加后立即启用")
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.activate_on_add = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(self.subscription_error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .w_full()
+                        .id("subscription-inline-error")
+                        .rounded_lg()
+                        .bg(rgb(theme::DANGER_SOFT))
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .text_color(rgb(theme::DANGER))
+                        .child(error),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn profile_card(&self, profile: &ProfileSummary, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.profile_action_busy(&profile.id);
+        let kind_label = match profile.kind {
+            ProfileKind::Remote => "远程订阅",
+            ProfileKind::Local => "本地导入",
+        };
+        let auto_update = if profile.auto_update {
+            profile.interval_hours.map_or_else(
+                || "自动更新开启".to_owned(),
+                |hours| format!("每 {hours} 小时自动更新"),
+            )
+        } else {
+            "自动更新已关闭".to_owned()
+        };
+        let updated = profile
+            .last_updated_at
+            .map_or_else(|| "尚未成功更新".to_owned(), format_relative_time);
+        let profile_id = profile.id.clone();
+        let profile_name = profile.name.clone();
+
+        let mut card_el = card()
+            .v_flex()
+            .flex_1()
+            .gap_3()
+            .p_5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_semibold()
+                            .text_color(rgb(theme::TEXT))
+                            .child(profile.name.clone()),
+                    )
+                    .child(pill(
+                        if profile.is_active {
+                            "当前使用"
+                        } else {
+                            kind_label
+                        },
+                        if profile.is_active {
+                            theme::ACCENT_SOFT
+                        } else {
+                            theme::HOVER
+                        },
+                        if profile.is_active {
+                            theme::ACCENT_TEXT
+                        } else {
+                            theme::MUTED_TEXT
+                        },
+                    )),
+            )
+            .child(
+                div().text_sm().text_color(rgb(theme::MUTED_TEXT)).child(
+                    profile
+                        .url_display
+                        .clone()
+                        .unwrap_or_else(|| format!("来源：{kind_label}")),
+                ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED_TEXT))
+                            .child(format!("{auto_update} · {updated}")),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
+                        match &profile.active_revision {
+                            Some(rev) => {
+                                let short: String = rev.chars().take(8).collect();
+                                format!("版本 {short}")
+                            }
+                            None => "尚未提交有效版本".to_owned(),
+                        },
+                    )),
+            );
+
+        if let Some(userinfo) = &profile.userinfo {
+            let used = userinfo.upload.saturating_add(userinfo.download);
+            let ratio = if userinfo.total > 0 {
+                (used as f32 / userinfo.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let traffic_text = if userinfo.total > 0 {
+                format!(
+                    "已用 {} / {}",
+                    format_bytes(used),
+                    format_bytes(userinfo.total)
+                )
+            } else {
+                format!("已用 {}（总量未知）", format_bytes(used))
+            };
+            let expire_text = userinfo
+                .expire_unix_timestamp()
+                .map(format_expire_time)
+                .unwrap_or_else(|| "未提供到期时间".to_owned());
+            card_el = card_el.child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(theme::HOVER))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded_full()
+                                    .bg(rgb(theme::ACCENT)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .child(traffic_text),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .child(expire_text),
+                            ),
+                    ),
+            );
+        }
+
+        card_el = card_el.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .pt_1()
+                .flex_wrap()
+                .child(
+                    Button::new(format!("profile-activate-{}", profile.id))
+                        .primary()
+                        .small()
+                        .h_9()
+                        .label("设为当前")
+                        .loading(
+                            self.profile_specific_busy(&profile_id, ProfileActionKind::Activate),
+                        )
+                        .disabled(profile.is_active || busy)
+                        .accessibility_label(format!("启用订阅 {profile_name}"))
+                        .on_click({
+                            let id = profile_id.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.run_profile_action(id.clone(), ProfileActionKind::Activate, cx)
+                            })
+                        }),
+                )
+                .child(
+                    Button::new(format!("profile-refresh-{}", profile.id))
+                        .secondary()
+                        .small()
+                        .h_9()
+                        .label("立即更新")
+                        .icon(Icon::new(IconName::RefreshCw).size_4())
+                        .loading(
+                            self.profile_specific_busy(&profile_id, ProfileActionKind::Refresh),
+                        )
+                        .disabled(!profile.has_url || busy)
+                        .accessibility_label(format!("刷新订阅 {profile_name}"))
+                        .on_click({
+                            let id = profile_id.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.run_profile_action(id.clone(), ProfileActionKind::Refresh, cx)
+                            })
+                        }),
+                )
+                .when(
+                    self.confirm_delete.as_deref() == Some(profile.id.as_str()),
+                    |this| {
+                        this.child(
+                            Button::new(format!("profile-delete-confirm-{}", profile.id))
+                                .outline()
+                                .small()
+                                .h_9()
+                                .label("确认删除")
+                                .loading(
+                                    self.profile_specific_busy(
+                                        &profile_id,
+                                        ProfileActionKind::Delete,
+                                    ),
+                                )
+                                .disabled(busy)
+                                .accessibility_label(format!("确认删除订阅 {profile_name}"))
+                                .on_click({
+                                    let id = profile_id.clone();
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_profile_action(
+                                            id.clone(),
+                                            ProfileActionKind::Delete,
+                                            cx,
+                                        )
+                                    })
+                                }),
+                        )
+                        .child(
+                            Button::new(format!("profile-delete-cancel-{}", profile.id))
+                                .ghost()
+                                .small()
+                                .h_9()
+                                .label("取消")
+                                .accessibility_label(format!("取消删除订阅 {profile_name}"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_delete = None;
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                )
+                .when(
+                    self.confirm_delete.as_deref() != Some(profile.id.as_str()),
+                    |this| {
+                        this.child(
+                            Button::new(format!("profile-delete-{}", profile.id))
+                                .ghost()
+                                .small()
+                                .h_9()
+                                .label("删除")
+                                .accessibility_label(format!("删除订阅 {profile_name}"))
+                                .disabled(busy)
+                                .on_click({
+                                    let id = profile_id.clone();
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.confirm_delete = Some(id.clone());
+                                        cx.notify();
+                                    })
+                                }),
+                        )
+                    },
+                ),
+        );
+
+        if let Some(error) = self.profile_errors.get(&profile.id) {
+            card_el = card_el.child(
+                div()
+                    .w_full()
+                    .rounded_lg()
+                    .bg(rgb(theme::DANGER_SOFT))
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgb(theme::DANGER))
+                    .child(error.clone()),
+            );
+        }
+
+        card_el.into_any_element()
+    }
+
+    fn render_rules(&self) -> AnyElement {
+        let rows: Vec<Vec<String>> = self
+            .snapshot
+            .proxies
+            .groups
+            .iter()
+            .map(|group| {
+                vec![
+                    group.name.clone(),
+                    group.group_type.clone(),
+                    group.selected.clone().unwrap_or_else(|| "—".to_owned()),
+                    group.nodes.len().to_string(),
+                ]
+            })
+            .collect();
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(section_heading(
+                "分流模式与策略组走向",
+                format!("当前出站模式：{}（{}）", mode_label(self.snapshot.settings.mode), self.snapshot.settings.mode.as_str()),
+            ))
+            .child(
+                card()
+                    .v_flex()
+                    .w_full()
+                    .gap_2()
+                    .p_5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(theme::TEXT))
+                            .child("规则明细来源说明"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme::MUTED_TEXT))
+                            .child("当前 AppActor 快照未包含控制器 GET /rules 列表，页面不展示静态演示规则。下表为内核返回的真实策略组与当前选中出站。"),
+                    ),
+            )
+            .child(simple_table(
+                &["策略组", "类型", "当前出站", "候选数"],
+                &rows,
+            ))
+            .into_any_element()
+    }
+
+    fn render_logs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let filtered: Vec<&LogEntry> = self
+            .ui_logs
+            .iter()
+            .filter(|entry| self.log_filter.is_none_or(|level| entry.level == level))
+            .collect();
+        let filters = [
+            (None, "全部"),
+            (Some("INFO"), "INFO"),
+            (Some("WARN"), "WARN"),
+            (Some("ERROR"), "ERROR"),
         ];
+
         v_flex()
             .w_full()
             .gap_4()
@@ -1101,19 +2846,73 @@ impl AppView {
                 h_flex()
                     .items_center()
                     .justify_between()
-                    .child(section_heading("运行日志", "保留最近 2000 条 · 演示日志"))
-                    .child(pill("INFO", theme::ACCENT_SOFT, theme::ACCENT_TEXT)),
+                    .child(section_heading(
+                        "运行日志",
+                        format!(
+                            "界面会话真实事件 · 最近 {} / {} 条 · 时间 UTC · 已脱敏",
+                            filtered.len(),
+                            self.ui_logs.len()
+                        ),
+                    ))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .children(filters.into_iter().map(|(level, label)| {
+                                let selected = self.log_filter == level;
+                                let button = Button::new(format!("log-filter-{}", label))
+                                    .small()
+                                    .h_8()
+                                    .px_3()
+                                    .label(label)
+                                    .selected(selected)
+                                    .aria_selected(selected)
+                                    .accessibility_label(format!("筛选日志等级 {label}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.log_filter = level;
+                                        cx.notify();
+                                    }));
+                                if selected {
+                                    button.primary()
+                                } else {
+                                    button.secondary()
+                                }
+                            }))
+                            .child(
+                                Button::new("clear-logs")
+                                    .secondary()
+                                    .small()
+                                    .h_8()
+                                    .px_3()
+                                    .label("清空视图")
+                                    .accessibility_label("清空界面日志视图")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ui_logs.clear();
+                                        this.status = "已清空界面日志视图".to_owned();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 v_flex()
                     .w_full()
-                    .gap_3()
+                    .gap_2()
                     .rounded_xl()
                     .bg(rgb(theme::LOG_BACKGROUND))
                     .p_5()
-                    .children(LOGS.into_iter().map(|(time, level, message)| {
+                    .when(filtered.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(theme::SIDEBAR_MUTED))
+                                .child("当前筛选条件下暂无界面事件记录"),
+                        )
+                    })
+                    .children(filtered.into_iter().map(|entry| {
                         h_flex()
                             .w_full()
+                            .items_start()
                             .gap_4()
                             .text_sm()
                             .child(
@@ -1121,104 +2920,361 @@ impl AppView {
                                     .w(px(72.))
                                     .flex_shrink_0()
                                     .text_color(rgb(theme::SIDEBAR_MUTED))
-                                    .child(time),
+                                    .child(entry.stamp.clone()),
                             )
                             .child(
                                 div()
-                                    .w(px(48.))
+                                    .w(px(52.))
                                     .flex_shrink_0()
                                     .font_medium()
-                                    .text_color(rgb(if level == "WARN" {
-                                        0xfacc15
-                                    } else {
-                                        theme::ACCENT_BRIGHT
+                                    .text_color(rgb(match entry.level {
+                                        "WARN" => 0xfacc15,
+                                        "ERROR" => 0xf87171,
+                                        _ => theme::ACCENT_BRIGHT,
                                     }))
-                                    .child(level),
+                                    .child(entry.level),
                             )
-                            .child(div().text_color(rgb(0xe5e7eb)).child(message))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(rgb(0xe5e7eb))
+                                    .child(entry.message.clone()),
+                            )
                     })),
             )
             .into_any_element()
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let settings = &self.snapshot.settings;
+        let settings_busy = self.settings_busy();
+        let sysproxy_busy = self.local_busy.contains("sysproxy");
+
         v_flex()
             .w_full()
             .gap_4()
-            .child(section_heading("代理与系统", "基础运行参数预览"))
+            .child(section_heading(
+                "代理与系统",
+                format!(
+                    "配置端口 {} / {} · 实际监听 {} / {}",
+                    settings.mixed_port,
+                    settings.controller_port,
+                    settings
+                        .actual_mixed_port
+                        .map_or("—".to_owned(), |p| p.to_string()),
+                    settings
+                        .actual_controller_port
+                        .map_or("—".to_owned(), |p| p.to_string())
+                ),
+            ))
+            .when(settings_busy || self.settings_dirty, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .rounded_lg()
+                        .bg(rgb(theme::SURFACE_SUBTLE))
+                        .px_4()
+                        .py_2()
+                        .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
+                            if settings_busy {
+                                "正在提交设置事务，请稍候…"
+                            } else {
+                                "有未保存的端口或测速设置；保存失败时输入内容会保留。"
+                            },
+                        ))
+                        .when(!settings_busy && self.settings_dirty, |row| {
+                            row.child(
+                                Button::new("reset-settings-form")
+                                    .ghost()
+                                    .small()
+                                    .label("还原为已保存值")
+                                    .accessibility_label("还原设置表单为已保存值")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let settings = this.snapshot.settings.clone();
+                                        this.sync_settings_inputs_from(&settings, cx);
+                                        this.settings_dirty = false;
+                                        this.settings_error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
             .child(
                 card()
                     .v_flex()
+                    .w_full()
                     .child(setting_row(
                         "混合代理端口",
-                        "HTTP 与 SOCKS 共用端口",
-                        text_value("7890"),
+                        "HTTP 与 SOCKS 共用端口（1-65535）",
+                        labeled_input(
+                            &self.mixed_port_input,
+                            "mixed-port-input",
+                            "混合代理端口",
+                            200.,
+                        ),
                         true,
                     ))
                     .child(setting_row(
-                        "外部控制器",
-                        "仅允许本机回环访问",
-                        text_value("127.0.0.1:19090"),
+                        "外部控制器端口",
+                        "仅绑定本机 127.0.0.1 回环地址",
+                        labeled_input(
+                            &self.controller_port_input,
+                            "controller-port-input",
+                            "外部控制器端口",
+                            200.,
+                        ),
                         true,
                     ))
                     .child(setting_row(
-                        "系统代理",
-                        "在界面中预览开关状态",
-                        Switch::new("settings-system-proxy")
-                            .checked(self.system_proxy)
+                        "允许局域网连接",
+                        if settings.allow_lan {
+                            "警告：代理端口将对局域网设备开放"
+                        } else {
+                            "关闭时仅允许本机回环地址连接"
+                        },
+                        Switch::new("settings-allow-lan")
+                            .checked(settings.allow_lan)
                             .small()
                             .color(rgb(theme::ACCENT))
-                            .accessibility_label("切换设置中的系统代理预览状态")
+                            .disabled(settings_busy)
+                            .accessibility_label("切换允许局域网连接")
                             .on_click(cx.listener(|this, checked, _, cx| {
-                                this.system_proxy = *checked;
-                                this.status = format!(
-                                    "系统代理预览状态：{}",
-                                    if *checked { "已开启" } else { "已关闭" }
+                                this.update_settings_patch(
+                                    SettingsPatch {
+                                        allow_lan: Some(*checked),
+                                        ..Default::default()
+                                    },
+                                    cx,
                                 );
-                                cx.notify();
                             }))
+                            .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "延迟测试 URL",
+                        "用于测试节点 HTTP 延迟的目标地址",
+                        labeled_input(&self.test_url_input, "test-url-input", "延迟测试 URL", 340.),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "系统代理绕过列表",
+                        "分号分隔的本机与内网地址规则",
+                        labeled_input(
+                            &self.bypass_input,
+                            "system-bypass-input",
+                            "系统代理绕过列表",
+                            340.,
+                        ),
+                        false,
+                    ))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_3()
+                            .p_5()
+                            .pt_0()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        Button::new("save-settings")
+                                            .primary()
+                                            .small()
+                                            .h_10()
+                                            .px_4()
+                                            .label(if settings_busy {
+                                                "保存中…"
+                                            } else {
+                                                "保存网络与测速设置"
+                                            })
+                                            .loading(settings_busy)
+                                            .disabled(settings_busy)
+                                            .accessibility_label("保存网络与测速设置")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.submit_settings_form(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED_TEXT))
+                                            .child("也可在任一输入框内按 Enter 提交"),
+                                    ),
+                            )
+                            .when_some(self.settings_error.clone(), |col, error| {
+                                col.child(
+                                    div()
+                                        .id("settings-inline-error")
+                                        .text_sm()
+                                        .text_color(rgb(theme::DANGER))
+                                        .child(error),
+                                )
+                            }),
+                    ),
+            )
+            .child(section_heading(
+                "系统代理与偏好",
+                "所有开关均通过 AppActor 持久化并回读真实状态",
+            ))
+            .child(
+                card()
+                    .v_flex()
+                    .w_full()
+                    .child(setting_row(
+                        "系统代理",
+                        sysproxy_description(&self.snapshot.system_proxy),
+                        Switch::new("settings-system-proxy")
+                            .checked(self.snapshot.system_proxy.enabled)
+                            .small()
+                            .color(rgb(theme::ACCENT))
+                            .disabled(sysproxy_busy)
+                            .accessibility_label("切换设置页系统代理")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.set_system_proxy(*checked, cx);
+                            }))
+                            .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "自动更新订阅",
+                        "按订阅自身的更新间隔后台检查更新",
+                        Switch::new("auto-update")
+                            .checked(settings.auto_update_subscriptions)
+                            .small()
+                            .color(rgb(theme::ACCENT))
+                            .disabled(settings_busy)
+                            .accessibility_label("切换自动更新订阅")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.update_settings_patch(
+                                    SettingsPatch {
+                                        auto_update_subscriptions: Some(*checked),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "内核异常时关闭系统代理",
+                        "内核崩溃或退出失败时自动断开系统代理以防断网",
+                        Switch::new("disable-proxy-on-failure")
+                            .checked(settings.disable_system_proxy_on_core_failure)
+                            .small()
+                            .color(rgb(theme::ACCENT))
+                            .disabled(settings_busy)
+                            .accessibility_label("切换内核异常时关闭系统代理")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.update_settings_patch(
+                                    SettingsPatch {
+                                        disable_system_proxy_on_core_failure: Some(*checked),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "关闭窗口最小化到托盘",
+                        "关闭后最小化到托盘则不会触发退出清理",
+                        Switch::new("close-to-tray")
+                            .checked(settings.close_to_tray)
+                            .small()
+                            .color(rgb(theme::ACCENT))
+                            .disabled(settings_busy)
+                            .accessibility_label("切换关闭窗口最小化到托盘")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.update_settings_patch(
+                                    SettingsPatch {
+                                        close_to_tray: Some(*checked),
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "日志等级",
+                        format!("当前内核日志级别：{}", settings.log_level),
+                        h_flex()
+                            .gap_1()
+                            .children(
+                                ["silent", "error", "warning", "info", "debug"]
+                                    .into_iter()
+                                    .map(|level| {
+                                        let selected = settings.log_level == level;
+                                        let button = Button::new(format!("log-level-{level}"))
+                                            .small()
+                                            .h_8()
+                                            .px_3()
+                                            .label(level)
+                                            .selected(selected)
+                                            .aria_selected(selected)
+                                            .accessibility_label(format!("设置日志等级为 {level}"))
+                                            .disabled(settings_busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_settings_patch(
+                                                    SettingsPatch {
+                                                        log_level: Some(level.to_owned()),
+                                                        ..Default::default()
+                                                    },
+                                                    cx,
+                                                );
+                                            }));
+                                        if selected {
+                                            button.primary()
+                                        } else {
+                                            button.secondary()
+                                        }
+                                    }),
+                            )
                             .into_any_element(),
                         false,
                     )),
             )
-            .child(section_heading("订阅与内核", "更新策略和运行组件"))
+            .child(section_heading(
+                "内核控制",
+                "Mihomo Sidecar 进程状态与手动生命周期控制",
+            ))
             .child(
                 card()
                     .v_flex()
-                    .child(setting_row(
-                        "自动更新订阅",
-                        "每 24 小时检查一次远程配置",
-                        Switch::new("auto-update")
-                            .checked(self.auto_update)
-                            .small()
-                            .color(rgb(theme::ACCENT))
-                            .accessibility_label("切换自动更新订阅预览状态")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.auto_update = *checked;
-                                this.status = format!(
-                                    "自动更新预览状态：{}",
-                                    if *checked { "已开启" } else { "已关闭" }
-                                );
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        true,
-                    ))
-                    .child(setting_row(
-                        "Mihomo 内核",
-                        "Sidecar 独立进程",
-                        pill("待接入", theme::WARNING_SOFT, theme::WARNING).into_any_element(),
-                        false,
-                    )),
+                    .w_full()
+                    .p_5()
+                    .gap_3()
+                    .child(div().text_sm().text_color(rgb(theme::TEXT)).child(format!(
+                        "当前状态：{} · {}",
+                        core_state_label(self.snapshot.core.state),
+                        self.snapshot.core.version.as_deref().unwrap_or("版本未知")
+                    )))
+                    .child(h_flex().gap_2().children(self.core_action_buttons(cx)))
+                    .into_any_element(),
             )
             .into_any_element()
     }
 
-    fn render_preview_footer(&self) -> AnyElement {
+    fn render_status_footer(&self) -> AnyElement {
+        let (badge_bg, badge_fg) = match self.status_level {
+            NotificationLevel::Info => (theme::HOVER, theme::MUTED_TEXT),
+            NotificationLevel::Success => (theme::ACCENT_SOFT, theme::ACCENT_TEXT),
+            NotificationLevel::Warning => (theme::WARNING_SOFT, theme::WARNING),
+            NotificationLevel::Error => (theme::DANGER_SOFT, theme::DANGER),
+        };
         h_flex()
             .w_full()
             .items_center()
             .justify_between()
+            .gap_4()
             .rounded_lg()
             .border_1()
             .border_color(rgb(theme::BORDER))
@@ -1227,17 +3283,21 @@ impl AppView {
             .py_3()
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(
-                        Icon::new(IconName::Info)
-                            .size_4()
-                            .text_color(rgb(theme::MUTED_TEXT)),
-                    )
+                    .child(pill(
+                        status_badge_label(self.status_level),
+                        badge_bg,
+                        badge_fg,
+                    ))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED_TEXT))
+                            .text_color(rgb(theme::TEXT))
                             .child(self.status.clone()),
                     ),
             )
@@ -1245,7 +3305,10 @@ impl AppView {
                 div()
                     .text_xs()
                     .text_color(rgb(theme::MUTED_TEXT))
-                    .child("v0.1.0 · UI Preview"),
+                    .child(format!(
+                        "v{} · 快捷键 Ctrl+1~6 / Ctrl+Q",
+                        env!("CARGO_PKG_VERSION")
+                    )),
             )
             .into_any_element()
     }
@@ -1255,10 +3318,7 @@ impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.first_render_logged {
             self.first_render_logged = true;
-            println!(
-                "P0_FIRST_RENDER_MS={}",
-                self.started_at.elapsed().as_millis()
-            );
+            println!("FIRST_RENDER_MS={}", self.started_at.elapsed().as_millis());
         }
 
         h_flex()
@@ -1276,6 +3336,204 @@ impl Render for AppView {
                     .child(self.render_content(cx)),
             )
     }
+}
+
+fn sync_input_value(input: &Entity<InputState>, target: &str, window: &mut Window, app: &mut App) {
+    let current = input.read(app).value().to_string();
+    if current != target {
+        input.update(app, |state, cx| state.set_value(target, window, cx));
+    }
+}
+
+pub(crate) fn validate_http_url(raw: &str) -> Result<(), &'static str> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("地址不能为空");
+    }
+    if url.chars().any(char::is_whitespace) || url.chars().any(char::is_control) {
+        return Err("地址不能包含空白或控制字符");
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or("地址必须以 https:// 或 http:// 开头")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') || authority.starts_with('@') {
+        return Err("地址缺少有效的主机名");
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return Err("地址缺少有效的主机名");
+    }
+    if let Some((_, port)) = host_port.rsplit_once(':')
+        && !host_port.starts_with('[')
+        && !port.is_empty()
+        && port.parse::<u16>().is_err()
+    {
+        return Err("地址端口号无效");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_subscription_url(raw: &str) -> Result<(), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入订阅地址");
+    }
+    validate_http_url(trimmed).map_err(|err| match err {
+        "地址不能为空" => "请输入订阅地址",
+        "地址必须以 https:// 或 http:// 开头" => "订阅地址必须以 https:// 或 http:// 开头",
+        _ => err,
+    })
+}
+
+pub(crate) fn validate_port(raw: &str) -> Result<u16, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("端口不能为空");
+    }
+    match trimmed.parse::<u16>() {
+        Ok(0) | Err(_) => Err("端口必须是 1-65535 之间的整数"),
+        Ok(port) => Ok(port),
+    }
+}
+
+fn profile_busy_key(profile_id: &str, kind: ProfileActionKind) -> String {
+    format!("profile:{profile_id}:{}", kind.tag())
+}
+
+fn group_test_key(group: &str) -> String {
+    format!("group-test:{group}")
+}
+
+fn log_level_tag(level: NotificationLevel) -> &'static str {
+    match level {
+        NotificationLevel::Warning => "WARN",
+        NotificationLevel::Error => "ERROR",
+        _ => "INFO",
+    }
+}
+
+fn status_badge_label(level: NotificationLevel) -> &'static str {
+    match level {
+        NotificationLevel::Info => "INFO",
+        NotificationLevel::Success => "成功",
+        NotificationLevel::Warning => "警告",
+        NotificationLevel::Error => "错误",
+    }
+}
+
+fn mode_label(mode: ProxyMode) -> &'static str {
+    match mode {
+        ProxyMode::Rule => "规则",
+        ProxyMode::Global => "全局",
+        ProxyMode::Direct => "直连",
+    }
+}
+
+fn mode_description(mode: ProxyMode) -> &'static str {
+    match mode {
+        ProxyMode::Rule => "按分流规则自动选择出站线路",
+        ProxyMode::Global => "所有流量统一使用当前代理节点",
+        ProxyMode::Direct => "所有流量绕过代理直接连接",
+    }
+}
+
+fn sysproxy_description(proxy: &gpui_proxy_app_service::SystemProxySnapshot) -> String {
+    match proxy.ownership {
+        SystemProxyOwnership::ExternalModification => {
+            "系统代理已被其他程序修改，本应用不会强行覆盖外部设置".to_owned()
+        }
+        SystemProxyOwnership::RecoveryRequired => {
+            "系统代理上次写入未完成恢复，请重试开启或关闭以完成恢复".to_owned()
+        }
+        SystemProxyOwnership::WriteInProgress => "正在写入系统代理设置…".to_owned(),
+        _ => proxy.server.as_ref().map_or_else(
+            || "当前未由本应用写入系统代理服务器".to_owned(),
+            |server| format!("当前服务器：{server}"),
+        ),
+    }
+}
+
+fn core_state_label(state: CoreLifecycleState) -> &'static str {
+    match state {
+        CoreLifecycleState::Stopped => "已停止",
+        CoreLifecycleState::Starting => "启动中",
+        CoreLifecycleState::Running => "运行中",
+        CoreLifecycleState::Restarting { .. } => "重启中",
+        CoreLifecycleState::Stopping => "停止中",
+        CoreLifecycleState::Crashed => "异常退出",
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs() as i64
+}
+
+fn utc_hms_now() -> String {
+    let secs = unix_now().rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+fn format_relative_time(timestamp: i64) -> String {
+    let diff = unix_now().saturating_sub(timestamp);
+    if diff < 60 {
+        "刚刚更新".to_owned()
+    } else if diff < 3600 {
+        format!("{} 分钟前更新", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} 小时前更新", diff / 3600)
+    } else {
+        format!("{} 天前更新", diff / 86_400)
+    }
+}
+
+fn format_expire_time(timestamp: i64) -> String {
+    let now = unix_now();
+    if timestamp <= now {
+        return "已到期".to_owned();
+    }
+    let days = (timestamp - now) / 86_400;
+    if days < 1 {
+        "不足 1 天后到期".to_owned()
+    } else {
+        format!("{days} 天后到期")
+    }
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn app_logo() -> Arc<Image> {
+    static LOGO: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/gpui-proxy-logo.png").to_vec(),
+        ))
+    })
+    .clone()
 }
 
 fn card() -> Div {
@@ -1306,7 +3564,15 @@ fn pill(text: impl Into<SharedString>, background: u32, foreground: u32) -> Div 
         .child(text)
 }
 
-fn section_heading(title: &'static str, subtitle: &'static str) -> Div {
+fn label_caption(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_xs()
+        .font_medium()
+        .text_color(rgb(theme::TEXT))
+        .child(text.into())
+}
+
+fn section_heading(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
     v_flex()
         .gap_1()
         .child(
@@ -1314,17 +3580,21 @@ fn section_heading(title: &'static str, subtitle: &'static str) -> Div {
                 .text_lg()
                 .font_semibold()
                 .text_color(rgb(theme::TEXT))
-                .child(title),
+                .child(title.into()),
         )
         .child(
             div()
                 .text_sm()
                 .text_color(rgb(theme::MUTED_TEXT))
-                .child(subtitle),
+                .child(subtitle.into()),
         )
 }
 
-fn stat_card(title: &'static str, value: &'static str, detail: &'static str) -> Div {
+fn stat_card(
+    title: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+) -> Div {
     card()
         .v_flex()
         .flex_1()
@@ -1334,87 +3604,50 @@ fn stat_card(title: &'static str, value: &'static str, detail: &'static str) -> 
             div()
                 .text_sm()
                 .text_color(rgb(theme::MUTED_TEXT))
-                .child(title),
+                .child(title.into()),
         )
         .child(
             div()
                 .text_2xl()
                 .font_semibold()
                 .text_color(rgb(theme::TEXT))
-                .child(value),
+                .child(value.into()),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(theme::MUTED_TEXT))
-                .child(detail),
+                .child(detail.into()),
         )
 }
 
-fn profile_card(
-    title: &'static str,
-    kind: &'static str,
-    detail: &'static str,
-    updated: &'static str,
-    active: bool,
-) -> Div {
-    card()
-        .v_flex()
-        .flex_1()
-        .gap_4()
-        .p_5()
+fn overview_line(label: &'static str, value: String) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_3()
         .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_semibold()
-                        .text_color(rgb(theme::TEXT))
-                        .child(title),
-                )
-                .child(pill(
-                    if active { "当前使用" } else { kind },
-                    if active {
-                        theme::ACCENT_SOFT
-                    } else {
-                        theme::HOVER
-                    },
-                    if active {
-                        theme::ACCENT_TEXT
-                    } else {
-                        theme::MUTED_TEXT
-                    },
-                )),
+            div()
+                .text_xs()
+                .flex_shrink_0()
+                .text_color(rgb(theme::MUTED_TEXT))
+                .child(label),
         )
         .child(
             div()
-                .text_sm()
-                .text_color(rgb(theme::MUTED_TEXT))
-                .child(detail),
+                .min_w_0()
+                .text_xs()
+                .font_medium()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_color(rgb(theme::TEXT))
+                .child(value),
         )
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::MUTED_TEXT))
-                        .child(updated),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(rgb(theme::PRIMARY))
-                        .child(kind),
-                ),
-        )
+        .into_any_element()
 }
 
-fn data_table(headers: [&str; 5], rows: &[[&str; 5]]) -> Div {
+fn simple_table(headers: &[&str], rows: &[Vec<String>]) -> Div {
     let mut table = card().v_flex().w_full().overflow_hidden();
     table = table.child(
         h_flex()
@@ -1424,16 +3657,27 @@ fn data_table(headers: [&str; 5], rows: &[[&str; 5]]) -> Div {
             .border_color(rgb(theme::BORDER))
             .px_4()
             .py_3()
-            .children(headers.into_iter().map(|header| {
+            .children(headers.iter().map(|header| {
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_xs()
                     .font_semibold()
                     .text_color(rgb(theme::MUTED_TEXT))
-                    .child(header.to_owned())
+                    .child((*header).to_owned())
             })),
     );
+    if rows.is_empty() {
+        return table.child(
+            div()
+                .w_full()
+                .px_4()
+                .py_6()
+                .text_sm()
+                .text_color(rgb(theme::MUTED_TEXT))
+                .child("暂无实时数据（请确认内核已启动并加载配置）"),
+        );
+    }
     for (index, row) in rows.iter().enumerate() {
         table = table.child(
             h_flex()
@@ -1451,25 +3695,35 @@ fn data_table(headers: [&str; 5], rows: &[[&str; 5]]) -> Div {
                         .text_ellipsis()
                         .text_sm()
                         .text_color(rgb(theme::TEXT))
-                        .child((*cell).to_owned())
+                        .child(cell.clone())
                 })),
         );
     }
     table
 }
 
-fn text_value(value: &'static str) -> AnyElement {
-    div()
-        .text_sm()
-        .font_medium()
-        .text_color(rgb(theme::TEXT))
-        .child(value)
+fn labeled_input(
+    input: &Entity<InputState>,
+    id: &'static str,
+    aria: &'static str,
+    width: f32,
+) -> AnyElement {
+    v_flex()
+        .w(px(width))
+        .gap_1()
+        .child(
+            Input::new(input)
+                .id(id)
+                .aria_label(aria)
+                .accessibility_id(id)
+                .h(px(38.)),
+        )
         .into_any_element()
 }
 
 fn setting_row(
     title: &'static str,
-    description: &'static str,
+    description: impl Into<SharedString>,
     control: AnyElement,
     divider: bool,
 ) -> Div {
@@ -1477,12 +3731,15 @@ fn setting_row(
         .w_full()
         .items_center()
         .justify_between()
+        .gap_4()
         .p_5()
         .when(divider, |this| {
             this.border_b_1().border_color(rgb(theme::BORDER))
         })
         .child(
             v_flex()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
                 .child(
                     div()
@@ -1495,7 +3752,7 @@ fn setting_row(
                     div()
                         .text_xs()
                         .text_color(rgb(theme::MUTED_TEXT))
-                        .child(description),
+                        .child(description.into()),
                 ),
         )
         .child(control)
