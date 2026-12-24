@@ -354,6 +354,36 @@ pub(crate) fn accessible_delay_label(delay_ms: Option<u32>, tested: bool) -> Str
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverviewDelayPresentation {
+    pub(crate) value: String,
+    pub(crate) caption: &'static str,
+    pub(crate) color: u32,
+}
+
+pub(crate) fn overview_delay_presentation(
+    delay_ms: Option<u32>,
+    tested: bool,
+) -> OverviewDelayPresentation {
+    match delay_ms {
+        Some(ms) => OverviewDelayPresentation {
+            value: ms.to_string(),
+            caption: "ms 延迟",
+            color: theme::ACCENT_BRIGHT,
+        },
+        None if tested => OverviewDelayPresentation {
+            value: "—".to_owned(),
+            caption: "超时",
+            color: 0xf87171,
+        },
+        None => OverviewDelayPresentation {
+            value: "—".to_owned(),
+            caption: "尚未测速",
+            color: 0x94a3b8,
+        },
+    }
+}
+
 struct LogEntry {
     stamp: String,
     level: &'static str,
@@ -1714,13 +1744,12 @@ impl AppView {
             (Some(group), None) => format!("{} · {}", group.name, group.group_type),
             (None, _) => "内核运行后自动加载策略组与节点".to_owned(),
         };
-        let delay_ms = node.and_then(|n| n.delay_ms);
-        let delay_text = delay_ms.map_or("—".to_owned(), |ms| format!("{ms}"));
-        let delay_color = if delay_ms.is_some() {
-            theme::ACCENT_BRIGHT
-        } else {
-            0x94a3b8
-        };
+        let delay_presentation = node.map_or_else(
+            || overview_delay_presentation(None, false),
+            |n| overview_delay_presentation(n.delay_ms, n.tested),
+        );
+        let delay_text = delay_presentation.value;
+        let delay_color = delay_presentation.color;
         let group_count = self.snapshot.proxies.groups.len();
         let selected_group_nodes = group.map_or(0, |g| g.nodes.len());
         let profile_name = self
@@ -1796,13 +1825,12 @@ impl AppView {
                                             .text_color(rgb(delay_color))
                                             .child(delay_text),
                                     )
-                                    .child(div().text_xs().text_color(rgb(LATENCY_COLORS)).child(
-                                        if delay_ms.is_some() {
-                                            "ms 延迟"
-                                        } else {
-                                            "尚未测速"
-                                        },
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(LATENCY_COLORS))
+                                            .child(delay_presentation.caption),
+                                    ),
                             )
                             .child(
                                 div()

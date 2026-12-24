@@ -18,8 +18,8 @@ use gpui_proxy_app_service::{
 
 use crate::ui::{
     ExitResolution, NodeSelectionState, SettingsPatchOrigin, accessible_delay_label, format_bytes,
-    resolve_exit_report, resolve_settings_save, validate_http_url, validate_port,
-    validate_subscription_url,
+    overview_delay_presentation, resolve_exit_report, resolve_settings_save, validate_http_url,
+    validate_port, validate_subscription_url,
 };
 
 #[test]
@@ -611,4 +611,19 @@ fn accessible_delay_label_reports_timeout_for_tested_timeout_node() {
     assert_eq!(accessible_delay_label(None, true), "超时");
     assert_eq!(accessible_delay_label(None, false), "未测速");
     assert_eq!(accessible_delay_label(Some(42), true), "42 毫秒");
+}
+
+#[test]
+fn selected_overview_distinguishes_tested_timeout_from_untested() {
+    let timeout = overview_delay_presentation(None, true);
+    assert_eq!(timeout.caption, "超时");
+    assert_ne!(timeout.caption, "尚未测速");
+
+    let untested = overview_delay_presentation(None, false);
+    assert_eq!(untested.caption, "尚未测速");
+    assert_ne!(timeout.color, untested.color);
+
+    let measured = overview_delay_presentation(Some(68), true);
+    assert_eq!(measured.value, "68");
+    assert_eq!(measured.caption, "ms 延迟");
 }

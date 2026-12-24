@@ -48,6 +48,11 @@ Rework checks run with no real HKCU changes and no external subscription contact
 - `GPUI_PROXY_TEST_CORE=<pinned mihomo.exe> cargo test --workspace --locked` (11 app tests, all workspace suites 0 failed)
 - Clean exit of the rework UI instance via global `Ctrl+Q` stopped both UI process and its `mihomo.exe` child with `last_exit_clean = true` and `system_proxy_enabled = false`.
 
+## Review round 2 localized fix
+
+- Selected-node overview now calls `overview_delay_presentation(n.delay_ms, n.tested)` (pure helper next to `accessible_delay_label`): `None` with `tested=true` renders `—` with caption `超时` in warm red (`0xf87171`), untested `None` keeps `尚未测速` in muted gray, and measured values render `<ms>` with `ms 延迟`. Regression `selected_overview_distinguishes_tested_timeout_from_untested` covers all three cases and distinct timeout/untested colors.
+- Locked app/workspace checks and clippy `-D warnings` rerun on the fix commit; no HKCU or external subscription contact.
+
 ## Platform and scope limitations
 
 - **Connections, rules, live traffic, and core log streams**: M5 `AppSnapshot` does not expose `/connections`, `/rules`, traffic rate/total sampling, or a core log stream, and `AppActorHandle` does not expose controller transport/secrets to the UI crate. These pages therefore render real core/port/group summary data and explicit capability notes instead of fabricated rows; the Logs page shows real redacted UI-session events. Filed a `tower.finding` (`AppActor snapshots lack connections, rules, live traffic, and core log streams`).
