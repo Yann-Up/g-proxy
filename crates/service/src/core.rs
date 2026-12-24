@@ -1629,10 +1629,8 @@ impl CoreActor {
                         st.last_error = None;
                     });
                     let old_cfg_gen = if let Some(inst) = self.running.as_mut() {
-                        let old = std::mem::replace(
-                            &mut inst.config_generation,
-                            config_gen_str.clone(),
-                        );
+                        let old =
+                            std::mem::replace(&mut inst.config_generation, config_gen_str.clone());
                         inst.mixed_port = mixed_target;
                         Some(old)
                     } else {

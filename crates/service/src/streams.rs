@@ -204,7 +204,14 @@ impl StreamRegistry {
         conn_id: Uuid,
         max_streams: usize,
         cmd: &SubscribeEventsCommand,
-    ) -> Result<(Vec<PreparedItem>, SubscribeEventsResult, SlotReservationGuard), ServiceError> {
+    ) -> Result<
+        (
+            Vec<PreparedItem>,
+            SubscribeEventsResult,
+            SlotReservationGuard,
+        ),
+        ServiceError,
+    > {
         let mut items: Vec<PreparedItem> = Vec::with_capacity(cmd.streams.len());
         {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -571,7 +578,9 @@ mod tests {
                 .expect("sink exited without hanging on lost wakeup")
                 .expect("sink task did not panic");
             let mut saw_end = false;
-            while let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            while let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
                 if let ServerFrame::Event(env) = frame
                     && matches!(
                         env.event,
@@ -583,7 +592,10 @@ mod tests {
                     saw_end = true;
                 }
             }
-            assert!(saw_end, "expected terminal StreamEnded frame on iteration {iteration}");
+            assert!(
+                saw_end,
+                "expected terminal StreamEnded frame on iteration {iteration}"
+            );
         }
     }
 

@@ -97,7 +97,9 @@ pub fn parse_service_main_args(
     let pipe_norm = normalize_pipe_name(&pipe_name);
     let prod_pipe_norm = normalize_pipe_name(production_pipe_name);
     if pipe_norm.is_empty() || !pipe_norm.starts_with(r"\\.\pipe\") {
-        return Err(format!("--pipe-name must be a local pipe path \\\\.\\pipe\\<name>: {pipe_name}"));
+        return Err(format!(
+            "--pipe-name must be a local pipe path \\\\.\\pipe\\<name>: {pipe_name}"
+        ));
     }
     if pipe_norm.eq_ignore_ascii_case(&prod_pipe_norm)
         || pipe_norm
@@ -126,18 +128,21 @@ pub fn parse_service_main_args(
     verify_no_reparse_points(&core_path)
         .map_err(|e| format!("--core-exe path/reparse validation failed: {e}"))?;
     if !core_path.is_file() {
-        return Err(format!("--core-exe is not an existing file: {}", core_path.display()));
+        return Err(format!(
+            "--core-exe is not an existing file: {}",
+            core_path.display()
+        ));
     }
 
-    if let Some(ref s) = sid {
-        if !is_strict_sid_string(s) {
-            return Err("--authorized-sid must be a strict numeric SID".to_string());
-        }
+    if let Some(ref s) = sid
+        && !is_strict_sid_string(s)
+    {
+        return Err("--authorized-sid must be a strict numeric SID".to_string());
     }
-    if let Some(ref h) = core_sha256 {
-        if !is_valid_sha256_hex(h) {
-            return Err("--core-sha256 must be 64 hex characters".to_string());
-        }
+    if let Some(ref h) = core_sha256
+        && !is_valid_sha256_hex(h)
+    {
+        return Err("--core-sha256 must be 64 hex characters".to_string());
     }
 
     Ok(ServiceMainMode::Diagnostic(DiagnosticConsoleConfig {
@@ -164,7 +169,10 @@ fn normalize_pipe_name(raw: &str) -> String {
         return t.to_string();
     }
     if t.starts_with(r"\\") {
-        return format!(r"\\.\pipe\{}", t.trim_start_matches('\\').trim_start_matches("pipe\\"));
+        return format!(
+            r"\\.\pipe\{}",
+            t.trim_start_matches('\\').trim_start_matches("pipe\\")
+        );
     }
     format!(r"\\.\pipe\{t}")
 }
@@ -197,31 +205,53 @@ mod tests {
             ServiceMainMode::Scm
         );
         // --console without explicit pipe name is unguarded -> rejected.
-        assert!(parse_service_main_args(
-            &args(&["--console", "--data-dir", r"D:\diag", "--core-exe", r"D:\core\mihomo.exe"]),
-            Some(prod_data),
-            prod_pipe,
-        )
-        .is_err());
+        assert!(
+            parse_service_main_args(
+                &args(&[
+                    "--console",
+                    "--data-dir",
+                    r"D:\diag",
+                    "--core-exe",
+                    r"D:\core\mihomo.exe"
+                ]),
+                Some(prod_data),
+                prod_pipe,
+            )
+            .is_err()
+        );
         // Production pipe name is rejected even when explicitly supplied.
-        assert!(parse_service_main_args(
-            &args(&[
-                "--console", "--data-dir", r"D:\diag", "--core-exe", r"D:\core\mihomo.exe",
-                "--pipe-name", prod_pipe
-            ]),
-            Some(prod_data),
-            prod_pipe,
-        )
-        .is_err());
+        assert!(
+            parse_service_main_args(
+                &args(&[
+                    "--console",
+                    "--data-dir",
+                    r"D:\diag",
+                    "--core-exe",
+                    r"D:\core\mihomo.exe",
+                    "--pipe-name",
+                    prod_pipe
+                ]),
+                Some(prod_data),
+                prod_pipe,
+            )
+            .is_err()
+        );
         // Production data root overlap is rejected.
-        assert!(parse_service_main_args(
-            &args(&[
-                "--console", "--data-dir", r"C:\ProgramData\gpui-proxy\service\runtime",
-                "--core-exe", r"D:\core\mihomo.exe", "--pipe-name", r"\\.\pipe\dev-only"
-            ]),
-            Some(prod_data),
-            prod_pipe,
-        )
-        .is_err());
+        assert!(
+            parse_service_main_args(
+                &args(&[
+                    "--console",
+                    "--data-dir",
+                    r"C:\ProgramData\gpui-proxy\service\runtime",
+                    "--core-exe",
+                    r"D:\core\mihomo.exe",
+                    "--pipe-name",
+                    r"\\.\pipe\dev-only"
+                ]),
+                Some(prod_data),
+                prod_pipe,
+            )
+            .is_err()
+        );
     }
 }

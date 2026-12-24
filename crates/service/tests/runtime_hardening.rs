@@ -49,10 +49,7 @@ async fn apply_config_swaps_protected_generation_set_and_stop_releases_it() {
     assert_eq!(host.protected_config_generations(), vec![g1_str.clone()]);
 
     // First hot apply: new generation protected, previous generation unprotected.
-    let yaml2 = format!(
-        "{}\n# hot-apply-generation-2\n",
-        basic_semantic_yaml()
-    );
+    let yaml2 = format!("{}\n# hot-apply-generation-2\n", basic_semantic_yaml());
     let applied = host
         .handle_request(ServiceRequest::new(apply_cmd(
             Uuid::new_v4(),
@@ -80,10 +77,7 @@ async fn apply_config_swaps_protected_generation_set_and_stop_releases_it() {
     );
 
     // Second hot apply must not leak an accumulating set of protected generations either.
-    let yaml3 = format!(
-        "{}\n# hot-apply-generation-3\n",
-        basic_semantic_yaml()
-    );
+    let yaml3 = format!("{}\n# hot-apply-generation-3\n", basic_semantic_yaml());
     let applied2 = host
         .handle_request(ServiceRequest::new(apply_cmd(
             Uuid::new_v4(),
@@ -149,7 +143,10 @@ fn protected_mode_missing_or_tampered_core_hash_rejected() {
         .with_enforce_binary_boundary(true)
         .with_enforce_acl(true)
         .with_expected_core_sha256(None);
-    let err = prod_missing_pin.verify_runtime_core_boundary().unwrap_err().to_string();
+    let err = prod_missing_pin
+        .verify_runtime_core_boundary()
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("core_sha256 is not configured"), "{err}");
 }
 

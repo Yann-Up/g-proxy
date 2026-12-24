@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use gpui_proxy_platform::privilege::{
     AclSnapshot, AclTarget, ServiceBinaryKind, ServicePaths, ancestor_paths_through,
-    evaluate_ancestor_chain, evaluate_protected_acl, is_user_writable_location, is_valid_sha256_hex,
-    paths_lexically_equal, read_path_acl, validate_absolute_disk_path, validate_service_binary,
-    verify_no_reparse_points, verify_sha256_hex,
+    evaluate_ancestor_chain, evaluate_protected_acl, is_user_writable_location,
+    is_valid_sha256_hex, paths_lexically_equal, read_path_acl, validate_absolute_disk_path,
+    validate_service_binary, verify_no_reparse_points, verify_sha256_hex,
 };
 
 use crate::config::{HostOptions, service_runtime_acl_policy};
@@ -113,8 +113,9 @@ pub fn verify_core_ancestor_acls(core_exe: &Path) -> Result<(), HostError> {
         .map_err(|e| HostError::CoreBoundary(format!("ancestor enumeration: {e}")))?;
     let mut chain: Vec<(PathBuf, AclSnapshot)> = Vec::with_capacity(dirs.len());
     for dir in dirs {
-        verify_no_reparse_points(&dir)
-            .map_err(|e| HostError::CoreBoundary(format!("ancestor reparse {}: {e}", dir.display())))?;
+        verify_no_reparse_points(&dir).map_err(|e| {
+            HostError::CoreBoundary(format!("ancestor reparse {}: {e}", dir.display()))
+        })?;
         let snap = read_path_acl(&dir).map_err(|e| {
             HostError::CoreBoundary(format!("ancestor ACL read {}: {e}", dir.display()))
         })?;
@@ -146,7 +147,9 @@ fn is_under(root: &Path, path: &Path) -> bool {
     let prefix = format!("{r_trim}\\");
     p.len() > prefix.len()
         && p[..prefix.len()].eq_ignore_ascii_case(&prefix)
-        && p.get(..3).unwrap_or_default().eq_ignore_ascii_case(&r[..r.len().min(3)])
+        && p.get(..3)
+            .unwrap_or_default()
+            .eq_ignore_ascii_case(&r[..r.len().min(3)])
 }
 
 #[cfg(test)]
@@ -159,8 +162,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let core = tmp.path().join("mihomo.exe");
         std::fs::write(&core, b"not a real binary").unwrap();
-        let opts = HostOptions::for_testing(tmp.path().join("data"), &core, r"\\.\pipe\test-pin", "S-1-5-18")
-            .with_expected_core_sha256(None);
+        let opts = HostOptions::for_testing(
+            tmp.path().join("data"),
+            &core,
+            r"\\.\pipe\test-pin",
+            "S-1-5-18",
+        )
+        .with_expected_core_sha256(None);
         assert!(opts.verify_runtime_core_boundary().is_ok());
         let opts = opts
             .with_enforce_binary_boundary(true)
@@ -191,7 +199,10 @@ mod tests {
         }
         assert!(evaluate_ancestor_chain(&chain, &pf).is_ok());
         let attacker = "S-1-5-21-1000-2000-3000-1001";
-        chain[2].1.entries.push(AceEntry::allowed(attacker, 0x0000_0002));
+        chain[2]
+            .1
+            .entries
+            .push(AceEntry::allowed(attacker, 0x0000_0002));
         assert!(evaluate_ancestor_chain(&chain, &pf).is_err());
     }
 }

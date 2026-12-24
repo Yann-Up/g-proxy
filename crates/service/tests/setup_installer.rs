@@ -1,6 +1,8 @@
 use std::fs;
-use std::path::{PathBuf};
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::time::Duration;
 
 use gpui_proxy_platform::privilege::{
     CreateServiceParams, ScmBackend, ServiceConfigInfo, ServicePaths, ServiceState,
@@ -8,8 +10,9 @@ use gpui_proxy_platform::privilege::{
 };
 use service_host::setup::{
     EXIT_ABORT_BEFORE_COMMIT, EXIT_CORE_STILL_RUNNING, EXIT_FOREIGN_SCM, EXIT_HASH_MISMATCH,
-    EXIT_INVALID_ARGS, EXIT_OK, EXIT_ROLLED_BACK, EXIT_SCM_DELETE_FAILED, EXIT_UNINSTALL_STOP_FAILED,
-    SetupAction, SetupContext, SetupFaultPoint, SetupOptions, parse_setup_args, run_setup,
+    EXIT_INVALID_ARGS, EXIT_LOCK_TIMEOUT, EXIT_OK, EXIT_ROLLED_BACK, EXIT_SCM_DELETE_FAILED,
+    EXIT_UNINSTALL_FILES_FAILED, EXIT_UNINSTALL_STOP_FAILED, SetupAction, SetupContext,
+    SetupFaultPoint, SetupOptions, parse_setup_args, run_setup,
 };
 
 const TEST_SID: &str = "S-1-5-21-1000-2000-3000-1005";
@@ -23,17 +26,20 @@ struct MockState {
     fail_create: bool,
     fail_stop: bool,
     fail_delete: bool,
+    fail_change_start_type: bool,
     delete_pending: bool,
 }
 
 struct MockScm {
-    inner: Mutex<MockState>,
+    inner: Arc<Mutex<MockState>>,
+    start_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    stop_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl MockScm {
     fn new() -> Self {
         Self {
-            inner: Mutex::new(MockState {
+            inner: Arc::new(Mutex::new(MockState {
                 exists: false,
                 binary_path: String::new(),
                 service_type: 16,
@@ -42,9 +48,27 @@ impl MockScm {
                 fail_create: false,
                 fail_stop: false,
                 fail_delete: false,
+                fail_change_start_type: false,
                 delete_pending: false,
-            }),
+            })),
+            start_hook: None,
+            stop_hook: None,
         }
+    }
+}
+
+fn make_ctx<'a>(paths: ServicePaths, scm: &'a MockScm, exe_dir: PathBuf) -> SetupContext<'a> {
+    let shared = scm.inner.clone();
+    SetupContext {
+        update_start_type: Some(Arc::new(move |st| {
+            let mut s = shared.lock().unwrap();
+            if s.fail_change_start_type {
+                return Err(5);
+            }
+            s.start_type = st;
+            Ok(())
+        })),
+        ..SetupContext::for_test(paths, scm, exe_dir)
     }
 }
 
@@ -76,19 +100,31 @@ impl ScmBackend for MockScm {
     }
 
     fn start_service(&self, _name: &str) -> Result<(), u32> {
+        if let Some(hook) = &self.start_hook {
+            hook();
+        }
         let mut s = self.inner.lock().unwrap();
         if !s.exists {
             return Err(1060);
+        }
+        if s.start_type == 4 {
+            return Err(1058);
         }
         s.state = ServiceState::Running;
         Ok(())
     }
 
     fn stop_service(&self, _name: &str) -> Result<(), u32> {
-        let mut s = self.inner.lock().unwrap();
-        if s.fail_stop {
-            return Err(5);
+        {
+            let s = self.inner.lock().unwrap();
+            if s.fail_stop {
+                return Err(5);
+            }
         }
+        if let Some(hook) = &self.stop_hook {
+            hook();
+        }
+        let mut s = self.inner.lock().unwrap();
         s.state = ServiceState::Stopped;
         Ok(())
     }
@@ -100,7 +136,11 @@ impl ScmBackend for MockScm {
         }
         Ok(ServiceStatusInfo {
             state: s.state,
-            process_id: if s.state == ServiceState::Running { 4242 } else { 0 },
+            process_id: if s.state == ServiceState::Running {
+                4242
+            } else {
+                0
+            },
             win32_exit_code: 0,
             service_specific_exit_code: 0,
             controls_accepted: 1,
@@ -253,15 +293,29 @@ fn cli_parses_verbs_equals_forms_and_rejects_invalid() {
     assert!(parse_setup_args(&[]).is_err());
     assert!(parse_setup_args(&["--install-service".into(), "--uninstall-service".into()]).is_err());
     assert!(parse_setup_args(&["--bogus".into()]).is_err());
-    assert!(parse_setup_args(&["--install-service".into(), "--authorized-user-sid".into(), "not-a-sid".into()]).is_err());
-    assert!(parse_setup_args(&["--install-service".into(), "--stop-timeout-sec".into(), "9999".into()]).is_err());
+    assert!(
+        parse_setup_args(&[
+            "--install-service".into(),
+            "--authorized-user-sid".into(),
+            "not-a-sid".into()
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_setup_args(&[
+            "--install-service".into(),
+            "--stop-timeout-sec".into(),
+            "9999".into()
+        ])
+        .is_err()
+    );
 }
 
 #[test]
 fn install_writes_pinned_hash_settings_and_starts_scm() {
     let fx = Fixture::new();
     let scm = MockScm::new();
-    let ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
     let rep = run_setup(&fx.opts(SetupAction::Install), &ctx);
     assert_eq!(rep.exit_code, EXIT_OK, "report: {}", rep.json_compact());
     assert_eq!(rep.get_str("status"), Some("succeeded"));
@@ -284,7 +338,10 @@ fn install_writes_pinned_hash_settings_and_starts_scm() {
     let s = scm.inner.lock().unwrap();
     assert!(s.exists);
     assert_eq!(s.state, ServiceState::Running);
-    assert_eq!(s.binary_path, format!("\"{}\"", fx.paths.service_exe.display()));
+    assert_eq!(
+        s.binary_path,
+        format!("\"{}\"", fx.paths.service_exe.display())
+    );
 }
 
 #[test]
@@ -295,10 +352,18 @@ fn manifest_hash_mismatch_exits_20_without_touching_target() {
     // Tamper with core payload after manifest generation.
     fs::write(fx.payload_dir.join("mihomo.exe"), b"tampered-core-payload").unwrap();
 
-    let ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
     let rep = run_setup(&fx.opts(SetupAction::Upgrade), &ctx);
-    assert_eq!(rep.exit_code, EXIT_HASH_MISMATCH, "report: {}", rep.json_compact());
-    assert_eq!(fs::read(&fx.paths.service_exe).unwrap(), b"old-service-binary");
+    assert_eq!(
+        rep.exit_code,
+        EXIT_HASH_MISMATCH,
+        "report: {}",
+        rep.json_compact()
+    );
+    assert_eq!(
+        fs::read(&fx.paths.service_exe).unwrap(),
+        b"old-service-binary"
+    );
     assert_eq!(fs::read(&fx.paths.core_exe).unwrap(), b"old-core-binary");
 }
 
@@ -309,18 +374,28 @@ fn foreign_scm_registration_rejected_for_install_and_uninstall() {
     seed_old_target_and_scm(&fx, &scm, true);
     scm.inner.lock().unwrap().binary_path = r#""C:\evil\other.exe""#.to_string();
 
-    let ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
     let rep = run_setup(&fx.opts(SetupAction::Install), &ctx);
     assert_eq!(rep.exit_code, EXIT_FOREIGN_SCM);
-    assert_eq!(rep.value["refusedForeignRegistration"], serde_json::json!(true));
+    assert_eq!(
+        rep.value["refusedForeignRegistration"],
+        serde_json::json!(true)
+    );
 
     let rep_u = run_setup(&fx.opts(SetupAction::Uninstall), &ctx);
     assert_eq!(rep_u.exit_code, EXIT_FOREIGN_SCM);
     let s = scm.inner.lock().unwrap();
     assert!(s.exists, "foreign service must not be deleted");
-    assert_eq!(s.state, ServiceState::Running, "foreign service must not be stopped");
+    assert_eq!(
+        s.state,
+        ServiceState::Running,
+        "foreign service must not be stopped"
+    );
     drop(s);
-    assert_eq!(fs::read(&fx.paths.service_exe).unwrap(), b"old-service-binary");
+    assert_eq!(
+        fs::read(&fx.paths.service_exe).unwrap(),
+        b"old-service-binary"
+    );
 }
 
 #[test]
@@ -331,24 +406,39 @@ fn pre_commit_fault_keeps_prior_state_and_post_commit_fault_rolls_back_verified(
     let old_core_hash = sha256_file(&fx.paths.core_exe).unwrap();
 
     let opts = fx.opts(SetupAction::Upgrade);
-    let mut ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let mut ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
     ctx.fault_point = Some(SetupFaultPoint::AfterStaging);
     let rep_pre = run_setup(&opts, &ctx);
-    assert_eq!(rep_pre.exit_code, EXIT_ABORT_BEFORE_COMMIT, "{}", rep_pre.json_compact());
+    assert_eq!(
+        rep_pre.exit_code,
+        EXIT_ABORT_BEFORE_COMMIT,
+        "{}",
+        rep_pre.json_compact()
+    );
     assert_eq!(fs::read(&fx.paths.core_exe).unwrap(), b"old-core-binary");
     assert_eq!(scm.inner.lock().unwrap().state, ServiceState::Running);
 
     ctx.fault_point = Some(SetupFaultPoint::AfterBinaryCommit);
     let rep_post = run_setup(&opts, &ctx);
-    assert_eq!(rep_post.exit_code, EXIT_ROLLED_BACK, "{}", rep_post.json_compact());
+    assert_eq!(
+        rep_post.exit_code,
+        EXIT_ROLLED_BACK,
+        "{}",
+        rep_post.json_compact()
+    );
     assert_eq!(rep_post.value["rolledBack"], serde_json::json!(true));
-    assert_eq!(fs::read(&fx.paths.service_exe).unwrap(), b"old-service-binary");
+    assert_eq!(
+        fs::read(&fx.paths.service_exe).unwrap(),
+        b"old-service-binary"
+    );
     assert_eq!(fs::read(&fx.paths.core_exe).unwrap(), b"old-core-binary");
     assert_eq!(sha256_file(&fx.paths.core_exe).unwrap(), old_core_hash);
     let restored_settings: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&fx.paths.settings_file).unwrap()).unwrap();
     assert_eq!(
-        restored_settings.get("service_version").and_then(|v| v.as_str()),
+        restored_settings
+            .get("service_version")
+            .and_then(|v| v.as_str()),
         Some("0.0.1-old")
     );
     assert_eq!(scm.inner.lock().unwrap().state, ServiceState::Running);
@@ -358,11 +448,14 @@ fn pre_commit_fault_keeps_prior_state_and_post_commit_fault_rolls_back_verified(
 fn uninstall_verifies_stop_core_exit_delete_and_preserves_data_by_default() {
     let fx = Fixture::new();
     let scm = MockScm::new();
-    let ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
-    assert_eq!(run_setup(&fx.opts(SetupAction::Install), &ctx).exit_code, EXIT_OK);
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    assert_eq!(
+        run_setup(&fx.opts(SetupAction::Install), &ctx).exit_code,
+        EXIT_OK
+    );
 
     // 1. Core process still running blocks uninstall with exit 50.
-    let mut busy_ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let mut busy_ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
     busy_ctx.core_process_running = Some(std::sync::Arc::new(|_| true));
     let rep_busy = run_setup(&fx.opts(SetupAction::Uninstall), &busy_ctx);
     assert_eq!(rep_busy.exit_code, EXIT_UNINSTALL_STOP_FAILED);
@@ -370,7 +463,7 @@ fn uninstall_verifies_stop_core_exit_delete_and_preserves_data_by_default() {
     assert!(fx.paths.service_exe.exists());
 
     // 2. DeleteService failure exits 53 and keeps binaries.
-    let fail_del_ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let fail_del_ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
     scm.inner.lock().unwrap().fail_delete = true;
     let rep_del = run_setup(&fx.opts(SetupAction::Uninstall), &fail_del_ctx);
     assert_eq!(rep_del.exit_code, EXIT_SCM_DELETE_FAILED);
@@ -384,7 +477,10 @@ fn uninstall_verifies_stop_core_exit_delete_and_preserves_data_by_default() {
     assert!(!scm.inner.lock().unwrap().exists);
     assert!(!fx.paths.service_exe.exists());
     assert!(!fx.paths.core_exe.exists());
-    assert!(fx.paths.settings_file.exists(), "settings preserved by default");
+    assert!(
+        fx.paths.settings_file.exists(),
+        "settings preserved by default"
+    );
 
     // 4. Uninstall when already absent is idempotent success.
     let rep_absent = run_setup(&fx.opts(SetupAction::Uninstall), &ctx);
@@ -402,7 +498,7 @@ fn payload_without_manifest_uses_resources_core_and_computes_core_pin() {
     let core_sha = sha256_file(&res_core_dir.join("mihomo.exe")).unwrap();
 
     let scm = MockScm::new();
-    let ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
     let rep = run_setup(&fx.opts(SetupAction::Install), &ctx);
     assert_eq!(rep.exit_code, EXIT_OK, "{}", rep.json_compact());
     let settings: serde_json::Value =
@@ -456,11 +552,291 @@ fn core_still_running_blocks_replacing_binaries() {
     let fx = Fixture::new();
     let scm = MockScm::new();
     seed_old_target_and_scm(&fx, &scm, true);
-    let mut ctx = SetupContext::for_test(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let mut ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
     ctx.core_process_running = Some(std::sync::Arc::new(|_| true));
     let mut opts = fx.opts(SetupAction::Upgrade);
     opts.stop_timeout_sec = 1;
     let rep = run_setup(&opts, &ctx);
-    assert_eq!(rep.exit_code, EXIT_CORE_STILL_RUNNING, "{}", rep.json_compact());
+    assert_eq!(
+        rep.exit_code,
+        EXIT_CORE_STILL_RUNNING,
+        "{}",
+        rep.json_compact()
+    );
     assert_eq!(fs::read(&fx.paths.core_exe).unwrap(), b"old-core-binary");
+}
+
+#[test]
+fn uninstall_cannot_interleave_with_upgrade_rollback_barrier() {
+    let fx = Fixture::new();
+    let mut scm = MockScm::new();
+    seed_old_target_and_scm(&fx, &scm, true);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let fired = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let b2 = barrier.clone();
+    scm.start_hook = Some(Arc::new(move || {
+        if fired
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            tx.send(()).unwrap();
+            b2.wait();
+        }
+    }));
+
+    let upgrade_opts = fx.opts(SetupAction::Upgrade);
+    std::thread::scope(|s| {
+        let upgrade_handle = s.spawn(|| {
+            let mut ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+            ctx.fault_point = Some(SetupFaultPoint::AfterBinaryCommit);
+            run_setup(&upgrade_opts, &ctx)
+        });
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("upgrade reached rollback start_service while holding mutex");
+
+        // Concurrent uninstall attempts to delete SCM/binaries/.backup while upgrade is paused.
+        let mut uninstall_ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        uninstall_ctx.lock_timeout_ms = 200;
+        let rep_u = run_setup(&fx.opts(SetupAction::Uninstall), &uninstall_ctx);
+        assert_eq!(
+            rep_u.exit_code,
+            EXIT_LOCK_TIMEOUT,
+            "concurrent uninstall must time out on setup mutex, got: {}",
+            rep_u.json_compact()
+        );
+        assert!(
+            scm.inner.lock().unwrap().exists,
+            "uninstall must not delete SCM while blocked"
+        );
+
+        barrier.wait();
+        let rep_upgrade = upgrade_handle.join().unwrap();
+        assert_eq!(
+            rep_upgrade.exit_code,
+            EXIT_ROLLED_BACK,
+            "upgrade rollback must still succeed from intact backup: {}",
+            rep_upgrade.json_compact()
+        );
+    });
+
+    let state = scm.inner.lock().unwrap();
+    assert!(state.exists);
+    assert_eq!(state.state, ServiceState::Running);
+    drop(state);
+    assert_eq!(
+        fs::read(&fx.paths.service_exe).unwrap(),
+        b"old-service-binary"
+    );
+    assert_eq!(fs::read(&fx.paths.core_exe).unwrap(), b"old-core-binary");
+    let leftovers: Vec<_> = fs::read_dir(&fx.paths.install_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".backup-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no backup dirs left after verified rollback"
+    );
+}
+
+#[test]
+fn uninstall_holds_same_mutex_against_concurrent_install_barrier() {
+    let fx = Fixture::new();
+    let mut scm = MockScm::new();
+    seed_old_target_and_scm(&fx, &scm, true);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let fired = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let b2 = barrier.clone();
+    scm.stop_hook = Some(Arc::new(move || {
+        if fired
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            tx.send(()).unwrap();
+            b2.wait();
+        }
+    }));
+
+    std::thread::scope(|s| {
+        let uninstall_handle = s.spawn(|| {
+            let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+            run_setup(&fx.opts(SetupAction::Uninstall), &ctx)
+        });
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("uninstall reached stop_service while holding mutex");
+
+        let mut install_ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        install_ctx.lock_timeout_ms = 200;
+        let rep_i = run_setup(&fx.opts(SetupAction::Install), &install_ctx);
+        assert_eq!(
+            rep_i.exit_code, EXIT_LOCK_TIMEOUT,
+            "install must serialize behind uninstall"
+        );
+        assert!(
+            fx.paths.service_exe.exists(),
+            "install did not touch binaries"
+        );
+
+        barrier.wait();
+        let rep_u = uninstall_handle.join().unwrap();
+        assert_eq!(rep_u.exit_code, EXIT_OK, "{}", rep_u.json_compact());
+    });
+}
+
+#[test]
+fn repair_and_upgrade_restore_manual_and_disabled_to_automatic() {
+    for initial_start in [3u32, 4u32] {
+        for action in [SetupAction::Repair, SetupAction::Upgrade] {
+            let fx = Fixture::new();
+            let scm = MockScm::new();
+            seed_old_target_and_scm(&fx, &scm, false);
+            scm.inner.lock().unwrap().start_type = initial_start;
+
+            let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+            let rep = run_setup(&fx.opts(action), &ctx);
+            assert_eq!(
+                rep.exit_code,
+                EXIT_OK,
+                "start={initial_start} report={}",
+                rep.json_compact()
+            );
+            let s = scm.inner.lock().unwrap();
+            assert_eq!(
+                s.start_type, 2,
+                "start_type must be restored to SERVICE_AUTO_START (2)"
+            );
+            assert_eq!(s.state, ServiceState::Running);
+        }
+    }
+}
+
+#[test]
+fn start_type_change_failure_and_post_change_fault_restore_prior_type() {
+    // 1. Backend rejects start_type update -> non-zero and original Manual start_type preserved.
+    {
+        let fx = Fixture::new();
+        let scm = MockScm::new();
+        seed_old_target_and_scm(&fx, &scm, false);
+        {
+            let mut s = scm.inner.lock().unwrap();
+            s.start_type = 3;
+            s.fail_change_start_type = true;
+        }
+        let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        let rep = run_setup(&fx.opts(SetupAction::Repair), &ctx);
+        assert_ne!(rep.exit_code, EXIT_OK);
+        assert_eq!(scm.inner.lock().unwrap().start_type, 3);
+        assert_eq!(
+            fs::read(&fx.paths.service_exe).unwrap(),
+            b"old-service-binary"
+        );
+    }
+
+    // 2. start_type updated to Automatic, then fault before start -> rollback restores Manual(3).
+    {
+        let fx = Fixture::new();
+        let scm = MockScm::new();
+        seed_old_target_and_scm(&fx, &scm, false);
+        scm.inner.lock().unwrap().start_type = 3;
+        let mut ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        ctx.fault_point = Some(SetupFaultPoint::BeforeServiceStart);
+        let rep = run_setup(&fx.opts(SetupAction::Repair), &ctx);
+        assert_eq!(rep.exit_code, EXIT_ROLLED_BACK, "{}", rep.json_compact());
+        assert_eq!(scm.inner.lock().unwrap().start_type, 3);
+    }
+}
+
+fn open_locked_no_share(path: &std::path::Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+        .expect("open exclusive lock handle")
+}
+
+#[test]
+fn remove_service_data_lock_failures_report_nonzero_and_per_path_truth() {
+    // 1. settings.json exclusively locked -> removed SCM/binaries but exit 54, settings preserved truthfully.
+    {
+        let fx = Fixture::new();
+        let scm = MockScm::new();
+        let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        assert_eq!(
+            run_setup(&fx.opts(SetupAction::Install), &ctx).exit_code,
+            EXIT_OK
+        );
+
+        let lock = open_locked_no_share(&fx.paths.settings_file);
+        let mut opts = fx.opts(SetupAction::Uninstall);
+        opts.remove_service_data = true;
+        let rep = run_setup(&opts, &ctx);
+        assert_eq!(
+            rep.exit_code,
+            EXIT_UNINSTALL_FILES_FAILED,
+            "{}",
+            rep.json_compact()
+        );
+        assert_eq!(rep.get_str("status"), Some("uninstall_partial"));
+        assert_eq!(rep.value["serviceInstalled"], serde_json::json!(false));
+        assert_eq!(rep.value["binariesRemoved"], serde_json::json!(true));
+        assert_eq!(rep.value["serviceDataPreserved"], serde_json::json!(true));
+        assert_eq!(rep.value["settingsPresent"], serde_json::json!(true));
+        assert_eq!(rep.value["runtimeDataPresent"], serde_json::json!(false));
+        assert_eq!(rep.value["providersDataPresent"], serde_json::json!(false));
+        assert!(fx.paths.settings_file.exists());
+        drop(lock);
+    }
+
+    // 2. settings deleted successfully but runtime/ subdirectory locked -> must NOT report serviceDataPreserved=false.
+    {
+        let fx = Fixture::new();
+        let scm = MockScm::new();
+        let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        assert_eq!(
+            run_setup(&fx.opts(SetupAction::Install), &ctx).exit_code,
+            EXIT_OK
+        );
+        fs::create_dir_all(&fx.paths.runtime_dir).unwrap();
+        let inner_file = fx.paths.runtime_dir.join("busy-state.bin");
+        fs::write(&inner_file, b"busy").unwrap();
+
+        let lock = open_locked_no_share(&inner_file);
+        let mut opts = fx.opts(SetupAction::Uninstall);
+        opts.remove_service_data = true;
+        let rep = run_setup(&opts, &ctx);
+        assert_eq!(
+            rep.exit_code,
+            EXIT_UNINSTALL_FILES_FAILED,
+            "{}",
+            rep.json_compact()
+        );
+        assert_eq!(rep.value["settingsPresent"], serde_json::json!(false));
+        assert_eq!(rep.value["runtimeDataPresent"], serde_json::json!(true));
+        assert_eq!(rep.value["providersDataPresent"], serde_json::json!(false));
+        assert_eq!(
+            rep.value["serviceDataPreserved"],
+            serde_json::json!(true),
+            "remaining runtime data must be reported as preserved, not hidden"
+        );
+        assert!(fx.paths.runtime_dir.exists());
+        drop(lock);
+
+        // 3. Once lock released, uninstall --remove-service-data removes everything cleanly.
+        let rep_clean = run_setup(&opts, &ctx);
+        assert_eq!(rep_clean.exit_code, EXIT_OK, "{}", rep_clean.json_compact());
+        assert_eq!(
+            rep_clean.value["serviceDataPreserved"],
+            serde_json::json!(false)
+        );
+        assert!(!fx.paths.runtime_dir.exists());
+        assert!(!fx.paths.settings_file.exists());
+    }
 }

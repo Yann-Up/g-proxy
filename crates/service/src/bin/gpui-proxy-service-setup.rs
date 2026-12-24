@@ -5,8 +5,9 @@ use std::process;
 
 use gpui_proxy_platform::privilege::{ServicePaths, WindowsScmBackend};
 use service_host::setup::{
-    EXIT_ELEVATION_LAUNCH_FAILED, EXIT_INVALID_ARGS, EXIT_NOT_ELEVATED, SetupContext, SetupOptions,
-    SETUP_USAGE, elevate_self_and_wait, emit_report, is_process_elevated, parse_setup_args, run_setup,
+    EXIT_ELEVATION_LAUNCH_FAILED, EXIT_INVALID_ARGS, EXIT_NOT_ELEVATED, SETUP_USAGE, SetupContext,
+    SetupOptions, elevate_self_and_wait, emit_report, is_process_elevated, parse_setup_args,
+    run_setup,
 };
 
 fn main() {

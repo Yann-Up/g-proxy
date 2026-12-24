@@ -12,29 +12,37 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_proxy_platform::privilege::{
-    AclTarget, CreateServiceParams, ProtectedAclPolicy, ScmBackend, SERVICE_DISPLAY_NAME,
-    SERVICE_NAME, ServiceConfigInfo, ServicePaths, ServiceStartType, ServiceState,
-    ServiceStatusInfo, apply_protected_dacl, evaluate_protected_acl, is_strict_sid_string,
-    is_user_writable_location, is_valid_sha256_hex, paths_lexically_equal,
-    quote_executable_command, quote_windows_args, read_path_acl, service_binary_dacl_sddl,
-    service_runtime_dacl_sddl, sha256_file, validate_absolute_disk_path, verify_no_reparse_points,
+    AclTarget, CreateServiceParams, ProtectedAclPolicy, SERVICE_DISPLAY_NAME, SERVICE_NAME,
+    ScmBackend, ServiceConfigInfo, ServicePaths, ServiceStartType, ServiceState, ServiceStatusInfo,
+    apply_protected_dacl, evaluate_protected_acl, is_strict_sid_string, is_user_writable_location,
+    is_valid_sha256_hex, paths_lexically_equal, quote_executable_command, quote_windows_args,
+    read_path_acl, service_binary_dacl_sddl, service_runtime_dacl_sddl, sha256_file,
+    validate_absolute_disk_path, verify_no_reparse_points,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use service_ipc::redact::redact_log_line;
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Services::SERVICE_WIN32_OWN_PROCESS;
+use windows_sys::Win32::System::Services::{
+    ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_HANDLE,
+    SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_NO_CHANGE, SERVICE_WIN32_OWN_PROCESS,
+};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ReleaseMutex, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ReleaseMutex,
+    WaitForSingleObject,
 };
 
 use crate::config::{SERVICE_CONFIG_VERSION, ServiceConfigFile};
@@ -122,10 +130,10 @@ pub fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
     let mut delete_timeout_sec = 20u64;
 
     let set_action = |slot: &mut Option<SetupAction>, a: SetupAction| -> Result<(), String> {
-        if let Some(prev) = slot {
-            if *prev != a {
-                return Err("multiple conflicting service actions requested".to_string());
-            }
+        if let Some(prev) = slot
+            && *prev != a
+        {
+            return Err("multiple conflicting service actions requested".to_string());
         }
         *slot = Some(a);
         Ok(())
@@ -251,10 +259,10 @@ pub fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
     let action = action.ok_or_else(|| {
         format!("exactly one action verb is required (--install-service, --repair-service, --upgrade-service, --uninstall-service)\n{SETUP_USAGE}")
     })?;
-    if let Some(ref sid) = authorized_user_sid {
-        if !is_strict_sid_string(sid) {
-            return Err("--authorized-user-sid must be a strict numeric SID".to_string());
-        }
+    if let Some(ref sid) = authorized_user_sid
+        && !is_strict_sid_string(sid)
+    {
+        return Err("--authorized-user-sid must be a strict numeric SID".to_string());
     }
     Ok(SetupOptions {
         action,
@@ -305,7 +313,9 @@ pub fn is_process_elevated() -> bool {
 /// elevated child, returning its exact exit code (1223 when the user cancels UAC). Only called from
 /// the binary when `--elevate` is explicitly requested and the current process is not elevated.
 pub fn elevate_self_and_wait(args: &[String]) -> u32 {
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
 
     let exe = match std::env::current_exe() {
         Ok(p) => clean_verbatim(p),
@@ -325,7 +335,11 @@ pub fn elevate_self_and_wait(args: &[String]) -> u32 {
         info.fMask = SEE_MASK_NOCLOSEPROCESS;
         info.lpVerb = verb_w.as_ptr();
         info.lpFile = exe_w.as_ptr();
-        info.lpParameters = if params.is_empty() { ptr::null() } else { params_w.as_ptr() };
+        info.lpParameters = if params.is_empty() {
+            ptr::null()
+        } else {
+            params_w.as_ptr()
+        };
         info.nShow = 1; // SW_SHOWNORMAL
         if ShellExecuteExW(&mut info) == 0 {
             let code = GetLastError();
@@ -372,6 +386,9 @@ pub enum SetupFaultPoint {
     BeforeServiceStart,
 }
 
+pub type CoreProcessProbe = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+pub type StartTypeUpdater = Arc<dyn Fn(u32) -> Result<(), u32> + Send + Sync>;
+
 pub struct SetupContext<'a> {
     pub paths: ServicePaths,
     pub backend: &'a dyn ScmBackend,
@@ -379,7 +396,8 @@ pub struct SetupContext<'a> {
     pub exe_dir: PathBuf,
     pub lock_timeout_ms: u32,
     pub fault_point: Option<SetupFaultPoint>,
-    pub core_process_running: Option<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
+    pub core_process_running: Option<CoreProcessProbe>,
+    pub update_start_type: Option<StartTypeUpdater>,
 }
 
 impl<'a> SetupContext<'a> {
@@ -392,6 +410,7 @@ impl<'a> SetupContext<'a> {
             lock_timeout_ms: 60_000,
             fault_point: None,
             core_process_running: None,
+            update_start_type: None,
         }
     }
 
@@ -404,7 +423,67 @@ impl<'a> SetupContext<'a> {
             lock_timeout_ms: 500,
             fault_point: None,
             core_process_running: None,
+            update_start_type: None,
         }
+    }
+
+    fn set_service_start_type(&self, start_type: u32) -> Result<(), String> {
+        if let Some(cb) = &self.update_start_type {
+            cb(start_type).map_err(|code| {
+                format!("update service start_type to {start_type} failed (Win32 {code})")
+            })
+        } else if self.strict_acl {
+            win32_change_start_type(start_type).map_err(|code| {
+                format!("ChangeServiceConfigW start_type={start_type} failed (Win32 {code})")
+            })
+        } else {
+            Err("non-strict setup context has no update_start_type handler".to_string())
+        }
+    }
+}
+
+struct ScHandleGuard(SC_HANDLE);
+
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
+}
+
+fn win32_change_start_type(start_type: u32) -> Result<(), u32> {
+    let service_name_w = wide_null(SERVICE_NAME);
+    unsafe {
+        let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(GetLastError());
+        }
+        let scm_guard = ScHandleGuard(scm);
+        let svc = OpenServiceW(scm_guard.0, service_name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
+        if svc.is_null() {
+            return Err(GetLastError());
+        }
+        let svc_guard = ScHandleGuard(svc);
+        if ChangeServiceConfigW(
+            svc_guard.0,
+            SERVICE_NO_CHANGE,
+            start_type,
+            SERVICE_NO_CHANGE,
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+        Ok(())
     }
 }
 
@@ -416,7 +495,8 @@ pub struct SetupReport {
 
 impl SetupReport {
     pub fn json_compact(&self) -> String {
-        serde_json::to_string(&self.value).unwrap_or_else(|_| "{\"status\":\"serialization_error\"}".to_string())
+        serde_json::to_string(&self.value)
+            .unwrap_or_else(|_| "{\"status\":\"serialization_error\"}".to_string())
     }
 
     pub fn get_str(&self, key: &str) -> Option<&str> {
@@ -431,7 +511,10 @@ pub fn emit_report(report: &SetupReport, result_path: Option<&Path>) {
             let _ = fs::create_dir_all(parent);
         }
         if let Err(e) = fs::write(p, &json_text) {
-            eprintln!("gpui-proxy-service-setup: failed writing result file {}: {e}", p.display());
+            eprintln!(
+                "gpui-proxy-service-setup: failed writing result file {}: {e}",
+                p.display()
+            );
         }
     }
     println!("SERVICE_SETUP_RESULT {json_text}");
@@ -583,11 +666,15 @@ fn resolve_payload(opts: &SetupOptions, ctx: &SetupContext<'_>) -> Result<Resolv
         if !mpath.is_file() {
             return Err(format!("service manifest not found: {}", mpath.display()));
         }
-        let bytes = fs::read(&mpath).map_err(|e| format!("read manifest {}: {e}", mpath.display()))?;
+        let bytes =
+            fs::read(&mpath).map_err(|e| format!("read manifest {}: {e}", mpath.display()))?;
         let m: ServiceManifest = serde_json::from_slice(&bytes)
             .map_err(|e| format!("parse service manifest failed: {e}"))?;
         if m.schema_version != 1 {
-            return Err(format!("unsupported service manifest schemaVersion {}", m.schema_version));
+            return Err(format!(
+                "unsupported service manifest schemaVersion {}",
+                m.schema_version
+            ));
         }
         if m.service_version.trim().is_empty() {
             return Err("manifest serviceVersion is empty".to_string());
@@ -605,10 +692,10 @@ fn resolve_payload(opts: &SetupOptions, ctx: &SetupContext<'_>) -> Result<Resolv
         if !is_valid_sha256_hex(&svc_sha) || !is_valid_sha256_hex(&core_sha) {
             return Err("manifest binary sha256 format invalid".to_string());
         }
-        if let Some(pin) = m.pinned_core_sha256.as_deref() {
-            if pin.to_ascii_lowercase() != core_sha {
-                return Err("manifest mihomo.exe sha256 differs from pinnedCoreSha256".to_string());
-            }
+        if let Some(pin) = m.pinned_core_sha256.as_deref()
+            && pin.to_ascii_lowercase() != core_sha
+        {
+            return Err("manifest mihomo.exe sha256 differs from pinnedCoreSha256".to_string());
         }
         if svc_entry.size == 0 || core_entry.size == 0 {
             return Err("manifest binary sizes must be positive".to_string());
@@ -657,7 +744,7 @@ fn resolve_payload(opts: &SetupOptions, ctx: &SetupContext<'_>) -> Result<Resolv
             service_sha256: svc_sha,
             core_sha256: core_sha,
             service_size: svc_size,
-            core_size: core_size,
+            core_size,
             service_version: env!("CARGO_PKG_VERSION").to_string(),
         })
     }
@@ -680,13 +767,21 @@ impl Drop for SetupMutex {
 }
 
 fn acquire_setup_mutex(install_dir_root: &Path, timeout_ms: u32) -> Result<SetupMutex, String> {
-    let hash = gpui_proxy_platform::privilege::sha256_hex(install_dir_root.to_string_lossy().to_ascii_lowercase().as_bytes());
+    let hash = gpui_proxy_platform::privilege::sha256_hex(
+        install_dir_root
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .as_bytes(),
+    );
     let name = format!("Global\\gpui-proxy-service-setup-{}", &hash[..16]);
     let name_w = wide_null(&name);
     unsafe {
         let handle = CreateMutexW(ptr::null(), 0, name_w.as_ptr());
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(format!("CreateMutexW failed: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "CreateMutexW failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let wait = WaitForSingleObject(handle, timeout_ms);
         if wait == WAIT_OBJECT_0 || wait == 0x80 {
@@ -703,13 +798,13 @@ fn acquire_setup_mutex(install_dir_root: &Path, timeout_ms: u32) -> Result<Setup
     }
 }
 
-fn query_service_config_opt(
-    backend: &dyn ScmBackend,
-) -> Result<Option<ServiceConfigInfo>, String> {
+fn query_service_config_opt(backend: &dyn ScmBackend) -> Result<Option<ServiceConfigInfo>, String> {
     match backend.query_service_config(SERVICE_NAME) {
         Ok(c) => Ok(Some(c)),
         Err(1060) => Ok(None),
-        Err(code) => Err(format!("QueryServiceConfigW failed with Win32 error {code}")),
+        Err(code) => Err(format!(
+            "QueryServiceConfigW failed with Win32 error {code}"
+        )),
     }
 }
 
@@ -717,7 +812,11 @@ fn query_service_status_opt(backend: &dyn ScmBackend) -> Option<ServiceStatusInf
     backend.query_service_status(SERVICE_NAME).ok()
 }
 
-fn fixed_binary_path_matches(cfg: &ServiceConfigInfo, expected_quoted: &str, expected_path: &Path) -> bool {
+fn fixed_binary_path_matches(
+    cfg: &ServiceConfigInfo,
+    expected_quoted: &str,
+    expected_path: &Path,
+) -> bool {
     let expected_raw = expected_path.to_string_lossy();
     cfg.service_type == SERVICE_WIN32_OWN_PROCESS
         && (cfg.binary_path.eq_ignore_ascii_case(expected_quoted)
@@ -738,7 +837,11 @@ fn stop_service_and_wait(ctx: &SetupContext<'_>, timeout_sec: u64) -> Result<(),
         match ctx.backend.stop_service(SERVICE_NAME) {
             Ok(()) => {}
             Err(1062) => {}
-            Err(code) => return Err(format!("ControlService(STOP) failed with Win32 error {code}")),
+            Err(code) => {
+                return Err(format!(
+                    "ControlService(STOP) failed with Win32 error {code}"
+                ));
+            }
         }
     }
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
@@ -750,7 +853,9 @@ fn stop_service_and_wait(ctx: &SetupContext<'_>, timeout_sec: u64) -> Result<(),
             Ok(_) => {}
         }
         if Instant::now() >= deadline {
-            return Err(format!("service did not reach Stopped within {timeout_sec}s"));
+            return Err(format!(
+                "service did not reach Stopped within {timeout_sec}s"
+            ));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -770,7 +875,9 @@ fn start_service_and_wait(ctx: &SetupContext<'_>, timeout_sec: u64) -> Result<()
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(format!("service did not reach Running within {timeout_sec}s"));
+            return Err(format!(
+                "service did not reach Running within {timeout_sec}s"
+            ));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -779,9 +886,8 @@ fn start_service_and_wait(ctx: &SetupContext<'_>, timeout_sec: u64) -> Result<()
 fn wait_scm_absent(backend: &dyn ScmBackend, timeout_sec: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(timeout_sec);
     loop {
-        match backend.query_service_config(SERVICE_NAME) {
-            Err(1060) => return true,
-            _ => {}
+        if let Err(1060) = backend.query_service_config(SERVICE_NAME) {
+            return true;
         }
         if Instant::now() >= deadline {
             return false;
@@ -816,12 +922,18 @@ fn is_core_process_running(expected_path: &Path) -> bool {
         if snap.is_null() || snap == INVALID_HANDLE_VALUE {
             return false;
         }
-        let mut entry = PROCESSENTRY32W::default();
-        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         let mut found = false;
         let mut ok = Process32FirstW(snap, &mut entry);
         while ok != 0 {
-            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
             if name.eq_ignore_ascii_case("mihomo.exe") {
                 let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
@@ -905,10 +1017,20 @@ fn write_bytes_atomic_protected(
     }
     if is_binary_acl {
         apply_binary_file_acl(dst, strict_acl)?;
-        assert_acl(dst, ProtectedAclPolicy::default(), AclTarget::File, strict_acl)?;
+        assert_acl(
+            dst,
+            ProtectedAclPolicy::default(),
+            AclTarget::File,
+            strict_acl,
+        )?;
     } else {
         apply_runtime_file_acl(dst, strict_acl)?;
-        assert_acl(dst, ProtectedAclPolicy::default(), AclTarget::File, strict_acl)?;
+        assert_acl(
+            dst,
+            ProtectedAclPolicy::default(),
+            AclTarget::File,
+            strict_acl,
+        )?;
     }
     Ok(())
 }
@@ -944,8 +1066,12 @@ fn apply_acl_with_sddl(
     if !strict {
         return Ok(());
     }
-    apply_protected_dacl(path, windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT, sddl)
-        .map_err(|e| format!("apply protected DACL on {}: {e}", path.display()))?;
+    apply_protected_dacl(
+        path,
+        windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT,
+        sddl,
+    )
+    .map_err(|e| format!("apply protected DACL on {}: {e}", path.display()))?;
     assert_acl(path, ProtectedAclPolicy::default(), target, strict)
 }
 
@@ -959,7 +1085,8 @@ fn assert_acl(
         return Ok(());
     }
     let snap = read_path_acl(path).map_err(|e| format!("read ACL {}: {e}", path.display()))?;
-    evaluate_protected_acl(&snap, policy, target).map_err(|e| format!("ACL policy {}: {e}", path.display()))
+    evaluate_protected_acl(&snap, policy, target)
+        .map_err(|e| format!("ACL policy {}: {e}", path.display()))
 }
 
 fn path_is_strictly_inside(child: &Path, parent: &Path) -> bool {
@@ -1016,14 +1143,17 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
         );
     }
 
-    if opts.action == SetupAction::Uninstall {
-        return run_uninstall(opts, ctx);
-    }
-
     if ctx.strict_acl {
         for root in [&ctx.paths.program_files_root, &ctx.paths.program_data_root] {
             if let Err(e) = validate_absolute_disk_path(root) {
-                return base_report(opts.action, EXIT_PATH_MISMATCH, "failed", e.to_string(), false, false);
+                return base_report(
+                    opts.action,
+                    EXIT_PATH_MISMATCH,
+                    "failed",
+                    e.to_string(),
+                    false,
+                    false,
+                );
             }
             if is_user_writable_location(root) {
                 return base_report(
@@ -1038,16 +1168,39 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
         }
     }
 
+    // All actions (including Uninstall) run under the same fixed-root named mutex so uninstall
+    // can never delete SCM, binaries or .backup dirs while an install/upgrade/rollback is active.
     let _mutex = match acquire_setup_mutex(&ctx.paths.program_files_root, ctx.lock_timeout_ms) {
         Ok(m) => m,
-        Err(e) => return base_report(opts.action, EXIT_LOCK_TIMEOUT, "failed", e, false, false),
+        Err(e) => {
+            let scm = scm_snapshot(ctx.backend);
+            return base_report(
+                opts.action,
+                EXIT_LOCK_TIMEOUT,
+                "failed",
+                e,
+                scm.exists,
+                scm.running,
+            );
+        }
     };
+
+    if opts.action == SetupAction::Uninstall {
+        return run_uninstall(opts, ctx);
+    }
 
     let payload = match resolve_payload(opts, ctx) {
         Ok(p) => p,
         Err(e) => {
             let scm = scm_snapshot(ctx.backend);
-            return base_report(opts.action, EXIT_HASH_MISMATCH, "failed", e, scm.exists, scm.running);
+            return base_report(
+                opts.action,
+                EXIT_HASH_MISMATCH,
+                "failed",
+                e,
+                scm.exists,
+                scm.running,
+            );
         }
     };
 
@@ -1055,7 +1208,14 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
         Ok(q) => q,
         Err(tf) => {
             let scm = scm_snapshot(ctx.backend);
-            return base_report(opts.action, tf.code, "failed", tf.message, scm.exists, scm.running);
+            return base_report(
+                opts.action,
+                tf.code,
+                "failed",
+                tf.message,
+                scm.exists,
+                scm.running,
+            );
         }
     };
 
@@ -1082,7 +1242,14 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
     let sid = match resolve_authorized_sid(opts, ctx) {
         Ok(s) => s,
         Err(e) => {
-            return base_report(opts.action, EXIT_INVALID_ARGS, "failed", e, before.exists, before.running);
+            return base_report(
+                opts.action,
+                EXIT_INVALID_ARGS,
+                "failed",
+                e,
+                before.exists,
+                before.running,
+            );
         }
     };
 
@@ -1104,7 +1271,14 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
                     );
                 }
                 Err(e) => {
-                    return base_report(opts.action, EXIT_ABORT_BEFORE_COMMIT, "failed_no_change", e, before.exists, before.running);
+                    return base_report(
+                        opts.action,
+                        EXIT_ABORT_BEFORE_COMMIT,
+                        "failed_no_change",
+                        e,
+                        before.exists,
+                        before.running,
+                    );
                 }
             }
         } else {
@@ -1166,14 +1340,24 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
                     opts.action,
                     EXIT_ABORT_RESTART_FAILED,
                     "partial",
-                    format!("{}. Prior running service restart also failed: {re}", tf.message),
+                    format!(
+                        "{}. Prior running service restart also failed: {re}",
+                        tf.message
+                    ),
                     after.exists,
                     after.running,
                 );
                 rep.value["partialInstall"] = json!(true);
                 return rep;
             }
-            base_report(opts.action, tf.code, "failed_no_change", tf.message, after.exists, after.running)
+            base_report(
+                opts.action,
+                tf.code,
+                "failed_no_change",
+                tf.message,
+                after.exists,
+                after.running,
+            )
         }
         Err(tf) => {
             let rollback_res = restore_previous_state(
@@ -1195,7 +1379,10 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
                         opts.action,
                         EXIT_ROLLED_BACK,
                         "failed_rolled_back",
-                        format!("Operation failed and prior verified state was restored (rolledBack=true). Original error: {}", tf.message),
+                        format!(
+                            "Operation failed and prior verified state was restored (rolledBack=true). Original error: {}",
+                            tf.message
+                        ),
                         after.exists,
                         after.running,
                     );
@@ -1225,10 +1412,7 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
 }
 
 fn cleanup_temp_dir(path: &Path, install_dir: &Path) {
-    if !path.as_os_str().is_empty()
-        && path_is_strictly_inside(path, install_dir)
-        && path.exists()
-    {
+    if !path.as_os_str().is_empty() && path_is_strictly_inside(path, install_dir) && path.exists() {
         let _ = fs::remove_dir_all(path);
     }
 }
@@ -1245,8 +1429,14 @@ fn resolve_authorized_sid(opts: &SetupOptions, ctx: &SetupContext<'_>) -> Result
     {
         let verified = (|| -> Result<String, String> {
             verify_no_reparse_points(&ctx.paths.settings_file).map_err(|e| e.to_string())?;
-            assert_acl(&ctx.paths.settings_file, ProtectedAclPolicy::default(), AclTarget::File, ctx.strict_acl)?;
-            let cfg = ServiceConfigFile::load(&ctx.paths.settings_file).map_err(|e| e.to_string())?;
+            assert_acl(
+                &ctx.paths.settings_file,
+                ProtectedAclPolicy::default(),
+                AclTarget::File,
+                ctx.strict_acl,
+            )?;
+            let cfg =
+                ServiceConfigFile::load(&ctx.paths.settings_file).map_err(|e| e.to_string())?;
             Ok(cfg.authorized_user_sid)
         })();
         if let Ok(sid) = verified {
@@ -1278,7 +1468,7 @@ fn install_transaction(
         stop_service_and_wait(ctx, opts.stop_timeout_sec)
             .map_err(|e| TxFailure::new(EXIT_STOP_FAILED, e))?;
     }
-    if !wait_target_core_exit(ctx, opts.stop_timeout_sec.min(5).max(1)) {
+    if !wait_target_core_exit(ctx, opts.stop_timeout_sec.clamp(1, 5)) {
         return Err(TxFailure::new(
             EXIT_CORE_STILL_RUNNING,
             "service mihomo.exe is still running after SCM stop; refusing to replace binaries",
@@ -1303,19 +1493,35 @@ fn install_transaction(
             .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
     }
 
-    *stage_dir = ctx.paths.install_dir.join(format!(".staging-{}", Uuid::new_v4().simple()));
+    *stage_dir = ctx
+        .paths
+        .install_dir
+        .join(format!(".staging-{}", Uuid::new_v4().simple()));
     apply_dir_acl(stage_dir, true, ctx.strict_acl)
         .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
 
     let staged_svc = stage_dir.join("gpui-proxy-service.exe");
     let staged_core = stage_dir.join("mihomo.exe");
     for (src, dst, sha, size) in [
-        (&payload.service_src, &staged_svc, payload.service_sha256.as_str(), payload.service_size),
-        (&payload.core_src, &staged_core, payload.core_sha256.as_str(), payload.core_size),
+        (
+            &payload.service_src,
+            &staged_svc,
+            payload.service_sha256.as_str(),
+            payload.service_size,
+        ),
+        (
+            &payload.core_src,
+            &staged_core,
+            payload.core_sha256.as_str(),
+            payload.core_size,
+        ),
     ] {
-        fs::copy(src, dst).map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("stage copy: {e}")))?;
-        apply_binary_file_acl(dst, ctx.strict_acl).map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
-        assert_hash_and_size(dst, sha, size).map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
+        fs::copy(src, dst)
+            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("stage copy: {e}")))?;
+        apply_binary_file_acl(dst, ctx.strict_acl)
+            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
+        assert_hash_and_size(dst, sha, size)
+            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
     }
 
     let settings = ServiceConfigFile {
@@ -1324,18 +1530,25 @@ fn install_transaction(
         service_version: payload.service_version.clone(),
         core_sha256: Some(payload.core_sha256.clone()),
     };
-    let mut settings_bytes = serde_json::to_vec_pretty(&settings)
-        .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("serialize settings: {e}")))?;
+    let mut settings_bytes = serde_json::to_vec_pretty(&settings).map_err(|e| {
+        TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("serialize settings: {e}"))
+    })?;
     settings_bytes.push(b'\n');
     let staged_settings = stage_dir.join("settings.json");
     write_bytes_atomic_protected(&staged_settings, &settings_bytes, false, ctx.strict_acl)
         .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
 
     if ctx.fault_point == Some(SetupFaultPoint::AfterStaging) {
-        return Err(TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, "injected fault AfterStaging"));
+        return Err(TxFailure::new(
+            EXIT_ABORT_BEFORE_COMMIT,
+            "injected fault AfterStaging",
+        ));
     }
 
-    *backup_dir = ctx.paths.install_dir.join(format!(".backup-{}", Uuid::new_v4().simple()));
+    *backup_dir = ctx
+        .paths
+        .install_dir
+        .join(format!(".backup-{}", Uuid::new_v4().simple()));
     apply_dir_acl(backup_dir, true, ctx.strict_acl)
         .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
     for (name, target) in [
@@ -1345,7 +1558,9 @@ fn install_transaction(
         let info = &before_files[name];
         if info.existed {
             let bak = backup_dir.join(name);
-            fs::copy(target, &bak).map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("backup copy: {e}")))?;
+            fs::copy(target, &bak).map_err(|e| {
+                TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("backup copy: {e}"))
+            })?;
             assert_hash_and_size(&bak, &info.sha256, info.size)
                 .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
         }
@@ -1360,25 +1575,46 @@ fn install_transaction(
             .paths
             .install_dir
             .join(format!(".commit-{}.tmp", Uuid::new_v4().simple()));
-        fs::copy(staged, &tmp)
-            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("commit temp copy: {e}")))?;
-        apply_binary_file_acl(&tmp, ctx.strict_acl).map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
-        atomic_replace_file(&tmp, target).map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
-        apply_binary_file_acl(target, ctx.strict_acl).map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
-        assert_acl(target, ProtectedAclPolicy::default(), AclTarget::File, ctx.strict_acl)
+        fs::copy(staged, &tmp).map_err(|e| {
+            TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("commit temp copy: {e}"))
+        })?;
+        apply_binary_file_acl(&tmp, ctx.strict_acl)
             .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
-    }
-    assert_hash_and_size(&ctx.paths.service_exe, &payload.service_sha256, payload.service_size)
+        atomic_replace_file(&tmp, target)
+            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
+        apply_binary_file_acl(target, ctx.strict_acl)
+            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
+        assert_acl(
+            target,
+            ProtectedAclPolicy::default(),
+            AclTarget::File,
+            ctx.strict_acl,
+        )
         .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
+    }
+    assert_hash_and_size(
+        &ctx.paths.service_exe,
+        &payload.service_sha256,
+        payload.service_size,
+    )
+    .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
     assert_hash_and_size(&ctx.paths.core_exe, &payload.core_sha256, payload.core_size)
         .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
 
     if ctx.fault_point == Some(SetupFaultPoint::AfterBinaryCommit) {
-        return Err(TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, "injected fault AfterBinaryCommit"));
+        return Err(TxFailure::new(
+            EXIT_ABORT_BEFORE_COMMIT,
+            "injected fault AfterBinaryCommit",
+        ));
     }
 
-    write_bytes_atomic_protected(&ctx.paths.settings_file, &settings_bytes, false, ctx.strict_acl)
-        .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
+    write_bytes_atomic_protected(
+        &ctx.paths.settings_file,
+        &settings_bytes,
+        false,
+        ctx.strict_acl,
+    )
+    .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
     assert_settings_file(
         &ctx.paths.settings_file,
         sid,
@@ -1389,10 +1625,15 @@ fn install_transaction(
     .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
 
     if ctx.fault_point == Some(SetupFaultPoint::AfterSettingsCommit) {
-        return Err(TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, "injected fault AfterSettingsCommit"));
+        return Err(TxFailure::new(
+            EXIT_ABORT_BEFORE_COMMIT,
+            "injected fault AfterSettingsCommit",
+        ));
     }
 
-    match query_service_config_opt(ctx.backend).map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))? {
+    match query_service_config_opt(ctx.backend)
+        .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?
+    {
         None => {
             let params = CreateServiceParams {
                 service_name: SERVICE_NAME.to_string(),
@@ -1420,11 +1661,26 @@ fn install_transaction(
         Some(_) => {}
     }
 
+    // Restore Automatic start type on pre-existing registrations too (e.g. Disabled/Manual repair).
+    let cur_start_type = query_service_config_opt(ctx.backend)
+        .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?
+        .map(|c| c.start_type);
+    if cur_start_type != Some(ServiceStartType::Automatic.as_win32()) {
+        ctx.set_service_start_type(ServiceStartType::Automatic.as_win32())
+            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
+    }
+
     if ctx.fault_point == Some(SetupFaultPoint::AfterScmRegister) {
-        return Err(TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, "injected fault AfterScmRegister"));
+        return Err(TxFailure::new(
+            EXIT_ABORT_BEFORE_COMMIT,
+            "injected fault AfterScmRegister",
+        ));
     }
     if ctx.fault_point == Some(SetupFaultPoint::BeforeServiceStart) {
-        return Err(TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, "injected fault BeforeServiceStart"));
+        return Err(TxFailure::new(
+            EXIT_ABORT_BEFORE_COMMIT,
+            "injected fault BeforeServiceStart",
+        ));
     }
 
     start_service_and_wait(ctx, opts.start_timeout_sec)
@@ -1448,7 +1704,9 @@ fn install_transaction(
         opts.action,
         EXIT_OK,
         "succeeded",
-        format!("Service {verb_done} and verified: fixed quoted SCM path, SHA-256 and protected ACLs, settings.json and running state confirmed."),
+        format!(
+            "Service {verb_done} and verified: fixed quoted SCM path, SHA-256 and protected ACLs, settings.json and running state confirmed."
+        ),
         true,
         true,
     );
@@ -1467,18 +1725,33 @@ fn assert_settings_file(
     core_sha: &str,
     strict_acl: bool,
 ) -> Result<(), String> {
-    assert_acl(path, ProtectedAclPolicy::default(), AclTarget::File, strict_acl)?;
+    assert_acl(
+        path,
+        ProtectedAclPolicy::default(),
+        AclTarget::File,
+        strict_acl,
+    )?;
     let raw = fs::read_to_string(path).map_err(|e| format!("read settings.json: {e}"))?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| format!("parse settings.json: {e}"))?;
-    let obj = v.as_object().ok_or_else(|| "settings.json not object".to_string())?;
-    let allowed = ["version", "authorized_user_sid", "service_version", "core_sha256"];
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "settings.json not object".to_string())?;
+    let allowed = [
+        "version",
+        "authorized_user_sid",
+        "service_version",
+        "core_sha256",
+    ];
     if obj.len() != 4 || allowed.iter().any(|k| !obj.contains_key(*k)) {
         return Err("settings.json field set mismatch".to_string());
     }
     if v.get("version").and_then(Value::as_u64) != Some(SERVICE_CONFIG_VERSION as u64)
         || v.get("authorized_user_sid").and_then(Value::as_str) != Some(sid)
         || v.get("service_version").and_then(Value::as_str) != Some(version)
-        || v.get("core_sha256").and_then(Value::as_str).map(str::to_ascii_lowercase) != Some(core_sha.to_ascii_lowercase())
+        || v.get("core_sha256")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            != Some(core_sha.to_ascii_lowercase())
     {
         return Err("settings.json content mismatch".to_string());
     }
@@ -1499,16 +1772,39 @@ fn assert_final_service_state(
             cfg.binary_path, cfg.service_type
         ));
     }
+    if cfg.start_type != ServiceStartType::Automatic.as_win32() {
+        return Err(format!(
+            "final verification: SCM start_type {} is not Automatic",
+            cfg.start_type
+        ));
+    }
     let st = ctx
         .backend
         .query_service_status(SERVICE_NAME)
         .map_err(|c| format!("final status query failed Win32 {c}"))?;
     if st.state != ServiceState::Running {
-        return Err(format!("final verification: service state {:?} not Running", st.state));
+        return Err(format!(
+            "final verification: service state {:?} not Running",
+            st.state
+        ));
     }
-    assert_acl(&ctx.paths.app_dir, ProtectedAclPolicy::default(), AclTarget::Directory, ctx.strict_acl)?;
-    assert_acl(&ctx.paths.install_dir, ProtectedAclPolicy::default(), AclTarget::Directory, ctx.strict_acl)?;
-    assert_hash_and_size(&ctx.paths.service_exe, &payload.service_sha256, payload.service_size)?;
+    assert_acl(
+        &ctx.paths.app_dir,
+        ProtectedAclPolicy::default(),
+        AclTarget::Directory,
+        ctx.strict_acl,
+    )?;
+    assert_acl(
+        &ctx.paths.install_dir,
+        ProtectedAclPolicy::default(),
+        AclTarget::Directory,
+        ctx.strict_acl,
+    )?;
+    assert_hash_and_size(
+        &ctx.paths.service_exe,
+        &payload.service_sha256,
+        payload.service_size,
+    )?;
     assert_hash_and_size(&ctx.paths.core_exe, &payload.core_sha256, payload.core_size)?;
     assert_settings_file(
         &ctx.paths.settings_file,
@@ -1544,7 +1840,9 @@ fn restore_previous_state(
         ("gpui-proxy-service.exe", &ctx.paths.service_exe),
         ("mihomo.exe", &ctx.paths.core_exe),
     ] {
-        let Some(info) = before_files.get(name) else { continue };
+        let Some(info) = before_files.get(name) else {
+            continue;
+        };
         if info.existed {
             let res = (|| -> Result<(), String> {
                 let bak = backup_dir.join(name);
@@ -1571,7 +1869,9 @@ fn restore_previous_state(
 
     match before_settings_bytes {
         Some(bytes) if had_before_settings => {
-            if let Err(e) = write_bytes_atomic_protected(&ctx.paths.settings_file, bytes, false, ctx.strict_acl) {
+            if let Err(e) =
+                write_bytes_atomic_protected(&ctx.paths.settings_file, bytes, false, ctx.strict_acl)
+            {
                 errors.push(format!("restore settings.json: {e}"));
             }
         }
@@ -1593,15 +1893,32 @@ fn restore_previous_state(
                     binary_path_quoted: before_cfg.binary_path.clone(),
                     start_type: before_cfg.start_type,
                 };
-                if let Err(code) = ctx.backend.create_service(&params) {
-                    if code != 1073 {
-                        errors.push(format!("restore CreateServiceW failed Win32 {code}"));
-                    }
+                if let Err(code) = ctx.backend.create_service(&params)
+                    && code != 1073
+                {
+                    errors.push(format!("restore CreateServiceW failed Win32 {code}"));
                 }
             }
             Ok(Some(cur)) => {
-                if cur.binary_path != before_cfg.binary_path || cur.service_type != before_cfg.service_type {
+                if cur.binary_path != before_cfg.binary_path
+                    || cur.service_type != before_cfg.service_type
+                {
                     errors.push("restored SCM registration differs from prior config".to_string());
+                }
+                if cur.start_type != before_cfg.start_type {
+                    if let Err(e) = ctx.set_service_start_type(before_cfg.start_type) {
+                        errors.push(format!("restore prior start_type failed: {e}"));
+                    }
+                    let restored_start = query_service_config_opt(ctx.backend)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.start_type);
+                    if restored_start != Some(before_cfg.start_type) {
+                        errors.push(format!(
+                            "restored start_type mismatch (expected {}, found {restored_start:?})",
+                            before_cfg.start_type
+                        ));
+                    }
                 }
             }
             Err(e) => errors.push(format!("restore SCM query failed: {e}")),
@@ -1621,7 +1938,8 @@ fn restore_previous_state(
         if let Err(e) = start_service_and_wait(ctx, opts.start_timeout_sec) {
             errors.push(format!("prior running service failed to restart: {e}"));
         }
-    } else if query_service_status_opt(ctx.backend).map(|s| s.state) == Some(ServiceState::Running) {
+    } else if query_service_status_opt(ctx.backend).map(|s| s.state) == Some(ServiceState::Running)
+    {
         let _ = ctx.backend.stop_service(SERVICE_NAME);
         if stop_service_and_wait(ctx, opts.stop_timeout_sec).is_err() {
             errors.push("prior stopped service remained running".to_string());
@@ -1728,14 +2046,20 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
         }
     }
 
-    let mut file_errors: Vec<String> = Vec::new();
+    let mut binary_errors: Vec<String> = Vec::new();
     for p in [&ctx.paths.service_exe, &ctx.paths.core_exe] {
         if p.exists() {
             if let Err(e) = verify_no_reparse_points(p) {
-                file_errors.push(format!("reparse check before remove {}: {e}", p.display()));
+                binary_errors.push(format!("reparse check before remove {}: {e}", p.display()));
             } else if let Err(e) = fs::remove_file(p) {
-                file_errors.push(format!("remove {}: {e}", p.display()));
+                binary_errors.push(format!("remove {}: {e}", p.display()));
             }
+        }
+        if p.exists() {
+            binary_errors.push(format!(
+                "binary {} still present after removal",
+                p.display()
+            ));
         }
     }
     if let Ok(entries) = fs::read_dir(&ctx.paths.install_dir) {
@@ -1743,38 +2067,80 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with(".staging-") || name.starts_with(".backup-") {
                 let p = entry.path();
-                if path_is_strictly_inside(&p, &ctx.paths.install_dir) {
-                    let _ = fs::remove_dir_all(&p);
+                if path_is_strictly_inside(&p, &ctx.paths.install_dir)
+                    && let Err(e) = fs::remove_dir_all(&p)
+                {
+                    binary_errors.push(format!("remove leftover {}: {e}", p.display()));
                 }
             }
         }
     }
+    let binaries_removed =
+        binary_errors.is_empty() && !ctx.paths.service_exe.exists() && !ctx.paths.core_exe.exists();
 
-    let mut service_data_removed = false;
+    let mut data_errors: Vec<String> = Vec::new();
     if opts.remove_service_data {
-        for sub in ["runtime", "providers"] {
-            let sub_path = ctx.paths.data_dir.join(sub);
-            if sub_path.exists()
-                && verify_no_reparse_points(&sub_path).is_ok()
-            {
-                let _ = fs::remove_dir_all(&sub_path);
+        for sub_path in [&ctx.paths.runtime_dir, &ctx.paths.providers_dir] {
+            if sub_path.exists() {
+                if let Err(e) = verify_no_reparse_points(sub_path) {
+                    data_errors.push(format!(
+                        "reparse check before remove {}: {e}",
+                        sub_path.display()
+                    ));
+                } else if let Err(e) = fs::remove_dir_all(sub_path) {
+                    data_errors.push(format!(
+                        "remove directory {} failed: {e}",
+                        sub_path.display()
+                    ));
+                }
+            }
+            if sub_path.exists() {
+                data_errors.push(format!("directory {} still present", sub_path.display()));
             }
         }
         if ctx.paths.settings_file.exists() {
-            let _ = fs::remove_file(&ctx.paths.settings_file);
+            if let Err(e) = fs::remove_file(&ctx.paths.settings_file) {
+                data_errors.push(format!("remove settings.json failed: {e}"));
+            }
+            if ctx.paths.settings_file.exists() {
+                data_errors.push("settings.json still present after removal".to_string());
+            }
         }
-        service_data_removed = !ctx.paths.settings_file.exists();
     }
 
+    let runtime_present = ctx.paths.runtime_dir.exists();
+    let providers_present = ctx.paths.providers_dir.exists();
+    let settings_present = ctx.paths.settings_file.exists();
+    let service_data_preserved = if opts.remove_service_data {
+        runtime_present || providers_present || settings_present
+    } else {
+        true
+    };
+
     let after = query_service_config_opt(ctx.backend).unwrap_or(None);
-    if !file_errors.is_empty() || after.is_some() {
-        let msg = if !file_errors.is_empty() {
-            file_errors.join("; ")
+    let after_running =
+        query_service_status_opt(ctx.backend).map(|s| s.state) == Some(ServiceState::Running);
+    if !binary_errors.is_empty() || !data_errors.is_empty() || after.is_some() {
+        let mut all_errors = binary_errors;
+        all_errors.extend(data_errors);
+        let msg = if !all_errors.is_empty() {
+            all_errors.join("; ")
         } else {
             "Service still visible in SCM after removal.".to_string()
         };
-        let mut rep = base_report(opts.action, EXIT_UNINSTALL_FILES_FAILED, "uninstall_partial", msg, after.is_some(), false);
-        rep.value["binariesRemoved"] = json!(file_errors.is_empty());
+        let mut rep = base_report(
+            opts.action,
+            EXIT_UNINSTALL_FILES_FAILED,
+            "uninstall_partial",
+            msg,
+            after.is_some(),
+            after_running,
+        );
+        rep.value["binariesRemoved"] = json!(binaries_removed);
+        rep.value["serviceDataPreserved"] = json!(service_data_preserved);
+        rep.value["runtimeDataPresent"] = json!(runtime_present);
+        rep.value["providersDataPresent"] = json!(providers_present);
+        rep.value["settingsPresent"] = json!(settings_present);
         return rep;
     }
 
@@ -1787,6 +2153,9 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
         false,
     );
     rep.value["binariesRemoved"] = json!(true);
-    rep.value["serviceDataPreserved"] = json!(!service_data_removed);
+    rep.value["serviceDataPreserved"] = json!(service_data_preserved);
+    rep.value["runtimeDataPresent"] = json!(runtime_present);
+    rep.value["providersDataPresent"] = json!(providers_present);
+    rep.value["settingsPresent"] = json!(settings_present);
     rep
 }

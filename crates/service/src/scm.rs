@@ -1,23 +1,41 @@
 //! Windows SCM service lifecycle for `gpui-proxy-service.exe` (design §10.4).
 //!
 //! This module never installs, registers, upgrades, or deletes a Windows service — installation and
-//! upgrades are performed exclusively by the elevated installer (`platform::privilege` SCM wrappers).
+//! upgrades are performed by the elevated installer (`crate::setup` / `gpui-proxy-service-setup.exe`).
 //! `StartServiceCtrlDispatcherW` runs the service main callback under SCM, registers control handling
 //! for STOP/SHUTDOWN, and performs a bounded graceful core/TUN stop on shutdown while preserving
 //! `desired_running`. Handler callbacks only touch process-lifetime statics (no context lifetime race).
 
+use std::io::{Seek, SeekFrom, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use std::io::Write;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use gpui_proxy_platform::privilege::{SERVICE_NAME, ServicePaths, apply_protected_dacl, service_runtime_dacl_sddl};
+use gpui_proxy_platform::privilege::acl::LocalSecurityDescriptor;
+use gpui_proxy_platform::privilege::{
+    AclTarget, SERVICE_NAME, ServicePaths, evaluate_protected_acl, paths_lexically_equal,
+    read_file_handle_acl, service_runtime_dacl_sddl,
+};
 use tokio_util::sync::CancellationToken;
-use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, GetLastError, NO_ERROR};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    NO_ERROR,
+};
+use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_ALWAYS, VOLUME_NAME_DOS,
+};
+use windows_sys::Win32::System::EventLog::{
+    DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+};
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
     SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
@@ -75,8 +93,10 @@ fn report_status(
     }
 }
 
-/// Records an SCM lifecycle failure to stderr and an append-only `scm-error.log` file so failures
-/// are observable even though no tracing subscriber is installed in the service process.
+/// Records an SCM lifecycle failure to stderr, then to the protected service `logs/scm-error.log`
+/// through a pinned handle whose reparse flags, final path, DACL and owner are verified/applied on the
+/// handle BEFORE any bytes are written. Never falls back to a shared predictable temp file path;
+/// if the protected log file cannot be written it reports to the Windows Event Log instead.
 pub fn record_scm_error(context: &str, detail: &str) {
     let clean = service_ipc::redact::redact_log_line(detail, &[])
         .chars()
@@ -89,35 +109,134 @@ pub fn record_scm_error(context: &str, detail: &str) {
         .unwrap_or(0);
     let line = format!("epoch={ts} context={context} detail={clean}\n");
     if let Some(dir) = std::env::var_os("GPUI_PROXY_SCM_ERROR_LOG_DIR").filter(|v| !v.is_empty()) {
-        let path = std::path::PathBuf::from(dir).join("scm-error.log");
-        if append_scm_error_line(&path, &line) {
+        let path = PathBuf::from(dir).join("scm-error.log");
+        if append_scm_error_line_inner(&path, &line, false) {
             return;
         }
-    }
-    if let Ok(sp) = ServicePaths::discover() {
+    } else if let Ok(sp) = ServicePaths::discover() {
         let path = sp.logs_dir.join("scm-error.log");
-        if append_scm_error_line(&path, &line) {
-            let _ = apply_protected_dacl(
-                &path,
-                windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT,
-                &service_runtime_dacl_sddl(),
-            );
+        if append_scm_error_line_inner(&path, &line, true) {
             return;
         }
     }
-    let fallback = std::env::temp_dir().join("gpui-proxy-scm-error.log");
-    let _ = append_scm_error_line(&fallback, &line);
+    report_scm_error_eventlog(context, &clean);
 }
 
 pub fn append_scm_error_line(path: &Path, line: &str) -> bool {
+    append_scm_error_line_inner(path, line, false)
+}
+
+fn append_scm_error_line_inner(path: &Path, line: &str, strict_acl: bool) -> bool {
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
     {
         return false;
     }
-    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        Ok(mut f) => f.write_all(line.as_bytes()).is_ok(),
-        Err(_) => false,
+    let wide = wide_null(&path.to_string_lossy());
+    unsafe {
+        // FILE_FLAG_OPEN_REPARSE_POINT opens any symlink/junction object itself rather than its
+        // target, so a pre-planted link is detected on this exact handle and never followed.
+        // WRITE_DAC | READ_CONTROL lets SetSecurityInfo/ACL checks run on the same pinned handle;
+        // FILE_APPEND_DATA forces writes to append on the pinned file object.
+        let handle: HANDLE = CreateFileW(
+            wide.as_ptr(),
+            FILE_APPEND_DATA | 0x0002_0000 | 0x0004_0000,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_ALWAYS,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        );
+        let open_last_err = GetLastError();
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let already_exists = open_last_err == ERROR_ALREADY_EXISTS;
+        let mut file = std::fs::File::from_raw_handle(handle);
+        let raw = file.as_raw_handle() as HANDLE;
+
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(raw, &mut info) == 0 {
+            return false;
+        }
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return false;
+        }
+
+        let mut buf = vec![0u16; 1024];
+        let len =
+            GetFinalPathNameByHandleW(raw, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS);
+        if len == 0 || (len as usize) >= buf.len() {
+            return false;
+        }
+        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+        let resolved_clean = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
+        if !paths_lexically_equal(Path::new(resolved_clean), path) {
+            return false;
+        }
+
+        if strict_acl {
+            if !already_exists {
+                // Only apply DACL on a file we just created on this pinned handle; never mutate ACLs
+                // of pre-existing files (their existing owner/DACL must pass policy below).
+                let Ok(sd) = LocalSecurityDescriptor::from_sddl(&service_runtime_dacl_sddl())
+                else {
+                    return false;
+                };
+                let Ok(dacl) = sd.dacl_ptr() else {
+                    return false;
+                };
+                let rc = SetSecurityInfo(
+                    raw,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    dacl,
+                    ptr::null(),
+                );
+                if rc != 0 {
+                    return false;
+                }
+            }
+            let Ok(snapshot) = read_file_handle_acl(raw) else {
+                return false;
+            };
+            let policy = crate::config::service_runtime_acl_policy();
+            if evaluate_protected_acl(&snapshot, policy, AclTarget::File).is_err() {
+                return false;
+            }
+        }
+
+        if file.seek(SeekFrom::End(0)).is_err() {
+            return false;
+        }
+        file.write_all(line.as_bytes()).is_ok()
+    }
+}
+
+fn report_scm_error_eventlog(context: &str, detail: &str) {
+    let source = wide_null("gpui-proxy-service");
+    let context_w = wide_null(context);
+    let detail_w = wide_null(detail);
+    unsafe {
+        let ev = RegisterEventSourceW(ptr::null(), source.as_ptr());
+        if ev.is_null() || ev == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let strings = [context_w.as_ptr(), detail_w.as_ptr()];
+        let _ = ReportEventW(
+            ev,
+            EVENTLOG_ERROR_TYPE,
+            0,
+            1064,
+            ptr::null_mut(),
+            2,
+            0,
+            strings.as_ptr(),
+            ptr::null(),
+        );
+        let _ = DeregisterEventSource(ev);
     }
 }
 
@@ -199,7 +318,10 @@ async fn run_service_body(handle: SERVICE_STATUS_HANDLE, stop_token: &Cancellati
             return ERROR_EXCEPTION_IN_SERVICE;
         }
         Err(_) => {
-            record_scm_error("ServiceHost::open", "timed out after 20s during service start");
+            record_scm_error(
+                "ServiceHost::open",
+                "timed out after 20s during service start",
+            );
             return ERROR_EXCEPTION_IN_SERVICE;
         }
     };
@@ -294,5 +416,76 @@ mod tests {
             handle_service_control(999, &token2),
             ERROR_CALL_NOT_IMPLEMENTED
         );
+    }
+
+    #[test]
+    fn scm_log_rejects_preplanted_symlink_or_junction_without_touching_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let target = real_dir.join("scm-error.log");
+        std::fs::write(&target, "original-content").unwrap();
+
+        let link = tmp.path().join("file-link");
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            assert!(!append_scm_error_line(&link, "injected line\n"));
+            assert!(!append_scm_error_line_inner(&link, "injected line\n", true));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original-content"
+        );
+
+        // Directory junctions are NTFS reparse points creatable without symlink privilege.
+        let junction = tmp.path().join("junction-dir");
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run mklink /J");
+        assert!(out.success(), "junction creation failed: {out}");
+        let via_junction = junction.join("scm-error.log");
+        assert!(!append_scm_error_line(&via_junction, "junction escape\n"));
+        assert!(!append_scm_error_line_inner(
+            &via_junction,
+            "junction escape\n",
+            true
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original-content"
+        );
+    }
+
+    #[test]
+    fn scm_log_rejects_directory_collision_and_untrusted_owner_strict_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let collision = tmp.path().join("scm-error.log");
+        std::fs::create_dir_all(&collision).unwrap();
+        assert!(!append_scm_error_line(&collision, "should not write\n"));
+        assert!(collision.is_dir());
+
+        // Pre-existing user-owned file: strict policy rejects owner without mutating its DACL or bytes.
+        let existing = tmp.path().join("existing.log");
+        std::fs::write(&existing, b"prior-bytes").unwrap();
+        let before_acl = gpui_proxy_platform::privilege::read_path_acl(&existing).unwrap();
+        assert!(!append_scm_error_line_inner(
+            &existing,
+            "must not be written\n",
+            true
+        ));
+        let after_acl = gpui_proxy_platform::privilege::read_path_acl(&existing).unwrap();
+        assert_eq!(before_acl.entries.len(), after_acl.entries.len());
+        assert!(!before_acl.dacl_protected && !after_acl.dacl_protected);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"prior-bytes");
+
+        // Non-strict handle path writes regular files cleanly and verifies final handle path.
+        let plain = tmp.path().join("plain.log");
+        assert!(append_scm_error_line_inner(&plain, "ok line\n", false));
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "ok line\n");
     }
 }

@@ -33,7 +33,7 @@ fn open_minimal_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient>
         if h.is_null() || h == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
-        NamedPipeClient::from_raw_handle(h as *mut std::ffi::c_void)
+        NamedPipeClient::from_raw_handle(h)
     }
 }
 use uuid::Uuid;

@@ -46,28 +46,21 @@ fn run_diagnostic_console(cfg: service_host::console::DiagnosticConsoleConfig) -
         }
     };
     rt.block_on(async move {
-        let sid = cfg
-            .authorized_sid
-            .clone()
-            .or_else(|| {
-                gpui_proxy_platform::current_user_sid()
-                    .ok()
-                    .map(|s| s.to_string())
-            });
+        let sid = cfg.authorized_sid.clone().or_else(|| {
+            gpui_proxy_platform::current_user_sid()
+                .ok()
+                .map(|s| s.to_string())
+        });
         let Some(authorized_sid) = sid else {
             eprintln!("could not determine authorized SID");
             return ExitCode::from(2);
         };
         let data_dir = PathBuf::from(&cfg.data_dir);
-        let mut options = HostOptions::for_testing(
-            &data_dir,
-            &cfg.core_exe,
-            &cfg.pipe_name,
-            &authorized_sid,
-        )
-        .with_force_tun(cfg.force_tun)
-        .with_enforce_binary_boundary(true)
-        .with_expected_core_sha256(cfg.core_sha256.clone());
+        let mut options =
+            HostOptions::for_testing(&data_dir, &cfg.core_exe, &cfg.pipe_name, &authorized_sid)
+                .with_force_tun(cfg.force_tun)
+                .with_enforce_binary_boundary(true)
+                .with_expected_core_sha256(cfg.core_sha256.clone());
         options.read_idle_timeout = std::time::Duration::from_secs(120);
         let max_clients = options.max_clients;
         let host = match ServiceHost::open(options).await {
