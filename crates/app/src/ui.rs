@@ -15,7 +15,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable, WindowExt as _};
+use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable, TitleBar, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::{
@@ -39,8 +39,6 @@ gpui_kit::actions!(
 );
 
 const MAX_UI_LOGS: usize = 200;
-const COLOR_TEXT: u32 = 0xffffff;
-const LATENCY_COLORS: u32 = 0xdbe7f3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
@@ -81,17 +79,6 @@ impl Page {
             Self::Rules => "查看出站模式与策略组走向",
             Self::Logs => "查看本次界面会话的真实事件记录",
             Self::Settings => "调整端口、系统代理与运行偏好",
-        }
-    }
-
-    fn icon(self) -> IconName {
-        match self {
-            Self::Proxies => IconName::Globe,
-            Self::Connections => IconName::Network,
-            Self::Profiles => IconName::FolderClosed,
-            Self::Rules => IconName::Menu,
-            Self::Logs => IconName::FileText,
-            Self::Settings => IconName::Settings,
         }
     }
 }
@@ -369,17 +356,17 @@ pub(crate) fn overview_delay_presentation(
         Some(ms) => OverviewDelayPresentation {
             value: ms.to_string(),
             caption: "ms 延迟",
-            color: theme::ACCENT_BRIGHT,
+            color: theme::ACCENT_TEXT,
         },
         None if tested => OverviewDelayPresentation {
             value: "—".to_owned(),
             caption: "超时",
-            color: 0xf87171,
+            color: theme::DANGER,
         },
         None => OverviewDelayPresentation {
             value: "—".to_owned(),
             caption: "尚未测速",
-            color: 0x94a3b8,
+            color: theme::MUTED_TEXT,
         },
     }
 }
@@ -1385,137 +1372,120 @@ impl AppView {
             .display_selected(group, &self.snapshot.proxies.core_generation)
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let running = self.snapshot.core.is_running();
-        let active_profile = self
-            .snapshot
-            .profiles
-            .active_profile()
-            .map_or("默认直连模板", |profile| profile.name.as_str())
-            .to_owned();
-
-        v_flex()
-            .w(px(216.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(rgb(theme::SIDEBAR))
-            .px_3()
-            .py_5()
-            .gap_6()
+    fn render_title_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
+        TitleBar::new()
+            .bg(rgb(theme::CANVAS_TOP))
+            .border_color(rgb(theme::BORDER))
+            .text_color(rgb(theme::TEXT))
             .child(
                 h_flex()
-                    .h_12()
-                    .flex_shrink_0()
                     .items_center()
-                    .gap_3()
-                    .px_2()
-                    .child(img(app_logo()).size_10().rounded_lg())
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_semibold()
-                                    .text_color(rgb(COLOR_TEXT))
-                                    .child("GProxy"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::SIDEBAR_MUTED))
-                                    .child("NETWORK CONTROL"),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_1()
+                    .gap_2()
+                    .child(img(app_logo()).size_5().rounded_lg())
+                    .child(div().text_sm().font_semibold().child("GProxy"))
                     .child(
                         div()
-                            .px_3()
-                            .pb_2()
+                            .pl_2()
                             .text_xs()
-                            .font_medium()
-                            .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child("工作区"),
-                    )
-                    .children(
-                        Page::ALL
-                            .into_iter()
-                            .map(|page| self.nav_item(page, cx).into_any_element()),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .gap_3()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(rgb(theme::SIDEBAR_HOVER))
-                    .bg(rgb(theme::SIDEBAR_HOVER))
-                    .p_4()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(rgb(theme::SIDEBAR_TEXT))
-                                    .child(core_state_label(self.snapshot.core.state)),
-                            )
-                            .child(dot(if running {
-                                theme::ACCENT_BRIGHT
-                            } else {
-                                theme::SIDEBAR_MUTED
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child(format!("当前配置：{active_profile}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child("Ctrl+1~6 切换页面 · Ctrl+Q 退出"),
+                            .text_color(rgb(theme::MUTED_TEXT))
+                            .child(self.page.title()),
                     ),
             )
             .into_any_element()
     }
 
-    fn nav_item(&self, page: Page, cx: &mut Context<Self>) -> Button {
+    fn render_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.snapshot.core.is_running();
+
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .justify_center()
+            .px_6()
+            .pt_4()
+            .pb_2()
+            .child(
+                h_flex()
+                    .w(px(860.))
+                    .h(px(52.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(theme::HERO_BORDER))
+                    .bg(rgb(theme::SURFACE_SUBTLE))
+                    .shadow_lg()
+                    .p_2()
+                    .child(
+                        h_flex()
+                            .w(px(112.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .child(img(app_logo()).size_5().rounded_lg())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(rgb(theme::NAV_TEXT))
+                                    .child("GPROXY"),
+                            ),
+                    )
+                    .child(
+                        h_flex().flex_1().items_center().gap_1().children(
+                            Page::ALL
+                                .into_iter()
+                                .map(|page| self.navigation_item(page, cx).into_any_element()),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(72.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(dot(if running {
+                                theme::ACCENT
+                            } else {
+                                theme::SIDEBAR_MUTED
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(rgb(if running {
+                                        theme::ACCENT_TEXT
+                                    } else {
+                                        theme::MUTED_TEXT
+                                    }))
+                                    .child(if running { "RUN" } else { "STOP" }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn navigation_item(&self, page: Page, cx: &mut Context<Self>) -> Button {
         let selected = self.page == page;
         let button = Button::new(("nav", page as usize))
             .custom(
                 ButtonCustomVariant::new(cx)
-                    .color(rgb(theme::PRIMARY).into())
-                    .foreground(rgb(theme::SIDEBAR_TEXT).into())
-                    .hover(rgb(theme::SIDEBAR_HOVER).into())
-                    .active(rgb(theme::PRIMARY).into()),
+                    .color(rgb(theme::NAV_ACTIVE).into())
+                    .foreground(rgb(theme::NAV_TEXT).into())
+                    .hover(rgb(theme::NAV_HOVER).into())
+                    .active(rgb(theme::NAV_ACTIVE).into()),
             )
             .selected(selected)
             .aria_selected(selected)
             .accessibility_label(format!("打开{}页面", page.title()))
-            .rounded_lg()
-            .h_11()
-            .w_full()
-            .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .child(Icon::new(page.icon()).size_4())
-                    .child(div().text_sm().font_medium().child(page.title())),
-            );
+            .rounded_full()
+            .h_9()
+            .w(px(78.))
+            .label(page.title())
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)));
         if page == Page::Proxies {
             button.track_focus(&self.nav_focus)
         } else {
@@ -1527,15 +1497,12 @@ impl AppView {
         let sysproxy_busy = self.local_busy.contains("sysproxy")
             || self.snapshot.system_proxy.ownership == SystemProxyOwnership::WriteInProgress;
         h_flex()
-            .h(px(80.))
+            .h(px(72.))
             .w_full()
             .flex_shrink_0()
             .items_center()
             .justify_between()
             .px_6()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::SURFACE))
             .child(
                 v_flex()
                     .gap_1()
@@ -1774,13 +1741,15 @@ impl AppView {
                     .h(px(164.))
                     .justify_between()
                     .rounded_xl()
-                    .bg(rgb(theme::PRIMARY))
+                    .border_1()
+                    .border_color(rgb(theme::HERO_BORDER))
+                    .bg(rgb(theme::HERO))
                     .p_5()
                     .child(
                         h_flex()
                             .items_center()
                             .justify_between()
-                            .child(pill("当前出站", theme::PRIMARY_HOVER, COLOR_TEXT))
+                            .child(pill("当前出站", theme::SURFACE_SUBTLE, theme::ACCENT_TEXT))
                             .child(
                                 h_flex()
                                     .items_center()
@@ -1790,13 +1759,15 @@ impl AppView {
                                     } else {
                                         theme::SIDEBAR_MUTED
                                     }))
-                                    .child(div().text_xs().text_color(rgb(LATENCY_COLORS)).child(
-                                        format!(
-                                            "内核 {} · {} 模式",
-                                            core_state_label(self.snapshot.core.state),
-                                            mode_label(self.snapshot.settings.mode)
+                                    .child(
+                                        div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
+                                            format!(
+                                                "内核 {} · {} 模式",
+                                                core_state_label(self.snapshot.core.state),
+                                                mode_label(self.snapshot.settings.mode)
+                                            ),
                                         ),
-                                    )),
+                                    ),
                             ),
                     )
                     .child(
@@ -1806,9 +1777,14 @@ impl AppView {
                                 Label::new(title.to_owned())
                                     .text_2xl()
                                     .font_semibold()
-                                    .text_color(rgb(COLOR_TEXT)),
+                                    .text_color(rgb(theme::TEXT)),
                             )
-                            .child(div().text_sm().text_color(rgb(0xc5d4e4)).child(subtitle)),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .child(subtitle),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -1828,14 +1804,14 @@ impl AppView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(LATENCY_COLORS))
+                                            .text_color(rgb(theme::MUTED_TEXT))
                                             .child(delay_presentation.caption),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(LATENCY_COLORS))
+                                    .text_color(rgb(theme::MUTED_TEXT))
                                     .child(format!("当前组 {selected_group_nodes} 个候选")),
                             ),
                     ),
@@ -2017,7 +1993,7 @@ impl AppView {
             .child(
                 h_flex()
                     .gap_1()
-                    .rounded_lg()
+                    .rounded_full()
                     .bg(rgb(theme::HOVER))
                     .p_1()
                     .children(
@@ -2044,9 +2020,18 @@ impl AppView {
             .disabled(mode_busy)
             .on_click(cx.listener(move |this, _, _, cx| this.set_proxy_mode(mode, cx)));
         if selected {
-            button.primary().icon(Icon::new(IconName::Check).size_3p5())
+            button
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(rgb(theme::SURFACE).into())
+                        .foreground(rgb(theme::TEXT).into())
+                        .hover(rgb(theme::SURFACE).into())
+                        .active(rgb(theme::SURFACE).into()),
+                )
+                .rounded_full()
+                .icon(Icon::new(IconName::Check).size_3p5())
         } else {
-            button.ghost()
+            button.ghost().rounded_full()
         }
     }
 
@@ -2331,7 +2316,7 @@ impl AppView {
         let selected_name = self.display_selected_node(group).map(str::to_owned);
         let selecting = self.snapshot.busy.selecting_groups.contains(&group_name);
         let mut rows = Vec::new();
-        for row in visible.chunks(3) {
+        for row in visible.chunks(4) {
             let mut row_element = h_flex().w_full().gap_3();
             for (node_index, node) in row.iter().copied() {
                 let node_snapshot = node.clone();
@@ -2344,7 +2329,7 @@ impl AppView {
                     cx,
                 )));
             }
-            for _ in row.len()..3 {
+            for _ in row.len()..4 {
                 row_element = row_element.child(div().flex_1());
             }
             rows.push(row_element.into_any_element());
@@ -2368,7 +2353,6 @@ impl AppView {
             None if node.tested => ("超时".to_owned(), theme::DANGER_SOFT, theme::DANGER),
             None => ("未测速".to_owned(), theme::HOVER, theme::MUTED_TEXT),
         };
-        let badge: String = node.name.chars().take(2).collect();
         let delay_ms_label = accessible_delay_label(node.delay_ms, node.tested);
         let status_note = if selected && selecting_group {
             " · 正在应用切换".to_owned()
@@ -2409,6 +2393,7 @@ impl AppView {
                 v_flex()
                     .size_full()
                     .justify_between()
+                    .gap_2()
                     .child(
                         h_flex()
                             .w_full()
@@ -2416,48 +2401,32 @@ impl AppView {
                             .justify_between()
                             .child(
                                 h_flex()
-                                    .min_w_0()
                                     .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .size_10()
-                                            .flex_shrink_0()
-                                            .rounded_lg()
-                                            .bg(rgb(theme::PRIMARY))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(rgb(COLOR_TEXT))
-                                            .child(badge),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(
-                                                Label::new(node.name.clone())
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(rgb(theme::TEXT)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(theme::MUTED_TEXT))
-                                                    .child(node.proxy_type.clone()),
-                                            ),
-                                    ),
+                                    .gap_2()
+                                    .child(dot(if selected {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::SIDEBAR_MUTED
+                                    }))
+                                    .child(pill(
+                                        node.proxy_type.clone(),
+                                        theme::ACCENT_SOFT,
+                                        theme::ACCENT_TEXT,
+                                    )),
                             )
                             .when(selected, |this| {
                                 this.child(
                                     Icon::new(IconName::CircleCheck)
-                                        .size_5()
+                                        .size_4()
                                         .text_color(rgb(theme::ACCENT)),
                                 )
                             }),
+                    )
+                    .child(
+                        Label::new(node.name.clone())
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(theme::TEXT)),
                     )
                     .child(
                         h_flex()
@@ -3129,7 +3098,7 @@ impl AppView {
                         this.child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(theme::SIDEBAR_MUTED))
+                                .text_color(rgb(theme::LOG_MUTED))
                                 .child("当前筛选条件下暂无界面事件记录"),
                         )
                     })
@@ -3143,7 +3112,7 @@ impl AppView {
                                 div()
                                     .w(px(72.))
                                     .flex_shrink_0()
-                                    .text_color(rgb(theme::SIDEBAR_MUTED))
+                                    .text_color(rgb(theme::LOG_MUTED))
                                     .child(entry.stamp.clone()),
                             )
                             .child(
@@ -3552,17 +3521,22 @@ impl Render for AppView {
             println!("FIRST_RENDER_MS={}", self.started_at.elapsed().as_millis());
         }
 
-        h_flex()
+        v_flex()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(theme::CANVAS))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgb(theme::CANVAS_TOP), 0.),
+                linear_color_stop(rgb(theme::CANVAS), 1.),
+            ))
             .text_color(rgb(theme::TEXT))
-            .child(self.render_sidebar(cx))
+            .child(self.render_title_bar(cx))
+            .child(self.render_navigation(cx))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .h_full()
+                    .min_h_0()
                     .child(self.render_header(cx))
                     .child(self.render_content(cx)),
             )

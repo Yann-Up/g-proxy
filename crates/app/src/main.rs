@@ -16,6 +16,7 @@ use std::{
 };
 
 use anyhow::Result;
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use gpui_proxy_app_service::{
     AppActor, AppActorOptions, AppPaths, AppRuntime, UiEvent, bounded_events,
@@ -85,15 +86,17 @@ fn main() -> Result<()> {
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("GProxy".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
+                app_owns_titlebar_drag: true,
                 window_bounds: Some(WindowBounds::centered(
                     None,
                     size(px(1280.0), px(800.0)),
                     cx,
                 )),
                 window_min_size: Some(size(px(1080.0), px(700.0))),
-                ..Default::default()
+                ..TitleBar::window_options()
             };
 
             let close_to_tray_for_window = close_to_tray.clone();
