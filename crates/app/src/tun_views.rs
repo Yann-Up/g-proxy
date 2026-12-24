@@ -35,7 +35,7 @@ impl AppView {
         &mut self,
         snapshot: &gpui_proxy_app_service::AppSnapshot,
     ) {
-        self.elevation_state = self.elevation_state.observe_service(&snapshot.service);
+        self.disconnect_tracker.observe(snapshot);
     }
 
     fn focus_handle_in_window(&mut self, target: GuideFocusTarget, cx: &mut Context<Self>) {
@@ -151,6 +151,10 @@ impl AppView {
 
     pub(crate) fn set_tun_enabled_confirmed(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.local_busy.contains(TUN_BUSY_KEY) || self.snapshot.phase != ActorPhase::Ready {
+            return;
+        }
+        if let Err(msg) = tun::can_direct_set_tun_enabled(&self.snapshot) {
+            self.apply_status(msg.to_owned(), NotificationLevel::Warning, cx);
             return;
         }
         self.local_busy.insert(TUN_BUSY_KEY.to_owned());
@@ -354,7 +358,7 @@ impl AppView {
                 this.apply_snapshot(latest, cx);
                 match result {
                     Ok(()) if this.snapshot.service.connected => {
-                        let summary = tun::service_status_summary(&this.snapshot.service);
+                        let summary = tun::service_status_summary(&this.snapshot);
                         this.apply_status(
                             format!("服务重连成功：{summary}"),
                             NotificationLevel::Success,
@@ -364,7 +368,7 @@ impl AppView {
                     Ok(()) => {
                         let msg = format!(
                             "重连请求已返回，但服务连接状态仍为：{}",
-                            tun::service_status_summary(&this.snapshot.service)
+                            tun::service_status_summary(&this.snapshot)
                         );
                         this.apply_status(msg, NotificationLevel::Warning, cx);
                     }
@@ -388,6 +392,8 @@ impl AppView {
             return;
         }
         self.local_busy.insert(SERVICE_REFRESH_BUSY_KEY.to_owned());
+        self.service_status_query_seq = self.service_status_query_seq.wrapping_add(1);
+        let query_seq = self.service_status_query_seq;
         self.apply_status(
             "正在刷新特权服务安装与运行状态…".to_owned(),
             NotificationLevel::Info,
@@ -402,13 +408,29 @@ impl AppView {
                 this.apply_snapshot(latest, cx);
                 match result {
                     Ok(service) => {
-                        let summary = tun::service_status_summary(&service);
-                        let level = if service.installed && service.connected {
+                        let prev_state = this.elevation_state.clone();
+                        this.elevation_state = tun::confirm_elevation_after_status_refresh(
+                            &prev_state,
+                            query_seq,
+                            this.elevation_launch_query_floor,
+                            Some(&service),
+                        );
+                        let confirmed_now = prev_state != this.elevation_state;
+                        let summary = tun::service_status_summary(&this.snapshot);
+                        let level = if confirmed_now || (service.installed && service.connected) {
                             NotificationLevel::Success
                         } else {
                             NotificationLevel::Info
                         };
-                        this.apply_status(format!("服务状态已刷新：{summary}"), level, cx);
+                        if confirmed_now {
+                            this.apply_status(
+                                format!("提权后服务状态查询已确认：{summary}"),
+                                level,
+                                cx,
+                            );
+                        } else {
+                            this.apply_status(format!("服务状态已刷新：{summary}"), level, cx);
+                        }
                     }
                     Err(err) => {
                         let msg = format!("刷新服务状态失败：{}", err.message);
@@ -432,6 +454,9 @@ impl AppView {
                 let result = actor.clear_recoverable_error().await;
                 let latest = actor.snapshot();
                 let _ = this.update(cx, |this, cx| {
+                    if result.is_ok() {
+                        this.disconnect_tracker.dismiss();
+                    }
                     this.apply_snapshot(latest, cx);
                     match result {
                         Ok(()) => this.apply_status(
@@ -449,11 +474,15 @@ impl AppView {
             })
             .detach();
         } else {
-            self.apply_status(
-                "已关闭本地操作提示；当前运行状态未改变".to_owned(),
-                NotificationLevel::Info,
-                cx,
-            );
+            let was_disconnect = self.disconnect_tracker.active;
+            self.disconnect_tracker.dismiss();
+            let msg = if was_disconnect {
+                "已关闭本次断连提示；断连恢复或发生新断连时会再次提示，当前运行状态与互斥保护未改变"
+            } else {
+                "已关闭本地操作提示；当前运行状态未改变"
+            };
+            self.apply_status(msg.to_owned(), NotificationLevel::Info, cx);
+            cx.notify();
         }
     }
 
@@ -531,6 +560,7 @@ impl AppView {
         self.service_guide_open = false;
         self.local_busy
             .insert(crate::tun::ELEVATION_BUSY_KEY.to_owned());
+        self.elevation_launch_query_floor = self.service_status_query_seq;
         self.elevation_state = ElevationUiState::Running(action);
         self.apply_status(
             format!(
@@ -558,8 +588,7 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 this.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
                 this.elevation_state =
-                    ElevationUiState::from_elevation_result(action, &result)
-                        .observe_service(&this.snapshot.service);
+                    ElevationUiState::from_elevation_result(action, &result);
                 match &result {
                     Ok(()) => {
                         this.push_log("INFO", format!("提权安装器进程已拉起（{exe_display}），等待安装状态确认"));
@@ -597,11 +626,7 @@ impl AppView {
                     .timer(std::time::Duration::from_secs(delay_secs))
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    if matches!(
-                        this.elevation_state,
-                        ElevationUiState::LaunchedPendingConfirmation { .. }
-                    ) && !this.snapshot.service.installed
-                    {
+                    if this.elevation_state.needs_post_launch_refresh() {
                         this.refresh_service_status_action(cx);
                     }
                 });
@@ -638,6 +663,7 @@ impl AppView {
             &self.snapshot,
             self.tun_action_error.as_deref(),
             tun::issue_busy_state(&self.local_busy),
+            self.disconnect_tracker.dismissed,
         )?;
         let (bg, fg) = issue.tone.colors();
         let border_color = if issue.tone == BannerTone::Danger {
@@ -779,7 +805,9 @@ impl AppView {
     }
 
     pub(crate) fn render_elevation_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let banner = self.elevation_state.banner()?;
+        let banner = self
+            .elevation_state
+            .banner(self.snapshot.host_switch.is_some())?;
         let (bg, fg) = banner.tone.colors();
         let border = if banner.tone == BannerTone::Danger {
             theme::DANGER
@@ -829,6 +857,19 @@ impl AppView {
                     .loading(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
                     .disabled(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_service_status_action(cx))),
+            );
+        }
+        if banner.show_reconcile {
+            row = row.child(
+                Button::new("elevation-banner-reconcile")
+                    .primary()
+                    .small()
+                    .label("重试切换 / 对账")
+                    .accessibility_label("重试未完成的宿主切换并对账，对账完成前不能直切普通模式")
+                    .accessibility_id("elevation-banner-reconcile")
+                    .disabled(self.local_busy.contains(TUN_BUSY_KEY))
+                    .loading(self.local_busy.contains(TUN_BUSY_KEY))
+                    .on_click(cx.listener(|this, _, _, cx| this.retry_host_switch_action(cx))),
             );
         }
         if banner.can_return_ordinary {
@@ -1429,7 +1470,7 @@ impl AppView {
                                     .text_sm()
                                     .font_medium()
                                     .text_color(rgb(theme::TEXT))
-                                    .child(tun::service_status_summary(&self.snapshot.service)),
+                                    .child(tun::service_status_summary(&self.snapshot)),
                             )
                             .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
                                 format!(
@@ -1572,7 +1613,7 @@ impl AppView {
             .into_any_element(),
             setting_row(
                 "特权服务安装与状态",
-                tun::service_status_summary(&self.snapshot.service),
+                tun::service_status_summary(&self.snapshot),
                 h_flex()
                     .gap_2()
                     .child(

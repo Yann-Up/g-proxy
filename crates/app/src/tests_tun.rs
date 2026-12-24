@@ -238,7 +238,7 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
 
     let r1 = launcher.run(&req);
     let s1 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r1);
-    let b1 = s1.banner().expect("cancel banner");
+    let b1 = s1.banner(false).expect("cancel banner");
     assert_eq!(
         s1,
         ElevationUiState::UacCancelled {
@@ -253,7 +253,7 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
 
     let r2 = launcher.run(&req);
     let s2 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r2);
-    let b2 = s2.banner().unwrap();
+    let b2 = s2.banner(false).unwrap();
     assert_eq!(
         s2,
         ElevationUiState::LaunchedPendingConfirmation {
@@ -264,39 +264,37 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
     assert!(b2.title.contains("等待完成确认"));
     assert!(b2.can_refresh_service);
 
-    let mut svc = gpui_proxy_app_service::ServiceSnapshot {
-        installed: false,
-        install_required: true,
-        install_requirement: ServiceInstallRequirement::NotInstalled,
+    let installed_svc = gpui_proxy_app_service::ServiceSnapshot {
+        installed: true,
+        install_required: false,
+        install_requirement: ServiceInstallRequirement::NotRequired,
         ..Default::default()
     };
+    let pre_launch = tun::confirm_elevation_after_status_refresh(&s2, 1, 1, Some(&installed_svc));
     assert_eq!(
-        s2.observe_service(&svc),
-        s2,
-        "not installed yet: never claim installed"
+        pre_launch, s2,
+        "refresh started before launch must never confirm"
     );
-    svc.installed = true;
-    svc.install_requirement = ServiceInstallRequirement::FilesIncomplete;
+    let failed_post = tun::confirm_elevation_after_status_refresh(&s2, 2, 1, None);
     assert_eq!(
-        s2.observe_service(&svc),
-        s2,
-        "files incomplete: not confirmed"
+        failed_post, s2,
+        "failed post-launch refresh must stay pending"
     );
-    svc.install_requirement = ServiceInstallRequirement::NotRequired;
-    let s3 = s2.observe_service(&svc);
-    let b3 = s3.banner().unwrap();
+
+    let post_launch = tun::confirm_elevation_after_status_refresh(&s2, 2, 1, Some(&installed_svc));
+    let b3 = post_launch.banner(false).unwrap();
     assert_eq!(
-        s3,
+        post_launch,
         ElevationUiState::ConfirmedInstalled {
             action: ElevatedServiceAction::Install
         }
     );
     assert_eq!(b3.tone, tun::BannerTone::Success);
-    assert!(b3.detail.contains("日常开关") || b3.detail.contains("日常"));
+    assert!(b3.detail.contains("日常"));
 
     let r3 = launcher.run(&req);
     let s4 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r3);
-    let b4 = s4.banner().unwrap();
+    let b4 = s4.banner(false).unwrap();
     assert!(matches!(s4, ElevationUiState::LaunchFailed { .. }));
     assert_eq!(b4.tone, tun::BannerTone::Danger);
     assert!(b4.detail.contains("ShellExecuteW") || b4.detail.contains("runas"));
@@ -307,26 +305,59 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
 
     let r4 = launcher.run(&req);
     assert!(r4.is_err(), "queue exhausted repeats last scripted outcome");
-
-    let cancel_only = ScriptedElevationLauncher::from_script("uac-cancel").unwrap();
-    assert!(is_elevation_user_cancel(
-        &cancel_only.run(&req).unwrap_err()
-    ));
-    assert!(ScriptedElevationLauncher::from_script("nope").is_err());
-    assert!(matches!(
-        WindowsElevationLauncher.run(&tun::build_service_elevation_request(
-            ElevatedServiceAction::Repair,
-            Some("relative-setup.exe".into()),
-            None,
-        )),
-        Err(ElevationError::InvalidTarget(_))
-    ));
     assert_eq!(launcher.calls().len(), 4);
     assert_eq!(launcher.calls()[0].exe, req.exe);
 }
 
-fn is_elevation_user_cancel(err: &ElevationError) -> bool {
-    gpui_proxy_platform::privilege::is_elevation_user_cancel(err)
+#[test]
+fn repair_and_upgrade_launch_from_installed_stay_pending_until_post_launch_refresh() {
+    for action in [
+        ElevatedServiceAction::Install,
+        ElevatedServiceAction::Repair,
+        ElevatedServiceAction::Upgrade,
+    ] {
+        let already_ready = gpui_proxy_app_service::ServiceSnapshot {
+            installed: true,
+            install_required: false,
+            install_requirement: ServiceInstallRequirement::NotRequired,
+            ..Default::default()
+        };
+        let launched = ElevationUiState::from_elevation_result(action, &Ok(()));
+        assert!(launched.needs_post_launch_refresh());
+        assert_eq!(
+            launched,
+            ElevationUiState::LaunchedPendingConfirmation { action }
+        );
+        assert!(
+            launched
+                .banner(false)
+                .unwrap()
+                .title
+                .contains("等待完成确认"),
+            "Ok from launcher must show pending confirmation immediately, not success"
+        );
+        assert_eq!(launched.banner(false).unwrap().tone, tun::BannerTone::Info);
+
+        assert_eq!(
+            tun::confirm_elevation_after_status_refresh(&launched, 5, 5, Some(&already_ready)),
+            launched,
+            "same-sequence pre-launch snapshot must not confirm {action:?}"
+        );
+        let mut files_incomplete = already_ready.clone();
+        files_incomplete.install_requirement = ServiceInstallRequirement::FilesIncomplete;
+        assert_eq!(
+            tun::confirm_elevation_after_status_refresh(&launched, 6, 5, Some(&files_incomplete)),
+            launched
+        );
+        assert_eq!(
+            tun::confirm_elevation_after_status_refresh(&launched, 6, 5, None),
+            launched
+        );
+        let confirmed =
+            tun::confirm_elevation_after_status_refresh(&launched, 6, 5, Some(&already_ready));
+        assert_eq!(confirmed, ElevationUiState::ConfirmedInstalled { action });
+        assert!(!confirmed.needs_post_launch_refresh());
+    }
 }
 
 #[test]
@@ -352,6 +383,22 @@ fn installer_resolution_and_validation_boundaries() {
         ElevatedServiceAction::Upgrade.verb_arg(),
         "--upgrade-service"
     );
+    assert!(matches!(
+        WindowsElevationLauncher.run(&tun::build_service_elevation_request(
+            ElevatedServiceAction::Repair,
+            Some("relative-setup.exe".into()),
+            None,
+        )),
+        Err(ElevationError::InvalidTarget(_))
+    ));
+    assert!(matches!(
+        WindowsElevationLauncher.run(&tun::build_service_elevation_request(
+            ElevatedServiceAction::Upgrade,
+            Some(r"D:\nonexistent-m24-test-dir\missing-setup.exe".into()),
+            None,
+        )),
+        Err(ElevationError::InvalidTarget(_))
+    ));
 }
 
 #[test]
@@ -364,7 +411,8 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
         recoverable: true,
         target_host: Some(HostKind::Service),
     });
-    let issue = tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+    let issue =
+        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false).unwrap();
     assert_eq!(issue.kind_code, "ServiceNotInstalled");
     assert!(issue.open_install_guide && issue.retry_switch);
     assert!(!issue.return_ordinary, "already on ordinary local host");
@@ -379,6 +427,7 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
             retry_switch: true,
             ..Default::default()
         },
+        false,
     )
     .unwrap();
     assert!(
@@ -387,7 +436,9 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
     );
 
     snap.recoverable_error = None;
-    assert!(tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).is_none());
+    assert!(
+        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false).is_none()
+    );
 
     snap.host_switch = Some(sample_record(
         HostSwitchPhase::Prepared,
@@ -402,7 +453,7 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
         target_host: Some(HostKind::Service),
     });
     let unresolved =
-        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false).unwrap();
     assert!(unresolved.retry_switch && unresolved.reconnect_service);
     assert!(
         !unresolved.return_ordinary,
@@ -426,7 +477,7 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
     snap.service.reconnecting = true;
     snap.service.connection = ServiceConnectionState::Reconnecting;
     let disconnected =
-        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false).unwrap();
     assert_eq!(disconnected.tone, tun::BannerTone::Warning);
     assert!(disconnected.reconnect_service && disconnected.return_ordinary);
     assert!(!disconnected.has_recoverable);
@@ -436,6 +487,7 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
         &local_snap,
         Some("系统代理开启未执行：TUN 互斥"),
         tun::IssueBusyState::default(),
+        false,
     )
     .unwrap();
     assert!(local_issue.has_local_error && !local_issue.has_recoverable);
@@ -450,25 +502,219 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
 }
 
 #[test]
-fn service_summary_never_claims_tun_confirmed_without_connection() {
-    let uninstalled = gpui_proxy_app_service::ServiceSnapshot::default();
-    assert!(tun::service_status_summary(&uninstalled).starts_with("未安装"));
-    let mut svc = gpui_proxy_app_service::ServiceSnapshot {
+fn service_summary_never_claims_tun_confirmed_before_commit_or_connection() {
+    let mut snap = base_snapshot();
+    snap.service.installed = false;
+    assert!(tun::service_status_summary(&snap).starts_with("未安装"));
+
+    snap.service = gpui_proxy_app_service::ServiceSnapshot {
         installed: true,
         install_required: false,
         install_requirement: ServiceInstallRequirement::NotRequired,
+        tun_active: true,
+        state: CoreLifecycleState::Running,
+        connection: ServiceConnectionState::Disconnected,
         ..Default::default()
     };
-    svc.tun_active = true;
-    svc.state = CoreLifecycleState::Running;
-    svc.connection = ServiceConnectionState::Disconnected;
-    let text = tun::service_status_summary(&svc);
-    assert!(!text.contains("服务 TUN 实例已确认运行"));
-    svc.connected = true;
-    svc.connection = ServiceConnectionState::Connected;
-    svc.pid = Some(4242);
-    let text2 = tun::service_status_summary(&svc);
-    assert!(text2.contains("服务 TUN 实例已确认运行") && text2.contains("PID 4242"));
+    let disconnected_text = tun::service_status_summary(&snap);
+    assert!(!disconnected_text.contains("已确认运行"));
+    assert!(!disconnected_text.contains("等待提交确认"));
+
+    snap.service.connection = ServiceConnectionState::Connected;
+    snap.service.connected = true;
+    snap.service.pid = Some(4242);
+    snap.active_host = HostKind::Local;
+    snap.tun.active = false;
+    snap.host_switch = Some(sample_record(
+        HostSwitchPhase::TargetStarted,
+        HostKind::Local,
+        HostKind::Service,
+    ));
+    let target_started = tun::service_status_summary(&snap);
+    assert!(
+        target_started.contains("目标内核进程已启动，等待提交确认"),
+        "TargetStarted + connected + service.tun_active must use awaiting-commit wording: {target_started}"
+    );
+    assert!(
+        !target_started.contains("已确认运行") && !target_started.contains("已提交运行"),
+        "TargetStarted must never claim confirmed/active TUN: {target_started}"
+    );
+    assert!(!tun::tun_status_presentation(&snap, false).switch_checked);
+
+    snap.host_switch = Some(sample_record(
+        HostSwitchPhase::Committed,
+        HostKind::Local,
+        HostKind::Service,
+    ));
+    snap.tun.active = false;
+    assert!(!tun::service_status_summary(&snap).contains("已确认运行"));
+
+    snap.host_switch = None;
+    snap.active_host = HostKind::Service;
+    snap.tun.active = true;
+    let committed_text = tun::service_status_summary(&snap);
+    assert!(
+        committed_text.contains("服务 TUN 已提交并确认运行") && committed_text.contains("PID 4242"),
+        "committed TUN may show confirmed wording: {committed_text}"
+    );
+}
+
+#[test]
+fn disconnect_incident_dismissal_vs_recovery_and_new_incident() {
+    let mut snap = base_snapshot();
+    snap.active_host = HostKind::Service;
+    snap.tun.enabled = true;
+    snap.tun.active = false;
+    snap.service.installed = true;
+    snap.service.connected = false;
+    snap.service.connection = ServiceConnectionState::Disconnected;
+    snap.service.reconnecting = false;
+
+    let mut tracker = tun::DisconnectIncidentTracker::default();
+    tracker.observe(&snap);
+    assert!(tracker.active && !tracker.dismissed);
+    assert!(
+        tun::tun_issue_presentation(
+            &snap,
+            None,
+            tun::IssueBusyState::default(),
+            tracker.dismissed
+        )
+        .is_some()
+    );
+
+    tracker.dismiss();
+    assert!(tracker.dismissed);
+    tracker.observe(&snap);
+    assert!(
+        tracker.dismissed,
+        "observing same incident must not undo dismissal"
+    );
+    assert!(
+        tun::tun_issue_presentation(
+            &snap,
+            None,
+            tun::IssueBusyState::default(),
+            tracker.dismissed
+        )
+        .is_none(),
+        "dismissed disconnect-only banner must stay hidden during the same incident"
+    );
+
+    snap.service.connection = ServiceConnectionState::Reconnecting;
+    snap.service.reconnecting = true;
+    tracker.observe(&snap);
+    assert!(
+        tracker.dismissed,
+        "Disconnected <-> Reconnecting flip within one incident must not re-pop banner"
+    );
+    assert!(
+        tun::tun_issue_presentation(
+            &snap,
+            None,
+            tun::IssueBusyState::default(),
+            tracker.dismissed
+        )
+        .is_none()
+    );
+
+    snap.recoverable_error = Some(RecoverableErrorSnapshot {
+        kind: AppErrorKind::ServiceReconnectFailed,
+        message: "reconnect failed".to_owned(),
+        recoverable: true,
+        target_host: None,
+    });
+    assert!(
+        tun::tun_issue_presentation(
+            &snap,
+            None,
+            tun::IssueBusyState::default(),
+            tracker.dismissed
+        )
+        .is_some(),
+        "a real recoverable error still renders even if disconnect-only notice was dismissed"
+    );
+    snap.recoverable_error = None;
+
+    snap.service.connection = ServiceConnectionState::Connected;
+    snap.service.connected = true;
+    snap.service.reconnecting = false;
+    tracker.observe(&snap);
+    assert!(
+        !tracker.active && !tracker.dismissed,
+        "recovery resets incident state"
+    );
+
+    snap.service.connected = false;
+    snap.service.connection = ServiceConnectionState::Disconnected;
+    tracker.observe(&snap);
+    assert!(tracker.active && !tracker.dismissed);
+    assert_eq!(
+        tracker.incident_seq, 2,
+        "new incident after recovery gets new sequence"
+    );
+    assert!(
+        tun::tun_issue_presentation(
+            &snap,
+            None,
+            tun::IssueBusyState::default(),
+            tracker.dismissed
+        )
+        .is_some(),
+        "new disconnect incident after recovery must show banner again"
+    );
+
+    snap.active_host = HostKind::Local;
+    snap.tun.enabled = false;
+    tracker.observe(&snap);
+    assert!(!tracker.active && !tracker.dismissed);
+}
+
+#[test]
+fn elevation_ordinary_return_gated_during_unresolved_host_switch() {
+    let mut snap = base_snapshot();
+    snap.host_switch = Some(sample_record(
+        HostSwitchPhase::Prepared,
+        HostKind::Service,
+        HostKind::Local,
+    ));
+    snap.tun.switching = true;
+    assert!(tun::can_direct_set_tun_enabled(&snap).is_err());
+
+    let states = [
+        ElevationUiState::UacCancelled {
+            action: ElevatedServiceAction::Install,
+        },
+        ElevationUiState::LaunchFailed {
+            action: ElevatedServiceAction::Repair,
+            detail: "launch failed".to_owned(),
+        },
+        ElevationUiState::LaunchedPendingConfirmation {
+            action: ElevatedServiceAction::Upgrade,
+        },
+    ];
+    for state in states {
+        let gated = state.banner(true).unwrap();
+        assert!(!gated.can_return_ordinary);
+        assert!(gated.show_reconcile);
+        assert!(
+            gated.next_step.contains("重试切换") && gated.next_step.contains("对账"),
+            "gated elevation banner must direct user to retry/reconcile: {}",
+            gated.next_step
+        );
+        assert!(
+            !gated.next_step.contains("或点击「返回普通模式」"),
+            "gated text must not point at hidden return-ordinary button"
+        );
+
+        let ungated = state.banner(false).unwrap();
+        assert!(ungated.can_return_ordinary);
+        assert!(!ungated.show_reconcile);
+    }
+
+    snap.host_switch = None;
+    snap.tun.switching = false;
+    assert!(tun::can_direct_set_tun_enabled(&snap).is_ok());
 }
 
 #[test]
@@ -494,15 +740,20 @@ fn actor_not_installed_tun_flow_records_and_clears_recoverable_error() {
         );
         assert!(!snap.tun.enabled && !snap.tun.active);
         assert!(snap.host_switch.is_none());
-        let issue =
-            tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+        let issue = tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false)
+            .unwrap();
         assert!(issue.open_install_guide && !issue.return_ordinary);
 
         actor.clear_recoverable_error().await.expect("clear error");
         assert!(actor.snapshot().recoverable_error.is_none());
         assert!(
-            tun::tun_issue_presentation(&actor.snapshot(), None, tun::IssueBusyState::default())
-                .is_none()
+            tun::tun_issue_presentation(
+                &actor.snapshot(),
+                None,
+                tun::IssueBusyState::default(),
+                false
+            )
+            .is_none()
         );
 
         actor.set_tun_stack("system").await.expect("set stack");
@@ -562,8 +813,8 @@ fn unreachable_service_switch_failure_stays_persistent_until_safe_return_or_dism
             snap.recoverable_error.is_some(),
             "failure must persist in snapshot"
         );
-        let issue =
-            tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+        let issue = tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false)
+            .unwrap();
         assert!(issue.has_recoverable && !issue.message.is_empty());
         assert!(!issue.announcement.is_empty());
 
@@ -771,7 +1022,7 @@ fn real_console_service_switch_ui_restart_reconnect_and_ordinary_return() {
             assert!(!off_snap.system_proxy.enabled);
             assert!(!off_snap.service.desired_running);
             assert!(
-                tun::tun_issue_presentation(&off_snap, None, tun::IssueBusyState::default())
+                tun::tun_issue_presentation(&off_snap, None, tun::IssueBusyState::default(), false)
                     .is_none()
             );
 

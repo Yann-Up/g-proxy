@@ -275,3 +275,50 @@ Verified on the real window:
 - `gpui-kit/test-support` remains unavailable under the locked `Cargo.lock`, so automated tests use pure view-model functions + real `AppActor`/IPC integration tests, and window accessibility/keyboard checks used KimiCU UIA + physical input (same method as M6/M12).
 - M24 automated tests and live UI runs never installed a Windows service, never invoked real UAC (`ShellExecuteW runas`), and never created a TUN adapter or changed routes (`--console` service used `force_tun=false` while actor's `is_service_tun_running` checks `Running` + pid + generation). `ElevationUiState` for real installer flows is verified through the `ElevationLauncher` seam; **real elevated installer execution (M25 `gpui-proxy-service-setup.exe`), real UAC consent/cancel, real TUN adapter/routes, and real SCM ACL installation remain for M25 packaging and opt-in disposable VM / Sandbox privileged verification**.
 - `ServiceInstallRequirement` in M23's snapshot currently reports `NotRequired`/`NotInstalled`/`FilesIncomplete`; no separate version-outdated field exists, so `升级服务组件…` is offered as an explicit user-initiated guide entry alongside install/repair (passing `--upgrade-service` to the M25 installer). If a future actor snapshot adds version-mismatch detection, the guide badge can highlight it without UI architecture changes.
+
+
+---
+
+## Review round 1 rework (2 P1 + 2 P2 on `3789d50`)
+
+Review source: `.tower/comms/reviews/review-feat-tun-interface-tun-interface-reviewer-r1.md` and tower rework message.
+
+1. **P1 — Repair/upgrade declared complete from pre-launch snapshot**:
+   - Removed passive promotion (`observe_service` and its `apply_tun_snapshot_extras` call in `apply_snapshot`, and the immediate `.observe_service(&this.snapshot.service)` on launcher `Ok`).
+   - `ElevationUiState::LaunchedPendingConfirmation` now confirms ONLY via `confirm_elevation_after_status_refresh(state, query_seq, launch_floor_seq, service)` called inside `refresh_service_status_action`'s `Ok(service)` branch (a real `actor.refresh_service_status()` result), gated on `query_seq > launch_floor_seq` (refresh started strictly after this elevation launch — an in-flight pre-launch refresh completing after launch cannot confirm) and `service.installed && service.install_requirement == NotRequired`. `Err` refresh results keep `LaunchedPendingConfirmation`.
+   - `AppView` tracks monotonic `service_status_query_seq` and records `elevation_launch_query_floor` at launch start.
+   - Follow-up refresh timers (`schedule_elevation_followup_refresh` at 3s/8s/15s) now use `elevation_state.needs_post_launch_refresh()` without any `!service.installed` condition, so already-installed repair/upgrade states are also refreshed; timers stop once confirmed.
+   - Banner text is action-accurate and explicitly cites post-launch query confirmation (`已启动{label}安装器进程，等待完成确认` → `服务状态已确认：{label}后核对完成`).
+2. **P1 — Secondary service summary announced confirmed TUN before commit**:
+   - `service_status_summary(snapshot: &AppSnapshot)` now takes the whole snapshot. Only when committed TUN is confirmed (`snapshot.tun.active && snapshot.active_host == Service && snapshot.host_switch.is_none()` and `service.tun_active && service.connected`) does it append `服务 TUN 已提交并确认运行`.
+   - When `service.tun_active && service.connected` pre-commit (e.g. `TargetStarted` / uncommitted `host_switch`), it appends `目标内核进程已启动，等待提交确认（TUN 尚未生效）`; for running-but-uncommitted/unclear states `服务进程运行中，TUN 提交状态待确认`.
+3. **P2 — Disconnect-only persistent banner could not be dismissed**:
+   - Added `DisconnectIncidentTracker { active, dismissed, incident_seq }` on `AppView` updated via `observe(&AppSnapshot)` on each applied snapshot.
+   - Dismissal persists across `Disconnected ↔ Reconnecting` flips within one continuous incident (`tun_issue_presentation` takes `disconnect_dismissed` and suppresses only the disconnect-derived banner, never a real `recoverable_error` or local error).
+   - Tracker resets on recovery (`connected && !reconnecting` or leaving Service host), so a later new incident shows its banner again.
+   - `clear_tun_issue_action` dismisses the disconnect incident (for recoverable + disconnect overlap, tracker dismiss happens on successful `ClearRecoverableError` so one click cleanly closes both; otherwise immediately with an explanatory status). Dismissal never alters TUN/sysproxy runtime state or mutex guards.
+4. **P2 — Elevation “return ordinary” bypassed unresolved-host-switch gating**:
+   - `ElevationUiState::banner(host_switch_unresolved: bool)` sets `can_return_ordinary = false` and `show_reconcile = true` when `host_switch` is unresolved; elevation banner renders a `重试切换 / 对账` button (`elevation-banner-reconcile`) in place of `返回普通模式` and appends explicit reconcile-first guidance to `next_step` (UAC-cancel text no longer points to the hidden `返回普通模式` button when gated).
+   - Defense-in-depth in `set_tun_enabled_confirmed`: checks `can_direct_set_tun_enabled(&self.snapshot)` (rejects `host_switch` / `tun.switching` with a clear reconcile-first status message) so no call path can issue `set_tun_enabled` during an unresolved switch.
+
+### New/updated regressions (`tests_tun.rs`, 12 TUN tests + 22 P1/P2 tests = 34 total)
+
+- `repair_and_upgrade_launch_from_installed_stay_pending_until_post_launch_refresh`: loops over `Install`, `Repair`, `Upgrade` from `installed && NotRequired` baseline — verifies immediate `LaunchedPendingConfirmation`, pre-launch sequence (`query_seq == launch_floor_seq`) non-confirmation, failed (`None`) refresh non-confirmation, `FilesIncomplete` non-confirmation, and only post-launch `Ok(installed && NotRequired)` confirming with `needs_post_launch_refresh() == false`.
+- Updated `elevation_results_distinguish_cancel_failure_launch_and_confirmed_install` to the same post-launch gate.
+- `service_summary_never_claims_tun_confirmed_before_commit_or_connection`: covers disconnected `tun_active`, `TargetStarted + connected + service.tun_active` (asserts `目标内核进程已启动，等待提交确认` and absence of `已确认运行`/`已提交运行`, switch unchecked), uncommitted `Committed`-phase switch record, and fully committed TUN summary.
+- `disconnect_incident_dismissal_vs_recovery_and_new_incident`: verifies dismiss hides disconnect-only banner, survives continuous-incident `Disconnected ↔ Reconnecting` flips and repeated `observe`, does not hide real recoverable errors, resets on recovery, and re-shows for a new incident (`incident_seq` increments) but resets when returning to Local.
+- `elevation_ordinary_return_gated_during_unresolved_host_switch`: loops `UacCancelled`, `LaunchFailed`, `LaunchedPendingConfirmation` with `banner(true)` (`can_return_ordinary == false`, `show_reconcile == true`, next_step mentions retry/reconcile and not hidden return button) vs `banner(false)` (`can_return_ordinary == true`), plus `can_direct_set_tun_enabled` guard test.
+
+### Rework verification results (all locked, no real UAC/service install/TUN/routes/HKCU)
+
+- `cargo fmt --all -- --check` — passes.
+- `cargo clippy -p gpui-proxy --all-targets --locked -- -D warnings` — passes with zero warnings.
+- `cargo check --workspace --all-targets --locked` — passes.
+- `GPUI_PROXY_TEST_CORE=D:/Work/g-proxy/resources/core/mihomo.exe GPUI_PROXY_TEST_SERVICE=<worktree>/target/debug/gpui-proxy-service.exe cargo test -p gpui-proxy --locked -- --test-threads=1` — **34 passed, 0 failed** (includes `real_console_service_switch_ui_restart_reconnect_and_ordinary_return` against real `gpui-proxy-service.exe --console` without `--force-tun` and real mihomo).
+
+Live isolated GPUI window re-verification (KimiCU UIA + keyboard + screenshots; isolated `GPUI_PROXY_HOME`, in-memory sysproxy, real console service `--console` without `--force-tun`, `GPUI_PROXY_ELEVATION_MOCK="ok,cancel"` — zero real UAC):
+
+- **P1-1 live**: `Installed=1` with real console service connected, chose `升级服务组件…` via keyboard Enter with scripted `ok`: at 150 ms after Enter the banner title was `已启动升级服务组件安装器进程，等待完成确认` with NO premature success (`服务状态已确认` absent, screenshot). Clicking the banner's `刷新服务状态` (post-launch `actor.refresh_service_status()`) then transitioned it to `服务状态已确认：升级服务组件后核对完成` with detail citing post-launch query (screenshot). Dismissed banner via its `关闭提示`.
+- **P2-3 live**: switched TUN on to Service host, killed only our test console service tree → disconnect-only `警报` (`服务宿主连接中断或正在重连`) appeared. Clicking `关闭提示` hid it immediately and it stayed hidden over 4.5 s across background poll ticks while TUN switch stayed `checked=off` (`服务宿主待确认`) and mutex stayed on. Restarted console service on same pipe/data, reconnected via TUN card `重连服务` (banner stayed hidden), then killed console service again → new disconnect incident re-showed the banner (`appeared2=true`). Also observed card service summary rendering `服务进程运行中，TUN 提交状态待确认` (non-confirming wording) while disconnected.
+- **P2-4 live**: after clean return to Local ordinary and killing our test console service, created a UAC-cancel elevation banner via keyboard (confirmed `ordinary btn before host_switch=true`), then pressed `Ctrl+Shift+T` to start a forward Local→Service switch that persisted unresolved `host_switch` (`Prepared`). In the combined state: `elevation ordinary hidden=true`, `elevation reconcile shown=true` (`[25] 按钮 name="重试未完成的宿主切换并对账，对账完成前不能直切普通模式"`), and banner text directed to `重试切换 / 对账` (screenshot). Restored console service, switch settled back to ordinary, `Ctrl+Q` exited cleanly (`last_exit_clean: true`).
+- Post-run audit: HKCU `ProxyEnable` remained `0` (never changed), no leftover `mihomo.exe`/`gpui-proxy-service.exe`/worktree `gpui-proxy.exe` processes, user instance PID 13832 untouched, and all `target/tmp/m24-r2-*` verification artifacts removed.

@@ -265,19 +265,14 @@ impl ElevationUiState {
         }
     }
 
-    pub(crate) fn observe_service(&self, service: &ServiceSnapshot) -> Self {
-        match self {
-            Self::LaunchedPendingConfirmation { action }
-                if service.installed
-                    && service.install_requirement == ServiceInstallRequirement::NotRequired =>
-            {
-                Self::ConfirmedInstalled { action: *action }
-            }
-            other => other.clone(),
-        }
+    pub(crate) fn needs_post_launch_refresh(&self) -> bool {
+        matches!(self, Self::LaunchedPendingConfirmation { .. })
     }
 
-    pub(crate) fn banner(&self) -> Option<ElevationBannerPresentation> {
+    pub(crate) fn banner(
+        &self,
+        host_switch_unresolved: bool,
+    ) -> Option<ElevationBannerPresentation> {
         let action = match self {
             Self::Idle => return None,
             Self::Running(action) => *action,
@@ -313,19 +308,22 @@ impl ElevationUiState {
             Self::LaunchedPendingConfirmation { .. } => (
                 BannerTone::Info,
                 format!("已启动{label}安装器进程，等待完成确认"),
-                "系统已拉起提权安装器进程，但这并不代表安装已经完成。请完成 UAC 与安装器步骤后，点击「刷新服务状态」核对服务是否已安装。".to_owned(),
+                format!("系统已拉起提权安装器进程，但这并不代表{label}已经完成。请完成 UAC 与安装器步骤后，点击「刷新服务状态」进行启动后的状态查询确认；只有查询确认服务已安装且安装要求满足才会显示成功。"),
                 true,
                 true,
             ),
             Self::ConfirmedInstalled { .. } => (
                 BannerTone::Success,
-                format!("服务已确认安装：{label}完成"),
-                "已通过系统服务状态确认特权服务已安装（无需安装）。现在可以直接开启或关闭 TUN，日常切换不会弹出 UAC。".to_owned(),
+                format!("服务状态已确认：{label}后核对完成"),
+                "已在提权安装器启动后重新查询服务状态，确认服务已安装且安装要求已满足。现在可以正常开关 TUN，日常切换不会弹出 UAC。".to_owned(),
                 false,
                 true,
             ),
         };
-        let next_step = if can_retry_elevation && matches!(self, Self::UacCancelled { .. }) {
+        let mut next_step = if can_retry_elevation
+            && matches!(self, Self::UacCancelled { .. })
+            && !host_switch_unresolved
+        {
             "你可以点击「重试」再次尝试，或点击「返回普通模式」继续使用普通本地模式。再次尝试时会重新弹出一次 UAC 授权提示，由你决定是否允许。".to_owned()
         } else if tone == BannerTone::Danger {
             format!(
@@ -333,11 +331,18 @@ impl ElevationUiState {
                 DEFAULT_SERVICE_INSTALLER_EXE
             )
         } else if tone == BannerTone::Success {
-            "服务状态来自实时查询结果；如果界面状态未变化，可点击「刷新服务状态」再次同步。"
+            "服务状态来自启动后的实时查询结果；如果界面状态未变化，可点击「刷新服务状态」再次同步。"
                 .to_owned()
+        } else if matches!(self, Self::UacCancelled { .. }) {
+            "你可以点击「重试」再次尝试 UAC 授权。".to_owned()
         } else {
             action.next_steps()
         };
+        if host_switch_unresolved {
+            next_step.push_str(
+                " 注意：当前存在未完成的宿主切换（host_switch），请直接点击「重试切换 / 对账」完成或回滚切换；对账完成前不能直接返回/切换 TUN 或开启系统代理。",
+            );
+        }
         let announcement = format!("{title}。{detail} {next_step}");
         Some(ElevationBannerPresentation {
             action,
@@ -347,10 +352,77 @@ impl ElevationUiState {
             next_step,
             can_retry_elevation,
             can_refresh_service,
-            can_return_ordinary: !matches!(self, Self::Idle | Self::ConfirmedInstalled { .. }),
+            can_return_ordinary: !host_switch_unresolved
+                && !matches!(self, Self::Idle | Self::ConfirmedInstalled { .. }),
+            show_reconcile: host_switch_unresolved,
             dismissible: !matches!(self, Self::Running(_) | Self::Idle),
             announcement,
         })
+    }
+}
+
+pub(crate) fn confirm_elevation_after_status_refresh(
+    state: &ElevationUiState,
+    query_seq: u64,
+    launch_floor_seq: u64,
+    service: Option<&ServiceSnapshot>,
+) -> ElevationUiState {
+    if query_seq <= launch_floor_seq || !state.needs_post_launch_refresh() {
+        return state.clone();
+    }
+    match service {
+        Some(snapshot_service)
+            if snapshot_service.installed
+                && snapshot_service.install_requirement
+                    == ServiceInstallRequirement::NotRequired =>
+        {
+            let action = match state {
+                ElevationUiState::LaunchedPendingConfirmation { action } => *action,
+                _ => unreachable!(),
+            };
+            ElevationUiState::ConfirmedInstalled { action }
+        }
+        _ => state.clone(),
+    }
+}
+
+pub(crate) fn can_direct_set_tun_enabled(snapshot: &AppSnapshot) -> Result<(), &'static str> {
+    if snapshot.host_switch.is_some() || snapshot.tun.switching {
+        Err(
+            "存在未完成的宿主切换（host_switch）：请先点击「重试切换 / 对账」完成或回滚切换后再切换 TUN",
+        )
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DisconnectIncidentTracker {
+    pub(crate) active: bool,
+    pub(crate) dismissed: bool,
+    pub(crate) incident_seq: u64,
+}
+
+impl DisconnectIncidentTracker {
+    pub(crate) fn observe(&mut self, snapshot: &AppSnapshot) {
+        let incident = snapshot.active_host == HostKind::Service
+            && (!snapshot.service.connected || snapshot.service.reconnecting);
+        if incident {
+            if !self.active {
+                self.active = true;
+                self.dismissed = false;
+                self.incident_seq = self.incident_seq.wrapping_add(1);
+            }
+        } else {
+            self.active = false;
+            self.dismissed = false;
+        }
+    }
+
+    pub(crate) fn dismiss(&mut self) {
+        if self.active {
+            self.dismissed = true;
+        }
     }
 }
 
@@ -385,6 +457,7 @@ pub(crate) struct ElevationBannerPresentation {
     pub(crate) can_retry_elevation: bool,
     pub(crate) can_refresh_service: bool,
     pub(crate) can_return_ordinary: bool,
+    pub(crate) show_reconcile: bool,
     pub(crate) dismissible: bool,
     pub(crate) announcement: String,
 }
@@ -644,7 +717,8 @@ pub(crate) fn service_connection_label(connection: ServiceConnectionState) -> &'
     }
 }
 
-pub(crate) fn service_status_summary(service: &ServiceSnapshot) -> String {
+pub(crate) fn service_status_summary(snapshot: &AppSnapshot) -> String {
+    let service = &snapshot.service;
     if !service.installed || service.install_required {
         return format!(
             "未安装（要求：{}）。首次启用 TUN 需通过 UAC 运行一次提权安装器。",
@@ -664,8 +738,15 @@ pub(crate) fn service_status_summary(service: &ServiceSnapshot) -> String {
     if let Some(pid) = service.pid {
         parts.push(format!("PID {pid}"));
     }
-    if service.tun_active && service.connected {
-        parts.push("服务 TUN 实例已确认运行".to_owned());
+    let committed_tun = snapshot.tun.active
+        && snapshot.active_host == HostKind::Service
+        && snapshot.host_switch.is_none();
+    if committed_tun && service.tun_active && service.connected {
+        parts.push("服务 TUN 已提交并确认运行".to_owned());
+    } else if service.tun_active && service.connected {
+        parts.push("目标内核进程已启动，等待提交确认（TUN 尚未生效）".to_owned());
+    } else if service.state == CoreLifecycleState::Running && !committed_tun {
+        parts.push("服务进程运行中，TUN 提交状态待确认".to_owned());
     }
     if service.reconnecting {
         parts.push("正在自动重连".to_owned());
@@ -800,6 +881,7 @@ pub(crate) fn tun_issue_presentation(
     snapshot: &AppSnapshot,
     local_error: Option<&str>,
     busy: IssueBusyState,
+    disconnect_dismissed: bool,
 ) -> Option<TunIssuePresentation> {
     let recoverable: Option<&RecoverableErrorSnapshot> = snapshot
         .recoverable_error
@@ -807,7 +889,8 @@ pub(crate) fn tun_issue_presentation(
         .or(snapshot.service.recoverable_error.as_ref());
     let disconnected_on_service = snapshot.active_host == HostKind::Service
         && (!snapshot.service.connected || snapshot.service.reconnecting);
-    if recoverable.is_none() && !disconnected_on_service && local_error.is_none() {
+    let show_disconnect_banner = disconnected_on_service && !disconnect_dismissed;
+    if recoverable.is_none() && !show_disconnect_banner && local_error.is_none() {
         return None;
     }
 
@@ -822,7 +905,7 @@ pub(crate) fn tun_issue_presentation(
                 rec.target_host,
                 rec.recoverable,
             )
-        } else if disconnected_on_service && local_error.is_none() {
+        } else if show_disconnect_banner && local_error.is_none() {
             (
                 "服务宿主连接中断或正在重连".to_owned(),
                 "ServiceConnectionInterrupted".to_owned(),
