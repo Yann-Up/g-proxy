@@ -434,6 +434,41 @@ pub(crate) enum ElevationUiState {
     },
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PostExitRefreshScheduler {
+    queued: bool,
+}
+
+impl PostExitRefreshScheduler {
+    pub(crate) fn installer_finished(&mut self, result: &Result<u32, ElevationError>) -> bool {
+        if matches!(result, Ok(0)) {
+            self.queued = true;
+            true
+        } else {
+            self.queued = false;
+            false
+        }
+    }
+
+    pub(crate) fn refresh_started(&mut self, query_seq: u64, launch_floor: u64) {
+        if query_seq > launch_floor {
+            self.queued = false;
+        }
+    }
+
+    pub(crate) fn after_refresh_completed(&mut self, elevation_needs_refresh: bool) -> bool {
+        if !elevation_needs_refresh {
+            self.queued = false;
+            return false;
+        }
+        self.queued
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.queued = false;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MaintenanceCheck {
     Confirmed,

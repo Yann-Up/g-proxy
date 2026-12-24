@@ -1314,3 +1314,132 @@ fn real_console_service_switch_ui_restart_reconnect_and_ordinary_return() {
 
     drop(child_guard);
 }
+
+#[test]
+fn installer_exit_during_inflight_service_refresh_queues_fresh_post_exit_refresh() {
+    use gpui_proxy_app_service::ServiceSnapshot;
+
+    fn try_start_refresh(
+        query_seq: &mut u64,
+        floor: u64,
+        busy: &mut bool,
+        scheduler: &mut tun::PostExitRefreshScheduler,
+    ) -> bool {
+        if *busy {
+            return false;
+        }
+        *busy = true;
+        *query_seq += 1;
+        scheduler.refresh_started(*query_seq, floor);
+        true
+    }
+
+    for action in [
+        ElevatedServiceAction::Install,
+        ElevatedServiceAction::Repair,
+        ElevatedServiceAction::Upgrade,
+    ] {
+        let mut context = empty_maintenance_context();
+        context.before.core_version = Some("v1".to_owned());
+        context.after_hashes.core_exe = None;
+        context.before.service_exe_sha256 = Some("svc-before".to_owned());
+        context.after_hashes.service_exe = Some("svc-after".to_owned());
+
+        let ready_service = ServiceSnapshot {
+            installed: true,
+            install_required: false,
+            install_requirement: ServiceInstallRequirement::NotRequired,
+            ..Default::default()
+        };
+
+        for old_refresh_fails in [false, true] {
+            let mut query_seq = 0u64;
+            let mut floor = 0u64;
+            let mut refresh_busy = false;
+            let mut elevation_state: ElevationUiState;
+            let mut scheduler = tun::PostExitRefreshScheduler::default();
+
+            assert!(try_start_refresh(
+                &mut query_seq,
+                floor,
+                &mut refresh_busy,
+                &mut scheduler
+            ));
+            let inflight_query_seq = query_seq;
+            assert_eq!(inflight_query_seq, 1);
+
+            let (next_state, next_floor) =
+                tun::apply_launcher_result_at_query_seq(action, &Ok(0), &context, query_seq, floor);
+            elevation_state = next_state;
+            floor = next_floor;
+            assert_eq!(floor, inflight_query_seq);
+
+            let attempt_immediately = scheduler.installer_finished(&Ok(0));
+            assert!(attempt_immediately);
+            let started_immediately = if attempt_immediately {
+                try_start_refresh(&mut query_seq, floor, &mut refresh_busy, &mut scheduler)
+            } else {
+                false
+            };
+            assert!(
+                !started_immediately,
+                "in-flight manual refresh still holds busy slot at installer exit"
+            );
+
+            refresh_busy = false;
+            if !old_refresh_fails {
+                elevation_state = tun::confirm_elevation_after_status_refresh(
+                    &elevation_state,
+                    inflight_query_seq,
+                    floor,
+                    Some(&ready_service),
+                    Some("v2"),
+                );
+            }
+            assert!(
+                elevation_state.needs_post_launch_refresh(),
+                "stale pre-exit query_seq must not confirm elevation outcome"
+            );
+
+            let run_queued =
+                scheduler.after_refresh_completed(elevation_state.needs_post_launch_refresh());
+            assert!(
+                run_queued,
+                "post-exit refresh must be queued and started once in-flight refresh completes (old_refresh_fails={old_refresh_fails})"
+            );
+            assert!(try_start_refresh(
+                &mut query_seq,
+                floor,
+                &mut refresh_busy,
+                &mut scheduler
+            ));
+            let post_exit_query_seq = query_seq;
+            assert!(post_exit_query_seq > floor);
+
+            refresh_busy = false;
+            elevation_state = tun::confirm_elevation_after_status_refresh(
+                &elevation_state,
+                post_exit_query_seq,
+                floor,
+                Some(&ready_service),
+                Some("v2"),
+            );
+            assert_eq!(
+                elevation_state,
+                ElevationUiState::ConfirmedInstalled { action },
+                "fresh post-exit refresh with seq > floor confirms verified outcome"
+            );
+            assert!(
+                !scheduler.after_refresh_completed(elevation_state.needs_post_launch_refresh(),)
+            );
+            assert!(!refresh_busy);
+        }
+    }
+
+    let mut scheduler = tun::PostExitRefreshScheduler::default();
+    assert!(!scheduler.installer_finished(&Ok(7)));
+    assert!(!scheduler.after_refresh_completed(true));
+    assert!(scheduler.installer_finished(&Ok(0)));
+    scheduler.cancel();
+    assert!(!scheduler.after_refresh_completed(true));
+}

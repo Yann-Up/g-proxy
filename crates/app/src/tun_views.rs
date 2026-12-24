@@ -389,6 +389,8 @@ impl AppView {
         self.local_busy.insert(SERVICE_REFRESH_BUSY_KEY.to_owned());
         self.service_status_query_seq = self.service_status_query_seq.wrapping_add(1);
         let query_seq = self.service_status_query_seq;
+        self.post_exit_refresh
+            .refresh_started(query_seq, self.elevation_launch_query_floor);
         self.apply_status(
             "正在刷新特权服务安装与运行状态…".to_owned(),
             NotificationLevel::Info,
@@ -457,6 +459,12 @@ impl AppView {
                         let msg = format!("刷新服务状态失败：{}", err.message);
                         this.apply_status(msg, NotificationLevel::Error, cx);
                     }
+                }
+                if this
+                    .post_exit_refresh
+                    .after_refresh_completed(this.elevation_state.needs_post_launch_refresh())
+                {
+                    this.refresh_service_status_action(cx);
                 }
             });
         })
@@ -536,6 +544,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.service_guide_open = true;
+        self.post_exit_refresh.cancel();
         self.elevation_confirm = Some(action);
         self.apply_status(
             format!(
@@ -564,6 +573,7 @@ impl AppView {
             self.elevation_state,
             ElevationUiState::Running(_) | ElevationUiState::Idle
         ) {
+            self.post_exit_refresh.cancel();
             self.elevation_state = ElevationUiState::Idle;
             cx.notify();
         }
@@ -630,6 +640,7 @@ impl AppView {
                 let _ = tx.send_blocking((result, context));
             });
         if let Err(err) = worker {
+            self.post_exit_refresh.cancel();
             self.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
             let msg = format!("{}安装器工作线程启动失败：{err}", action.label());
             self.elevation_state = ElevationUiState::LaunchFailed {
@@ -666,7 +677,7 @@ impl AppView {
                 );
                 this.elevation_state = next_state;
                 this.elevation_launch_query_floor = next_floor;
-                let mut start_post_exit_check = false;
+                let start_post_exit_check = this.post_exit_refresh.installer_finished(&result);
                 match &result {
                     Ok(0) => {
                         this.push_log("INFO", format!("提权安装器已退出（退出码 0，{exe_display}），开始核对服务状态与版本/文件变化"));
@@ -675,7 +686,6 @@ impl AppView {
                             NotificationLevel::Info,
                             cx,
                         );
-                        start_post_exit_check = true;
                     }
                     Ok(code) => {
                         this.push_log("WARN", format!("提权{}安装器返回非零退出码 {code}", action.label()));

@@ -50,6 +50,11 @@ const fn sum_col_widths(widths: &[f32]) -> f32 {
     sum
 }
 
+#[cfg(test)]
+pub(crate) fn compute_table_content_width(col_widths: &[f32], horizontal_padding: f32) -> f32 {
+    col_widths.iter().sum::<f32>() + horizontal_padding
+}
+
 pub(crate) const CONN_TABLE_WIDTH: f32 = sum_col_widths(&CONN_COL_WIDTHS) + 24.0;
 pub(crate) const RULE_TABLE_WIDTH: f32 = sum_col_widths(&RULE_COL_WIDTHS) + 32.0;
 

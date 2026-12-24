@@ -1745,11 +1745,18 @@ fn crashed_core_allows_custom_path_change_and_live_auto_launch_uses_registry_sta
     assert!(!pending.core_exists);
     assert_eq!(pending.geodata.len(), 3);
 
-    let widths_sum: f32 = crate::p2_views::CONN_COL_WIDTHS.iter().sum();
-    assert!(crate::p2_views::CONN_TABLE_WIDTH >= widths_sum + 24.0);
-    assert!(crate::p2_views::CONN_TABLE_WIDTH > 1080.0);
-    let rule_sum: f32 = crate::p2_views::RULE_COL_WIDTHS.iter().sum();
-    assert!(crate::p2_views::RULE_TABLE_WIDTH >= rule_sum + 32.0);
+    let runtime_conn_widths = crate::p2_views::CONN_COL_WIDTHS.to_vec();
+    let runtime_conn_table_width =
+        crate::p2_views::compute_table_content_width(&runtime_conn_widths, 24.0);
+    assert_eq!(crate::p2_views::CONN_TABLE_WIDTH, runtime_conn_table_width);
+    assert!(
+        runtime_conn_table_width > 1080.0,
+        "table content width must exceed min window width so horizontal scroll engages"
+    );
+    let runtime_rule_widths = crate::p2_views::RULE_COL_WIDTHS.to_vec();
+    let runtime_rule_table_width =
+        crate::p2_views::compute_table_content_width(&runtime_rule_widths, 32.0);
+    assert_eq!(crate::p2_views::RULE_TABLE_WIDTH, runtime_rule_table_width);
 }
 
 #[test]
