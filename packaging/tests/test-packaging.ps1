@@ -62,19 +62,26 @@ function Invoke-ChildScript {
     param(
         [string]$ScriptPath,
         [string[]]$ExtraArgs = @(),
-        [int]$TimeoutSec = 180
+        [int]$TimeoutSec = 180,
+        [string]$WorkingDirectory = ''
     )
     $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (-not (Test-Path -LiteralPath $psExe)) { $psExe = (Get-Command powershell.exe).Source }
     $allArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $ExtraArgs
     $parts = foreach ($a in $allArgs) {
-        if ($a -eq '' -or $a -match '[\s"]') { '"' + $a.Replace('"', '\"') + '"' } else { $a }
+        if ($a -eq '' -or $a -match '[\s"]') {
+            $needsTrailingEscape = $a.EndsWith('\')
+            $escaped = $a.Replace('"', '\"')
+            if ($needsTrailingEscape) { $escaped += '\' }
+            '"' + $escaped + '"'
+        } else { $a }
     }
     $argLine = ($parts -join ' ')
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $psExe
     $psi.Arguments = $argLine
+    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -124,6 +131,40 @@ function Invoke-SilentSyntheticExe([string]$Path, [int]$TimeoutSec = 30) {
 
 function Get-Sha256Hex([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function New-StubPeExe([string]$Path, [int]$Seed = 1) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Path) | Out-Null
+    $bytes = New-Object byte[] 1024
+    $rng = New-Object System.Random($Seed)
+    $rng.NextBytes($bytes)
+    $bytes[0] = 0x4D
+    $bytes[1] = 0x5A
+    $bytes[0x3C] = 0x80
+    $bytes[0x3D] = 0
+    $bytes[0x3E] = 0
+    $bytes[0x3F] = 0
+    $bytes[0x80] = 0x50
+    $bytes[0x81] = 0x45
+    $bytes[0x82] = 0
+    $bytes[0x83] = 0
+    [System.IO.File]::WriteAllBytes($Path, $bytes)
+}
+
+function Write-TestGeoProvenance([string]$Dir) {
+    $base = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+    $files = [ordered]@{}
+    foreach ($name in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
+        $p = Join-Path $Dir $name
+        $files[$name] = [ordered]@{
+            sha256 = (Get-Sha256Hex $p)
+            size = [int64](Get-Item -LiteralPath $p -Force).Length
+            url = "$base/$name"
+            verifiedBy = 'test-fixture'
+        }
+    }
+    $obj = [ordered]@{ schemaVersion = 1; sourceBaseUrl = $base; files = $files }
+    [IO.File]::WriteAllText((Join-Path $Dir 'geo-provenance.json'), ($obj | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
 }
 
 function New-TestCoreSource([string]$Dir, [string]$Seed) {
@@ -350,17 +391,40 @@ Invoke-TestCase 'SyncCore: concurrent lock blocks second writer until released' 
 $guiFixtureCode = @'
 using System;
 using System.Windows.Forms;
+using System.Threading;
 using System.IO;
 public static class FixtureProgram {
+    private static string EventName() {
+        string p = (Application.ExecutablePath ?? "").ToLowerInvariant();
+        uint h = 2166136261u;
+        foreach (char c in p) { h ^= (uint)c; h *= 16777619u; }
+        return "Local\\gpui-proxy-fixture-exit-" + h.ToString("x8");
+    }
     [STAThread]
     public static void Main(string[] args) {
+        string evName = EventName();
+        if (args != null && Array.IndexOf(args, "--exit") >= 0) {
+            EventWaitHandle sig = new EventWaitHandle(false, EventResetMode.ManualReset, evName);
+            sig.Set();
+            sig.Dispose();
+            return;
+        }
+        string marker = args.Length > 0 ? args[0] : "";
+        EventWaitHandle waitEv = new EventWaitHandle(false, EventResetMode.ManualReset, evName);
         var form = new Form();
         form.Width = 200; form.Height = 100;
         form.Text = "gpui-proxy-test-fixture";
-        string marker = args.Length > 0 ? args[0] : "";
         form.FormClosed += delegate { if (marker.Length > 0) File.WriteAllText(marker, "graceful-close"); };
-        form.Load += delegate { form.Location = new System.Drawing.Point(-3200, -3200); };
+        form.Shown += delegate { form.Hide(); };
+        System.Threading.Timer t = new System.Threading.Timer(delegate {
+            try {
+                if (waitEv.WaitOne(100)) {
+                    try { form.BeginInvoke((MethodInvoker)delegate { form.Close(); }); } catch {}
+                }
+            } catch {}
+        }, null, 0, 150);
         Application.Run(form);
+        GC.KeepAlive(t);
     }
 }
 '@
@@ -401,8 +465,33 @@ Invoke-TestCase 'ProcessControl: StopUi gracefully closes only UI under InstallD
     Assert-True $pIn.WaitForExit(3000) 'target UI exited within timeout'
     Assert-True (Test-Path -LiteralPath $markerIn) 'target UI closed gracefully (FormClosed marker written), enabling system proxy restore'
     Assert-True (-not $pOut.HasExited) 'UI outside InstallDir was NOT touched'
-    $pOut.CloseMainWindow() | Out-Null
-    [void]$pOut.WaitForExit(5000)
+    Assert-True (-not (Test-Path -LiteralPath $markerOut)) 'decoy UI outside InstallDir did not close gracefully'
+    if (-not $pOut.HasExited) { Stop-Process -Id $pOut.Id -Force -ErrorAction SilentlyContinue }
+    $ptok = $null; $perr = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($procScript, [ref]$ptok, [ref]$perr)
+    $procCodeOnly = (@($ptok | Where-Object { $_.Kind -ne 'Comment' -and $_.Kind -ne 'EndOfInput' } | ForEach-Object { $_.Text }) -join ' ')
+    Assert-True ($procCodeOnly -notmatch 'CloseMainWindow') 'process-control code never calls CloseMainWindow'
+    Assert-True ((Get-Content -LiteralPath $procScript -Raw) -notmatch 'CloseMainWindow') 'process-control script contains no CloseMainWindow reference at all'
+    Assert-True ($procCodeOnly -match "'--exit'") 'process-control code passes --exit to gpui-proxy.exe'
+}
+
+Invoke-TestCase 'ProcessControl: StopUi closes UI under PreviousInstallDir before install dir changes' {
+    Assert-True $guiCompilerReady 'C# compiler available for GUI fixture'
+    $oldInstall = Join-Path $script:TempRoot 'proc-old-dir\old install'
+    $newInstall = Join-Path $script:TempRoot 'proc-old-dir\new install'
+    $coreDir = Join-Path $script:TempRoot 'proc-old-dir\core'
+    New-Item -ItemType Directory -Force -Path $oldInstall, $newInstall, $coreDir | Out-Null
+    $oldExe = Join-Path $oldInstall 'gpui-proxy.exe'
+    Copy-Item -LiteralPath $compiledGuiFixture -Destination $oldExe
+    $marker = Join-Path $oldInstall 'old-closed.txt'
+    $pOld = Start-Process -FilePath $oldExe -ArgumentList ('"' + $marker + '"') -PassThru
+    [void]$script:FixturePids.Add($pOld.Id)
+    Start-Sleep -Seconds 2
+
+    $r = Invoke-ChildScript $procScript @('-Action', 'StopUi', '-InstallDir', $newInstall, '-PreviousInstallDir', $oldInstall, '-CoreDir', $coreDir, '-GracefulTimeoutSec', '10')
+    Assert-Equal 0 $r.ExitCode "StopUi for old install dir exit: $($r.StdOut) $($r.StdErr)"
+    Assert-True $pOld.WaitForExit(5000) 'UI from previous install directory exited after --exit'
+    Assert-True (Test-Path -LiteralPath $marker) 'old install UI shut down gracefully via --exit'
 }
 
 Invoke-TestCase 'ProcessControl: StopUi refuses to force-kill non-responsive UI (exit 10)' {
@@ -498,8 +587,21 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
     Assert-True ($code.Contains('InstallDir "$LOCALAPPDATA\Programs\gpui-proxy"')) 'InstallDir is per-user LocalAppData Programs path'
     Assert-True ($code -match 'SetShellVarContext current') 'SetShellVarContext current required'
     Assert-True ($code -notmatch 'HKLM|HKEY_LOCAL_MACHINE|HKCR\b') 'only HKCU registry writes allowed'
-    Assert-True ($code -notmatch '\$PROGRAMFILES|\$PROGRAMDATA|ProgramData|ProgramFiles|CreateService|DeleteService|sc\.exe|gpui-proxy-service\.exe') 'P2 per-user NSIS never touches ProgramFiles/ProgramData or installs/runs the service binary'
+    Assert-True ($code -notmatch '\$PROGRAMFILES|\$PROGRAMDATA|ProgramData|ProgramFiles|CreateService|DeleteService|sc\.exe') 'P2 per-user NSIS never touches ProgramFiles/ProgramData or directly creates/deletes SCM services'
     Assert-True ($code.Contains('File /oname=gpui-proxy-service-setup.exe "${SERVICE_SETUP_EXE_PATH}"')) 'P2 bundles sibling gpui-proxy-service-setup.exe for M24 discovery'
+    Assert-True ($code.Contains('File /oname=gpui-proxy-service.exe "${SERVICE_BINARY_PATH}"')) 'P2 bundles gpui-proxy-service.exe payload for elevated native setup'
+    Assert-True ($code.Contains('File /oname=service-manifest.json "${SERVICE_MANIFEST_BUNDLE_PATH}"')) 'P2 bundles service-manifest.json for native setup hash verification'
+    foreach ($line in $codeLines) {
+        if ($line -match 'gpui-proxy-service\.exe') {
+            Assert-True ($line.Contains('File /oname=gpui-proxy-service.exe') -or $line.Contains('Delete "$INSTDIR\gpui-proxy-service.exe"')) "P2 NSIS never executes gpui-proxy-service.exe or registers it as a service: $line"
+        }
+    }
+    Assert-True ($code.Contains('Software\Classes\clash\shell\open\command')) 'clash:// command registry path configured under HKCU Software\Classes'
+    Assert-True ($code.Contains('WriteRegStr HKCU "${CLASH_COMMAND_KEY}" ""') -and $code.Contains('"%1"')) 'clash:// open command includes quoted exe and %1 placeholder'
+    Assert-True ($code -match 'StrCpy \$OptRegisterClash \$\{BST_UNCHECKED\}') 'clash:// registration is optional and default unchecked per design 10.3'
+    Assert-True ($code.Contains('DeleteRegKey HKCU "${CLASH_KEY}"')) 'clash:// HKCU registration cleaned up on uninstall/uncheck'
+    Assert-True ($code -notmatch '-InstallDir "\$INSTDIR"') 'raw $INSTDIR not used in -InstallDir (drive root trailing backslash would escape quote)'
+    Assert-True ($code.Contains('-InstallDir "$InstDirArg"') -and $code.Contains('StrCpy ${DestVar} "${DestVar}\"')) 'CmdDirArg doubles trailing backslash before closing quote for drive root paths'
 
     $uninstallLine = ($codeLines | Where-Object { $_ -match '"UninstallString"' }) -join ' '
     $quietUninstallLine = ($codeLines | Where-Object { $_ -match '"QuietUninstallString"' }) -join ' '
@@ -527,7 +629,7 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
     Assert-True ($code -notmatch 'RMDir /r "\$INSTDIR"') 'never recursive-delete arbitrary INSTDIR on uninstall'
     $runDeleteMatches = [regex]::Matches($code, 'DeleteRegValue HKCU "\$\{RUN_KEY\}"')
     Assert-True ($runDeleteMatches.Count -gt 0) 'Run deletion exists'
-    Assert-True ($code.Contains('${If} $0 == ' + $singleQuote + '"$INSTDIR\gpui-proxy.exe"' + $singleQuote)) 'Run value deleted only if it points to this INSTDIR'
+    Assert-True ($code.Contains('${If} $0 == ' + $singleQuote + '"$AppExePath"' + $singleQuote)) 'Run value deleted only if it points to this AppExePath'
 
     $installStart = $code.IndexOf('Section "-Prepare" SecPrepare')
     $installEnd = $code.IndexOf('SectionEnd', $installStart)
@@ -564,7 +666,9 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
 
     Assert-True ($code -match 'StrCpy \$UnRemoveService \$\{BST_CHECKED\}') 'service removal selected by default for complete uninstall'
     Assert-True ($code.Contains('File /oname=service-uninstall.ps1 "${SERVICE_UNINSTALL_SCRIPT_PATH}"')) 'uninstall launcher extracted during uninstall'
-    Assert-True ($code.Contains('-InstallerPath "$INSTDIR\gpui-proxy-service-setup.exe"')) 'elevated uninstall uses quoted sibling service setup path'
+    Assert-True ($code.Contains('-InstallerPath "$UnServiceInstaller"') -and $code.Contains('StrCpy $UnServiceInstaller "$PLUGINSDIR\gpui-proxy-service-setup.exe"')) 'elevated uninstall uses quoted extracted service setup path with fallback'
+    Assert-True ($installSec.Contains('-Action QueryService') -and $installSec.Contains('${ElseIf} $0 == 4') -and $installSec.IndexOf('service_query_retry:') -lt $installSec.IndexOf('SetOutPath "$INSTDIR"')) 'install/upgrade queries SCM service state and rejects unsafe user-writable service binary path before file side effects'
+    Assert-True ($installSec.Contains('-Action InvokeServiceSetup') -and $installSec.Contains('$0 == 1223')) 'opt-in service install/upgrade checks exit code including UAC cancel'
     $uStopUi = $uninstallSec.IndexOf('-Action StopUi')
     $uStopCore = $uninstallSec.IndexOf('-Action StopCore')
     $uSvcLabel = $uninstallSec.IndexOf('un_svc_uninstall_retry:')
@@ -590,7 +694,7 @@ Invoke-TestCase 'PackageScript: refuses unverified mihomo in -Offline mode and m
     [System.IO.File]::WriteAllBytes((Join-Path $fakeCore 'mihomo.exe'), [byte[]](77, 90, 1, 2, 3))
     foreach ($n in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) { [System.IO.File]::WriteAllText((Join-Path $fakeCore $n), 'x') }
     $fakeApp = Join-Path $script:TempRoot 'fake-gpui-proxy.exe'
-    [System.IO.File]::WriteAllBytes($fakeApp, [byte[]](77, 90, 0, 0))
+    New-StubPeExe $fakeApp 17
 
     $r = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $fakeApp, '-CoreDir', $fakeCore, '-OutputDir', $outDir)
     Assert-True ($r.ExitCode -ne 0) 'unverified mihomo must fail offline packaging'
@@ -637,6 +741,65 @@ function Resolve-TestCoreDir {
 
 $resolvedMakensis = Resolve-TestMakensis
 $resolvedCore = Resolve-TestCoreDir
+
+Invoke-TestCase 'PackageScript: Get-AppVersion uses multiline section-scoped regex and package.ps1 builds native service setup via manifest-path' {
+    $pkgRaw = Get-Content -LiteralPath $packageScript -Raw -Encoding UTF8
+    $tokens = $null; $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($pkgRaw, [ref]$tokens, [ref]$parseErrors)
+    Assert-Equal 0 $parseErrors.Count 'package.ps1 parses cleanly'
+    $fnAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-AppVersion' }, $true) | Select-Object -First 1
+    Assert-True ($null -ne $fnAst) 'Get-AppVersion function found in package.ps1 AST'
+    Invoke-Expression $fnAst.Extent.Text
+    $vReal = Get-AppVersion $RepoRoot
+    Assert-True ($vReal -match '^\d+\.\d+\.\d+') "workspace version parsed correctly, got $vReal"
+    $verDir = Join-Path $script:TempRoot 'version-regex-fixture'
+    New-Item -ItemType Directory -Force -Path $verDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $verDir 'Cargo.toml'), "[package]`r`nversion = `"9.9.9`"`r`n`r`n[workspace.package]`r`n  version = `"2.3.4`"`r`n`r`n[dependencies]`r`nversion = `"1.0.0`"`r`n")
+    Assert-Equal '2.3.4' (Get-AppVersion $verDir) 'Get-AppVersion multiline regex matches version inside [workspace.package] only'
+    $codeOnly = @(Get-Content -LiteralPath $packageScript -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    Assert-True ($codeOnly -match '--manifest-path') 'cargo invocation passes --manifest-path'
+    Assert-True ($codeOnly -match 'gpui-proxy-service-setup') 'native service setup bin is built/packaged'
+    Assert-True ($codeOnly -notmatch 'gpui-proxy-service-setup\.nsi') 'NSIS wrapper is not used to fabricate gpui-proxy-service-setup.exe'
+}
+
+if ($resolvedCore) {
+    Invoke-TestCase 'PackageScript: Geo files must pass format and provenance checks before manifest, even offline with Length>0' {
+        $stubApp = Join-Path $script:TempRoot 'geo-check-app\gpui-proxy.exe'
+        $stubSvc = Join-Path $script:TempRoot 'geo-check-svc\gpui-proxy-service.exe'
+        $stubSetup = Join-Path $script:TempRoot 'geo-check-setup\gpui-proxy-service-setup.exe'
+        New-StubPeExe $stubApp 21
+        New-StubPeExe $stubSvc 22
+        New-StubPeExe $stubSetup 23
+
+        $badFmtCore = Join-Path $script:TempRoot 'bad-geo-format-core'
+        New-Item -ItemType Directory -Force -Path $badFmtCore | Out-Null
+        Copy-Item -LiteralPath (Join-Path $resolvedCore 'mihomo.exe') -Destination (Join-Path $badFmtCore 'mihomo.exe')
+        $rng = New-Object System.Random(5)
+        foreach ($n in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
+            $b = New-Object byte[] 8192
+            $rng.NextBytes($b)
+            [IO.File]::WriteAllBytes((Join-Path $badFmtCore $n), $b)
+        }
+        Write-TestGeoProvenance $badFmtCore
+        $outBadFmt = Join-Path $script:TempRoot 'bad-geo-format-out'
+        $r1 = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp, '-ServiceBinaryPath', $stubSvc, '-ServiceSetupBinaryPath', $stubSetup, '-CoreDir', $badFmtCore, '-OutputDir', $outBadFmt, '-MakensisPath', $resolvedMakensis)
+        Assert-True ($r1.ExitCode -ne 0) 'random non-Geo bytes with forged provenance must fail format validation offline'
+        Assert-True ($r1.StdErr -match 'Geo') "error mentions Geo validation: $($r1.StdErr)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outBadFmt 'core-manifest.json'))) 'core-manifest.json never written for invalid Geo files'
+        Assert-Equal 0 (@(Get-ChildItem -LiteralPath $outBadFmt -Filter '*.exe' -ErrorAction SilentlyContinue)).Count 'no installers emitted for invalid Geo files'
+
+        $noProvCore = Join-Path $script:TempRoot 'geo-no-provenance-core'
+        New-Item -ItemType Directory -Force -Path $noProvCore | Out-Null
+        foreach ($n in @('mihomo.exe', 'geoip.metadb', 'geosite.dat', 'country.mmdb')) {
+            Copy-Item -LiteralPath (Join-Path $resolvedCore $n) -Destination (Join-Path $noProvCore $n)
+        }
+        $outNoProv = Join-Path $script:TempRoot 'geo-no-provenance-out'
+        $r2 = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp, '-ServiceBinaryPath', $stubSvc, '-ServiceSetupBinaryPath', $stubSetup, '-CoreDir', $noProvCore, '-OutputDir', $outNoProv, '-MakensisPath', $resolvedMakensis)
+        Assert-True ($r2.ExitCode -ne 0) 'real Geo files without source provenance must fail offline verification'
+        Assert-True ($r2.StdErr -match 'provenance|Missing Geo') "provenance failure explained: $($r2.StdErr)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outNoProv 'core-manifest.json'))) 'manifest not written without Geo source provenance'
+    }
+}
 
 Invoke-TestCase 'NsisServiceScript: static elevated invariants, exact verbs and truthful failure exit' {
     $raw = Get-Content -LiteralPath $serviceNsiScriptPath -Raw -Encoding UTF8
@@ -1141,17 +1304,17 @@ Invoke-TestCase 'ServiceSetup: fresh Install and Repair never trust unprotected 
 
 if ($resolvedMakensis -and $resolvedCore) {
     $stubServiceExe = Join-Path $script:TempRoot 'stub-service-input\gpui-proxy-service.exe'
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stubServiceExe) | Out-Null
-    [System.IO.File]::WriteAllBytes($stubServiceExe, [byte[]](0x4D, 0x5A, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56))
+    $stubServiceSetupExe = Join-Path $script:TempRoot 'stub-service-setup-input\gpui-proxy-service-setup.exe'
+    New-StubPeExe $stubServiceExe 31
+    New-StubPeExe $stubServiceSetupExe 32
 
     Invoke-TestCase 'PackageScript: missing -ServiceBinaryPath fails specific validation without emitting installers or success metadata' {
         $missingSvc = Join-Path $script:TempRoot 'does-not-exist-service.exe'
         $outMiss = Join-Path $script:TempRoot 'missing-service-out'
         $stubApp2 = Join-Path $script:TempRoot 'stub-app-for-missing-svc\gpui-proxy.exe'
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stubApp2) | Out-Null
-        [IO.File]::WriteAllBytes($stubApp2, [byte[]](0x4D, 0x5A, 0x41, 0x42, 0x43, 0x44))
+        New-StubPeExe $stubApp2 33
         Assert-True (Test-Path -LiteralPath $stubApp2 -PathType Leaf) 'app binary fixture exists before invoking package.ps1'
-        $rMiss = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp2, '-ServiceBinaryPath', $missingSvc, '-CoreDir', $resolvedCore, '-OutputDir', $outMiss, '-MakensisPath', $resolvedMakensis) -TimeoutSec 120
+        $rMiss = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp2, '-ServiceBinaryPath', $missingSvc, '-ServiceSetupBinaryPath', $stubServiceSetupExe, '-CoreDir', $resolvedCore, '-OutputDir', $outMiss, '-MakensisPath', $resolvedMakensis) -TimeoutSec 120
         Assert-True ($rMiss.ExitCode -ne 0) 'missing service binary must fail packaging'
         Assert-True ($rMiss.StdErr -match 'ServiceBinaryPath not found' -and $rMiss.StdErr -notmatch '-BinaryPath not found') "expected explicit ServiceBinaryPath validation error, got stderr=$($rMiss.StdErr) stdout=$($rMiss.StdOut)"
         Assert-True ($rMiss.StdOut -notmatch 'PACKAGE_BUILD_OK') 'no PACKAGE_BUILD_OK marker printed for missing service binary'
@@ -1159,14 +1322,26 @@ if ($resolvedMakensis -and $resolvedCore) {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $outMiss 'build-info.json'))) 'no build-info.json on failed package'
     }
 
+    Invoke-TestCase 'PackageScript: missing -ServiceSetupBinaryPath fails specific validation without emitting installers' {
+        $missingSetup = Join-Path $script:TempRoot 'missing-dir\gpui-proxy-service-setup.exe'
+        $outMissSetup = Join-Path $script:TempRoot 'missing-service-setup-out'
+        $stubApp3 = Join-Path $script:TempRoot 'stub-app-for-missing-setup\gpui-proxy.exe'
+        New-StubPeExe $stubApp3 34
+        $rMissSetup = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp3, '-ServiceBinaryPath', $stubServiceExe, '-ServiceSetupBinaryPath', $missingSetup, '-CoreDir', $resolvedCore, '-OutputDir', $outMissSetup, '-MakensisPath', $resolvedMakensis) -TimeoutSec 120
+        Assert-True ($rMissSetup.ExitCode -ne 0) 'missing native service setup binary must fail packaging'
+        Assert-True ($rMissSetup.StdErr -match 'ServiceSetupBinaryPath not found') "expected explicit ServiceSetupBinaryPath validation error, got $($rMissSetup.StdErr)"
+        Assert-Equal 0 (@(Get-ChildItem -LiteralPath $outMissSetup -Filter '*.exe' -File -ErrorAction SilentlyContinue)).Count 'no installer emitted when service setup binary missing'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outMissSetup 'build-info.json'))) 'no build-info.json on failed package'
+    }
+
     Invoke-TestCase 'PackageBuild: end-to-end offline build, verification and metadata in temp output dir' {
         $outDir = Join-Path $script:TempRoot 'e2e output with spaces'
         $testApp = Join-Path $script:TempRoot 'stub-app\gpui-proxy.exe'
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $testApp) | Out-Null
-        [System.IO.File]::WriteAllBytes($testApp, [byte[]](0x4D, 0x5A, 0, 0))
+        New-StubPeExe $testApp 35
 
         $r = Invoke-ChildScript $packageScript @(
-            '-Offline', '-BinaryPath', $testApp, '-ServiceBinaryPath', $stubServiceExe, '-CoreDir', $resolvedCore, '-OutputDir', $outDir,
+            '-Offline', '-BinaryPath', $testApp, '-ServiceBinaryPath', $stubServiceExe, '-ServiceSetupBinaryPath', $stubServiceSetupExe,
+            '-CoreDir', $resolvedCore, '-OutputDir', $outDir,
             '-MakensisPath', $resolvedMakensis, '-Version', '0.1.0'
         ) -TimeoutSec 300
         Assert-Equal 0 $r.ExitCode "package build failed: $($r.StdOut) $($r.StdErr)"
@@ -1180,6 +1355,9 @@ if ($resolvedMakensis -and $resolvedCore) {
         $installerFile = Join-Path $outDir $info.installerFile
         Assert-Equal $info.installerSha256 (Get-Sha256Hex $installerFile) 'installer sha256 matches build-info.json'
         Assert-Equal (Get-Sha256Hex $testApp) $info.bundledSha256.'gpui-proxy.exe' 'bundled gpui-proxy hash recorded matches input'
+        Assert-Equal (Get-Sha256Hex $stubServiceExe) ([string]$info.bundledSha256.'gpui-proxy-service.exe') 'bundled gpui-proxy-service.exe hash recorded matches input'
+        Assert-Equal (Get-Sha256Hex $stubServiceSetupExe) ([string]$info.bundledSha256.'gpui-proxy-service-setup.exe') 'bundled native gpui-proxy-service-setup.exe hash recorded matches input'
+        Assert-Equal (Get-Sha256Hex $stubServiceExe) (Get-Sha256Hex (Join-Path $outDir 'gpui-proxy-service.exe')) 'service payload binary emitted beside service setup in OutputDir'
         Assert-Equal (Get-Sha256Hex (Join-Path $resolvedCore 'mihomo.exe')) $info.bundledSha256.'mihomo.exe' 'bundled mihomo hash matches verified source'
 
         $svcInstallerFile = Join-Path $outDir 'gpui-proxy-service-setup.exe'
@@ -1215,6 +1393,25 @@ if ($resolvedMakensis -and $resolvedCore) {
         $vBad = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $corruptCopy2, '-OutputDir', $vCorruptDir) -TimeoutSec 60
         Assert-True ($vBad.ExitCode -ne 0) 'tampered installer fails VerifyOnly against build-info.json'
 
+        $vMissingSib = Join-Path $script:TempRoot 'verify-missing-sibling'
+        New-Item -ItemType Directory -Force -Path $vMissingSib | Out-Null
+        Copy-Item -LiteralPath $installerFile -Destination (Join-Path $vMissingSib ([string]$info.installerFile))
+        Copy-Item -LiteralPath $infoPath -Destination (Join-Path $vMissingSib 'build-info.json')
+        $vNoSib = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', (Join-Path $vMissingSib ([string]$info.installerFile)), '-OutputDir', $vMissingSib) -TimeoutSec 60
+        Assert-True ($vNoSib.ExitCode -ne 0) 'VerifyOnly fails when required sibling gpui-proxy-service-setup.exe is missing'
+        Assert-True ($vNoSib.StdErr -match 'service installer missing|gpui-proxy-service-setup') "missing sibling service installer reported: $($vNoSib.StdErr)"
+
+        $vBadSvcDir = Join-Path $script:TempRoot 'verify-corrupt-service-setup'
+        New-Item -ItemType Directory -Force -Path $vBadSvcDir | Out-Null
+        $badSvcCopy = Join-Path $vBadSvcDir 'gpui-proxy-service-setup.exe'
+        Copy-Item -LiteralPath $svcInstallerFile -Destination $badSvcCopy
+        Copy-Item -LiteralPath $infoPath -Destination (Join-Path $vBadSvcDir 'build-info.json')
+        $sb = [IO.File]::ReadAllBytes($badSvcCopy)
+        $sb[900] = ($sb[900] -bxor 0x7F)
+        [IO.File]::WriteAllBytes($badSvcCopy, $sb)
+        $vBadSvc = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $badSvcCopy, '-OutputDir', $vBadSvcDir) -TimeoutSec 60
+        Assert-True ($vBadSvc.ExitCode -ne 0) 'tampered native service setup fails VerifyOnly SHA-256 check'
+
         # Staging dirs must be cleaned up.
         Assert-Equal 0 (@(Get-ChildItem -LiteralPath $outDir -Force -Directory | Where-Object { $_.Name -like '.stage-*' })).Count 'temporary stage dirs cleaned after build'
     }
@@ -1223,8 +1420,9 @@ if ($resolvedMakensis -and $resolvedCore) {
         $bigCore = Join-Path $script:TempRoot 'oversize-core'
         New-Item -ItemType Directory -Force -Path $bigCore | Out-Null
         Copy-Item -LiteralPath (Join-Path $resolvedCore 'mihomo.exe') -Destination (Join-Path $bigCore 'mihomo.exe')
-        # Incompressible random geo data forces the compressed installer above 45 MiB without touching mihomo's pin.
+        # Incompressible random payloads keep format signatures (MMDB marker / geosite protobuf tag) so the size gate itself is tested.
         $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+        $mmdbMarker = [byte[]]@(0xAB, 0xCD, 0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
         $geoSpecs = @(
             [pscustomobject]@{ Name = 'geoip.metadb'; Size = 22MB },
             [pscustomobject]@{ Name = 'geosite.dat'; Size = 22MB },
@@ -1233,18 +1431,49 @@ if ($resolvedMakensis -and $resolvedCore) {
         foreach ($spec in $geoSpecs) {
             $buf = New-Object byte[] $spec.Size
             $rng.GetBytes($buf)
+            if ($spec.Name -eq 'geosite.dat') {
+                $buf[0] = 0x0A
+                $buf[1] = 100
+            } else {
+                [Array]::Copy($mmdbMarker, 0, $buf, $buf.Length - 4096, $mmdbMarker.Length)
+            }
             [System.IO.File]::WriteAllBytes((Join-Path $bigCore $spec.Name), $buf)
         }
         $rng.Dispose()
+        Write-TestGeoProvenance $bigCore
         $outDir = Join-Path $script:TempRoot 'oversize-out'
         $testApp = Join-Path $script:TempRoot 'stub-app\gpui-proxy.exe'
         $r = Invoke-ChildScript $packageScript @(
-            '-Offline', '-BinaryPath', $testApp, '-ServiceBinaryPath', $stubServiceExe, '-CoreDir', $bigCore, '-OutputDir', $outDir,
+            '-Offline', '-BinaryPath', $testApp, '-ServiceBinaryPath', $stubServiceExe, '-ServiceSetupBinaryPath', $stubServiceSetupExe,
+            '-CoreDir', $bigCore, '-OutputDir', $outDir,
             '-MakensisPath', $resolvedMakensis
         ) -TimeoutSec 300
         Assert-True ($r.ExitCode -ne 0) 'oversized installer must fail build'
         Assert-True ($r.StdErr -match 'exceeds the 45 MiB limit') "expected 45 MiB limit error, got $($r.StdErr)"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $outDir 'build-info.json'))) 'no success build-info.json for oversized installer'
+    }
+
+    Invoke-TestCase 'PackageBuild: package.ps1 succeeds from an arbitrary caller cwd using relative paths' {
+        $callerDir = Join-Path $script:TempRoot 'caller arbitrary cwd 中文'
+        New-Item -ItemType Directory -Force -Path $callerDir | Out-Null
+        New-StubPeExe (Join-Path $callerDir 'in\app.exe') 41
+        New-StubPeExe (Join-Path $callerDir 'in\svc.exe') 42
+        New-StubPeExe (Join-Path $callerDir 'in\setup.exe') 43
+        $r = Invoke-ChildScript $packageScript @(
+            '-Offline',
+            '-BinaryPath', '.\in\app.exe',
+            '-ServiceBinaryPath', '.\in\svc.exe',
+            '-ServiceSetupBinaryPath', '.\in\setup.exe',
+            '-CoreDir', $resolvedCore,
+            '-OutputDir', '.\out dir',
+            '-MakensisPath', $resolvedMakensis
+        ) -TimeoutSec 300 -WorkingDirectory $callerDir
+        Assert-Equal 0 $r.ExitCode "package.ps1 failed from arbitrary cwd: $($r.StdOut) $($r.StdErr)"
+        Assert-True ($r.StdOut -match 'PACKAGE_BUILD_OK') 'PACKAGE_BUILD_OK printed from arbitrary cwd'
+        $outBuildInfo = Join-Path $callerDir 'out dir\build-info.json'
+        Assert-True (Test-Path -LiteralPath $outBuildInfo -PathType Leaf) 'build-info.json written under relative -OutputDir resolved against caller cwd'
+        $info = Get-Content -LiteralPath $outBuildInfo -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Equal (Get-Sha256Hex (Join-Path $callerDir 'in\app.exe')) ([string]$info.bundledSha256.'gpui-proxy.exe') 'relative -BinaryPath resolved against caller cwd'
     }
 } else {
     $script:Skipped += 2

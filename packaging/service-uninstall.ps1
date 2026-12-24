@@ -6,6 +6,7 @@ Non-elevated helper used by the per-user NSIS uninstaller to coordinate privileg
 QueryService performs a read-only SCM query for gpui-proxy-service:
   exit 0 = service present (state printed), exit 3 = not installed, exit 2 = query failed.
 
+InvokeServiceSetup optionally launches an elevated install/upgrade verb for NSIS opt-in setup.
 InvokeUninstall launches sibling gpui-proxy-service-setup.exe --uninstall-service via
 Start-Process -Verb RunAs -Wait and verifies both the child exit code and actual SCM removal:
   exit 0    = child exited 0 AND service confirmed absent in SCM
@@ -18,8 +19,11 @@ Never deletes files itself and never claims a complete uninstall when the servic
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('QueryService', 'InvokeUninstall')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('QueryService', 'InvokeUninstall', 'InvokeServiceSetup')][string]$Action,
     [string]$InstallerPath = '',
+    [ValidateSet('install', 'upgrade')][string]$ServiceVerb = 'upgrade',
+    [string]$InstallDir = '',
+    [string]$CoreDir = '',
     [switch]$TestMode,
     [ValidateRange(0, 65535)][int]$SimulatedLaunchError = 0,
     [ValidateRange(0, 65535)][int]$SimulatedChildExit = 0,
@@ -74,6 +78,19 @@ function Query-GpService {
     }
 }
 
+function Get-GpServiceDetails {
+    if ($TestMode) { return [pscustomobject]@{ State = 'Running'; BinaryPath = '' } }
+    try {
+        $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$ServiceName'" -ErrorAction Stop
+        if ($null -eq $svc) { return [pscustomobject]@{ State = 'Unknown'; BinaryPath = '' } }
+        $bin = [string]$svc.PathName
+        if ([string]::IsNullOrWhiteSpace($bin)) { $bin = 'unknown' }
+        return [pscustomobject]@{ State = [string]$svc.State; BinaryPath = $bin }
+    } catch {
+        return [pscustomobject]@{ State = 'Unknown'; BinaryPath = 'unavailable' }
+    }
+}
+
 function Test-UacCancelException($ErrorRecord) {
     $cur = $ErrorRecord.Exception
     $depth = 0
@@ -86,12 +103,70 @@ function Test-UacCancelException($ErrorRecord) {
     return $false
 }
 
+function Test-PathUnderDirectory([string]$Candidate, [string]$Root) {
+    if ([string]::IsNullOrWhiteSpace($Candidate) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
+    try {
+        $r = [IO.Path]::GetFullPath($Root)
+        if (-not $r.EndsWith('\')) { $r += '\' }
+        $c = [IO.Path]::GetFullPath($Candidate)
+        return $c.StartsWith($r, [StringComparison]::OrdinalIgnoreCase)
+    } catch { return $false }
+}
+
+if (-not $TestMode -and ($SimulatedLaunchError -ne 0 -or $SimulatedChildExit -ne 0 -or $SimulatedServiceAfter -ne '')) {
+    [Console]::Error.WriteLine('Simulated launch parameters are only valid in -TestMode.')
+    exit 64
+}
+
 if ($Action -eq 'QueryService') {
     $q = Query-GpService
-    if ($q -eq 'PRESENT') { [Console]::Out.WriteLine('SERVICE_QUERY present=true'); exit 0 }
+    if ($q -eq 'PRESENT') {
+        $details = Get-GpServiceDetails
+        [Console]::Out.WriteLine("SERVICE_QUERY present=true state=$($details.State) binaryPath=$($details.BinaryPath)")
+        $svcExe = [string]$details.BinaryPath
+        if ($svcExe -match '^"([^"]+)"') { $svcExe = $Matches[1] } elseif ($svcExe -match '^(\S+)') { $svcExe = $Matches[1] }
+        if ((Test-PathUnderDirectory $svcExe $InstallDir) -or (Test-PathUnderDirectory $svcExe $CoreDir)) {
+            [Console]::Error.WriteLine("SERVICE_QUERY_UNSAFE_PATH binaryPath=$svcExe")
+            exit 4
+        }
+        exit 0
+    }
     if ($q -eq 'ABSENT') { [Console]::Out.WriteLine('SERVICE_QUERY present=false'); exit 3 }
     [Console]::Error.WriteLine("SERVICE_QUERY_ERROR $q")
     exit 2
+}
+
+if ($Action -eq 'InvokeServiceSetup') {
+    if (-not $TestMode) {
+        if ([string]::IsNullOrWhiteSpace($InstallerPath) -or -not [IO.Path]::IsPathRooted($InstallerPath)) {
+            [Console]::Error.WriteLine('InstallerPath must be an absolute path to gpui-proxy-service-setup.exe.')
+            exit 64
+        }
+        $full = [IO.Path]::GetFullPath($InstallerPath)
+        if ($full -notmatch '^[A-Za-z]:\\' -or [IO.Path]::GetFileName($full) -ine 'gpui-proxy-service-setup.exe' -or -not (Test-Path -LiteralPath $full -PathType Leaf)) {
+            [Console]::Error.WriteLine("InstallerPath is invalid or missing: $InstallerPath")
+            exit 64
+        }
+        $item = Get-Item -LiteralPath $full -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { exit 64 }
+    }
+    try {
+        if ($TestMode) {
+            if ($SimulatedLaunchError -ne 0) { throw (New-Object System.ComponentModel.Win32Exception($SimulatedLaunchError)) }
+            $childExit = $SimulatedChildExit
+        } else {
+            $verbFlag = if ($ServiceVerb -eq 'install') { '--install-service' } else { '--upgrade-service' }
+            $p = Start-Process -FilePath $full -ArgumentList @($verbFlag) -Verb RunAs -Wait -PassThru -ErrorAction Stop
+            $childExit = [int]$p.ExitCode
+        }
+    } catch {
+        if (Test-UacCancelException $_) { exit 1223 }
+        exit 25
+    }
+    if ($TestMode) { if ($childExit -eq 0) { exit 0 } else { exit 26 } }
+    $after = Query-GpService
+    if ($childExit -eq 0 -and $after -eq 'PRESENT') { exit 0 }
+    exit 26
 }
 
 if (-not $TestMode) {

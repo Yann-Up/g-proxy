@@ -1,22 +1,27 @@
 <#
 .SYNOPSIS
-Builds, verifies, and packages gpui-proxy (ordinary-user P2 NSIS installer) and the elevated
-P3 service installer gpui-proxy-service-setup.exe (bundled beside gpui-proxy.exe).
+Builds, verifies, and packages gpui-proxy (ordinary-user P2 NSIS installer), the cargo native
+gpui-proxy-service.exe and gpui-proxy-service-setup.exe, and the bundled service manifest.
 
 .DESCRIPTION
+- Resolves Cargo.toml from the repository root via --manifest-path and runs cargo from the repo
+  root so it works from any caller cwd; supports -BinaryPath / -ServiceBinaryPath /
+  -ServiceSetupBinaryPath / -SkipBuild for prebuilt binaries.
 - Uses existing resources/core files when present; mihomo.exe must match the pinned SHA-256 from
-  scripts/fetch-core.ps1. Missing resources are fetched through scripts/fetch-core.ps1 into a
-  temporary staging directory with full hash verification (never unverified binaries, and
-  resources/core is left untouched). Use -Offline to forbid all downloads.
-- Builds gpui-proxy via cargo (default Release) or accepts -BinaryPath / -SkipBuild.
+  scripts/fetch-core.ps1. Geo files must pass format validation (MaxMind DB metadata marker or
+  geosite protobuf framing) and official-source SHA-256 provenance (geo-provenance.json written
+  by fetch-core.ps1 from meta-rules-dat + .sha256sum) before core-manifest.json is written.
+  Missing or unverified resources are fetched through scripts/fetch-core.ps1 into a temporary
+  staging directory. Use -Offline to forbid all downloads.
 - Runs NSIS (makensis.exe) to produce a per-user current-user installer for $LOCALAPPDATA\Programs\gpui-proxy.
   If makensis.exe is not installed, downloads the official portable NSIS 3.11 zip to a temp path,
   verifies its pinned SHA-256 before extracting, and runs it without installing anything on the machine.
-- Checks installer size against 45 MiB (47,185,920 bytes), verifies PE and NSIS markers without
-  executing the installer, and writes build-info.json + SHA256SUMS.txt for audit.
-- Builds separate elevated gpui-proxy-service-setup.exe (NSIS RequestExecutionLevel admin, embeds
-  service-setup.ps1 + service manifest with verified hashes) and bundles it beside gpui-proxy.exe
-  in the P2 installer so the UI's default sibling installer lookup finds it.
+- Bundles native gpui-proxy-service-setup.exe, gpui-proxy-service.exe (payload, verified via
+  service-manifest.json) and service-manifest.json beside gpui-proxy.exe, and emits native
+  gpui-proxy-service-setup.exe + gpui-proxy-service.exe in OutputDir as well.
+- Checks NSIS installer size against 45 MiB (47,185,920 bytes), verifies PE headers and NSIS
+  marker on the UI installer and PE headers + SHA-256 on native service binaries without executing
+  installers, and writes build-info.json + SHA256SUMS.txt for audit.
 - Never installs or uninstalls anything on the machine.
 
 .PARAMETER Configuration
@@ -28,8 +33,11 @@ Use an existing gpui-proxy.exe binary instead of building with cargo.
 .PARAMETER ServiceBinaryPath
 Use an existing gpui-proxy-service.exe binary instead of building with cargo (or finding it in target).
 
+.PARAMETER ServiceSetupBinaryPath
+Use an existing native gpui-proxy-service-setup.exe binary instead of building with cargo.
+
 .PARAMETER SkipBuild
-Use target/<Configuration>/gpui-proxy.exe without running cargo build.
+Use target/<Configuration>/{gpui-proxy,gpui-proxy-service,gpui-proxy-service-setup}.exe (or explicit binary paths) without running cargo build.
 
 .PARAMETER CoreDir
 Directory containing existing core resources (default: <repo>\resources\core).
@@ -68,7 +76,8 @@ param(
     [string]$InstallerPath = '',
     [switch]$SelfTest,
     [string]$NsZipPath = '',
-    [string]$ServiceBinaryPath = ''
+    [string]$ServiceBinaryPath = '',
+    [string]$ServiceSetupBinaryPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -90,22 +99,142 @@ function Get-Sha256Hex([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Assert-PeExecutableHeader([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Executable artifact not found: $Path"
+    }
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        if ($stream.Length -lt 512) { throw "Artifact is not a valid MZ executable: $Path" }
+        $head = New-Object byte[] 256
+        $read = $stream.Read($head, 0, 256)
+        if ($read -lt 64 -or $head[0] -ne 0x4D -or $head[1] -ne 0x5A) {
+            throw "Artifact is not a valid MZ executable: $Path"
+        }
+        $peOffset = [BitConverter]::ToInt32($head, 0x3C)
+        if ($peOffset -lt 0 -or ($peOffset + 4) -gt $stream.Length) {
+            throw "Artifact has an invalid PE header offset: $Path"
+        }
+        [void]$stream.Seek($peOffset, [System.IO.SeekOrigin]::Begin)
+        $sig = New-Object byte[] 4
+        $sigRead = $stream.Read($sig, 0, 4)
+        if ($sigRead -ne 4 -or $sig[0] -ne 0x50 -or $sig[1] -ne 0x45 -or $sig[2] -ne 0 -or $sig[3] -ne 0) {
+            throw "Artifact is missing the PE signature: $Path"
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Read-InstallerMetadata([string]$Path) {
+    Assert-PeExecutableHeader -Path $Path
     $bytes = [System.IO.File]::ReadAllBytes($Path)
-    if ($bytes.Length -lt 512 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
-        throw "Installer is not a valid MZ executable: $Path"
-    }
-    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-    if ($peOffset -lt 0 -or ($peOffset + 4) -gt $bytes.Length) {
-        throw "Installer has an invalid PE header offset: $Path"
-    }
-    if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
-        throw "Installer is missing the PE signature: $Path"
-    }
     $ascii = [Text.Encoding]::ASCII.GetString($bytes)
     if (-not $ascii.Contains('NullsoftInst')) {
         throw "Installer does not contain the NSIS overlay signature (NullsoftInst): $Path"
     }
+}
+
+function Test-ServiceSetupArtifact {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Service setup artifact must not be a reparse point: $Path"
+    }
+    Assert-PeExecutableHeader -Path $Path | Out-Null
+    return [pscustomobject]@{
+        Path   = $item.FullName
+        Bytes  = $item.Length
+        MiB    = [Math]::Round($item.Length / 1MB, 2)
+        Sha256 = (Get-Sha256Hex $item.FullName)
+    }
+}
+
+function Test-GeoFileFormat([string]$Path, [string]$FileName) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $len = (Get-Item -LiteralPath $Path -Force).Length
+    if ($len -lt 4096) { return $false }
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        if ($FileName -eq 'geosite.dat') {
+            $head = New-Object byte[] 8
+            $read = $stream.Read($head, 0, 8)
+            if ($read -lt 2 -or $head[0] -ne 0x0A) { return $false }
+            [int64]$fieldLen = 0
+            [int]$shift = 0
+            for ($i = 1; $i -lt $read; $i++) {
+                [int64]$b = [int64]$head[$i]
+                $fieldLen = $fieldLen -bor (($b -band 0x7F) -shl $shift)
+                $shift += 7
+                if (($b -band 0x80) -eq 0) {
+                    return ($fieldLen -gt 0 -and ($fieldLen + $i + 1) -le $len)
+                }
+                if ($shift -gt 35) { return $false }
+            }
+            return $false
+        }
+        $tailCount = [int][Math]::Min([int64]262144, $len)
+        [void]$stream.Seek($len - $tailCount, [System.IO.SeekOrigin]::Begin)
+        $tail = New-Object byte[] $tailCount
+        $offset = 0
+        while ($offset -lt $tailCount) {
+            $n = $stream.Read($tail, $offset, $tailCount - $offset)
+            if ($n -le 0) { break }
+            $offset += $n
+        }
+        $marker = [byte[]]@(0xAB, 0xCD, 0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
+        for ($i = 0; $i -le ($offset - $marker.Length); $i++) {
+            $match = $true
+            for ($j = 0; $j -lt $marker.Length; $j++) {
+                if ($tail[$i + $j] -ne $marker[$j]) { $match = $false; break }
+            }
+            if ($match) { return $true }
+        }
+        return $false
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+$GeoSourceBaseUrl = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+$GeoFileNames = @('geoip.metadb', 'geosite.dat', 'country.mmdb')
+
+function Read-GeoProvenance([string]$Dir) {
+    $p = Join-Path $Dir 'geo-provenance.json'
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
+    try {
+        $obj = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($obj.schemaVersion -eq 1 -and $obj.sourceBaseUrl -eq $GeoSourceBaseUrl -and $null -ne $obj.files) { return $obj }
+    } catch { }
+    return $null
+}
+
+function Test-GeoSourceVerified([string]$Name, [string]$Hash, [int64]$Size, $Provenance) {
+    if ($null -eq $Provenance -or $null -eq $Provenance.files) { return $false }
+    $prop = $Provenance.files.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $false }
+    $entry = $prop.Value
+    $entryHash = ([string]$entry.sha256).ToLowerInvariant()
+    $entryUrl = [string]$entry.url
+    if ($entryHash -ne $Hash -or [int64]$entry.size -ne $Size) { return $false }
+    return ($entryUrl.StartsWith("$GeoSourceBaseUrl/", [StringComparison]::Ordinal) -or $entryUrl -eq "$GeoSourceBaseUrl/$Name")
+}
+
+function Get-UnverifiedGeoFiles([string]$Dir) {
+    $prov = Read-GeoProvenance $Dir
+    $bad = @()
+    foreach ($name in $GeoFileNames) {
+        $p = Join-Path $Dir $name
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad += $name; continue }
+        $hash = Get-Sha256Hex $p
+        $size = [int64](Get-Item -LiteralPath $p -Force).Length
+        if (-not (Test-GeoFileFormat -Path $p -FileName $name) -or -not (Test-GeoSourceVerified $name $hash $size $prov)) {
+            $bad += $name
+        }
+    }
+    return $bad
 }
 
 function Test-InstallerArtifact {
@@ -133,10 +262,7 @@ function Test-InstallerArtifact {
 function Get-AppVersion([string]$RepoRoot) {
     $cargoToml = Join-Path $RepoRoot 'Cargo.toml'
     $text = Get-Content -LiteralPath $cargoToml -Raw
-    $m = [regex]::Match($text, '(?s)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"')
-    if (-not $m.Success) {
-        $m = [regex]::Match($text, '(?m)^\s*version\s*=\s*"([^"]+)"')
-    }
+    $m = [regex]::Match($text, '(?ms)^\[workspace\.package\][ \t]*\r?\n(?:(?!^[ \t]*\[)[^\r\n]*\r?\n)*?[ \t]*version[ \t]*=[ \t]*"([^"]+)"')
     if ($m.Success) { return $m.Groups[1].Value }
     return '0.1.0'
 }
@@ -171,6 +297,27 @@ function Get-SanitizedBuildPath {
         $kept += $entry
     }
     return ($kept -join ';')
+}
+
+function Invoke-CargoBuild([string[]]$CargoExtraArgs, [string]$ManifestPath, [string]$TargetDir, [string]$Configuration, [string]$RepoRoot) {
+    $cargoArgs = @('build', '--locked', '--manifest-path', $ManifestPath, '--target-dir', $TargetDir) + $CargoExtraArgs
+    if ($Configuration -eq 'Release') { $cargoArgs += '--release' }
+    $oldPath = $env:PATH
+    Push-Location $RepoRoot
+    try {
+        $env:PATH = Get-SanitizedBuildPath
+        if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
+            throw "cargo.exe was not found on PATH for building ($($CargoExtraArgs -join ' '))."
+        }
+        Write-Host "Running cargo $($cargoArgs -join ' ') (cwd=$RepoRoot)..."
+        & cargo.exe @cargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build ($($CargoExtraArgs -join ' ')) failed with exit code $LASTEXITCODE."
+        }
+    } finally {
+        Pop-Location
+        $env:PATH = $oldPath
+    }
 }
 
 function New-AppIcon([string]$RepoRoot, [string]$IcoPath) {
@@ -340,53 +487,90 @@ if (-not $Version) { $Version = Get-AppVersion $RepoRoot }
 if (-not $OutputDir) {
     $OutputDir = Join-Path $RepoRoot "target\package\$Configuration"
 }
-$OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
+$OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+foreach ($pathParam in @('BinaryPath', 'ServiceBinaryPath', 'ServiceSetupBinaryPath', 'InstallerPath', 'NsZipPath', 'LocalZipPath', 'MakensisPath', 'CoreDir')) {
+    $val = Get-Variable -Name $pathParam -ValueOnly
+    if (-not [string]::IsNullOrWhiteSpace($val)) {
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($val)
+        Set-Variable -Name $pathParam -Value $resolved
+    }
+}
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
 if ($VerifyOnly) {
-    $targetInstaller = $InstallerPath
-    if ([string]::IsNullOrWhiteSpace($targetInstaller)) {
-        $found = Get-ChildItem -LiteralPath $OutputDir -Filter 'gpui-proxy-*-win-x64.exe' -File |
-            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-        if ($null -eq $found) {
-            throw "No gpui-proxy-*-win-x64.exe found in $OutputDir for -VerifyOnly."
+    try {
+        $targetInstaller = $InstallerPath
+        if ([string]::IsNullOrWhiteSpace($targetInstaller)) {
+            $found = Get-ChildItem -LiteralPath $OutputDir -Filter 'gpui-proxy-*-win-x64.exe' -File |
+                Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            if ($null -eq $found) {
+                throw "No gpui-proxy-*-win-x64.exe found in $OutputDir for -VerifyOnly."
+            }
+            $targetInstaller = $found.FullName
         }
-        $targetInstaller = $found.FullName
-    }
-    $targetInstaller = [System.IO.Path]::GetFullPath($targetInstaller)
-    $info = Test-InstallerArtifact -Path $targetInstaller -CheckSize:(-not $SkipSizeCheck)
-
-    $buildInfoPath = Join-Path (Split-Path -Parent $targetInstaller) 'build-info.json'
-    if (Test-Path -LiteralPath $buildInfoPath -PathType Leaf) {
-        $buildInfo = Get-Content -LiteralPath $buildInfoPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $targetInstaller = [System.IO.Path]::GetFullPath($targetInstaller)
         $targetLeaf = Split-Path -Leaf $targetInstaller
-        $isServiceTarget = ($null -ne $buildInfo.PSObject.Properties['serviceInstallerFile'] -and $buildInfo.serviceInstallerFile -and $targetLeaf -eq [string]$buildInfo.serviceInstallerFile)
+        $buildInfo = $null
+        $buildInfoPath = Join-Path (Split-Path -Parent $targetInstaller) 'build-info.json'
+        if (Test-Path -LiteralPath $buildInfoPath -PathType Leaf) {
+            $buildInfo = Get-Content -LiteralPath $buildInfoPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+
+        $isServiceTarget = ($targetLeaf -eq 'gpui-proxy-service-setup.exe')
+        if ($buildInfo -and $null -ne $buildInfo.PSObject.Properties['serviceInstallerFile'] -and $buildInfo.serviceInstallerFile -and $targetLeaf -eq [string]$buildInfo.serviceInstallerFile) {
+            $isServiceTarget = $true
+        }
+
         if ($isServiceTarget) {
-            if ($null -ne $buildInfo.serviceInstallerSha256 -and ([string]$buildInfo.serviceInstallerSha256).ToLowerInvariant() -ne $info.Sha256) {
+            $info = Test-ServiceSetupArtifact -Path $targetInstaller
+            if ($buildInfo -and $null -ne $buildInfo.serviceInstallerSha256 -and ([string]$buildInfo.serviceInstallerSha256).ToLowerInvariant() -ne $info.Sha256) {
                 throw "Service installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
             }
-        } elseif ($null -ne $buildInfo.installerSha256 -and ([string]$buildInfo.installerSha256).ToLowerInvariant() -ne $info.Sha256) {
-            throw "Installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
-        }
-        if (-not $isServiceTarget -and $null -ne $buildInfo.PSObject.Properties['serviceInstallerFile'] -and $buildInfo.serviceInstallerFile) {
-            $siblingService = Join-Path (Split-Path -Parent $targetInstaller) ([string]$buildInfo.serviceInstallerFile)
-            if (Test-Path -LiteralPath $siblingService -PathType Leaf) {
+        } else {
+            $info = Test-InstallerArtifact -Path $targetInstaller -CheckSize:(-not $SkipSizeCheck)
+            if ($buildInfo -and $null -ne $buildInfo.installerSha256 -and ([string]$buildInfo.installerSha256).ToLowerInvariant() -ne $info.Sha256) {
+                throw "Installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
+            }
+            if ($buildInfo -and $null -ne $buildInfo.PSObject.Properties['serviceInstallerFile'] -and $buildInfo.serviceInstallerFile) {
+                $sibName = [string]$buildInfo.serviceInstallerFile
+                $siblingService = Join-Path (Split-Path -Parent $targetInstaller) $sibName
+                if (-not (Test-Path -LiteralPath $siblingService -PathType Leaf)) {
+                    throw "Required bundled service installer missing beside main installer: $siblingService"
+                }
+                Test-ServiceSetupArtifact -Path $siblingService | Out-Null
                 $sibHash = Get-Sha256Hex $siblingService
                 if ($null -ne $buildInfo.serviceInstallerSha256 -and ([string]$buildInfo.serviceInstallerSha256).ToLowerInvariant() -ne $sibHash) {
-                    throw "Bundled service installer gpui-proxy-service-setup.exe SHA-256 does not match build-info.json."
+                    throw "Bundled service installer $sibName SHA-256 does not match build-info.json."
                 }
             }
         }
-    }
 
-    [Console]::Out.WriteLine("PACKAGE_VERIFY_OK path=$($info.Path) bytes=$($info.Bytes) mib=$($info.MiB) maxBytes=$MaxInstallerBytes sha256=$($info.Sha256)")
-    exit 0
+        [Console]::Out.WriteLine("PACKAGE_VERIFY_OK path=$($info.Path) bytes=$($info.Bytes) mib=$($info.MiB) maxBytes=$MaxInstallerBytes sha256=$($info.Sha256)")
+        exit 0
+    } catch {
+        [Console]::Error.WriteLine("PACKAGE_VERIFY_ERROR $($_.Exception.Message)")
+        exit 1
+    }
 }
 
 $StageRoot = Join-Path $OutputDir ('.stage-' + [guid]::NewGuid().ToString('N'))
 $exitCode = 0
 try {
     New-Item -ItemType Directory -Force -Path $StageRoot | Out-Null
+
+    $explicitBinaries = @(
+        @{ Name = 'BinaryPath'; Value = $BinaryPath },
+        @{ Name = 'ServiceBinaryPath'; Value = $ServiceBinaryPath },
+        @{ Name = 'ServiceSetupBinaryPath'; Value = $ServiceSetupBinaryPath }
+    )
+    foreach ($b in $explicitBinaries) {
+        if (-not [string]::IsNullOrWhiteSpace($b.Value)) {
+            if (-not (Test-Path -LiteralPath $b.Value -PathType Leaf)) {
+                throw "Specified -$($b.Name) not found: $($b.Value)"
+            }
+            Assert-PeExecutableHeader -Path $b.Value | Out-Null
+        }
+    }
 
     $fetchScript = Join-Path $RepoRoot 'scripts\fetch-core.ps1'
     if (-not (Test-Path -LiteralPath $fetchScript -PathType Leaf)) {
@@ -412,6 +596,10 @@ try {
             Copy-Item -LiteralPath $existing -Destination (Join-Path $stageCore $name) -Force
         }
     }
+    $existingProv = Join-Path $CoreDir 'geo-provenance.json'
+    if (Test-Path -LiteralPath $existingProv -PathType Leaf) {
+        Copy-Item -LiteralPath $existingProv -Destination (Join-Path $stageCore 'geo-provenance.json') -Force
+    }
 
     $stageMihomo = Join-Path $stageCore 'mihomo.exe'
     $coreUsable = $false
@@ -435,38 +623,45 @@ try {
         }
     }
 
-    $missingGeo = @()
-    foreach ($name in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
-        $p = Join-Path $stageCore $name
-        if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) {
-            $missingGeo += $name
-        }
-    }
+    $missingGeo = @(Get-UnverifiedGeoFiles -Dir $stageCore)
     if ($missingGeo.Count -gt 0 -or $RefreshGeoData) {
         if ($Offline) {
-            throw "Missing Geo resource(s) [$($missingGeo -join ', ')] in $CoreDir and -Offline forbids downloading them via fetch-core.ps1."
+            $reason = if ($missingGeo.Count -gt 0) { "Missing Geo or format/provenance-unverified Geo resource(s) [$($missingGeo -join ', ')] in $CoreDir" } else { 'RefreshGeoData requested' }
+            throw "$reason and -Offline forbids downloading them via fetch-core.ps1."
         }
-        Write-Host "Fetching verified Geo data via scripts/fetch-core.ps1 conventions..."
+        Write-Host "Fetching SHA-256- and format-verified Geo data from official meta-rules-dat via scripts/fetch-core.ps1..."
         & $fetchScript -OutputDir $stageCore -TimeoutSec $TimeoutSec
+        $missingGeo = @(Get-UnverifiedGeoFiles -Dir $stageCore)
+        if ($missingGeo.Count -gt 0) {
+            throw "Geo resource(s) [$($missingGeo -join ', ')] still fail format or source verification after fetch-core.ps1."
+        }
     }
     foreach ($name in $CoreFileNames) {
         $p = Join-Path $stageCore $name
-        if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p -Force).Length -le 0) {
             throw "Required core resource missing or empty after preparation: $p"
+        }
+        if ($name -eq 'mihomo.exe' -and (Get-Sha256Hex $p) -ne $pinnedExeSha256) {
+            throw "Core mihomo.exe hash does not match pinned SHA-256 after preparation: $p"
         }
     }
 
     $manifestFiles = [ordered]@{}
     foreach ($name in $CoreFileNames) {
         $p = Join-Path $stageCore $name
-        $manifestFiles[$name] = [ordered]@{
+        $entry = [ordered]@{
             sha256 = (Get-Sha256Hex $p)
             size   = [int64](Get-Item -LiteralPath $p).Length
         }
+        if ($GeoFileNames -contains $name) {
+            $entry['sourceUrl'] = "$GeoSourceBaseUrl/$name"
+        }
+        $manifestFiles[$name] = $entry
     }
     $manifestObj = [ordered]@{
         schemaVersion = 1
         mihomoVersion = $mihomoVersion
+        geoSourceBaseUrl = $GeoSourceBaseUrl
         files         = $manifestFiles
     }
     $manifestPath = Join-Path $StageRoot 'core-manifest.json'
@@ -476,73 +671,49 @@ try {
     $stageAppDir = Join-Path $StageRoot 'app'
     New-Item -ItemType Directory -Force -Path $stageAppDir | Out-Null
     $stageAppExe = Join-Path $stageAppDir 'gpui-proxy.exe'
+    $stageServiceExe = Join-Path $stageAppDir 'gpui-proxy-service.exe'
+    $stageServiceSetupExe = Join-Path $stageAppDir 'gpui-proxy-service-setup.exe'
 
-    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot 'target' }
-    if (-not [string]::IsNullOrWhiteSpace($BinaryPath)) {
-        if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
-            throw "Specified -BinaryPath not found: $BinaryPath"
-        }
-        Copy-Item -LiteralPath $BinaryPath -Destination $stageAppExe -Force
-    } elseif (-not $SkipBuild) {
-        $cargoArgs = @('build', '--locked', '-p', 'gpui-proxy')
-        if ($Configuration -eq 'Release') { $cargoArgs += '--release' }
-        $oldPath = $env:PATH
-        try {
-            $env:PATH = Get-SanitizedBuildPath
-            if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
-                throw "cargo.exe was not found on PATH for building gpui-proxy."
-            }
-            Write-Host "Running cargo $($cargoArgs -join ' ')..."
-            & cargo.exe @cargoArgs
-            if ($LASTEXITCODE -ne 0) {
-                throw "cargo build failed with exit code $LASTEXITCODE."
-            }
-        } finally {
-            $env:PATH = $oldPath
-        }
-        $builtPath = Join-Path $targetDir "$($Configuration.ToLowerInvariant())\gpui-proxy.exe"
-        if (-not (Test-Path -LiteralPath $builtPath -PathType Leaf)) {
-            throw "Expected cargo output not found: $builtPath"
-        }
-        Copy-Item -LiteralPath $builtPath -Destination $stageAppExe -Force
-    } else {
-        $existingExe = Join-Path $targetDir "$($Configuration.ToLowerInvariant())\gpui-proxy.exe"
-        if (-not (Test-Path -LiteralPath $existingExe -PathType Leaf)) {
-            throw "Binary not found for -SkipBuild: $existingExe"
-        }
-        Copy-Item -LiteralPath $existingExe -Destination $stageAppExe -Force
+    $targetDir = if ($env:CARGO_TARGET_DIR) {
+        if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) { [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $env:CARGO_TARGET_DIR)) }
+    } else { Join-Path $RepoRoot 'target' }
+    $cargoManifestPath = Join-Path $RepoRoot 'Cargo.toml'
+    if (-not (Test-Path -LiteralPath $cargoManifestPath -PathType Leaf)) {
+        throw "Workspace manifest not found at $cargoManifestPath"
+    }
+    $profileDir = $Configuration.ToLowerInvariant()
+
+    if (-not $SkipBuild -and ([string]::IsNullOrWhiteSpace($BinaryPath))) {
+        Invoke-CargoBuild -CargoExtraArgs @('-p', 'gpui-proxy', '--bin', 'gpui-proxy') -ManifestPath $cargoManifestPath -TargetDir $targetDir -Configuration $Configuration -RepoRoot $RepoRoot
+    }
+    if (-not $SkipBuild -and ([string]::IsNullOrWhiteSpace($ServiceBinaryPath) -or [string]::IsNullOrWhiteSpace($ServiceSetupBinaryPath))) {
+        Invoke-CargoBuild -CargoExtraArgs @('-p', 'gpui-proxy-service', '--bin', 'gpui-proxy-service', '--bin', 'gpui-proxy-service-setup') -ManifestPath $cargoManifestPath -TargetDir $targetDir -Configuration $Configuration -RepoRoot $RepoRoot
     }
 
-    $stageServiceExe = Join-Path $stageAppDir 'gpui-proxy-service.exe'
-    if (-not [string]::IsNullOrWhiteSpace($ServiceBinaryPath)) {
-        if (-not (Test-Path -LiteralPath $ServiceBinaryPath -PathType Leaf)) {
-            throw "Specified -ServiceBinaryPath not found: $ServiceBinaryPath"
+    $appSource = if ($BinaryPath) { $BinaryPath } else { Join-Path $targetDir "$profileDir\gpui-proxy.exe" }
+    if (-not (Test-Path -LiteralPath $appSource -PathType Leaf)) {
+        throw "Required gpui-proxy.exe binary not found: $appSource"
+    }
+    Copy-Item -LiteralPath $appSource -Destination $stageAppExe -Force
+
+    $svcSource = if ($ServiceBinaryPath) { $ServiceBinaryPath } else { Join-Path $targetDir "$profileDir\gpui-proxy-service.exe" }
+    if (-not (Test-Path -LiteralPath $svcSource -PathType Leaf)) {
+        throw "Expected gpui-proxy-service.exe not found at $svcSource (build gpui-proxy-service or pass -ServiceBinaryPath)."
+    }
+    Copy-Item -LiteralPath $svcSource -Destination $stageServiceExe -Force
+
+    $svcSetupSource = if ($ServiceSetupBinaryPath) { $ServiceSetupBinaryPath } else { Join-Path $targetDir "$profileDir\gpui-proxy-service-setup.exe" }
+    if (-not (Test-Path -LiteralPath $svcSetupSource -PathType Leaf)) {
+        throw "Expected gpui-proxy-service-setup.exe not found at $svcSetupSource (build gpui-proxy-service --bin gpui-proxy-service-setup or pass -ServiceSetupBinaryPath)."
+    }
+    Copy-Item -LiteralPath $svcSetupSource -Destination $stageServiceSetupExe -Force
+
+    foreach ($exePath in @($stageAppExe, $stageServiceExe, $stageServiceSetupExe)) {
+        $item = Get-Item -LiteralPath $exePath -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Required executable artifact is a reparse point: $exePath"
         }
-        Copy-Item -LiteralPath $ServiceBinaryPath -Destination $stageServiceExe -Force
-    } else {
-        $existingServiceExe = Join-Path $targetDir "$($Configuration.ToLowerInvariant())\gpui-proxy-service.exe"
-        if (-not $SkipBuild) {
-            $svcCargoArgs = @('build', '--locked', '-p', 'gpui-proxy-service')
-            if ($Configuration -eq 'Release') { $svcCargoArgs += '--release' }
-            $oldSvcPath = $env:PATH
-            try {
-                $env:PATH = Get-SanitizedBuildPath
-                if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
-                    throw "cargo.exe was not found on PATH for building gpui-proxy-service."
-                }
-                Write-Host "Running cargo $($svcCargoArgs -join ' ')..."
-                & cargo.exe @svcCargoArgs
-                if ($LASTEXITCODE -ne 0) {
-                    throw "cargo build gpui-proxy-service failed with exit code $LASTEXITCODE."
-                }
-            } finally {
-                $env:PATH = $oldSvcPath
-            }
-        }
-        if (-not (Test-Path -LiteralPath $existingServiceExe -PathType Leaf)) {
-            throw "Expected gpui-proxy-service.exe not found at $existingServiceExe (build gpui-proxy-service or pass -ServiceBinaryPath)."
-        }
-        Copy-Item -LiteralPath $existingServiceExe -Destination $stageServiceExe -Force
+        Assert-PeExecutableHeader -Path $exePath | Out-Null
     }
 
     $svcCoreSha = $manifestFiles['mihomo.exe'].sha256
@@ -570,33 +741,11 @@ try {
     $nsVersionText = (& $makensis /VERSION 2>&1 | Out-String).Trim()
     Write-Host "Using $makensis ($nsVersionText)"
 
-    $stageServiceSetupExe = Join-Path $StageRoot 'gpui-proxy-service-setup.exe'
     $serviceSetupName = 'gpui-proxy-service-setup.exe'
     $serviceSetupOut = Join-Path $OutputDir $serviceSetupName
-    $svcDefines = [ordered]@{
-        APP_VERSION            = $Version
-        APP_VI_VERSION         = (Get-ViVersion $Version)
-        MIHOMO_VERSION         = $mihomoVersion
-        SERVICE_EXE_PATH       = $stageServiceExe
-        SERVICE_MANIFEST_PATH  = $serviceManifestPath
-        SERVICE_SCRIPT_PATH    = (Join-Path $RepoRoot 'packaging\service-setup.ps1')
-        FETCH_CORE_SCRIPT_PATH = (Join-Path $RepoRoot 'scripts\fetch-core.ps1')
-        OUT_FILE               = $stageServiceSetupExe
-    }
-    if ($hasIcon) { $svcDefines['ICON_PATH'] = $iconPath }
-    $svcConfigLines = @()
-    foreach ($k in $svcDefines.Keys) { $svcConfigLines += ('!define {0} "{1}"' -f $k, (ConvertTo-NsDefineString $svcDefines[$k])) }
-    $svcConfigPath = Join-Path $StageRoot 'service-nsis-config.nsh'
-    [System.IO.File]::WriteAllLines($svcConfigPath, $svcConfigLines, (New-Object System.Text.UTF8Encoding($true)))
-    $svcNsiScript = Join-Path $RepoRoot 'packaging\nsis\gpui-proxy-service-setup.nsi'
-    $svcNsisLog = Join-Path $OutputDir 'makensis-service.log'
-    Write-Host "Compiling elevated service NSIS installer -> $serviceSetupOut"
-    & $makensis /WX /V3 "/DCONFIG_NSH=$svcConfigPath" $svcNsiScript 2>&1 | Tee-Object -FilePath $svcNsisLog
-    if ($LASTEXITCODE -ne 0) {
-        throw "service makensis failed with exit code $LASTEXITCODE (see $svcNsisLog)."
-    }
-    $serviceVerified = Test-InstallerArtifact -Path $stageServiceSetupExe -CheckSize:$false
     Copy-Item -LiteralPath $stageServiceSetupExe -Destination $serviceSetupOut -Force
+    Copy-Item -LiteralPath $stageServiceExe -Destination (Join-Path $OutputDir 'gpui-proxy-service.exe') -Force
+    $serviceVerified = Test-ServiceSetupArtifact -Path $serviceSetupOut
 
     $installerName = "gpui-proxy-$Version-win-x64.exe"
     $outFile = Join-Path $OutputDir $installerName
@@ -613,6 +762,8 @@ try {
         SYNC_SCRIPT_PATH     = (Join-Path $RepoRoot 'packaging\sync-core.ps1')
         PROCESS_SCRIPT_PATH  = (Join-Path $RepoRoot 'packaging\process-control.ps1')
         SERVICE_SETUP_EXE_PATH         = $stageServiceSetupExe
+        SERVICE_BINARY_PATH            = $stageServiceExe
+        SERVICE_MANIFEST_BUNDLE_PATH   = $serviceManifestPath
         SERVICE_UNINSTALL_SCRIPT_PATH  = (Join-Path $RepoRoot 'packaging\service-uninstall.ps1')
         OUT_FILE             = $outFile
     }
@@ -637,6 +788,8 @@ try {
 
     $bundledHashes = [ordered]@{}
     $bundledHashes['gpui-proxy.exe'] = (Get-Sha256Hex $stageAppExe)
+    $bundledHashes['gpui-proxy-service.exe'] = (Get-Sha256Hex $stageServiceExe)
+    $bundledHashes['gpui-proxy-service-setup.exe'] = $serviceVerified.Sha256
     foreach ($name in $CoreFileNames) { $bundledHashes[$name] = $manifestFiles[$name].sha256 }
 
     $buildInfo = [ordered]@{
@@ -666,7 +819,8 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $OutputDir 'build-info.json'), $buildInfoJson, (New-Object System.Text.UTF8Encoding($false)))
     Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $OutputDir 'core-manifest.json') -Force
     Copy-Item -LiteralPath $serviceManifestPath -Destination (Join-Path $OutputDir 'service-manifest.json') -Force
-    $sumsText = "$($verified.Sha256)  $installerName`r`n$($serviceVerified.Sha256)  $serviceSetupName`r`n"
+    $servicePayloadOutHash = Get-Sha256Hex (Join-Path $OutputDir 'gpui-proxy-service.exe')
+    $sumsText = "$($verified.Sha256)  $installerName`r`n$($serviceVerified.Sha256)  $serviceSetupName`r`n$servicePayloadOutHash  gpui-proxy-service.exe`r`n"
     [System.IO.File]::WriteAllText((Join-Path $OutputDir 'SHA256SUMS.txt'), $sumsText, [Text.Encoding]::ASCII)
 
     [Console]::Out.WriteLine("PACKAGE_BUILD_OK path=$($verified.Path) bytes=$($verified.Bytes) mib=$($verified.MiB) maxBytes=$MaxInstallerBytes sha256=$($verified.Sha256)")

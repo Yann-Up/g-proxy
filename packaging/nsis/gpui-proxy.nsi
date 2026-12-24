@@ -2,9 +2,13 @@
 ; Per-user only: RequestExecutionLevel user, %LOCALAPPDATA%\Programs\gpui-proxy, HKCU registry.
 ; Core + Geo resources are synced into %APPDATA%\gpui-proxy\core by packaging/sync-core.ps1
 ; with SHA-256 verification, atomic ReplaceFile/MoveFile commits and interrupted-run recovery.
-; P2 install/upgrade never installs, starts or modifies P3 privileged services and keeps admin elevation out of P2.
-; Uninstall bundles service-uninstall.ps1 to coordinate graceful service/TUN cleanup via the sibling elevated
-; gpui-proxy-service-setup.exe (UAC opt-out-able, default on) and aborts truthfully on UAC cancel or partial removal.
+; P2 bundles the native cargo gpui-proxy-service-setup.exe plus gpui-proxy-service.exe payload and
+; service-manifest.json beside gpui-proxy.exe (never registers a service from user-writable paths).
+; Normal UI install/upgrade detects the SCM service, refuses to overwrite services registered under
+; user-writable paths, and never stops or overwrites ProgramFiles/ProgramData SYSTEM service files.
+; Full uninstall first stops UI via gpui-proxy.exe --exit, then user cores, then coordinates elevated
+; service removal (UAC opt-out-able, default on), cleans owned clash:// HKCU registration, and only
+; then removes verified per-user UI files and registry keys.
 
 !ifdef CONFIG_NSH
   !include "${CONFIG_NSH}"
@@ -40,6 +44,12 @@
 !endif
 !ifndef SERVICE_SETUP_EXE_PATH
   !define SERVICE_SETUP_EXE_PATH ""
+!endif
+!ifndef SERVICE_BINARY_PATH
+  !define SERVICE_BINARY_PATH ""
+!endif
+!ifndef SERVICE_MANIFEST_BUNDLE_PATH
+  !define SERVICE_MANIFEST_BUNDLE_PATH ""
 !endif
 !ifndef SERVICE_UNINSTALL_SCRIPT_PATH
   !define SERVICE_UNINSTALL_SCRIPT_PATH ""
@@ -78,26 +88,81 @@ InstallDirRegKey HKCU "Software\gpui-proxy" "InstallDir"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\gpui-proxy"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define RUN_VALUE_NAME "gpui-proxy"
+!define CLASH_KEY "Software\Classes\clash"
+!define CLASH_COMMAND_KEY "Software\Classes\clash\shell\open\command"
 !define POWERSHELL_FLAGS "-NoProfile -NonInteractive -ExecutionPolicy Bypass"
 
 Var /GLOBAL OptAutoLaunch
 Var /GLOBAL OptDesktop
+Var /GLOBAL OptRegisterClash
+Var /GLOBAL OptUpgradeService
 Var /GLOBAL CbAutoLaunch
 Var /GLOBAL CbDesktop
+Var /GLOBAL CbRegisterClash
+Var /GLOBAL CbUpgradeService
 Var /GLOBAL AppHome
 Var /GLOBAL AppCoreDir
 Var /GLOBAL PowerShellExe
+Var /GLOBAL OldInstDir
+Var /GLOBAL AppExePath
+Var /GLOBAL OldAppExePath
+Var /GLOBAL ServiceSetupExePath
+Var /GLOBAL InstDirArg
+Var /GLOBAL OldInstDirArg
+Var /GLOBAL AppCoreDirArg
+Var /GLOBAL ServiceWasPresent
 Var /GLOBAL UnRemoveAutoLaunch
 Var /GLOBAL UnDeleteUserData
 Var /GLOBAL UnCbRemoveRun
 Var /GLOBAL UnCbDeleteData
 Var /GLOBAL UnRemoveService
 Var /GLOBAL UnCbRemoveService
+Var /GLOBAL UnServiceInstaller
+
+; Windows CommandLineToArgvW treats \" as an escaped quote. A directory at a drive root (D:\)
+; ends in a backslash, so any backslash immediately before a closing quote must be doubled.
+!macro CmdDirArg DirValue DestVar
+  StrCpy ${DestVar} "${DirValue}"
+  StrLen $R8 "${DestVar}"
+  ${If} $R8 > 0
+    StrCpy $R9 "${DestVar}" 1 -1
+    ${If} $R9 == '\'
+      StrCpy ${DestVar} "${DestVar}\"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro BuildFileInDir DirValue FileName DestVar
+  StrLen $R8 "${DirValue}"
+  ${If} $R8 > 0
+    StrCpy $R9 "${DirValue}" 1 -1
+    ${If} $R9 == '\'
+      StrCpy ${DestVar} "${DirValue}${FileName}"
+    ${Else}
+      StrCpy ${DestVar} "${DirValue}\${FileName}"
+    ${EndIf}
+  ${Else}
+    StrCpy ${DestVar} ""
+  ${EndIf}
+!macroend
+
+!macro CleanOwnedClashRegistration ExePath1 ExePath2
+  ReadRegStr $0 HKCU "${CLASH_COMMAND_KEY}" ""
+  ${If} $0 == '"${ExePath1}" "%1"'
+    DeleteRegKey HKCU "${CLASH_KEY}"
+  ${ElseIf} "${ExePath2}" != ""
+    ${If} $0 == '"${ExePath2}" "%1"'
+      DeleteRegKey HKCU "${CLASH_KEY}"
+    ${EndIf}
+  ${EndIf}
+!macroend
 
 !macro InitCommonVars
   SetShellVarContext current
   StrCpy $AppHome "$APPDATA\gpui-proxy"
   StrCpy $AppCoreDir "$AppHome\core"
+  !insertmacro BuildFileInDir "$INSTDIR" "gpui-proxy.exe" $AppExePath
+  !insertmacro BuildFileInDir "$INSTDIR" "gpui-proxy-service-setup.exe" $ServiceSetupExePath
   IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +3
     StrCpy $PowerShellExe "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
     Goto +2
@@ -123,6 +188,10 @@ Function .onInit
   !insertmacro InitCommonVars
   StrCpy $OptDesktop ${BST_CHECKED}
   StrCpy $OptAutoLaunch ${BST_UNCHECKED}
+  StrCpy $OptRegisterClash ${BST_UNCHECKED}
+  StrCpy $OptUpgradeService ${BST_UNCHECKED}
+  StrCpy $OldInstDir ""
+  ReadRegStr $OldInstDir HKCU "${APP_KEY}" "InstallDir"
   ReadRegStr $0 HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
   ${If} $0 != ""
     StrCpy $OptAutoLaunch ${BST_CHECKED}
@@ -135,16 +204,20 @@ Function PageOptions
   ${If} $R0 == error
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "gpui-proxy options" "Choose auto-launch and shortcut options. Bundled core files are verified and synced automatically."
-  ${NSD_CreateLabel} 0 0 100% 28u "Bundled mihomo and Geo resources are SHA-256 verified and synced to:$\r$\n$AppCoreDir"
-  Pop $R1
-  ${NSD_CreateCheckbox} 0 34u 100% 12u "Launch gpui-proxy automatically when I sign in to Windows"
+  !insertmacro MUI_HEADER_TEXT "gpui-proxy options" "Choose protocol, service and shortcut options. Bundled core files are verified and synced automatically."
+  ${NSD_CreateCheckbox} 0 0 100% 12u "Launch gpui-proxy automatically when I sign in to Windows"
   Pop $CbAutoLaunch
   ${NSD_SetState} $CbAutoLaunch $OptAutoLaunch
-  ${NSD_CreateCheckbox} 0 50u 100% 12u "Create a desktop shortcut"
+  ${NSD_CreateCheckbox} 0 16u 100% 12u "Create a desktop shortcut"
   Pop $CbDesktop
   ${NSD_SetState} $CbDesktop $OptDesktop
-  ${NSD_CreateLabel} 0 70u 100% 28u "Personal settings, subscriptions and profiles are stored in $AppHome and are never read or modified by core sync."
+  ${NSD_CreateCheckbox} 0 32u 100% 12u "Register clash:// URL protocol handler for this user (optional)"
+  Pop $CbRegisterClash
+  ${NSD_SetState} $CbRegisterClash $OptRegisterClash
+  ${NSD_CreateCheckbox} 0 48u 100% 12u "Also install or upgrade the privileged TUN service after setup (needs UAC approval)"
+  Pop $CbUpgradeService
+  ${NSD_SetState} $CbUpgradeService $OptUpgradeService
+  ${NSD_CreateLabel} 0 66u 100% 44u "Bundled mihomo and Geo resources are synced to:$\r$\n$AppCoreDir$\r$\nNormal UI setup updates only per-user files; an installed SYSTEM service is detected and left untouched unless you opt into service setup above."
   Pop $R1
   nsDialogs::Show
 FunctionEnd
@@ -152,6 +225,8 @@ FunctionEnd
 Function PageOptionsLeave
   ${NSD_GetState} $CbAutoLaunch $OptAutoLaunch
   ${NSD_GetState} $CbDesktop $OptDesktop
+  ${NSD_GetState} $CbRegisterClash $OptRegisterClash
+  ${NSD_GetState} $CbUpgradeService $OptUpgradeService
 FunctionEnd
 
 Section "-Prepare" SecPrepare
@@ -159,22 +234,37 @@ Section "-Prepare" SecPrepare
   SetOutPath "$PLUGINSDIR"
   File /oname=process-control.ps1 "${PROCESS_SCRIPT_PATH}"
   File /oname=sync-core.ps1 "${SYNC_SCRIPT_PATH}"
+  !if "${SERVICE_UNINSTALL_SCRIPT_PATH}" != ""
+  File /oname=service-uninstall.ps1 "${SERVICE_UNINSTALL_SCRIPT_PATH}"
+  !endif
+  SetOutPath "$PLUGINSDIR\exit-helper"
+  File /oname=gpui-proxy.exe "${APP_EXE_PATH}"
+
+  !insertmacro CmdDirArg "$INSTDIR" $InstDirArg
+  !insertmacro CmdDirArg "$OldInstDir" $OldInstDirArg
+  !insertmacro CmdDirArg "$AppCoreDir" $AppCoreDirArg
+  StrCpy $R4 ""
+  ${If} $OldInstDir != ""
+    ${If} $OldInstDir != $INSTDIR
+      StrCpy $R4 ' -PreviousInstallDir "$OldInstDirArg"'
+    ${EndIf}
+  ${EndIf}
 
   stop_ui_retry:
-  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopUi -InstallDir "$INSTDIR" -CoreDir "$AppCoreDir" -GracefulTimeoutSec 15'
+  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopUi -InstallDir "$InstDirArg" -CoreDir "$AppCoreDirArg"$R4 -ExitExePath "$PLUGINSDIR\exit-helper\gpui-proxy.exe" -GracefulTimeoutSec 15'
   nsExec::ExecToLog $R1
   Pop $0
   ${If} $0 != 0
     ${If} ${Silent}
       Abort "gpui-proxy is still running (exit code $0). Close it before installing or upgrading."
     ${Else}
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "gpui-proxy is still running from $INSTDIR.$\r$\nPlease quit it from the system tray so it can stop its core and restore system proxy settings, then click Retry.$\r$\nClick Cancel to abort installation." /SD IDCANCEL IDRETRY stop_ui_retry
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "gpui-proxy is still running from $INSTDIR (or a previous install directory).$\r$\nClose it (including from the system tray) so it can stop its core and restore system proxy settings, then click Retry.$\r$\nClick Cancel to abort installation." /SD IDCANCEL IDRETRY stop_ui_retry
       Abort "Installation cancelled because gpui-proxy is still running."
     ${EndIf}
   ${EndIf}
 
   stop_core_retry:
-  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopCore -InstallDir "$INSTDIR" -CoreDir "$AppCoreDir"'
+  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopCore -InstallDir "$InstDirArg" -CoreDir "$AppCoreDirArg"$R4'
   nsExec::ExecToLog $R1
   Pop $0
   ${If} $0 != 0
@@ -186,10 +276,43 @@ Section "-Prepare" SecPrepare
     ${EndIf}
   ${EndIf}
 
+  StrCpy $ServiceWasPresent 0
+  !if "${SERVICE_UNINSTALL_SCRIPT_PATH}" != ""
+  service_query_retry:
+  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\service-uninstall.ps1" -Action QueryService -InstallDir "$InstDirArg" -CoreDir "$AppCoreDirArg"'
+  nsExec::ExecToLog $R1
+  Pop $0
+  ${If} $0 == 0
+    StrCpy $ServiceWasPresent 1
+    DetailPrint "Privileged TUN service is registered in SCM; UI setup leaves SYSTEM service files and running state untouched."
+  ${ElseIf} $0 == 3
+    DetailPrint "No privileged TUN service is registered in SCM."
+  ${ElseIf} $0 == 4
+    ${If} ${Silent}
+      Abort "Privileged service is registered with a binary path inside the user install/core directory; refusing to overwrite it."
+    ${EndIf}
+    MessageBox MB_ICONSTOP|MB_OK "The privileged SYSTEM service is registered with a binary path inside a user-writable install/core directory.$\r$\nRefusing to overwrite a running SYSTEM binary in a user directory. Remove or repair the privileged service first, then re-run this installer." /SD IDOK
+    Abort "Privileged service has an unsafe user-writable binary path."
+  ${Else}
+    ${If} ${Silent}
+      Abort "Could not query privileged TUN service state (exit code $0). Refusing to install without knowing SYSTEM service state."
+    ${Else}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Could not query privileged TUN service state (exit code $0).$\r$\nClick Retry to check again or Cancel to abort installation before any file changes." /SD IDCANCEL IDRETRY service_query_retry
+      Abort "Service state query failed during installation."
+    ${EndIf}
+  ${EndIf}
+  !endif
+
   SetOutPath "$INSTDIR"
   File "${APP_EXE_PATH}"
   !if "${SERVICE_SETUP_EXE_PATH}" != ""
   File /oname=gpui-proxy-service-setup.exe "${SERVICE_SETUP_EXE_PATH}"
+  !endif
+  !if "${SERVICE_BINARY_PATH}" != ""
+  File /oname=gpui-proxy-service.exe "${SERVICE_BINARY_PATH}"
+  !endif
+  !if "${SERVICE_MANIFEST_BUNDLE_PATH}" != ""
+  File /oname=service-manifest.json "${SERVICE_MANIFEST_BUNDLE_PATH}"
   !endif
 
   SetOutPath "$INSTDIR\resources\scripts"
@@ -228,14 +351,27 @@ Section "-Prepare" SecPrepare
   ${EndIf}
 
   ${If} $OptAutoLaunch == ${BST_CHECKED}
-    WriteRegStr HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}" '"$INSTDIR\gpui-proxy.exe"'
+    WriteRegStr HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}" '"$AppExePath"'
   ${Else}
     ReadRegStr $0 HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
-    ${If} $0 == '"$INSTDIR\gpui-proxy.exe"'
+    ${If} $0 == '"$AppExePath"'
       DeleteRegValue HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
-    ${ElseIf} $0 == "$INSTDIR\gpui-proxy.exe"
+    ${ElseIf} $0 == '"$INSTDIR\gpui-proxy.exe"'
       DeleteRegValue HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
     ${EndIf}
+  ${EndIf}
+
+  ${If} $OptRegisterClash == ${BST_CHECKED}
+    WriteRegStr HKCU "${CLASH_KEY}" "" "URL:gpui-proxy"
+    WriteRegStr HKCU "${CLASH_KEY}" "URL Protocol" ""
+    WriteRegStr HKCU "${CLASH_COMMAND_KEY}" "" '"$AppExePath" "%1"'
+    WriteRegStr HKCU "${APP_KEY}" "ClashProtocolRegistered" "1"
+  ${Else}
+    StrCpy $OldAppExePath ""
+    ${If} $OldInstDir != ""
+      !insertmacro BuildFileInDir "$OldInstDir" "gpui-proxy.exe" $OldAppExePath
+    ${EndIf}
+    !insertmacro CleanOwnedClashRegistration "$AppExePath" "$OldAppExePath"
   ${EndIf}
 
   WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
@@ -249,11 +385,39 @@ Section "-Prepare" SecPrepare
   WriteRegStr HKCU "${UNINSTALL_KEY}" "MihomoSha256" "${MIHOMO_SHA256}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "gpui-proxy"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\gpui-proxy.exe"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$AppExePath"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+
+  ${If} $OptUpgradeService == ${BST_CHECKED}
+    ${If} $ServiceWasPresent == 1
+      StrCpy $R2 "upgrade"
+    ${Else}
+      StrCpy $R2 "install"
+    ${EndIf}
+    StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\service-uninstall.ps1" -Action InvokeServiceSetup -ServiceVerb $R2 -InstallerPath "$ServiceSetupExePath"'
+    nsExec::ExecToLog $R1
+    Pop $0
+    ${If} $0 == 0
+      DetailPrint "Opt-in privileged TUN service setup completed and service presence verified."
+    ${ElseIf} $0 == 1223
+      DetailPrint "UAC cancelled for opt-in service setup: UI setup completed; privileged service was NOT installed/upgraded."
+      ${If} ${Silent}
+        SetErrorLevel 1223
+      ${Else}
+        MessageBox MB_OK|MB_ICONEXCLAMATION "UI setup completed, but administrator approval for the privileged TUN service was cancelled. The service was NOT installed/upgraded. You can retry it from the app's service settings." /SD IDOK
+      ${EndIf}
+    ${Else}
+      DetailPrint "Opt-in service setup did not complete (exit code $0): UI setup completed; service state is not verified complete."
+      ${If} ${Silent}
+        SetErrorLevel $0
+      ${Else}
+        MessageBox MB_OK|MB_ICONEXCLAMATION "UI setup completed, but privileged TUN service setup returned exit code $0. The service may NOT be installed or upgraded; use the in-app service repair/upgrade action to finish." /SD IDOK
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
 SectionEnd
 
 Function .onInstFailed
@@ -262,6 +426,8 @@ FunctionEnd
 
 Function un.onInit
   !insertmacro InitCommonVars
+  StrCpy $OldInstDir ""
+  ReadRegStr $OldInstDir HKCU "${APP_KEY}" "InstallDir"
   StrCpy $UnRemoveAutoLaunch ${BST_CHECKED}
   StrCpy $UnDeleteUserData ${BST_UNCHECKED}
   StrCpy $UnRemoveService ${BST_CHECKED}
@@ -299,21 +465,30 @@ Section "Uninstall"
   SetOutPath "$PLUGINSDIR"
   File /oname=process-control.ps1 "${PROCESS_SCRIPT_PATH}"
 
+  !insertmacro CmdDirArg "$INSTDIR" $InstDirArg
+  !insertmacro CmdDirArg "$OldInstDir" $OldInstDirArg
+  !insertmacro CmdDirArg "$AppCoreDir" $AppCoreDirArg
+  StrCpy $R4 ""
+  ${If} $OldInstDir != ""
+    ${If} $OldInstDir != $INSTDIR
+      StrCpy $R4 ' -PreviousInstallDir "$OldInstDirArg"'
+    ${EndIf}
+  ${EndIf}
   un_stop_ui_retry:
-  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopUi -InstallDir "$INSTDIR" -CoreDir "$AppCoreDir" -GracefulTimeoutSec 15'
+  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopUi -InstallDir "$InstDirArg" -CoreDir "$AppCoreDirArg"$R4 -GracefulTimeoutSec 15'
   nsExec::ExecToLog $R1
   Pop $0
   ${If} $0 != 0
     ${If} ${Silent}
       Abort "gpui-proxy is still running (exit code $0). Close it from the tray so system proxy is restored, then run uninstall again."
     ${Else}
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "gpui-proxy is still running from $INSTDIR.$\r$\nPlease quit it from the system tray so it can restore system proxy settings, then click Retry.$\r$\nClick Cancel to leave gpui-proxy installed." /SD IDCANCEL IDRETRY un_stop_ui_retry
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "gpui-proxy is still running from $INSTDIR (or a previous install directory).$\r$\nClose it from the system tray so it can restore system proxy settings, then click Retry.$\r$\nClick Cancel to leave gpui-proxy installed." /SD IDCANCEL IDRETRY un_stop_ui_retry
       Abort "Uninstall cancelled because gpui-proxy is still running."
     ${EndIf}
   ${EndIf}
 
   un_stop_core_retry:
-  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopCore -InstallDir "$INSTDIR" -CoreDir "$AppCoreDir"'
+  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopCore -InstallDir "$InstDirArg" -CoreDir "$AppCoreDirArg"$R4'
   nsExec::ExecToLog $R1
   Pop $0
   ${If} $0 != 0
@@ -327,6 +502,14 @@ Section "Uninstall"
 
   !if "${SERVICE_UNINSTALL_SCRIPT_PATH}" != ""
   File /oname=service-uninstall.ps1 "${SERVICE_UNINSTALL_SCRIPT_PATH}"
+  !if "${SERVICE_SETUP_EXE_PATH}" != ""
+  SetOutPath "$PLUGINSDIR"
+  File /oname=gpui-proxy-service-setup.exe "${SERVICE_SETUP_EXE_PATH}"
+  !endif
+  StrCpy $UnServiceInstaller "$PLUGINSDIR\gpui-proxy-service-setup.exe"
+  IfFileExists "$UnServiceInstaller" un_svc_path_ready 0
+    StrCpy $UnServiceInstaller "$INSTDIR\gpui-proxy-service-setup.exe"
+  un_svc_path_ready:
 
   un_svc_query_retry:
   StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\service-uninstall.ps1" -Action QueryService'
@@ -335,7 +518,7 @@ Section "Uninstall"
   ${If} $0 == 0
     ${If} $UnRemoveService == ${BST_CHECKED}
       un_svc_uninstall_retry:
-      StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\service-uninstall.ps1" -Action InvokeUninstall -InstallerPath "$INSTDIR\gpui-proxy-service-setup.exe"'
+      StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\service-uninstall.ps1" -Action InvokeUninstall -InstallerPath "$UnServiceInstaller"'
       nsExec::ExecToLog $R1
       Pop $0
       ${If} $0 == 1223
@@ -379,12 +562,18 @@ Section "Uninstall"
 
   ${If} $UnRemoveAutoLaunch == ${BST_CHECKED}
     ReadRegStr $0 HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
-    ${If} $0 == '"$INSTDIR\gpui-proxy.exe"'
+    ${If} $0 == '"$AppExePath"'
       DeleteRegValue HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
-    ${ElseIf} $0 == "$INSTDIR\gpui-proxy.exe"
+    ${ElseIf} $0 == '"$INSTDIR\gpui-proxy.exe"'
       DeleteRegValue HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
     ${EndIf}
   ${EndIf}
+
+  StrCpy $OldAppExePath ""
+  ${If} $OldInstDir != ""
+    !insertmacro BuildFileInDir "$OldInstDir" "gpui-proxy.exe" $OldAppExePath
+  ${EndIf}
+  !insertmacro CleanOwnedClashRegistration "$AppExePath" "$OldAppExePath"
 
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "${APP_KEY}"
@@ -394,6 +583,8 @@ Section "Uninstall"
 
   Delete "$INSTDIR\gpui-proxy.exe"
   Delete "$INSTDIR\gpui-proxy-service-setup.exe"
+  Delete "$INSTDIR\gpui-proxy-service.exe"
+  Delete "$INSTDIR\service-manifest.json"
   Delete "$INSTDIR\resources\core\mihomo.exe"
   Delete "$INSTDIR\resources\core\geoip.metadb"
   Delete "$INSTDIR\resources\core\geosite.dat"
@@ -412,6 +603,8 @@ Section "Uninstall"
     ${If} $AppHome == "$APPDATA\gpui-proxy"
       RMDir /r "$AppHome"
       DetailPrint "Removed user data: $AppHome"
+    ${Else}
+      DetailPrint "Skipped unexpected user data path: $AppHome"
     ${EndIf}
   ${Else}
     DetailPrint "Preserved user data: $AppHome"
