@@ -190,6 +190,7 @@ pub fn decode_json_payload<T: DeserializeOwned>(
         });
     }
     std::str::from_utf8(payload).map_err(|_| FrameError::InvalidUtf8)?;
+    crate::strict_json::check_no_duplicate_keys(payload).map_err(map_serde_error)?;
     serde_json::from_slice(payload).map_err(map_serde_error)
 }
 
@@ -220,7 +221,17 @@ pub fn encode_request_frame(request: &ServiceRequest) -> Result<Vec<u8>, FrameEr
 }
 
 pub fn decode_request_payload(payload: &[u8]) -> Result<ServiceRequest, FrameError> {
-    let request: ServiceRequest = decode_json_payload(payload, MAX_CONFIG_FRAME_BYTES)?;
+    if payload.is_empty() {
+        return Err(FrameError::EmptyFrame);
+    }
+    let limit = payload_frame_limit(payload);
+    if payload.len() > limit {
+        return Err(FrameError::FrameTooLarge {
+            size: payload.len(),
+            limit,
+        });
+    }
+    let request: ServiceRequest = decode_json_payload(payload, limit)?;
     request.validate().map_err(FrameError::RequestValidation)?;
     if let ServiceCommand::StartCore(c) = &request.command
         && c.semantic_yaml.len() > MAX_SEMANTIC_YAML_BYTES
@@ -238,11 +249,11 @@ pub fn decode_request_payload(payload: &[u8]) -> Result<ServiceRequest, FrameErr
             "semantic_yaml exceeds 5 MiB raw UTF-8 limit",
         )));
     }
-    let limit = request_max_frame_bytes(&request.command);
-    if payload.len() > limit {
+    let command_limit = request_max_frame_bytes(&request.command);
+    if payload.len() > command_limit {
         return Err(FrameError::FrameTooLarge {
             size: payload.len(),
-            limit,
+            limit: command_limit,
         });
     }
     Ok(request)
@@ -319,20 +330,34 @@ fn decode_framed_normal(frame: &[u8]) -> Result<&[u8], FrameError> {
     Ok(&frame[LENGTH_PREFIX_BYTES..])
 }
 
+/// Incremental length-prefixed frame decoder with bounded buffer and fallible ingestion. `push`
+/// validates buffered capacity and any complete length prefix before committing bytes.
 #[derive(Debug, Clone)]
 pub struct FrameDecoder {
     buffer: Vec<u8>,
     consumed: usize,
     max_frame_bytes: usize,
+    max_buffered_bytes: usize,
 }
 
 impl FrameDecoder {
     pub fn new(max_frame_bytes: usize) -> Self {
+        let max_frame_bytes = max_frame_bytes.min(MAX_CONFIG_FRAME_BYTES);
         Self {
             buffer: Vec::new(),
             consumed: 0,
-            max_frame_bytes: max_frame_bytes.min(MAX_CONFIG_FRAME_BYTES),
+            max_frame_bytes,
+            max_buffered_bytes: max_frame_bytes + LENGTH_PREFIX_BYTES,
         }
+    }
+
+    pub fn with_buffer_capacity(max_frame_bytes: usize, max_buffered_bytes: usize) -> Self {
+        let mut dec = Self::new(max_frame_bytes);
+        let floor = dec.max_frame_bytes + LENGTH_PREFIX_BYTES;
+        dec.max_buffered_bytes = max_buffered_bytes
+            .max(floor)
+            .min(MAX_CONFIG_FRAME_BYTES + LENGTH_PREFIX_BYTES);
+        dec
     }
 
     pub fn normal() -> Self {
@@ -347,7 +372,11 @@ impl FrameDecoder {
         self.buffer.len() - self.consumed
     }
 
-    pub fn push(&mut self, bytes: &[u8]) {
+    pub fn max_buffered_bytes(&self) -> usize {
+        self.max_buffered_bytes
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
         if self.consumed == self.buffer.len() {
             self.buffer.clear();
             self.consumed = 0;
@@ -355,7 +384,26 @@ impl FrameDecoder {
             self.buffer.drain(..self.consumed);
             self.consumed = 0;
         }
+        let incoming_total = self.buffer.len().saturating_add(bytes.len());
+        if incoming_total > self.max_buffered_bytes {
+            return Err(FrameError::FrameTooLarge {
+                size: incoming_total,
+                limit: self.max_buffered_bytes,
+            });
+        }
+        let old_len = self.buffer.len();
         self.buffer.extend_from_slice(bytes);
+        let unconsumed = self.buffer.len() - self.consumed;
+        if unconsumed >= LENGTH_PREFIX_BYTES
+            && let Err(err) = decode_length_prefix(
+                &self.buffer[self.consumed..self.consumed + LENGTH_PREFIX_BYTES],
+                self.max_frame_bytes,
+            )
+        {
+            self.buffer.truncate(old_len);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn next_payload(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
@@ -391,38 +439,60 @@ impl FrameDecoder {
     }
 }
 
+async fn read_length_prefix_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<[u8; 4], FrameError> {
+    let mut first = [0u8; 1];
+    loop {
+        match reader.read(&mut first).await {
+            Ok(0) => return Err(FrameError::Disconnected),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(FrameError::Io {
+                    operation: "read",
+                    kind: e.kind(),
+                });
+            }
+        }
+    }
+    let mut prefix = [0u8; 4];
+    prefix[0] = first[0];
+    let _ = reader.read_exact(&mut prefix[1..]).await.map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            FrameError::TruncatedFrame
+        } else {
+            FrameError::Io {
+                operation: "read_prefix",
+                kind: e.kind(),
+            }
+        }
+    })?;
+    Ok(prefix)
+}
+
+fn payload_is_config_type(probe: &[u8]) -> bool {
+    crate::strict_json::extract_command_type_from_prefix(probe)
+        .as_deref()
+        .is_some_and(|t| matches!(t, "start_core" | "apply_config"))
+}
+
+fn payload_frame_limit(payload: &[u8]) -> usize {
+    let probe = &payload[..payload.len().min(MAX_NORMAL_FRAME_BYTES)];
+    if payload_is_config_type(probe) {
+        MAX_CONFIG_FRAME_BYTES
+    } else {
+        MAX_NORMAL_FRAME_BYTES
+    }
+}
+
 pub async fn read_frame_payload<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_frame_bytes: usize,
     io_timeout: Duration,
 ) -> Result<Vec<u8>, FrameError> {
     let op = async {
-        let mut first = [0u8; 1];
-        loop {
-            match reader.read(&mut first).await {
-                Ok(0) => return Err(FrameError::Disconnected),
-                Ok(_) => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(FrameError::Io {
-                        operation: "read",
-                        kind: e.kind(),
-                    });
-                }
-            }
-        }
-        let mut prefix = [0u8; 4];
-        prefix[0] = first[0];
-        let _ = reader.read_exact(&mut prefix[1..]).await.map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                FrameError::TruncatedFrame
-            } else {
-                FrameError::Io {
-                    operation: "read_prefix",
-                    kind: e.kind(),
-                }
-            }
-        })?;
+        let prefix = read_length_prefix_bytes(reader).await?;
         let len = decode_length_prefix(&prefix, max_frame_bytes)?;
         let mut payload = vec![0u8; len];
         let _ = reader.read_exact(&mut payload).await.map_err(|e| {
@@ -502,11 +572,110 @@ async fn write_full_encoded<W: AsyncWrite + Unpin>(
         .unwrap_or(Err(FrameError::Timeout("write_frame")))
 }
 
-pub async fn read_request<R: AsyncRead + Unpin>(
+pub async fn read_normal_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    io_timeout: Duration,
+) -> Result<ServiceRequest, FrameError> {
+    let payload = read_frame_payload(reader, MAX_NORMAL_FRAME_BYTES, io_timeout).await?;
+    decode_request_payload(&payload)
+}
+
+pub async fn read_config_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
 ) -> Result<ServiceRequest, FrameError> {
     let payload = read_frame_payload(reader, MAX_CONFIG_FRAME_BYTES, io_timeout).await?;
+    decode_request_payload(&payload)
+}
+
+pub async fn read_response<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    io_timeout: Duration,
+) -> Result<ResponseEnvelope, FrameError> {
+    let payload = read_frame_payload(reader, MAX_NORMAL_FRAME_BYTES, io_timeout).await?;
+    decode_response_payload(&payload)
+}
+
+/// Auto-selects the 64 KiB normal or 32 MiB config limit from the leading `"type"` tag before
+/// allocating/reading a payload larger than 64 KiB (canonical encoding writes `type` second). For
+/// oversized non-config frames this returns after reading only a small prefix probe, never the body.
+pub async fn read_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    io_timeout: Duration,
+) -> Result<ServiceRequest, FrameError> {
+    let op = async {
+        let prefix = read_length_prefix_bytes(reader).await?;
+        let declared = decode_length_prefix(&prefix, MAX_CONFIG_FRAME_BYTES)?;
+        if declared <= MAX_NORMAL_FRAME_BYTES {
+            let mut payload = vec![0u8; declared];
+            let _ = reader.read_exact(&mut payload).await.map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    FrameError::TruncatedFrame
+                } else {
+                    FrameError::Io {
+                        operation: "read_payload",
+                        kind: e.kind(),
+                    }
+                }
+            })?;
+            return Ok(payload);
+        }
+
+        let mut probe = Vec::new();
+        let is_config = loop {
+            if probe.len() >= MAX_NORMAL_FRAME_BYTES {
+                break payload_is_config_type(&probe);
+            }
+            if let Some(ty) = crate::strict_json::extract_command_type_from_prefix(&probe) {
+                break matches!(ty.as_str(), "start_core" | "apply_config");
+            }
+            let want = (MAX_NORMAL_FRAME_BYTES - probe.len()).min(4096);
+            let mut chunk = [0u8; 4096];
+            let n = reader.read(&mut chunk[..want]).await.map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    FrameError::TruncatedFrame
+                } else {
+                    FrameError::Io {
+                        operation: "read_probe",
+                        kind: e.kind(),
+                    }
+                }
+            })?;
+            if n == 0 {
+                return Err(FrameError::TruncatedFrame);
+            }
+            probe.extend_from_slice(&chunk[..n]);
+        };
+
+        if !is_config {
+            return Err(FrameError::FrameTooLarge {
+                size: declared,
+                limit: MAX_NORMAL_FRAME_BYTES,
+            });
+        }
+
+        let mut payload = Vec::with_capacity(declared);
+        payload.extend_from_slice(&probe);
+        let already = probe.len();
+        payload.resize(declared, 0);
+        let _ = reader
+            .read_exact(&mut payload[already..])
+            .await
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    FrameError::TruncatedFrame
+                } else {
+                    FrameError::Io {
+                        operation: "read_payload",
+                        kind: e.kind(),
+                    }
+                }
+            })?;
+        Ok(payload)
+    };
+    let payload = timeout(io_timeout, op)
+        .await
+        .unwrap_or(Err(FrameError::Timeout("read_frame")))?;
     decode_request_payload(&payload)
 }
 

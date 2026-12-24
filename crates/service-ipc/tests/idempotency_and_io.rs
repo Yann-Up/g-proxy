@@ -314,25 +314,25 @@ fn stream_decoder_handles_partial_and_batched_frames_and_oversized_prefix() {
 
     let mut dec = FrameDecoder::normal();
     for b in &f1 {
-        dec.push(&[*b]);
+        dec.push(&[*b]).unwrap();
         assert!(dec.buffered_bytes() <= f1.len());
     }
     assert_eq!(dec.next_request().unwrap(), Some(r1.clone()));
     assert_eq!(dec.next_request().unwrap(), None);
     assert_eq!(dec.buffered_bytes(), 0);
 
-    dec.push(&[f2.as_slice(), f1.as_slice()].concat());
+    dec.push(&[f2.as_slice(), f1.as_slice()].concat()).unwrap();
     assert_eq!(dec.next_request().unwrap(), Some(r2));
     assert_eq!(dec.next_request().unwrap(), Some(r1));
     assert_eq!(dec.next_request().unwrap(), None);
 
     let mut bad_dec = FrameDecoder::normal();
     let huge_prefix = ((MAX_NORMAL_FRAME_BYTES + 1) as u32).to_le_bytes();
-    bad_dec.push(&huge_prefix);
     assert!(matches!(
-        bad_dec.next_payload(),
+        bad_dec.push(&huge_prefix),
         Err(FrameError::FrameTooLarge { .. })
     ));
+    assert_eq!(bad_dec.buffered_bytes(), 0);
 }
 
 #[tokio::test]

@@ -23,7 +23,7 @@ pub const MAX_STORED_RESULT_BYTES: usize = 1024 * 1024;
 const MAX_REQUEST_HASH_CHARS: usize = 128;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "OperationRecordWire")]
 pub struct OperationRecord {
     pub operation_id: Uuid,
     pub op_seq: u64,
@@ -33,6 +33,79 @@ pub struct OperationRecord {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ServiceError>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperationRecordWire {
+    operation_id: Uuid,
+    op_seq: u64,
+    request_hash: String,
+    state: OperationState,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<ServiceError>,
+}
+
+impl TryFrom<OperationRecordWire> for OperationRecord {
+    type Error = ServiceError;
+
+    fn try_from(w: OperationRecordWire) -> Result<Self, Self::Error> {
+        let record = Self {
+            operation_id: w.operation_id,
+            op_seq: w.op_seq,
+            request_hash: w.request_hash,
+            state: w.state,
+            result: w.result,
+            error: w.error,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+}
+
+impl OperationRecord {
+    pub fn validate(&self) -> Result<(), ServiceError> {
+        if validate_request_hash(&self.request_hash).is_err() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "request_hash must be non-empty and bounded",
+            ));
+        }
+        validate_state_payload(self.state, &self.result, &self.error)
+    }
+}
+
+pub(crate) fn validate_state_payload(
+    state: OperationState,
+    result: &Option<Value>,
+    error: &Option<ServiceError>,
+) -> Result<(), ServiceError> {
+    if result.is_some() && error.is_some() {
+        return Err(ServiceError::new(
+            ServiceErrorCode::InvalidRequest,
+            "operation record cannot contain both result and error",
+        ));
+    }
+    let valid = match state {
+        OperationState::InProgress | OperationState::NotFound => {
+            result.is_none() && error.is_none()
+        }
+        OperationState::Completed | OperationState::Committed => error.is_none(),
+        OperationState::Interrupted
+        | OperationState::Failed
+        | OperationState::Rejected
+        | OperationState::RolledBack => result.is_none(),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(ServiceError::new(
+            ServiceErrorCode::InvalidRequest,
+            "operation state is inconsistent with result/error payload",
+        ))
+    }
 }
 
 impl fmt::Debug for OperationRecord {
@@ -182,7 +255,7 @@ impl OperationJournal {
             ));
         }
         for entry in &snapshot.entries {
-            validate_request_hash(&entry.request_hash).map_err(ServiceError::from)?;
+            entry.validate()?;
         }
         let mut highest = snapshot.highest_received_op_seq;
         let mut completed = snapshot.last_completed_op_seq;
@@ -315,9 +388,10 @@ impl OperationJournal {
         if !state.is_terminal() {
             return Err(ServiceError::new(
                 ServiceErrorCode::InvalidRequest,
-                "finish state must be terminal",
+                "finish state must be a terminal completion state",
             ));
         }
+        validate_state_payload(state, &result, &error)?;
         let mut effective_result = result;
         let mut effective_error = error;
         let mut effective_state = state;
@@ -345,6 +419,18 @@ impl OperationJournal {
                 "cannot finish unknown operation_id",
             ));
         };
+        if entry.state.is_terminal() {
+            if entry.state == effective_state
+                && entry.result == effective_result
+                && entry.error == effective_error
+            {
+                return Ok(());
+            }
+            return Err(ServiceError::new(
+                ServiceErrorCode::IdempotencyConflict,
+                "terminal operation record is immutable and cannot be overwritten",
+            ));
+        }
         entry.state = effective_state;
         entry.result = effective_result;
         entry.error = effective_error;

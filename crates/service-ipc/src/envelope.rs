@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{self, MapAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -238,17 +239,23 @@ impl ServiceRequest {
 
 impl Serialize for ServiceRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.command).map_err(serde::ser::Error::custom)?;
-        let Value::Object(ref mut map) = value else {
+        let value = serde_json::to_value(&self.command).map_err(serde::ser::Error::custom)?;
+        let Value::Object(map) = value else {
             return Err(serde::ser::Error::custom(
                 "command did not serialize as object",
             ));
         };
-        map.insert(
-            "request_id".to_string(),
-            Value::String(self.request_id.to_string()),
-        );
-        value.serialize(serializer)
+        let type_value = map
+            .get("type")
+            .cloned()
+            .ok_or_else(|| serde::ser::Error::custom("command missing type tag"))?;
+        let mut serializer_map = serializer.serialize_map(Some(map.len() + 1))?;
+        serializer_map.serialize_entry("request_id", &self.request_id.to_string())?;
+        serializer_map.serialize_entry("type", &type_value)?;
+        for (k, v) in map.iter().filter(|(k, _)| k.as_str() != "type") {
+            serializer_map.serialize_entry(k, v)?;
+        }
+        serializer_map.end()
     }
 }
 
@@ -265,18 +272,17 @@ impl<'de> Visitor<'de> for ServiceRequestVisitor {
         let mut request_id: Option<Uuid> = None;
         let mut seen = HashSet::new();
         let mut command_map = serde_json::Map::new();
-        while let Some((key, value)) = map.next_entry::<String, Value>()? {
+        while let Some(key) = map.next_key::<String>()? {
             if !seen.insert(key.clone()) {
                 return Err(de::Error::custom("duplicate field in service request"));
             }
             if key == "request_id" {
-                let raw = value
-                    .as_str()
-                    .ok_or_else(|| de::Error::custom("request_id must be a UUID string"))?;
-                let parsed = Uuid::parse_str(raw)
+                let raw = map.next_value::<String>()?;
+                let parsed = Uuid::parse_str(&raw)
                     .map_err(|_| de::Error::custom("request_id must be a valid UUID"))?;
                 request_id = Some(parsed);
             } else {
+                let value = map.next_value_seed(crate::strict_json::NoDupValueSeed)?;
                 command_map.insert(key, value);
             }
         }

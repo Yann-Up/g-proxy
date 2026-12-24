@@ -15,6 +15,7 @@ pub mod idempotency;
 pub mod redact;
 pub mod route;
 pub mod stream;
+mod strict_json;
 pub mod types;
 
 pub use envelope::{
@@ -29,8 +30,9 @@ pub use framing::{
     decode_response_frame, decode_response_payload, decode_server_frame, decode_server_payload,
     encode_event_frame, encode_frame, encode_json_payload, encode_length_prefix,
     encode_request_frame, encode_request_payload, encode_response_frame, encode_server_frame,
-    read_frame_payload, read_request, read_server_frame, request_max_frame_bytes, write_event,
-    write_frame_payload, write_request, write_response, write_server_frame,
+    read_config_request, read_frame_payload, read_normal_request, read_request, read_response,
+    read_server_frame, request_max_frame_bytes, write_event, write_frame_payload, write_request,
+    write_response, write_server_frame,
 };
 pub use idempotency::{
     AdmissionDecision, AdmissionError, MAX_TRACKED_OPERATIONS, OperationJournal,

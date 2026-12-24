@@ -78,7 +78,7 @@ pub fn validate_semantic_yaml(yaml: &str) -> Result<(), ServiceError> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CoreSettingsSnapshot {
     pub mixed_port: u16,
     pub controller_port: u16,
@@ -273,7 +273,11 @@ pub struct CoreRequestCommand {
     pub path: String,
     #[serde(default)]
     pub query: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::strict_json::deserialize_opt_no_dup_value"
+    )]
     pub body: Option<Value>,
 }
 
@@ -425,7 +429,10 @@ pub enum OperationState {
 
 impl OperationState {
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::InProgress)
+        matches!(
+            self,
+            Self::Completed | Self::Committed | Self::Rejected | Self::Failed | Self::RolledBack
+        )
     }
 
     pub fn is_success(self) -> bool {
@@ -637,7 +644,11 @@ pub struct ApplyConfigResult {
 #[serde(deny_unknown_fields)]
 pub struct CoreResponseResult {
     pub status: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::strict_json::deserialize_opt_no_dup_value"
+    )]
     pub body: Option<Value>,
 }
 
