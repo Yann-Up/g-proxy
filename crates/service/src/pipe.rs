@@ -245,10 +245,6 @@ async fn start_pipe_server_with_config(
                             backoff = ACCEPT_BACKOFF_INIT;
                             let connected = listener;
                             listener = next_tokio;
-                            if !verify_pipe_client_sid(connected.as_raw_handle(), &accept_sid) {
-                                drop(connected);
-                                continue;
-                            }
                             match semaphore.clone().try_acquire_owned() {
                                 Ok(permit) => {
                                     let host_c = accept_host.clone();
@@ -662,6 +658,7 @@ async fn run_client_connection(host: ServiceHost, pipe: NamedPipeServer, cfg: Pi
     let conn_cancel = CancellationToken::new();
     let service_cancel = host.service_cancel_token();
     let streams = host.streams_handle();
+    let pipe_handle = pipe.as_raw_handle() as usize;
     let (read_half, mut write_half) = tokio::io::split(pipe);
 
     let (out_tx, mut out_rx) = mpsc::channel::<ServerFrame>(OUTBOUND_CHANNEL_CAPACITY);
@@ -685,6 +682,7 @@ async fn run_client_connection(host: ServiceHost, pipe: NamedPipeServer, cfg: Pi
         conn_cancel: conn_cancel.clone(),
     };
     let mut reader = read_half;
+    let mut client_verified = false;
 
     loop {
         tokio::select! {
@@ -694,6 +692,15 @@ async fn run_client_connection(host: ServiceHost, pipe: NamedPipeServer, cfg: Pi
                 let (read_res, json_head) = res;
                 match read_res {
                     Ok(request) => {
+                        if !client_verified {
+                            if !verify_pipe_client_sid(
+                                pipe_handle as windows_sys::Win32::Foundation::HANDLE,
+                                &cfg.authorized_user_sid,
+                            ) {
+                                break;
+                            }
+                            client_verified = true;
+                        }
                         if matches!(request.command, ServiceCommand::SubscribeEvents(_)) {
                             let (resp, prepared) =
                                 host.prepare_pipe_subscribe(&request, &conn_ctx).await;

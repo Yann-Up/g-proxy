@@ -941,7 +941,12 @@ impl CoreActor {
         for attempt in 0..max_attempts {
             let req_mixed = shift_port(snapshot.mixed_port, attempt);
             let req_ctrl = shift_port(snapshot.controller_port, attempt);
-            let (mixed, ctrl) = select_port_pair(req_mixed, req_ctrl, &excluded);
+            let (mixed, ctrl) = select_port_pair(req_mixed, req_ctrl, &excluded).map_err(|e| {
+                self.service_err(
+                    ServiceErrorCode::CoreNotRunning,
+                    &format!("no free port pair: {e}"),
+                )
+            })?;
             excluded.insert(mixed);
             excluded.insert(ctrl);
 
@@ -1444,11 +1449,17 @@ impl CoreActor {
                 });
                 continue;
             }
-            let (mixed, ctrl) = select_port_pair(
+            let (mixed, ctrl) = match select_port_pair(
                 shift_port(expected_snap.mixed_port, attempt),
                 shift_port(expected_snap.controller_port, attempt),
                 &excluded,
-            );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    last_err = format!("no free port pair: {e}");
+                    continue;
+                }
+            };
             excluded.insert(mixed);
             excluded.insert(ctrl);
             // Derive recovery ONLY from verified active final bytes; never trust semantic candidates.
@@ -1532,7 +1543,15 @@ impl CoreActor {
         } else {
             let mut ex = HashSet::new();
             ex.insert(cur_mixed);
-            next_free_port(cmd.core_settings_snapshot.mixed_port, cur_ctrl, &ex)
+            match next_free_port(cmd.core_settings_snapshot.mixed_port, cur_ctrl, &ex) {
+                Ok(port) => port,
+                Err(e) => {
+                    return Err(self.service_err(
+                        ServiceErrorCode::CoreNotRunning,
+                        &format!("no free mixed port: {e}"),
+                    ));
+                }
+            }
         };
         let compiled = compile_service_candidate(&CandidateCompileInput {
             input_yaml: &cmd.semantic_yaml,

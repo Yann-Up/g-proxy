@@ -45,7 +45,11 @@ pub fn workspace_core_path() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe");
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let local = manifest_dir
+        .parent()?
+        .parent()?
+        .join("resources/core/mihomo.exe");
     if local.exists() {
         return Some(local);
     }
