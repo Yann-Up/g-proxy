@@ -3,17 +3,19 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST,
-    ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, GetLastError,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE,
+    ERROR_SERVICE_NOT_ACTIVE, GetLastError,
 };
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, QueryServiceStatusEx, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
-    SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_STOP,
-    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS, SERVICE_STOP,
-    SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+    OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatusEx, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_START_PENDING, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING,
+    SERVICE_WIN32_OWN_PROCESS, StartServiceW,
 };
 use windows_sys::Win32::System::Services::{
     SERVICE_CONTINUE_PENDING, SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_STOPPED,
@@ -97,10 +99,16 @@ pub enum StopOutcome {
     AlreadyStopped,
 }
 
+/// Result of an uninstall request. `DeleteService` marks the SCM entry for deletion; it is removed
+/// only once the service is stopped and all open handles are closed. `Removed` is returned only when
+/// a post-delete status query confirms the entry is already gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UninstallOutcome {
-    Uninstalled,
-    MarkedForDeletion,
+    Removed,
+    DeletionPending {
+        state: Option<ServiceState>,
+        process_id: u32,
+    },
     NotInstalled,
 }
 
@@ -108,6 +116,8 @@ pub enum UninstallOutcome {
 pub enum ServiceError {
     InvalidServiceName(&'static str),
     InvalidDisplayName(&'static str),
+    InvalidServiceConfig(&'static str),
+    RegistrationMismatch { expected: String, actual: String },
     PathDiscovery(PathBoundaryError),
     BinaryRejected(PathBoundaryError),
     Elevation(ElevationErrorAlias),
@@ -123,6 +133,11 @@ impl fmt::Display for ServiceError {
         match self {
             Self::InvalidServiceName(r) => write!(f, "invalid service name: {r}"),
             Self::InvalidDisplayName(r) => write!(f, "invalid service display name: {r}"),
+            Self::InvalidServiceConfig(r) => write!(f, "invalid SCM service config: {r}"),
+            Self::RegistrationMismatch { expected, actual } => write!(
+                f,
+                "registered service binary path mismatch: expected {expected}, found {actual}"
+            ),
             Self::PathDiscovery(e) => write!(f, "protected path discovery failed: {e}"),
             Self::BinaryRejected(e) => write!(f, "service executable rejected: {e}"),
             Self::Elevation(e) => write!(f, "command line quoting failed: {e}"),
@@ -205,10 +220,53 @@ pub struct CreateServiceParams {
     pub start_type: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceConfigInfo {
+    pub binary_path: String,
+    pub service_type: u32,
+    pub start_type: u32,
+    pub display_name: String,
+}
+
+/// Fixed target identity (executable, arguments and expected SHA-256) that an SCM registration must
+/// match before it may be reported installed or started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceTargetSpec {
+    pub exe: PathBuf,
+    pub arguments: Vec<String>,
+    pub expected_sha256: String,
+}
+
+impl ServiceTargetSpec {
+    pub fn new(exe: PathBuf, expected_sha256: impl Into<String>) -> Self {
+        Self {
+            exe,
+            arguments: Vec::new(),
+            expected_sha256: expected_sha256.into(),
+        }
+    }
+
+    pub fn expected_bin_path_quoted(&self) -> Result<String, ServiceError> {
+        super::elevation::quote_executable_command(&self.exe, &self.arguments)
+            .map_err(ServiceError::Elevation)
+    }
+}
+
+impl From<&ServiceInstallRequest> for ServiceTargetSpec {
+    fn from(request: &ServiceInstallRequest) -> Self {
+        Self {
+            exe: request.exe.clone(),
+            arguments: request.arguments.clone(),
+            expected_sha256: request.expected_sha256.clone(),
+        }
+    }
+}
+
 /// SCM seam: production uses WindowsScmBackend; tests inject recording/mock backends so no real
 /// service is ever installed, started, stopped or deleted.
 pub trait ScmBackend {
     fn create_service(&self, params: &CreateServiceParams) -> Result<(), u32>;
+    fn query_service_config(&self, service_name: &str) -> Result<ServiceConfigInfo, u32>;
     fn start_service(&self, service_name: &str) -> Result<(), u32>;
     fn stop_service(&self, service_name: &str) -> Result<(), u32>;
     fn query_service_status(&self, service_name: &str) -> Result<ServiceStatusInfo, u32>;
@@ -284,6 +342,50 @@ impl ScmBackend for WindowsScmBackend {
         }
     }
 
+    fn query_service_config(&self, service_name: &str) -> Result<ServiceConfigInfo, u32> {
+        let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
+        let service = open_service(&scm, service_name, SERVICE_QUERY_CONFIG)?;
+        unsafe {
+            let mut needed = 0u32;
+            let first = QueryServiceConfigW(service.0, ptr::null_mut(), 0, &mut needed);
+            if first == 0 {
+                let code = GetLastError();
+                if code != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+                    return Err(code);
+                }
+            }
+            let mut buf = vec![0u8; needed.max(1024) as usize];
+            loop {
+                let mut required = 0u32;
+                let ok = QueryServiceConfigW(
+                    service.0,
+                    buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
+                    buf.len() as u32,
+                    &mut required,
+                );
+                if ok != 0 {
+                    break;
+                }
+                let code = GetLastError();
+                if code == ERROR_INSUFFICIENT_BUFFER
+                    && required as usize > buf.len()
+                    && buf.len() < 16 * 1024 * 1024
+                {
+                    buf.resize(required as usize, 0);
+                    continue;
+                }
+                return Err(code);
+            }
+            let raw = &*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            Ok(ServiceConfigInfo {
+                binary_path: bounded_wide_to_string(raw.lpBinaryPathName).ok_or(13u32)?,
+                service_type: raw.dwServiceType,
+                start_type: raw.dwStartType,
+                display_name: bounded_wide_to_string(raw.lpDisplayName).unwrap_or_default(),
+            })
+        }
+    }
+
     fn start_service(&self, service_name: &str) -> Result<(), u32> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_START | SERVICE_QUERY_STATUS)?;
@@ -345,6 +447,59 @@ impl ScmBackend for WindowsScmBackend {
     }
 }
 
+unsafe fn bounded_wide_to_string(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 32768 {
+        if unsafe { *ptr.add(len) } == 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            return String::from_utf16(slice).ok();
+        }
+        len += 1;
+    }
+    None
+}
+
+/// Verifies that an existing SCM registration points to the exact fixed quoted binary path (and
+/// OWN_PROCESS type) and that its executable still passes path/ACL/reparse/SHA-256 verification.
+pub fn verify_registered_service_with<B: ScmBackend + ?Sized, V: ServiceBinaryVerifier + ?Sized>(
+    backend: &B,
+    verifier: &V,
+    service_name: &str,
+    target: &ServiceTargetSpec,
+) -> Result<(), ServiceError> {
+    validate_service_name(service_name)?;
+    let expected_quoted = target.expected_bin_path_quoted()?;
+    let config = match backend.query_service_config(service_name) {
+        Ok(config) => config,
+        Err(code) if code == ERROR_SERVICE_DOES_NOT_EXIST => {
+            return Err(ServiceError::NotInstalled);
+        }
+        Err(code) => {
+            return Err(ServiceError::Os {
+                operation: "QueryServiceConfigW",
+                code,
+            });
+        }
+    };
+    if config.service_type != SERVICE_WIN32_OWN_PROCESS {
+        return Err(ServiceError::InvalidServiceConfig(
+            "registered service is not SERVICE_WIN32_OWN_PROCESS",
+        ));
+    }
+    if config.binary_path != expected_quoted {
+        return Err(ServiceError::RegistrationMismatch {
+            expected: expected_quoted,
+            actual: config.binary_path,
+        });
+    }
+    verifier
+        .verify_service_executable(&target.exe)
+        .map_err(ServiceError::BinaryRejected)
+}
+
 pub fn install_service_with<B: ScmBackend + ?Sized, V: ServiceBinaryVerifier + ?Sized>(
     backend: &B,
     verifier: &V,
@@ -357,9 +512,8 @@ pub fn install_service_with<B: ScmBackend + ?Sized, V: ServiceBinaryVerifier + ?
     verifier
         .verify_service_executable(&request.exe)
         .map_err(ServiceError::BinaryRejected)?;
-    let binary_path_quoted =
-        super::elevation::quote_executable_command(&request.exe, &request.arguments)
-            .map_err(ServiceError::Elevation)?;
+    let target = ServiceTargetSpec::from(request);
+    let binary_path_quoted = target.expected_bin_path_quoted()?;
     let params = CreateServiceParams {
         service_name: request.service_name.clone(),
         display_name: request.display_name.clone(),
@@ -367,8 +521,14 @@ pub fn install_service_with<B: ScmBackend + ?Sized, V: ServiceBinaryVerifier + ?
         start_type: request.start_type.as_win32(),
     };
     match backend.create_service(&params) {
-        Ok(()) => Ok(InstallOutcome::Installed),
-        Err(code) if code == ERROR_SERVICE_EXISTS => Ok(InstallOutcome::AlreadyInstalled),
+        Ok(()) => {
+            verify_registered_service_with(backend, verifier, &request.service_name, &target)?;
+            Ok(InstallOutcome::Installed)
+        }
+        Err(code) if code == ERROR_SERVICE_EXISTS => {
+            verify_registered_service_with(backend, verifier, &request.service_name, &target)?;
+            Ok(InstallOutcome::AlreadyInstalled)
+        }
         Err(code) => Err(ServiceError::Os {
             operation: "CreateServiceW",
             code,
@@ -376,11 +536,14 @@ pub fn install_service_with<B: ScmBackend + ?Sized, V: ServiceBinaryVerifier + ?
     }
 }
 
-pub fn start_service_with<B: ScmBackend + ?Sized>(
+pub fn start_service_with<B: ScmBackend + ?Sized, V: ServiceBinaryVerifier + ?Sized>(
     backend: &B,
+    verifier: &V,
     service_name: &str,
+    target: &ServiceTargetSpec,
 ) -> Result<StartOutcome, ServiceError> {
-    validate_service_name(service_name)?;
+    // Must pass config identity and binary/hash verification before StartServiceW can be called.
+    verify_registered_service_with(backend, verifier, service_name, target)?;
     match backend.start_service(service_name) {
         Ok(()) => Ok(StartOutcome::Started),
         Err(code) if code == ERROR_SERVICE_ALREADY_RUNNING => Ok(StartOutcome::AlreadyRunning),
@@ -432,14 +595,30 @@ pub fn uninstall_service_with<B: ScmBackend + ?Sized>(
 ) -> Result<UninstallOutcome, ServiceError> {
     validate_service_name(service_name)?;
     match backend.delete_service(service_name) {
-        Ok(()) => Ok(UninstallOutcome::Uninstalled),
-        Err(code) if code == ERROR_SERVICE_MARKED_FOR_DELETE => {
-            Ok(UninstallOutcome::MarkedForDeletion)
+        Ok(()) => {}
+        Err(code) if code == ERROR_SERVICE_MARKED_FOR_DELETE => {}
+        Err(code) if code == ERROR_SERVICE_DOES_NOT_EXIST => {
+            return Ok(UninstallOutcome::NotInstalled);
         }
-        Err(code) if code == ERROR_SERVICE_DOES_NOT_EXIST => Ok(UninstallOutcome::NotInstalled),
-        Err(code) => Err(ServiceError::Os {
-            operation: "DeleteService",
-            code,
+        Err(code) => {
+            return Err(ServiceError::Os {
+                operation: "DeleteService",
+                code,
+            });
+        }
+    }
+
+    // DeleteService marks for deletion; removal completes only once stopped and handles closed.
+    // Never report completion unless a subsequent status query proves the entry is gone.
+    match backend.query_service_status(service_name) {
+        Err(code) if code == ERROR_SERVICE_DOES_NOT_EXIST => Ok(UninstallOutcome::Removed),
+        Ok(info) => Ok(UninstallOutcome::DeletionPending {
+            state: Some(info.state),
+            process_id: info.process_id,
+        }),
+        Err(_) => Ok(UninstallOutcome::DeletionPending {
+            state: None,
+            process_id: 0,
         }),
     }
 }
@@ -453,8 +632,19 @@ pub fn install_service(request: &ServiceInstallRequest) -> Result<InstallOutcome
     install_service_with(&WindowsScmBackend, &verifier, request)
 }
 
-pub fn start_service() -> Result<StartOutcome, ServiceError> {
-    start_service_with(&WindowsScmBackend, SERVICE_NAME)
+pub fn start_service(expected_sha256: &str) -> Result<StartOutcome, ServiceError> {
+    let paths = ServicePaths::discover().map_err(ServiceError::PathDiscovery)?;
+    let target = ServiceTargetSpec::new(paths.service_exe, expected_sha256);
+    start_service_target(&target)
+}
+
+pub fn start_service_target(target: &ServiceTargetSpec) -> Result<StartOutcome, ServiceError> {
+    let paths = ServicePaths::discover().map_err(ServiceError::PathDiscovery)?;
+    let verifier = ProtectedBinaryVerifier {
+        paths,
+        expected_sha256: target.expected_sha256.clone(),
+    };
+    start_service_with(&WindowsScmBackend, &verifier, SERVICE_NAME, target)
 }
 
 pub fn stop_service() -> Result<StopOutcome, ServiceError> {

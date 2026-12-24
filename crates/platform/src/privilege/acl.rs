@@ -21,6 +21,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 pub const SYSTEM_SID: &str = "S-1-5-18";
+pub const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+pub const CREATOR_OWNER_SID: &str = "S-1-3-0";
 
 pub const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
 pub const ACE_TYPE_ACCESS_DENIED: u8 = 1;
@@ -216,10 +219,71 @@ pub fn evaluate_protected_acl(
     Ok(())
 }
 
+/// Rights that let a principal on an OS root directory delete/rename a protected subtree or take
+/// over its ACL. `FILE_APPEND_DATA` alone (default on `C:\` for Authenticated Users) only creates a
+/// new sibling subdirectory and cannot replace an existing protected directory.
+pub const ANCESTOR_UNSAFE_MASK: u32 = FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | FILE_WRITE_DATA
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+pub fn is_trusted_os_root_owner(sid: &str) -> bool {
+    is_trusted_write_sid(sid) || sid.eq_ignore_ascii_case(TRUSTED_INSTALLER_SID)
+}
+
+/// Policy for OS root ancestors from drive root through `program_files_root` (e.g. `C:\` and
+/// `C:\Program Files`). Stock Windows roots are owned by TrustedInstaller and carry OS-specific ACEs
+/// such as `C:\` Authenticated Users `AD` (add subdirectory) and `C:\Program Files` CREATOR OWNER
+/// inheritance templates. Those cannot replace a child subtree whose owner and DACL are verified
+/// strictly by `evaluate_protected_acl`; this policy still rejects user owners, NULL DACLs, and any
+/// non-system grant of delete-child, delete-on-directory, generic-write or ACL/owner-write rights.
+pub fn evaluate_os_ancestor_acl(snapshot: &AclSnapshot) -> Result<(), AclViolation> {
+    match snapshot.owner_sid.as_deref() {
+        Some(owner) if is_trusted_os_root_owner(owner) => {}
+        Some(owner) => {
+            return Err(AclViolation::UntrustedOwner {
+                owner_sid: owner.to_string(),
+            });
+        }
+        None => return Err(AclViolation::OwnerMissing),
+    }
+    if !snapshot.dacl_present {
+        return Err(AclViolation::DaclMissingOrNull);
+    }
+    for ace in &snapshot.entries {
+        if ace.is_deny() || ace.access_mask & ANCESTOR_UNSAFE_MASK == 0 {
+            continue;
+        }
+        if !matches!(ace.ace_type, 0 | 4 | 5 | 9 | 11) {
+            continue;
+        }
+        if ace.ace_flags & ACE_FLAG_INHERIT_ONLY != 0 {
+            continue;
+        }
+        if ace.ace_type != ACE_TYPE_ACCESS_ALLOWED {
+            return Err(AclViolation::UnsupportedAllowAce {
+                ace_type: ace.ace_type,
+                access_mask: ace.access_mask,
+            });
+        }
+        if ace.sid.eq_ignore_ascii_case(CREATOR_OWNER_SID) || is_trusted_os_root_owner(&ace.sid) {
+            continue;
+        }
+        return Err(AclViolation::UntrustedWriteAce {
+            sid: ace.sid.clone(),
+            access_mask: ace.access_mask,
+        });
+    }
+    Ok(())
+}
+
 /// Protected DACL for service/core binaries and their install directory: Administrators and SYSTEM
-/// have full control; builtin users may only read and execute.
+/// have full control; builtin users receive read and execute (FRFX -> 0x1200A9) with no write bits.
 pub fn service_binary_dacl_sddl() -> String {
-    format!("D:P(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})(A;;FR;;;BU)")
+    format!("D:P(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})(A;;FRFX;;;BU)")
 }
 
 /// Protected DACL for ProgramData service settings/runtime: Administrators and SYSTEM only,
@@ -357,13 +421,31 @@ pub fn read_path_acl(path: &Path) -> Result<AclSnapshot, SecurityDescriptorError
 pub unsafe fn read_handle_acl(
     handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
+    unsafe { read_security_info_for_handle(handle, SE_KERNEL_OBJECT) }
+}
+
+/// Reads a file/directory ACL from a pinned handle (opened with `READ_CONTROL`) so the checked DACL
+/// belongs to the exact object whose contents are hashed.
+///
+/// # Safety
+/// `handle` must be a valid open file or directory handle with `READ_CONTROL` access.
+pub unsafe fn read_file_handle_acl(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<AclSnapshot, SecurityDescriptorError> {
+    unsafe { read_security_info_for_handle(handle, SE_FILE_OBJECT) }
+}
+
+unsafe fn read_security_info_for_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    object_type: SE_OBJECT_TYPE,
+) -> Result<AclSnapshot, SecurityDescriptorError> {
     unsafe {
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
         let rc = GetSecurityInfo(
             handle,
-            SE_KERNEL_OBJECT,
+            object_type,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             ptr::null_mut(),

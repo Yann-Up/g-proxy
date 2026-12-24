@@ -4,21 +4,23 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GetLastError, HANDLE};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider,
     BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
     BCryptOpenAlgorithmProvider,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW, GetFinalPathNameByHandleW,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, VOLUME_NAME_DOS,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, ReadFile, VOLUME_NAME_DOS,
 };
 
 use super::acl::{
-    AclTarget, ProtectedAclPolicy, SecurityDescriptorError, evaluate_protected_acl, read_path_acl,
+    AclSnapshot, AclTarget, ProtectedAclPolicy, SecurityDescriptorError, evaluate_os_ancestor_acl,
+    evaluate_protected_acl, read_file_handle_acl, read_path_acl,
 };
 
 pub const SERVICE_PRODUCT_DIR: &str = "gpui-proxy";
@@ -106,6 +108,7 @@ pub enum PathBoundaryError {
     UserWritableLocation(PathBuf),
     ReparsePoint(PathBuf),
     CanonicalPathMismatch { expected: PathBuf, resolved: String },
+    ReplacedDuringValidation(PathBuf),
     NotFound(PathBuf),
     InvalidHashFormat,
     HashMismatch { expected: String, actual: String },
@@ -135,6 +138,9 @@ impl fmt::Display for PathBoundaryError {
                 "resolved path {resolved} differs from expected {}",
                 expected.display()
             ),
+            Self::ReplacedDuringValidation(p) => {
+                write!(f, "path was replaced during validation: {}", p.display())
+            }
             Self::NotFound(p) => write!(f, "path component does not exist: {}", p.display()),
             Self::InvalidHashFormat => write!(f, "expected SHA-256 must be 64 hex characters"),
             Self::HashMismatch { expected, actual } => {
@@ -472,9 +478,171 @@ pub fn validate_protected_directory_acl(
     Ok(())
 }
 
+/// Lists every ancestor directory from the drive root (`C:\`) through `install_dir` inclusive.
+pub fn ancestor_paths_through(install_dir: &Path) -> Result<Vec<PathBuf>, PathBoundaryError> {
+    validate_absolute_disk_path(install_dir)?;
+    let raw = install_dir.to_string_lossy().replace('/', "\\");
+    let mut out = vec![PathBuf::from(&raw[..3])];
+    let mut current = PathBuf::from(&raw[..3]);
+    if raw.len() > 3 {
+        for segment in raw[3..].split('\\') {
+            current.push(segment);
+            out.push(current.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn is_strictly_under(path: &Path, root: &Path) -> bool {
+    let p = normalized_key(path);
+    let r = normalized_key(root);
+    !r.is_empty() && p.len() > r.len() && p.starts_with(&r) && p.as_bytes()[r.len()] == b'\\'
+}
+
+/// Pure ancestor ACL policy: `program_files_root` itself and its parents use the OS-root policy,
+/// while every directory strictly below `program_files_root` through `install_dir` must satisfy
+/// the strict service-directory policy (admin/SYSTEM owner, protected DACL, no untrusted writers).
+pub fn evaluate_ancestor_chain(
+    chain: &[(PathBuf, AclSnapshot)],
+    program_files_root: &Path,
+) -> Result<(), PathBoundaryError> {
+    for (dir, snapshot) in chain {
+        if is_strictly_under(dir, program_files_root) {
+            evaluate_protected_acl(
+                snapshot,
+                ProtectedAclPolicy::default(),
+                AclTarget::Directory,
+            )?;
+        } else {
+            evaluate_os_ancestor_acl(snapshot)?;
+        }
+    }
+    Ok(())
+}
+
+fn final_path_for_handle(handle: HANDLE) -> Result<String, PathBoundaryError> {
+    unsafe {
+        let mut buf = vec![0u16; 1024];
+        let len = GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
+        );
+        if len == 0 || (len as usize) >= buf.len() {
+            return Err(PathBoundaryError::Io {
+                operation: "GetFinalPathNameByHandleW",
+                code: GetLastError(),
+            });
+        }
+        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+        Ok(resolved
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&resolved)
+            .to_string())
+    }
+}
+
+/// Opens and pins the object itself with `FILE_FLAG_OPEN_REPARSE_POINT` so the reparse check, ACL,
+/// final path and (for binaries) content hash all refer to one file object.
+fn open_pinned_handle(
+    path: &Path,
+    desired_access: u32,
+    expect_directory: bool,
+) -> Result<(FileHandleGuard, BY_HANDLE_FILE_INFORMATION), PathBoundaryError> {
+    let wide = super::acl::wide_null(&path.to_string_lossy());
+    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+    if expect_directory {
+        flags |= FILE_FLAG_BACKUP_SEMANTICS;
+    }
+    unsafe {
+        let raw = CreateFileW(
+            wide.as_ptr(),
+            desired_access | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            flags,
+            ptr::null_mut(),
+        );
+        if raw.is_null() || raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            let code = GetLastError();
+            return Err(if code == 2 || code == 3 {
+                PathBoundaryError::NotFound(path.to_path_buf())
+            } else {
+                PathBoundaryError::Io {
+                    operation: "CreateFileW(pinned)",
+                    code,
+                }
+            });
+        }
+        let guard = FileHandleGuard(raw);
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(guard.0, &mut info) == 0 {
+            return Err(PathBoundaryError::Io {
+                operation: "GetFileInformationByHandle",
+                code: GetLastError(),
+            });
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(PathBoundaryError::ReparsePoint(path.to_path_buf()));
+        }
+        let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if is_dir != expect_directory {
+            return Err(PathBoundaryError::Io {
+                operation: "pinned object type mismatch",
+                code: 267,
+            });
+        }
+        let resolved = final_path_for_handle(guard.0)?;
+        if resolved.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(&resolved), path) {
+            return Err(PathBoundaryError::CanonicalPathMismatch {
+                expected: path.to_path_buf(),
+                resolved,
+            });
+        }
+        Ok((guard, info))
+    }
+}
+
+fn sha256_pinned_handle(handle: HANDLE) -> Result<String, PathBoundaryError> {
+    let mut hasher = CngSha256::new()?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let mut read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut read,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(PathBoundaryError::Io {
+                operation: "ReadFile(pinned)",
+                code: unsafe { GetLastError() },
+            });
+        }
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read as usize])?;
+    }
+    Ok(hex_lower(&hasher.finish()?))
+}
+
+fn same_file_identity(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
+    a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+        && a.nFileIndexHigh == b.nFileIndexHigh
+        && a.nFileIndexLow == b.nFileIndexLow
+}
+
 /// End-to-end check for a fixed protected service binary: fixed ProgramFiles path, no user-writable
-/// location, no reparse points anywhere along the path, protected ACL/owner on app/install dirs and
-/// the binary itself, and SHA-256 match.
+/// location, no reparse points, validated owner/DACL on every ancestor from drive root through
+/// `install_dir`, handle-bound ACL and SHA-256 on one pinned file handle, and a final handle identity
+/// re-open confirming the path still resolves to the same file object.
 pub fn validate_service_binary(
     paths: &ServicePaths,
     kind: ServiceBinaryKind,
@@ -493,17 +661,41 @@ pub fn validate_service_binary(
         });
     }
     verify_no_reparse_points(candidate)?;
-    verify_no_reparse_points(&paths.app_dir)?;
     if is_user_writable_location(candidate) {
         return Err(PathBoundaryError::UserWritableLocation(
             candidate.to_path_buf(),
         ));
     }
-    let policy = ProtectedAclPolicy::default();
-    validate_protected_directory_acl(&paths.app_dir, policy)?;
-    validate_protected_directory_acl(&paths.install_dir, policy)?;
-    let snapshot = read_path_acl(candidate)?;
-    evaluate_protected_acl(&snapshot, policy, AclTarget::File)?;
-    verify_sha256_hex(candidate, expected_sha256)?;
+
+    let mut pinned_dirs = Vec::new();
+    let mut chain = Vec::new();
+    for dir in ancestor_paths_through(&paths.install_dir)? {
+        let (guard, _) = open_pinned_handle(&dir, 0, true)?;
+        let snapshot = unsafe { read_file_handle_acl(guard.0) }?;
+        chain.push((dir, snapshot));
+        pinned_dirs.push(guard);
+    }
+    evaluate_ancestor_chain(&chain, &paths.program_files_root)?;
+
+    let (file_guard, pinned_info) = open_pinned_handle(candidate, GENERIC_READ, false)?;
+    let file_acl = unsafe { read_file_handle_acl(file_guard.0) }?;
+    evaluate_protected_acl(&file_acl, ProtectedAclPolicy::default(), AclTarget::File)?;
+    let actual_hash = sha256_pinned_handle(file_guard.0)?;
+    if !actual_hash.eq_ignore_ascii_case(expected_sha256) {
+        return Err(PathBoundaryError::HashMismatch {
+            expected: expected_sha256.to_ascii_lowercase(),
+            actual: actual_hash,
+        });
+    }
+
+    // Final binding revalidation: re-resolve the path now and require identical volume/file index.
+    let (_reopen_guard, reopen_info) = open_pinned_handle(candidate, FILE_READ_ATTRIBUTES, false)?;
+    if !same_file_identity(&pinned_info, &reopen_info) {
+        return Err(PathBoundaryError::ReplacedDuringValidation(
+            candidate.to_path_buf(),
+        ));
+    }
+    drop(file_guard);
+    drop(pinned_dirs);
     Ok(())
 }

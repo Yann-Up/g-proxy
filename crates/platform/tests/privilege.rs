@@ -13,14 +13,15 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, GENERIC_READ, GENERIC_WRITE, LocalFree,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
-    SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Services::{
     SERVICE_AUTO_START, SERVICE_DEMAND_START, SERVICE_PAUSED, SERVICE_RUNNING, SERVICE_STOPPED,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::UI::Shell::{CommandLineToArgvW, SE_ERR_FNF};
 
@@ -304,12 +305,18 @@ fn generated_protected_dacls_convert_and_pass_live_parser() {
     let snapshot = sd.snapshot().unwrap();
     assert!(snapshot.dacl_protected);
     assert!(evaluate_protected_acl(&snapshot, policy, AclTarget::Directory).is_ok());
-    // Must contain a non-write read/execute ACE for non-admin users (BU).
-    let has_user_read = snapshot
+    // Builtin users (BU = S-1-5-32-545) must get exact read + execute (0x1200A9) and zero write bits.
+    assert!(service_binary_dacl_sddl().contains("FRFX"));
+    let bu_aces: Vec<_> = snapshot
         .entries
         .iter()
-        .any(|a| a.access_mask & FILE_GENERIC_READ != 0 && a.access_mask & WRITE_ACCESS_MASK == 0);
-    assert!(has_user_read);
+        .filter(|a| a.sid == USERS_SID)
+        .collect();
+    assert_eq!(bu_aces.len(), 1);
+    assert_eq!(bu_aces[0].access_mask, 0x1200A9);
+    assert_ne!(bu_aces[0].access_mask & 0x1, 0); // FILE_READ_DATA
+    assert_ne!(bu_aces[0].access_mask & 0x20, 0); // FILE_EXECUTE
+    assert_eq!(bu_aces[0].access_mask & WRITE_ACCESS_MASK, 0);
 
     let runtime_sd = LocalSecurityDescriptor::from_sddl(&service_runtime_dacl_sddl()).unwrap();
     let runtime_snapshot = runtime_sd.snapshot().unwrap();
@@ -589,6 +596,8 @@ struct FakeScmState {
 struct FakeScmBackend {
     state: RefCell<FakeScmState>,
     create_err: RefCell<Option<u32>>,
+    config_override: RefCell<Option<Result<ServiceConfigInfo, u32>>>,
+    config_queries: RefCell<Vec<String>>,
     start_err: RefCell<Option<u32>>,
     stop_err: RefCell<Option<u32>>,
     query_result: RefCell<Result<ServiceStatusInfo, u32>>,
@@ -600,6 +609,8 @@ impl Default for FakeScmBackend {
         Self {
             state: RefCell::new(FakeScmState::default()),
             create_err: RefCell::new(None),
+            config_override: RefCell::new(None),
+            config_queries: RefCell::new(Vec::new()),
             start_err: RefCell::new(None),
             stop_err: RefCell::new(None),
             query_result: RefCell::new(Err(1060)),
@@ -611,7 +622,25 @@ impl Default for FakeScmBackend {
 impl FakeScmBackend {
     fn total_calls(&self) -> usize {
         let s = self.state.borrow();
-        s.creates.len() + s.starts + s.stops + s.queries + s.deletes
+        s.creates.len()
+            + s.starts
+            + s.stops
+            + s.queries
+            + s.deletes
+            + self.config_queries.borrow().len()
+    }
+
+    fn set_config(&self, result: Result<ServiceConfigInfo, u32>) {
+        *self.config_override.borrow_mut() = Some(result);
+    }
+
+    fn set_matching_config_for(&self, target: &ServiceTargetSpec) {
+        self.set_config(Ok(ServiceConfigInfo {
+            binary_path: target.expected_bin_path_quoted().unwrap(),
+            service_type: SERVICE_WIN32_OWN_PROCESS,
+            start_type: SERVICE_AUTO_START,
+            display_name: SERVICE_DISPLAY_NAME.to_string(),
+        }));
     }
 }
 
@@ -621,6 +650,26 @@ impl ScmBackend for FakeScmBackend {
         match *self.create_err.borrow() {
             Some(code) => Err(code),
             None => Ok(()),
+        }
+    }
+
+    fn query_service_config(&self, service_name: &str) -> Result<ServiceConfigInfo, u32> {
+        self.config_queries
+            .borrow_mut()
+            .push(service_name.to_string());
+        if let Some(result) = self.config_override.borrow().as_ref() {
+            return result.clone();
+        }
+        let state = self.state.borrow();
+        if let Some(created) = state.creates.last() {
+            Ok(ServiceConfigInfo {
+                binary_path: created.binary_path_quoted.clone(),
+                service_type: SERVICE_WIN32_OWN_PROCESS,
+                start_type: created.start_type,
+                display_name: created.display_name.clone(),
+            })
+        } else {
+            Err(1060)
         }
     }
 
@@ -746,24 +795,26 @@ fn service_wrappers_quote_bin_path_and_map_scm_outcomes() {
         })
     );
 
-    // Start outcomes
+    // Start outcomes (with verified matching registration config)
+    let target = ServiceTargetSpec::from(&request);
+    backend.set_matching_config_for(&target);
     assert_eq!(
-        start_service_with(&backend, SERVICE_NAME).unwrap(),
+        start_service_with(&backend, &AllowVerifier, SERVICE_NAME, &target).unwrap(),
         StartOutcome::Started
     );
     *backend.start_err.borrow_mut() = Some(1056); // ERROR_SERVICE_ALREADY_RUNNING
     assert_eq!(
-        start_service_with(&backend, SERVICE_NAME).unwrap(),
+        start_service_with(&backend, &AllowVerifier, SERVICE_NAME, &target).unwrap(),
         StartOutcome::AlreadyRunning
     );
-    *backend.start_err.borrow_mut() = Some(1060); // ERROR_SERVICE_DOES_NOT_EXIST
+    *backend.start_err.borrow_mut() = Some(1060); // StartServiceW race: ERROR_SERVICE_DOES_NOT_EXIST
     assert_eq!(
-        start_service_with(&backend, SERVICE_NAME),
+        start_service_with(&backend, &AllowVerifier, SERVICE_NAME, &target),
         Err(ServiceError::NotInstalled)
     );
     *backend.start_err.borrow_mut() = Some(5);
     assert!(matches!(
-        start_service_with(&backend, SERVICE_NAME),
+        start_service_with(&backend, &AllowVerifier, SERVICE_NAME, &target),
         Err(ServiceError::Os { code: 5, .. })
     ));
 
@@ -810,27 +861,6 @@ fn service_wrappers_quote_bin_path_and_map_scm_outcomes() {
     *backend.query_result.borrow_mut() = Err(5);
     assert!(query_service_status_with(&backend, SERVICE_NAME).is_err());
 
-    // Uninstall outcomes
-    assert_eq!(
-        uninstall_service_with(&backend, SERVICE_NAME).unwrap(),
-        UninstallOutcome::Uninstalled
-    );
-    *backend.delete_err.borrow_mut() = Some(1072); // ERROR_SERVICE_MARKED_FOR_DELETE
-    assert_eq!(
-        uninstall_service_with(&backend, SERVICE_NAME).unwrap(),
-        UninstallOutcome::MarkedForDeletion
-    );
-    *backend.delete_err.borrow_mut() = Some(1060);
-    assert_eq!(
-        uninstall_service_with(&backend, SERVICE_NAME).unwrap(),
-        UninstallOutcome::NotInstalled
-    );
-    *backend.delete_err.borrow_mut() = Some(5);
-    assert!(matches!(
-        uninstall_service_with(&backend, SERVICE_NAME),
-        Err(ServiceError::Os { code: 5, .. })
-    ));
-
     // Invalid names never reach SCM.
     let calls_before = backend.total_calls();
     assert!(matches!(
@@ -838,7 +868,7 @@ fn service_wrappers_quote_bin_path_and_map_scm_outcomes() {
         Err(ServiceError::InvalidServiceName(_))
     ));
     assert!(matches!(
-        start_service_with(&backend, ""),
+        start_service_with(&backend, &AllowVerifier, "", &target),
         Err(ServiceError::InvalidServiceName(_))
     ));
     assert_eq!(backend.total_calls(), calls_before);
@@ -1033,4 +1063,353 @@ fn live_service_pipe_has_expected_acl_rejects_remote_and_accepts_local_authorize
         assert_eq!(err, PipeSecurityError::RemoteClientsNotRejected);
         let _ = CloseHandle(raw_pipe);
     }
+}
+
+#[test]
+fn scm_registration_identity_and_hash_enforced_before_already_installed_or_start() {
+    let exe = PathBuf::from(r"C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe");
+    let expected_hash = "b".repeat(64);
+    let target = ServiceTargetSpec::new(exe.clone(), expected_hash.clone());
+    let expected_quoted = target.expected_bin_path_quoted().unwrap();
+
+    struct HashCheckingVerifier {
+        calls: RefCell<usize>,
+        hash_ok: bool,
+    }
+    impl ServiceBinaryVerifier for HashCheckingVerifier {
+        fn verify_service_executable(&self, exe: &Path) -> Result<(), PathBoundaryError> {
+            *self.calls.borrow_mut() += 1;
+            assert_eq!(
+                exe,
+                Path::new(r"C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe")
+            );
+            if self.hash_ok {
+                Ok(())
+            } else {
+                Err(PathBoundaryError::HashMismatch {
+                    expected: "b".repeat(64),
+                    actual: "0".repeat(64),
+                })
+            }
+        }
+    }
+    let good_verifier = HashCheckingVerifier {
+        calls: RefCell::new(0),
+        hash_ok: true,
+    };
+
+    // Already-installed (ERROR_SERVICE_EXISTS) must reject mismatched lpBinaryPathName variants.
+    let bad_paths = [
+        exe.to_string_lossy().to_string(), // unquoted path (SCM space hijack)
+        format!("{expected_quoted} --evil"), // extra appended args
+        r#""C:\Users\Public\evil.exe""#.to_string(), // user-writable binary
+        expected_quoted.to_ascii_lowercase(), // different case is also rejected as non-exact
+    ];
+    for bad in &bad_paths {
+        let backend = FakeScmBackend::default();
+        *backend.create_err.borrow_mut() = Some(1073); // ERROR_SERVICE_EXISTS
+        backend.set_config(Ok(ServiceConfigInfo {
+            binary_path: bad.clone(),
+            service_type: SERVICE_WIN32_OWN_PROCESS,
+            start_type: SERVICE_AUTO_START,
+            display_name: SERVICE_DISPLAY_NAME.to_string(),
+        }));
+        let req = ServiceInstallRequest::fixed(exe.clone(), expected_hash.clone());
+        let res = install_service_with(&backend, &good_verifier, &req);
+        assert!(
+            matches!(res, Err(ServiceError::RegistrationMismatch { .. })),
+            "install accepted bad existing config {bad:?}: {res:?}"
+        );
+
+        // Start must also refuse and NEVER call StartServiceW.
+        let starts_before = backend.state.borrow().starts;
+        let start_res = start_service_with(&backend, &good_verifier, SERVICE_NAME, &target);
+        assert!(
+            matches!(start_res, Err(ServiceError::RegistrationMismatch { .. })),
+            "start accepted bad existing config {bad:?}: {start_res:?}"
+        );
+        assert_eq!(backend.state.borrow().starts, starts_before);
+    }
+
+    // Matching path string but wrong service type must not start.
+    let backend = FakeScmBackend::default();
+    backend.set_config(Ok(ServiceConfigInfo {
+        binary_path: expected_quoted.clone(),
+        service_type: 32, // SERVICE_WIN32_SHARE_PROCESS
+        start_type: SERVICE_AUTO_START,
+        display_name: SERVICE_DISPLAY_NAME.to_string(),
+    }));
+    assert!(matches!(
+        start_service_with(&backend, &good_verifier, SERVICE_NAME, &target),
+        Err(ServiceError::InvalidServiceConfig(_))
+    ));
+    assert_eq!(backend.state.borrow().starts, 0);
+
+    // Hash mismatch on matching quoted path must block both AlreadyInstalled and StartServiceW.
+    let bad_hash_verifier = HashCheckingVerifier {
+        calls: RefCell::new(0),
+        hash_ok: false,
+    };
+    let backend = FakeScmBackend::default();
+    backend.set_matching_config_for(&target);
+    assert!(matches!(
+        start_service_with(&backend, &bad_hash_verifier, SERVICE_NAME, &target),
+        Err(ServiceError::BinaryRejected(
+            PathBoundaryError::HashMismatch { .. }
+        ))
+    ));
+    assert_eq!(backend.state.borrow().starts, 0);
+    assert!(
+        *bad_hash_verifier.calls.borrow() > 0,
+        "hash verifier must run before start"
+    );
+
+    let backend = FakeScmBackend::default();
+    *backend.create_err.borrow_mut() = Some(1073);
+    backend.set_matching_config_for(&target);
+    let req = ServiceInstallRequest::fixed(exe.clone(), expected_hash.clone());
+    assert!(matches!(
+        install_service_with(&backend, &bad_hash_verifier, &req),
+        Err(ServiceError::BinaryRejected(
+            PathBoundaryError::HashMismatch { .. }
+        ))
+    ));
+
+    // Config query returns not installed -> NotInstalled without calling start.
+    let backend = FakeScmBackend::default();
+    backend.set_config(Err(1060));
+    assert_eq!(
+        start_service_with(&backend, &good_verifier, SERVICE_NAME, &target),
+        Err(ServiceError::NotInstalled)
+    );
+    assert_eq!(backend.state.borrow().starts, 0);
+
+    // Happy path: exact quoted path + hash-verified binary reaches StartServiceW.
+    let backend = FakeScmBackend::default();
+    backend.set_matching_config_for(&target);
+    assert_eq!(
+        start_service_with(&backend, &good_verifier, SERVICE_NAME, &target).unwrap(),
+        StartOutcome::Started
+    );
+    assert_eq!(backend.state.borrow().starts, 1);
+}
+
+#[test]
+fn ancestor_acl_policy_rejects_untrusted_write_and_delete_child_on_all_ancestors() {
+    let root = PathBuf::from(r"C:\");
+    let pf = PathBuf::from(r"C:\Program Files");
+    let app = PathBuf::from(r"C:\Program Files\gpui-proxy");
+    let install = PathBuf::from(r"C:\Program Files\gpui-proxy\service");
+
+    let stock_c_root = AclSnapshot {
+        owner_sid: Some(TRUSTED_INSTALLER_SID.to_string()),
+        dacl_present: true,
+        dacl_protected: false,
+        dacl_defaulted: false,
+        entries: vec![
+            AceEntry::allowed(USERS_SID, 0x1200A9),
+            // Authenticated Users AD (append subdirectory on C:\ root) does not allow replacing subtrees.
+            AceEntry {
+                sid: "S-1-5-11".into(),
+                access_mask: 0x4,
+                ace_type: 0,
+                ace_flags: 0,
+            },
+            // Inherit-only Modify on C:\ applies only to newly created children, not C:\ itself.
+            AceEntry {
+                sid: "S-1-5-11".into(),
+                access_mask: 0xE001_0000,
+                ace_type: 0,
+                ace_flags: 0x8, // INHERIT_ONLY_ACE
+            },
+            AceEntry::allowed(SYSTEM_SID, 0x1F01FF),
+            AceEntry::allowed(ADMINISTRATORS_SID, 0x1F01FF),
+        ],
+    };
+    assert!(evaluate_os_ancestor_acl(&stock_c_root).is_ok());
+
+    let strict_dir_acl = clean_acl(
+        ADMINISTRATORS_SID,
+        vec![
+            AceEntry::allowed(ADMINISTRATORS_SID, 0x1F01FF),
+            AceEntry::allowed(SYSTEM_SID, 0x1F01FF),
+            AceEntry::allowed(USERS_SID, 0x1200A9),
+        ],
+    );
+    let pf_stock = AclSnapshot {
+        owner_sid: Some(TRUSTED_INSTALLER_SID.to_string()),
+        dacl_present: true,
+        dacl_protected: false,
+        dacl_defaulted: false,
+        entries: vec![
+            AceEntry {
+                sid: CREATOR_OWNER_SID.to_string(),
+                access_mask: 0x1000_0000,
+                ace_type: 0,
+                ace_flags: 3,
+            },
+            AceEntry::allowed(ADMINISTRATORS_SID, 0x1F01FF),
+            AceEntry::allowed(USERS_SID, 0x1200A9),
+        ],
+    };
+    let base_chain = vec![
+        (root.clone(), stock_c_root.clone()),
+        (pf.clone(), pf_stock.clone()),
+        (app.clone(), strict_dir_acl.clone()),
+        (install.clone(), strict_dir_acl.clone()),
+    ];
+    assert_eq!(
+        ancestor_paths_through(&install).unwrap(),
+        vec![root, pf.clone(), app.clone(), install.clone()]
+    );
+    assert!(evaluate_ancestor_chain(&base_chain, &pf).is_ok());
+
+    // Untrusted write / delete-child on OS root ancestor (C:\Program Files) -> reject.
+    for mask in [
+        0x40u32,
+        0x10000,
+        0x40000,
+        0x80000,
+        0x2,
+        0x4000_0000,
+        0x1000_0000,
+    ] {
+        let mut chain = base_chain.clone();
+        chain[1].1.entries.push(AceEntry::allowed(USERS_SID, mask));
+        assert!(
+            evaluate_ancestor_chain(&chain, &pf).is_err(),
+            "OS root mask {mask:#x} for Users must be rejected"
+        );
+    }
+
+    // Drive root granting DELETE on the root itself (non-inherit-only) to non-system principal -> reject.
+    let mut chain = base_chain.clone();
+    chain[0]
+        .1
+        .entries
+        .push(AceEntry::allowed("S-1-5-11", 0x10000));
+    assert!(evaluate_ancestor_chain(&chain, &pf).is_err());
+
+    // OS root owned by an ordinary user -> implicit WRITE_DAC -> reject.
+    let mut chain = base_chain.clone();
+    chain[1].1.owner_sid = Some(USER_SID.to_string());
+    assert_eq!(
+        evaluate_ancestor_chain(&chain, &pf),
+        Err(PathBoundaryError::AclViolation(
+            AclViolation::UntrustedOwner {
+                owner_sid: USER_SID.to_string()
+            }
+        ))
+    );
+
+    // app_dir / install_dir strict checks: unprotected DACL (allows CREATOR OWNER inheritance) or any writer -> reject.
+    let mut chain = base_chain.clone();
+    chain[2].1.dacl_protected = false;
+    assert!(evaluate_ancestor_chain(&chain, &pf).is_err());
+
+    let mut chain = base_chain.clone();
+    chain[3].1.entries.push(AceEntry::allowed(USER_SID, 0x40));
+    assert!(evaluate_ancestor_chain(&chain, &pf).is_err());
+
+    // Read-only live check: stock Windows C:\ and C:\Program Files pass OS root policy, and pinned file handle ACL works.
+    let live_c = read_path_acl(Path::new(r"C:\")).unwrap();
+    evaluate_os_ancestor_acl(&live_c).unwrap();
+    let live_pf = read_path_acl(Path::new(r"C:\Program Files")).unwrap();
+    evaluate_os_ancestor_acl(&live_pf).unwrap();
+
+    let temp = TempDir::new("pinned-acl");
+    let f = temp.path.join("sample.exe");
+    std::fs::write(&f, b"abc").unwrap();
+    let w: Vec<u16> = f
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let h = CreateFileW(
+            w.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        );
+        assert!(!h.is_null() && h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE);
+        let by_handle = read_file_handle_acl(h).unwrap();
+        let by_path = read_path_acl(&f).unwrap();
+        let _ = CloseHandle(h);
+        assert_eq!(by_handle.owner_sid, by_path.owner_sid);
+        assert_eq!(by_handle.entries.len(), by_path.entries.len());
+    }
+}
+
+#[test]
+fn uninstall_reports_deletion_pending_until_removal_is_confirmed() {
+    let status = |state: ServiceState, pid: u32| ServiceStatusInfo {
+        state,
+        process_id: pid,
+        win32_exit_code: 0,
+        service_specific_exit_code: 0,
+        controls_accepted: 0,
+    };
+
+    // 1) DeleteService succeeds, but service still running -> pending with Running state.
+    let backend = FakeScmBackend::default();
+    *backend.query_result.borrow_mut() = Ok(status(ServiceState::Running, 777));
+    assert_eq!(
+        uninstall_service_with(&backend, SERVICE_NAME).unwrap(),
+        UninstallOutcome::DeletionPending {
+            state: Some(ServiceState::Running),
+            process_id: 777
+        }
+    );
+
+    // 2) DeleteService succeeds, service stopped but open handles still keep entry -> still pending, NOT Removed.
+    let backend = FakeScmBackend::default();
+    *backend.query_result.borrow_mut() = Ok(status(ServiceState::Stopped, 0));
+    let out = uninstall_service_with(&backend, SERVICE_NAME).unwrap();
+    assert_eq!(
+        out,
+        UninstallOutcome::DeletionPending {
+            state: Some(ServiceState::Stopped),
+            process_id: 0
+        }
+    );
+    assert_ne!(out, UninstallOutcome::Removed);
+
+    // 3) DeleteService succeeds and post-delete status query confirms entry is gone -> Removed.
+    let backend = FakeScmBackend::default();
+    *backend.query_result.borrow_mut() = Err(1060);
+    assert_eq!(
+        uninstall_service_with(&backend, SERVICE_NAME).unwrap(),
+        UninstallOutcome::Removed
+    );
+
+    // 4) ERROR_SERVICE_MARKED_FOR_DELETE also reports pending unless status query confirms gone.
+    let backend = FakeScmBackend::default();
+    *backend.delete_err.borrow_mut() = Some(1072);
+    *backend.query_result.borrow_mut() = Ok(status(ServiceState::Stopped, 0));
+    assert!(matches!(
+        uninstall_service_with(&backend, SERVICE_NAME).unwrap(),
+        UninstallOutcome::DeletionPending { .. }
+    ));
+    *backend.query_result.borrow_mut() = Err(1060);
+    assert_eq!(
+        uninstall_service_with(&backend, SERVICE_NAME).unwrap(),
+        UninstallOutcome::Removed
+    );
+
+    // 5) Already absent and genuine errors.
+    let backend = FakeScmBackend::default();
+    *backend.delete_err.borrow_mut() = Some(1060);
+    assert_eq!(
+        uninstall_service_with(&backend, SERVICE_NAME).unwrap(),
+        UninstallOutcome::NotInstalled
+    );
+    *backend.delete_err.borrow_mut() = Some(5);
+    assert!(matches!(
+        uninstall_service_with(&backend, SERVICE_NAME),
+        Err(ServiceError::Os { code: 5, .. })
+    ));
 }
