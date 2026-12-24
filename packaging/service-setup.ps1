@@ -20,7 +20,7 @@ Exit codes (also written to -ResultPath as compact JSON and SERVICE_SETUP_RESULT
   0    requested action verified complete
   1    unexpected failure before verified success
   20   manifest/payload SHA-256 or size mismatch (nothing touched)
-  21   existing SCM registration points to a foreign binary path (refused)
+  21   SCM registration has a foreign binary path or non-OWN_PROCESS type (refused on install/repair/upgrade/uninstall)
   22   path/root/ProgramFiles mismatch
   24   concurrent service-setup lock timeout
   30   service stop failed/timed out (binaries unchanged)
@@ -789,18 +789,37 @@ function Assert-StrictSidOrThrow([string]$Sid) {
     if (-not (Test-StrictSid $Sid)) { throw "Invalid or non-strict SID: '$Sid'" }
 }
 
+function Get-TrustedPreservedSid {
+    if ($Action -ne 'Repair' -and $Action -ne 'Upgrade') { return $null }
+    if ($script:SettingsPath -and (Test-Path -LiteralPath $script:SettingsPath -PathType Leaf)) {
+        try {
+            Assert-NoReparseChain $script:SettingsPath | Out-Null
+            Assert-ProtectedAcl $script:SettingsPath 'RuntimeFile' | Out-Null
+            $obj = [IO.File]::ReadAllText($script:SettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $names = @($obj.PSObject.Properties | ForEach-Object { $_.Name })
+            $allowed = @('version', 'authorized_user_sid', 'service_version', 'core_sha256')
+            if ($names.Count -ne 4) { return $null }
+            foreach ($n in $names) { if ($allowed -notcontains $n) { return $null } }
+            if ([int]$obj.version -ne 1) { return $null }
+            if (-not (Test-StrictSid ([string]$obj.authorized_user_sid))) { return $null }
+            if ($null -ne $obj.core_sha256 -and ([string]$obj.core_sha256).ToLowerInvariant() -notmatch '^[0-9a-f]{64}$') { return $null }
+            if ($null -eq $obj.service_version -or [string]::IsNullOrWhiteSpace([string]$obj.service_version)) { return $null }
+            return [string]$obj.authorized_user_sid
+        } catch {
+            Write-Warning "Existing settings.json failed path/reparse/ACL/schema validation; refusing to trust its SID ($($_.Exception.Message))."
+            return $null
+        }
+    }
+    return $null
+}
+
 function Resolve-InteractiveSid {
     if ($AuthorizedUserSid) {
         Assert-StrictSidOrThrow $AuthorizedUserSid
         return $AuthorizedUserSid
     }
-    if ($script:SettingsPath -and [IO.File]::Exists($script:SettingsPath)) {
-        try {
-            $old = [IO.File]::ReadAllText($script:SettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
-            $oldSid = [string]$old.authorized_user_sid
-            if (Test-StrictSid $oldSid) { return $oldSid }
-        } catch { }
-    }
+    $preserved = Get-TrustedPreservedSid
+    if ($preserved) { return $preserved }
     if (-not $script:IsTestMode) {
         try {
             $activeSession = [SvcSetupConsoleSession]::WTSGetActiveConsoleSessionId()
@@ -1040,6 +1059,15 @@ function Assert-FinalServiceState([string]$ExpectedQuoted, [object]$Manifest, [s
 function Invoke-ServiceUninstall {
     $scm = Get-ScmInfo
     if ($scm.Exists) {
+        $expectedQuoted = '"' + $script:TargetServicePath + '"'
+        $fixedPathMatch = ($scm.BinaryPath -ceq $expectedQuoted) -or $scm.BinaryPath.Equals($script:TargetServicePath, [StringComparison]::OrdinalIgnoreCase)
+        if ($scm.ServiceType -ne 16 -or -not $fixedPathMatch) {
+            $script:Result = New-BaseResult 'failed' "Refusing to stop or delete service '$($script:ServiceName)': SCM registration does not match the fixed service binary path and OWN_PROCESS type (binaryPath='$($scm.BinaryPath)', serviceType=$($scm.ServiceType)). Service and binaries left untouched." -ServiceInstalled $true -ServiceRunning ($scm.State -eq 'Running')
+            $script:Result.refusedForeignRegistration = $true
+            $script:Result.binariesRemoved = $false
+            $script:ExitCode = 21
+            return
+        }
         if ($scm.State -ne 'Stopped') {
             try {
                 Invoke-ScmStop

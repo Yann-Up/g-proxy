@@ -99,6 +99,18 @@ Section "-PrivilegedServiceSetup"
   ${If} $0 == 0
     SetErrorLevel 0
     DetailPrint "SERVICE_SETUP_NSIS_OK action=$SetupAction"
+  ${ElseIf} $0 == error
+    StrCpy $R5 "PowerShell service-setup helper failed to launch (nsExec returned 'error'). No elevated service operation completed."
+    DetailPrint "SERVICE_SETUP_NSIS_LAUNCH_FAILED action=$SetupAction nsExec=error"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "gpui-proxy service helper could not be launched (exit code 71). This is NOT a complete success.$\r$\n$\r$\n$R5" /SD IDOK
+    SetErrorLevel 71
+    Quit
+  ${ElseIf} $0 == timeout
+    StrCpy $R5 "PowerShell service-setup helper timed out (nsExec returned 'timeout'). Service completion is NOT confirmed."
+    DetailPrint "SERVICE_SETUP_NSIS_TIMEOUT action=$SetupAction nsExec=timeout"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "gpui-proxy service helper timed out (exit code 72). This is NOT a complete success.$\r$\n$\r$\n$R5" /SD IDOK
+    SetErrorLevel 72
+    Quit
   ${Else}
     StrCpy $R5 "See the installer details log and service logs/last-service-setup.json for details."
     ${If} ${FileExists} "$PLUGINSDIR\service-setup-result.json"

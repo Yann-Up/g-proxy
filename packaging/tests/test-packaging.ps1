@@ -101,6 +101,27 @@ function Invoke-ChildScript {
     }
 }
 
+function Invoke-SilentSyntheticExe([string]$Path, [int]$TimeoutSec = 30) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Path
+    $psi.Arguments = '/S'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = Split-Path -Parent $Path
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        [void]$p.Start()
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "Timed out running synthetic NSIS probe $Path"
+        }
+        return [int]$p.ExitCode
+    } finally {
+        $p.Dispose()
+    }
+}
+
 function Get-Sha256Hex([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
@@ -644,16 +665,85 @@ Invoke-TestCase 'NsisServiceScript: static elevated invariants, exact verbs and 
     }
 
     $okIdx = $code.IndexOf('${If} $0 == 0')
-    $failIdx = $code.IndexOf('${Else}', $okIdx)
-    Assert-True ($okIdx -gt 0 -and $failIdx -gt $okIdx) 'zero/non-zero exit code branch located'
-    $okBlock = $code.Substring($okIdx, $failIdx - $okIdx)
+    $errIdx = $code.IndexOf('${ElseIf} $0 == error', $okIdx)
+    $toIdx = $code.IndexOf('${ElseIf} $0 == timeout', $errIdx)
+    $failIdx = $code.IndexOf('${Else}', $toIdx)
+    Assert-True ($okIdx -gt 0 -and $errIdx -gt $okIdx -and $toIdx -gt $errIdx -and $failIdx -gt $toIdx) 'zero/error/timeout/numeric failure branch order located'
+    $okBlock = $code.Substring($okIdx, $errIdx - $okIdx)
     Assert-True ($okBlock.Contains('SetErrorLevel 0') -and -not $okBlock.Contains('MessageBox')) 'success branch only exits 0 after verified helper exit 0, UI confirms via service status'
+    $errBlock = $code.Substring($errIdx, $toIdx - $errIdx)
+    Assert-True ($errBlock.Contains('SetErrorLevel 71') -and $errBlock.Contains('Quit') -and $errBlock.Contains('NOT a complete success')) 'nsExec error launch failure maps to fixed nonzero exit 71 and Quit'
+    $toBlock = $code.Substring($toIdx, $failIdx - $toIdx)
+    Assert-True ($toBlock.Contains('SetErrorLevel 72') -and $toBlock.Contains('Quit') -and $toBlock.Contains('NOT a complete success')) 'nsExec timeout maps to fixed nonzero exit 72 and Quit'
     $failBlock = $code.Substring($failIdx)
     $mbIdx = $failBlock.IndexOf('MessageBox MB_OK|MB_ICONEXCLAMATION')
     $seIdx = $failBlock.IndexOf('SetErrorLevel $0')
     $qIdx = $failBlock.IndexOf('Quit')
     Assert-True ($mbIdx -ge 0 -and $seIdx -gt $mbIdx -and $qIdx -gt $seIdx) 'failure branch reports message box then sets helper exit code before Quit'
     Assert-True ($failBlock.Contains('NOT a complete success')) 'failure dialog explicitly states outcome is NOT a complete success'
+}
+
+if ($resolvedMakensis) {
+    Invoke-TestCase 'NsisServiceScript: compiled nsExec launch-failure/timeout exit-code regression' {
+        $probeRoot = Join-Path $script:TempRoot 'nsis-launch-exit-probes'
+        New-Item -ItemType Directory -Force -Path $probeRoot | Out-Null
+        $rawLines = @(Get-Content -LiteralPath $serviceNsiScriptPath -Encoding UTF8)
+        $nsIdx = -1
+        for ($i = 0; $i -lt $rawLines.Count; $i++) {
+            if ($rawLines[$i].Trim() -eq 'nsExec::ExecToLog $R1') { $nsIdx = $i; break }
+        }
+        Assert-True ($nsIdx -ge 0) 'located nsExec line in real service NSIS script'
+        $popIdx = $nsIdx + 1
+        Assert-Equal 'Pop $0' ($rawLines[$popIdx].Trim()) 'line immediately after nsExec is Pop $0'
+        $endIdx = -1
+        for ($i = $popIdx + 1; $i -lt $rawLines.Count; $i++) {
+            if ($rawLines[$i].Trim() -eq 'SectionEnd') { $endIdx = $i; break }
+        }
+        Assert-True ($endIdx -gt $popIdx) 'SectionEnd after exit handling located'
+        $afterPop = @($rawLines[($popIdx + 1)..($endIdx - 1)])
+
+        function Invoke-BranchProbe([string]$Name, [string[]]$PreLines, [bool]$IncludePop) {
+            $exe = Join-Path $probeRoot ($Name + '.exe')
+            $nsi = Join-Path $probeRoot ($Name + '.nsi')
+            $lines = @(
+                'Unicode true',
+                'RequestExecutionLevel user',
+                '!include "LogicLib.nsh"',
+                '!include "FileFunc.nsh"',
+                ('OutFile "' + $exe + '"'),
+                'Var /GLOBAL SetupAction',
+                'Section "-SyntheticProbe"',
+                '  StrCpy $SetupAction "Install"'
+            ) + $PreLines
+            if ($IncludePop) { $lines += $rawLines[$popIdx] }
+            $lines += $afterPop
+            $lines += 'SectionEnd'
+            [IO.File]::WriteAllLines($nsi, $lines, (New-Object Text.UTF8Encoding($true)))
+            $mkOut = & $resolvedMakensis /WX /V2 $nsi 2>&1 | Out-String
+            Assert-Equal 0 $LASTEXITCODE "makensis failed for probe ${Name}: $mkOut"
+            return (Invoke-SilentSyntheticExe $exe)
+        }
+
+        $missingExe = Join-Path $probeRoot 'definitely-missing-powershell.exe'
+        $realMissingLine = ("  StrCpy `$R1 '" + '"' + $missingExe + '"' + " -NoProfile'")
+        $codeLaunchMissing = Invoke-BranchProbe 'real-missing-exe' @($realMissingLine, '  nsExec::ExecToLog $R1') $true
+        Assert-Equal 71 $codeLaunchMissing 'real nsExec missing-executable launch failure exits fixed nonzero 71, never 0'
+
+        $codeSimError = Invoke-BranchProbe 'sim-error' @('  StrCpy $0 error') $false
+        Assert-Equal 71 $codeSimError 'synthetic nsExec error string exits 71'
+
+        $codeTimeout = Invoke-BranchProbe 'sim-timeout' @('  StrCpy $0 timeout') $false
+        Assert-Equal 72 $codeTimeout 'synthetic nsExec timeout string exits fixed 72, never 0'
+
+        $codeNum = Invoke-BranchProbe 'sim-numeric-37' @('  StrCpy $0 37') $false
+        Assert-Equal 37 $codeNum 'numeric helper exit code 37 propagates unchanged'
+
+        $codeZero = Invoke-BranchProbe 'sim-zero' @('  StrCpy $0 0') $false
+        Assert-Equal 0 $codeZero 'helper exit code 0 still exits 0'
+    }
+} else {
+    $script:Skipped++
+    [Console]::Out.WriteLine('[SKIP] Compiled nsExec exit-code regression skipped (makensis not resolved)')
 }
 
 Invoke-TestCase 'ServiceScripts: static SCM/hash/ACL/elevation boundary invariants' {
@@ -673,6 +763,10 @@ Invoke-TestCase 'ServiceScripts: static SCM/hash/ACL/elevation boundary invarian
     Assert-True ($setup.Contains('Join-Path $script:InstallDir $script:ServiceExeName') -and -not $setup.Contains('RMDir /r')) 'binary removal limited to exact fixed file paths without recursive wildcards on roots'
     Assert-True ($setup.Contains('-not (Wait-ServiceCoreExit 5)')) 'uninstall confirms fixed-path mihomo exit for TUN/core cleanup before DeleteService'
     Assert-True ($setup.IndexOf('Wait-ServiceCoreExit 5', $setup.IndexOf('function Invoke-ServiceUninstall')) -lt $setup.IndexOf('Invoke-ScmDelete', $setup.IndexOf('function Invoke-ServiceUninstall'))) 'service core exit confirmed before DeleteService in Uninstall flow'
+    $uFnIdx = $setup.IndexOf('function Invoke-ServiceUninstall')
+    $foreignGuardIdx = $setup.IndexOf('refusedForeignRegistration', $uFnIdx)
+    $firstUninstallStop = $setup.IndexOf('Invoke-ScmStop', $uFnIdx)
+    Assert-True ($foreignGuardIdx -gt $uFnIdx -and $foreignGuardIdx -lt $firstUninstallStop) 'Uninstall validates fixed SCM identity before any Invoke-ScmStop/DeleteService'
 
     Assert-True ($uninstall.Contains("'-Verb'") -or $uninstall.Contains('-Verb RunAs')) 'uninstall launcher elevates explicitly with runas verb'
     Assert-True ($uninstall.Contains("'--uninstall-service'")) 'uninstall launcher passes exact --uninstall-service flag'
@@ -972,17 +1066,95 @@ Invoke-TestCase 'ServiceSetup: Uninstall stop failure and deletion-pending never
     Assert-True (Test-Path -LiteralPath (Join-Path $fxDel.InstallDir 'gpui-proxy-service.exe')) 'binaries retained while SCM deletion still pending'
 }
 
+Invoke-TestCase 'ServiceSetup: Uninstall refuses foreign SCM path or type and leaves service and files untouched' {
+    $fx = New-ServiceTestFixture 'uninstall-foreign' 'v1'
+    New-Item -ItemType Directory -Force -Path $fx.InstallDir | Out-Null
+    $tSvc = Join-Path $fx.InstallDir 'gpui-proxy-service.exe'
+    $tCore = Join-Path $fx.InstallDir 'mihomo.exe'
+    [IO.File]::WriteAllBytes($tSvc, [Text.Encoding]::UTF8.GetBytes('MZ preexisting service marker'))
+    [IO.File]::WriteAllBytes($tCore, [Text.Encoding]::UTF8.GetBytes('MZ preexisting core marker'))
+    $svcHashBefore = Get-Sha256Hex $tSvc
+    $coreHashBefore = Get-Sha256Hex $tCore
+    $expectedFixedQuoted = '"' + $tSvc + '"'
+
+    $foreignBin = '"C:\foreign\other-service.exe"'
+    Set-MockServiceState $fx @{ exists = $true; binaryPath = $foreignBin; serviceType = 16; startType = 2; state = 'Running'; processId = 999 } | Out-Null
+    $r1 = Invoke-ServiceSetup $fx 'Uninstall'
+    Assert-Equal 21 $r1.ExitCode "foreign binaryPath uninstall must exit 21, got $($r1.ExitCode)"
+    Assert-True ([bool]$r1.Json.refusedForeignRegistration -and -not [bool]$r1.Json.binariesRemoved) 'result explicitly flags refused foreign registration and binariesRemoved=false'
+    Assert-Equal $foreignBin ([string]$r1.Mock.binaryPath) 'foreign SCM binaryPath unchanged'
+    Assert-Equal 'Running' ([string]$r1.Mock.state) 'foreign running service was never stopped'
+    Assert-True ([bool]$r1.Mock.exists -and [bool]$r1.Json.serviceInstalled) 'foreign SCM entry still installed'
+    Assert-Equal $svcHashBefore (Get-Sha256Hex $tSvc) 'target service binary file untouched on foreign refusal'
+    Assert-Equal $coreHashBefore (Get-Sha256Hex $tCore) 'target core binary file untouched on foreign refusal'
+
+    # Correct fixed path but wrong (non-OWN_PROCESS) ServiceType must also be refused before stop/delete.
+    Set-MockServiceState $fx @{ exists = $true; binaryPath = $expectedFixedQuoted; serviceType = 32; state = 'Running' } | Out-Null
+    $r2 = Invoke-ServiceSetup $fx 'Uninstall'
+    Assert-Equal 21 $r2.ExitCode 'non-OWN_PROCESS serviceType uninstall refused with exit 21'
+    Assert-Equal 'Running' ([string]$r2.Mock.state) 'wrong-type running service was not stopped'
+    Assert-Equal 32 ([int]$r2.Mock.serviceType) 'wrong-type SCM serviceType untouched'
+    Assert-Equal $svcHashBefore (Get-Sha256Hex $tSvc) 'binaries still untouched on type-mismatch refusal'
+}
+
+Invoke-TestCase 'ServiceSetup: fresh Install and Repair never trust unprotected or reparse preseeded settings SID' {
+    $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $attackerSid = 'S-1-5-21-111-222-333-1001'
+    Assert-True ($curSid -ne $attackerSid) 'test user SID differs from attacker SID'
+    $attackerSettings = [ordered]@{ version = 1; authorized_user_sid = $attackerSid; service_version = '0.1.0'; core_sha256 = $null } | ConvertTo-Json -Compress
+
+    # 1. Fresh Install with pre-existing unprotected settings.json must derive SID, never trust file SID.
+    $fxFresh = New-ServiceTestFixture 'sid-fresh-preseed' 'v1'
+    New-Item -ItemType Directory -Force -Path $fxFresh.DataDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fxFresh.DataDir 'settings.json'), $attackerSettings, (New-Object Text.UTF8Encoding($false)))
+    $rf = Invoke-ServiceSetup $fxFresh 'Install' @() $true
+    Assert-Equal 0 $rf.ExitCode "fresh Install failed: $($rf.StdOut) $($rf.Json.message)"
+    $stF = Get-Content -LiteralPath (Join-Path $fxFresh.DataDir 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Equal $curSid ([string]$stF.authorized_user_sid) 'fresh Install used derived SID rather than preseeded SID'
+    Assert-True ([string]$stF.authorized_user_sid -ne $attackerSid) 'fresh Install did not authorize preseed attacker SID'
+
+    # 2. Repair on UNPROTECTED pre-existing settings.json (inherited DACL) must not preserve its SID.
+    $fxRep = New-ServiceTestFixture 'sid-repair-unprotected' 'v1'
+    New-Item -ItemType Directory -Force -Path $fxRep.DataDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fxRep.DataDir 'settings.json'), $attackerSettings, (New-Object Text.UTF8Encoding($false)))
+    $rr = Invoke-ServiceSetup $fxRep 'Repair' @() $true
+    Assert-Equal 0 $rr.ExitCode "Repair over unprotected preseed failed: $($rr.StdOut) $($rr.Json.message)"
+    $stR = Get-Content -LiteralPath (Join-Path $fxRep.DataDir 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Equal $curSid ([string]$stR.authorized_user_sid) 'Repair rejected SID from unprotected settings and derived current user SID'
+    Assert-True ([string]$stR.authorized_user_sid -ne $attackerSid) 'unprotected preseed SID not preserved by Repair'
+
+    # 3. Reparse point (directory junction, no elevation needed) preseeded on data path must fail closed.
+    $fxRepPt = New-ServiceTestFixture 'sid-repair-junction' 'v1'
+    $externalDir = Join-Path $fxRepPt.Base 'external-untrusted-store'
+    New-Item -ItemType Directory -Force -Path $externalDir | Out-Null
+    $extSettings = Join-Path $externalDir 'settings.json'
+    [IO.File]::WriteAllText($extSettings, $attackerSettings, (New-Object Text.UTF8Encoding($false)))
+    $extBefore = [Convert]::ToBase64String([IO.File]::ReadAllBytes($extSettings))
+    New-Item -ItemType Directory -Force -Path (Join-Path $fxRepPt.PD 'gpui-proxy') | Out-Null
+    New-Item -ItemType Junction -Path $fxRepPt.DataDir -Value $externalDir | Out-Null
+    $rj = Invoke-ServiceSetup $fxRepPt 'Repair' @() $true
+    Assert-True ($rj.ExitCode -ne 0) "junction/reparse preseed must fail closed (got exit $($rj.ExitCode))"
+    $extAfter = [Convert]::ToBase64String([IO.File]::ReadAllBytes($extSettings))
+    Assert-Equal $extBefore $extAfter 'external settings behind junction never modified'
+    Assert-True ($rj.Json.message -match 'Reparse point' -or $rj.StdOut -match 'Reparse point') 'failure reason identifies reparse point rejection'
+}
+
 if ($resolvedMakensis -and $resolvedCore) {
     $stubServiceExe = Join-Path $script:TempRoot 'stub-service-input\gpui-proxy-service.exe'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stubServiceExe) | Out-Null
     [System.IO.File]::WriteAllBytes($stubServiceExe, [byte[]](0x4D, 0x5A, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56))
 
-    Invoke-TestCase 'PackageScript: missing -ServiceBinaryPath fails without emitting installers or success metadata' {
+    Invoke-TestCase 'PackageScript: missing -ServiceBinaryPath fails specific validation without emitting installers or success metadata' {
         $missingSvc = Join-Path $script:TempRoot 'does-not-exist-service.exe'
         $outMiss = Join-Path $script:TempRoot 'missing-service-out'
-        $stubApp2 = Join-Path $script:TempRoot 'stub-app\gpui-proxy.exe'
+        $stubApp2 = Join-Path $script:TempRoot 'stub-app-for-missing-svc\gpui-proxy.exe'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stubApp2) | Out-Null
+        [IO.File]::WriteAllBytes($stubApp2, [byte[]](0x4D, 0x5A, 0x41, 0x42, 0x43, 0x44))
+        Assert-True (Test-Path -LiteralPath $stubApp2 -PathType Leaf) 'app binary fixture exists before invoking package.ps1'
         $rMiss = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp2, '-ServiceBinaryPath', $missingSvc, '-CoreDir', $resolvedCore, '-OutputDir', $outMiss, '-MakensisPath', $resolvedMakensis) -TimeoutSec 120
         Assert-True ($rMiss.ExitCode -ne 0) 'missing service binary must fail packaging'
+        Assert-True ($rMiss.StdErr -match 'ServiceBinaryPath not found' -and $rMiss.StdErr -notmatch '-BinaryPath not found') "expected explicit ServiceBinaryPath validation error, got stderr=$($rMiss.StdErr) stdout=$($rMiss.StdOut)"
+        Assert-True ($rMiss.StdOut -notmatch 'PACKAGE_BUILD_OK') 'no PACKAGE_BUILD_OK marker printed for missing service binary'
         Assert-Equal 0 (@(Get-ChildItem -LiteralPath $outMiss -Filter '*.exe' -File -ErrorAction SilentlyContinue)).Count 'no installer emitted when service binary missing'
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $outMiss 'build-info.json'))) 'no build-info.json on failed package'
     }
