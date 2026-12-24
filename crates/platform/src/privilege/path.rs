@@ -26,9 +26,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::{GUID, PWSTR};
 
 use super::acl::{
-    AclSnapshot, AclTarget, ProtectedAclPolicy, SecurityDescriptorError, apply_file_handle_dacl,
-    apply_file_handle_owner_and_dacl, evaluate_os_ancestor_acl, evaluate_program_data_root_acl,
-    evaluate_protected_acl, read_file_handle_acl,
+    AclSnapshot, AclTarget, LocalSecurityDescriptor, ProtectedAclPolicy, SecurityDescriptorError,
+    apply_file_handle_dacl, apply_file_handle_owner_and_dacl, evaluate_os_ancestor_acl,
+    evaluate_program_data_root_acl, evaluate_protected_acl, is_strict_sid_string,
+    read_file_handle_acl,
 };
 
 pub const SERVICE_PRODUCT_DIR: &str = "gpui-proxy";
@@ -788,8 +789,9 @@ pub fn validate_ancestor_chain_by_handle(
 }
 
 /// Sets a protected DACL (and optionally owner SID) on a pinned handle and re-verifies the ACL from
-/// the same handle with `policy`. Requires the caller to hold `WRITE_DAC` (and `WRITE_OWNER` when
-/// setting `owner_sid`); intended for elevated installer/service setup.
+/// the same handle with `policy`. Candidate SDDL and expected owner are parsed and pre-checked
+/// against `policy` before any `SetSecurityInfo` call so invalid inputs cause zero modification.
+/// Requires `WRITE_DAC` (and `WRITE_OWNER` when setting `owner_sid`).
 pub fn apply_protected_acl_by_handle(
     path: &Path,
     dacl_sddl: &str,
@@ -797,11 +799,32 @@ pub fn apply_protected_acl_by_handle(
     policy: ProtectedAclPolicy,
     target: AclTarget,
 ) -> Result<(), PathBoundaryError> {
+    if let Some(owner) = owner_sid
+        && !is_strict_sid_string(owner)
+    {
+        return Err(PathBoundaryError::Acl(SecurityDescriptorError::InvalidSid));
+    }
+    let candidate_sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
+    let mut candidate_snapshot = candidate_sd.snapshot()?;
+    if candidate_sd.dacl_ptr().is_err() {
+        candidate_snapshot.dacl_present = false;
+    }
+
     let mut access = WRITE_DAC;
     if owner_sid.is_some() {
         access |= WRITE_OWNER;
     }
     let pinned = open_pinned_handle(path, access, target == AclTarget::Directory)?;
+
+    // Pre-check before any SetSecurityInfo: use the candidate DACL with the exact owner that
+    // SetSecurityInfo will leave behind (explicit owner_sid, or unchanged current handle owner).
+    let current_snapshot = unsafe { read_file_handle_acl(pinned.handle()) }?;
+    candidate_snapshot.owner_sid = match owner_sid {
+        Some(owner) => Some(owner.to_string()),
+        None => current_snapshot.owner_sid.clone(),
+    };
+    evaluate_protected_acl(&candidate_snapshot, policy, target)?;
+
     unsafe {
         match owner_sid {
             Some(owner) => {

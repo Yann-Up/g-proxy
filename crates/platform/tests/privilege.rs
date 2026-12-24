@@ -1906,3 +1906,131 @@ fn handle_bound_acl_apply_and_verified_file_read() {
     assert!(read_verified_protected_file(&file_through_link, policy, 100).is_err());
     std::fs::remove_dir(&link_dir).unwrap();
 }
+
+#[test]
+fn apply_protected_acl_precheck_rejects_invalid_inputs_without_any_modification() {
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorLength, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR,
+    };
+
+    fn raw_sd_bytes(path: &Path) -> Vec<u8> {
+        let w: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let mut owner = ptr::null_mut();
+            let mut dacl = ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let rc = GetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            );
+            assert_eq!(rc, 0, "GetNamedSecurityInfoW failed: {rc}");
+            assert!(!sd.is_null());
+            let len = GetSecurityDescriptorLength(sd) as usize;
+            assert!(len > 0);
+            let mut out = vec![0u8; len];
+            ptr::copy_nonoverlapping(sd.cast::<u8>(), out.as_mut_ptr(), len);
+            let _ = LocalFree(sd.cast::<c_void>());
+            out
+        }
+    }
+
+    let temp = TempDir::new("acl-precheck-zero-mod");
+    let file_path = temp.path.join("settings.json");
+    std::fs::write(&file_path, b"protected content").unwrap();
+    let dir_path = temp.path.join("data-dir");
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let sid = current_user_sid().unwrap();
+
+    let policy = ProtectedAclPolicy {
+        require_admin_owner: false,
+        require_protected_dacl: true,
+    };
+    let baseline_sddl =
+        format!("D:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMINISTRATORS_SID})(A;;0x120089;;;{sid})");
+
+    for (target_path, acl_target) in [
+        (file_path.as_path(), AclTarget::File),
+        (dir_path.as_path(), AclTarget::Directory),
+    ] {
+        // Positive baseline applies cleanly.
+        apply_protected_acl_by_handle(target_path, &baseline_sddl, None, policy, acl_target)
+            .unwrap();
+        let before_snapshot = read_path_acl(target_path).unwrap();
+        let before_bytes = raw_sd_bytes(target_path);
+
+        let bad_cases: Vec<(String, Option<String>, ProtectedAclPolicy)> = vec![
+            // Exact reviewer probe: Everyone full control must never be persisted.
+            ("D:P(A;;GA;;;WD)".to_string(), None, policy),
+            // Candidate owner Administrators would satisfy owner check, but DACL still fails DACL check
+            // before SetSecurityInfo (also proves non-admin test never reaches SetSecurityInfo).
+            (
+                "D:P(A;;GA;;;WD)".to_string(),
+                Some(ADMINISTRATORS_SID.to_string()),
+                ProtectedAclPolicy {
+                    require_admin_owner: true,
+                    require_protected_dacl: true,
+                },
+            ),
+            // Unprotected DACL rejected by protected-DACL policy.
+            (
+                format!("D:(A;;FA;;;{SYSTEM_SID})(A;;0x120089;;;{sid})"),
+                None,
+                policy,
+            ),
+            // User write ACE rejected.
+            (
+                format!("D:P(A;;FA;;;{sid})(A;;FA;;;{SYSTEM_SID})"),
+                None,
+                policy,
+            ),
+            // Malformed / empty SDDL rejected during pre-parse before SetSecurityInfo.
+            (String::new(), None, policy),
+            ("garbage-not-sddl".to_string(), None, policy),
+            ("D:P(A;;INVALID_MASK;;;S-1-5-18)".to_string(), None, policy),
+            // Expected owner violates require_admin_owner policy -> rejected pre-SetSecurityInfo.
+            (
+                baseline_sddl.clone(),
+                Some(sid.clone()),
+                ProtectedAclPolicy {
+                    require_admin_owner: true,
+                    require_protected_dacl: true,
+                },
+            ),
+            // Invalid owner SID string rejected pre-SetSecurityInfo.
+            (baseline_sddl.clone(), Some("BAD-SID".to_string()), policy),
+        ];
+
+        for (idx, (sddl, owner, pol)) in bad_cases.into_iter().enumerate() {
+            let res = apply_protected_acl_by_handle(
+                target_path,
+                &sddl,
+                owner.as_deref(),
+                pol,
+                acl_target,
+            );
+            assert!(res.is_err(), "case {idx} unexpectedly succeeded: {sddl}");
+            assert_eq!(
+                read_path_acl(target_path).unwrap(),
+                before_snapshot,
+                "case {idx} changed owner/DACL ACE snapshot"
+            );
+            assert_eq!(
+                raw_sd_bytes(target_path),
+                before_bytes,
+                "case {idx} changed raw security descriptor bytes"
+            );
+        }
+    }
+}
