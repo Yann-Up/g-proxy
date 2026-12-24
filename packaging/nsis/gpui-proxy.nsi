@@ -2,7 +2,9 @@
 ; Per-user only: RequestExecutionLevel user, %LOCALAPPDATA%\Programs\gpui-proxy, HKCU registry.
 ; Core + Geo resources are synced into %APPDATA%\gpui-proxy\core by packaging/sync-core.ps1
 ; with SHA-256 verification, atomic ReplaceFile/MoveFile commits and interrupted-run recovery.
-; P3 privileged service and TUN components are intentionally not installed, stopped or removed here.
+; P2 install/upgrade never installs, starts or modifies P3 privileged services and keeps admin elevation out of P2.
+; Uninstall bundles service-uninstall.ps1 to coordinate graceful service/TUN cleanup via the sibling elevated
+; gpui-proxy-service-setup.exe (UAC opt-out-able, default on) and aborts truthfully on UAC cancel or partial removal.
 
 !ifdef CONFIG_NSH
   !include "${CONFIG_NSH}"
@@ -35,6 +37,12 @@
 !endif
 !ifndef PROCESS_SCRIPT_PATH
   !error "PROCESS_SCRIPT_PATH is required"
+!endif
+!ifndef SERVICE_SETUP_EXE_PATH
+  !define SERVICE_SETUP_EXE_PATH ""
+!endif
+!ifndef SERVICE_UNINSTALL_SCRIPT_PATH
+  !define SERVICE_UNINSTALL_SCRIPT_PATH ""
 !endif
 !ifndef OUT_FILE
   !error "OUT_FILE is required"
@@ -83,6 +91,8 @@ Var /GLOBAL UnRemoveAutoLaunch
 Var /GLOBAL UnDeleteUserData
 Var /GLOBAL UnCbRemoveRun
 Var /GLOBAL UnCbDeleteData
+Var /GLOBAL UnRemoveService
+Var /GLOBAL UnCbRemoveService
 
 !macro InitCommonVars
   SetShellVarContext current
@@ -178,6 +188,9 @@ Section "-Prepare" SecPrepare
 
   SetOutPath "$INSTDIR"
   File "${APP_EXE_PATH}"
+  !if "${SERVICE_SETUP_EXE_PATH}" != ""
+  File /oname=gpui-proxy-service-setup.exe "${SERVICE_SETUP_EXE_PATH}"
+  !endif
 
   SetOutPath "$INSTDIR\resources\scripts"
   File /oname=sync-core.ps1 "${SYNC_SCRIPT_PATH}"
@@ -251,6 +264,7 @@ Function un.onInit
   !insertmacro InitCommonVars
   StrCpy $UnRemoveAutoLaunch ${BST_CHECKED}
   StrCpy $UnDeleteUserData ${BST_UNCHECKED}
+  StrCpy $UnRemoveService ${BST_CHECKED}
 FunctionEnd
 
 Function un.OptionsPage
@@ -259,14 +273,17 @@ Function un.OptionsPage
   ${If} $R0 == error
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "Uninstall options" "Choose whether to remove auto-launch and user data."
+  !insertmacro MUI_HEADER_TEXT "Uninstall options" "Choose service removal and whether to delete personal user data."
   ${NSD_CreateCheckbox} 0 0 100% 12u "Remove auto-launch entry for this installation"
   Pop $UnCbRemoveRun
   ${NSD_SetState} $UnCbRemoveRun $UnRemoveAutoLaunch
   ${NSD_CreateCheckbox} 0 16u 100% 12u "Delete user data, profiles, subscriptions and logs"
   Pop $UnCbDeleteData
   ${NSD_SetState} $UnCbDeleteData $UnDeleteUserData
-  ${NSD_CreateLabel} 0 36u 100% 28u "User data location: $AppHome$\r$\nLeave the second checkbox unchecked to preserve your data."
+  ${NSD_CreateCheckbox} 0 32u 100% 12u "Also remove privileged TUN service (needs administrator approval)"
+  Pop $UnCbRemoveService
+  ${NSD_SetState} $UnCbRemoveService $UnRemoveService
+  ${NSD_CreateLabel} 0 50u 100% 32u "User data location: $AppHome$\r$\nUser data is preserved unless its checkbox is checked. Service uninstall needs UAC approval."
   Pop $R1
   nsDialogs::Show
 FunctionEnd
@@ -274,6 +291,7 @@ FunctionEnd
 Function un.OptionsPageLeave
   ${NSD_GetState} $UnCbRemoveRun $UnRemoveAutoLaunch
   ${NSD_GetState} $UnCbDeleteData $UnDeleteUserData
+  ${NSD_GetState} $UnCbRemoveService $UnRemoveService
 FunctionEnd
 
 Section "Uninstall"
@@ -307,6 +325,58 @@ Section "Uninstall"
     ${EndIf}
   ${EndIf}
 
+  !if "${SERVICE_UNINSTALL_SCRIPT_PATH}" != ""
+  File /oname=service-uninstall.ps1 "${SERVICE_UNINSTALL_SCRIPT_PATH}"
+
+  un_svc_query_retry:
+  StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\service-uninstall.ps1" -Action QueryService'
+  nsExec::ExecToLog $R1
+  Pop $0
+  ${If} $0 == 0
+    ${If} $UnRemoveService == ${BST_CHECKED}
+      un_svc_uninstall_retry:
+      StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\service-uninstall.ps1" -Action InvokeUninstall -InstallerPath "$INSTDIR\gpui-proxy-service-setup.exe"'
+      nsExec::ExecToLog $R1
+      Pop $0
+      ${If} $0 == 1223
+        DetailPrint "UAC elevation cancelled: privileged TUN service remains installed. NOT a complete uninstall."
+        ${If} ${Silent}
+          SetErrorLevel 1223
+          Abort "UAC elevation cancelled; privileged TUN service still installed. Complete uninstall not performed."
+        ${Else}
+          MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "UAC elevation was cancelled. The privileged TUN service is still installed.$\r$\nThis is NOT a complete uninstall: gpui-proxy UI files and settings have been left installed.$\r$\nClick Retry to run the elevated service uninstaller again, or Cancel to leave gpui-proxy installed." /SD IDCANCEL IDRETRY un_svc_uninstall_retry
+          SetErrorLevel 1223
+          Abort "Uninstall cancelled after UAC cancellation; privileged TUN service remains installed."
+        ${EndIf}
+      ${ElseIf} $0 != 0
+        DetailPrint "Service removal incomplete (exit code $0); service or protected binaries remain installed. NOT a complete uninstall."
+        ${If} ${Silent}
+          SetErrorLevel 20
+          Abort "Privileged service removal failed or is pending; service remains installed and complete uninstall is not reported."
+        ${Else}
+          MessageBox MB_RETRYCANCEL|MB_ICONSTOP "Privileged service removal did not complete (exit code $0).$\r$\nThe service or protected binaries may still be installed. This is NOT a complete uninstall.$\r$\nClick Retry to try again, or Cancel to stop uninstall with UI files left in place and report failure." /SD IDCANCEL IDRETRY un_svc_uninstall_retry
+          SetErrorLevel 20
+          Abort "Privileged service removal incomplete; refusing to claim a complete uninstall."
+        ${EndIf}
+      ${EndIf}
+    ${Else}
+      DetailPrint "Privileged TUN service kept by user choice: UI-only removal follows and service remains installed."
+    ${EndIf}
+  ${ElseIf} $0 == 3
+    DetailPrint "No privileged TUN service is registered in SCM."
+  ${Else}
+    DetailPrint "Service registration query failed (exit code $0); refusing to assume service state during uninstall."
+    ${If} ${Silent}
+      SetErrorLevel 22
+      Abort "Could not query privileged service state during uninstall; left gpui-proxy installed and reported failure."
+    ${Else}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Could not query the privileged TUN service state (exit code $0).$\r$\nClick Retry to check again or Cancel to abort uninstall without claiming success." /SD IDCANCEL IDRETRY un_svc_query_retry
+      SetErrorLevel 22
+      Abort "Service state query failed during uninstall."
+    ${EndIf}
+  ${EndIf}
+  !endif
+
   ${If} $UnRemoveAutoLaunch == ${BST_CHECKED}
     ReadRegStr $0 HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
     ${If} $0 == '"$INSTDIR\gpui-proxy.exe"'
@@ -323,6 +393,7 @@ Section "Uninstall"
   Delete "$DESKTOP\gpui-proxy.lnk"
 
   Delete "$INSTDIR\gpui-proxy.exe"
+  Delete "$INSTDIR\gpui-proxy-service-setup.exe"
   Delete "$INSTDIR\resources\core\mihomo.exe"
   Delete "$INSTDIR\resources\core\geoip.metadb"
   Delete "$INSTDIR\resources\core\geosite.dat"

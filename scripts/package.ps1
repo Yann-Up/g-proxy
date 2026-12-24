@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-Builds, verifies, and packages gpui-proxy (ordinary-user P2 NSIS installer).
+Builds, verifies, and packages gpui-proxy (ordinary-user P2 NSIS installer) and the elevated
+P3 service installer gpui-proxy-service-setup.exe (bundled beside gpui-proxy.exe).
 
 .DESCRIPTION
 - Uses existing resources/core files when present; mihomo.exe must match the pinned SHA-256 from
@@ -13,6 +14,9 @@ Builds, verifies, and packages gpui-proxy (ordinary-user P2 NSIS installer).
   verifies its pinned SHA-256 before extracting, and runs it without installing anything on the machine.
 - Checks installer size against 45 MiB (47,185,920 bytes), verifies PE and NSIS markers without
   executing the installer, and writes build-info.json + SHA256SUMS.txt for audit.
+- Builds separate elevated gpui-proxy-service-setup.exe (NSIS RequestExecutionLevel admin, embeds
+  service-setup.ps1 + service manifest with verified hashes) and bundles it beside gpui-proxy.exe
+  in the P2 installer so the UI's default sibling installer lookup finds it.
 - Never installs or uninstalls anything on the machine.
 
 .PARAMETER Configuration
@@ -20,6 +24,9 @@ Release (default) or Debug cargo profile.
 
 .PARAMETER BinaryPath
 Use an existing gpui-proxy.exe binary instead of building with cargo.
+
+.PARAMETER ServiceBinaryPath
+Use an existing gpui-proxy-service.exe binary instead of building with cargo (or finding it in target).
 
 .PARAMETER SkipBuild
 Use target/<Configuration>/gpui-proxy.exe without running cargo build.
@@ -60,7 +67,8 @@ param(
     [switch]$VerifyOnly,
     [string]$InstallerPath = '',
     [switch]$SelfTest,
-    [string]$NsZipPath = ''
+    [string]$NsZipPath = '',
+    [string]$ServiceBinaryPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -351,8 +359,23 @@ if ($VerifyOnly) {
     $buildInfoPath = Join-Path (Split-Path -Parent $targetInstaller) 'build-info.json'
     if (Test-Path -LiteralPath $buildInfoPath -PathType Leaf) {
         $buildInfo = Get-Content -LiteralPath $buildInfoPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -ne $buildInfo.installerSha256 -and ([string]$buildInfo.installerSha256).ToLowerInvariant() -ne $info.Sha256) {
+        $targetLeaf = Split-Path -Leaf $targetInstaller
+        $isServiceTarget = ($null -ne $buildInfo.PSObject.Properties['serviceInstallerFile'] -and $buildInfo.serviceInstallerFile -and $targetLeaf -eq [string]$buildInfo.serviceInstallerFile)
+        if ($isServiceTarget) {
+            if ($null -ne $buildInfo.serviceInstallerSha256 -and ([string]$buildInfo.serviceInstallerSha256).ToLowerInvariant() -ne $info.Sha256) {
+                throw "Service installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
+            }
+        } elseif ($null -ne $buildInfo.installerSha256 -and ([string]$buildInfo.installerSha256).ToLowerInvariant() -ne $info.Sha256) {
             throw "Installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
+        }
+        if (-not $isServiceTarget -and $null -ne $buildInfo.PSObject.Properties['serviceInstallerFile'] -and $buildInfo.serviceInstallerFile) {
+            $siblingService = Join-Path (Split-Path -Parent $targetInstaller) ([string]$buildInfo.serviceInstallerFile)
+            if (Test-Path -LiteralPath $siblingService -PathType Leaf) {
+                $sibHash = Get-Sha256Hex $siblingService
+                if ($null -ne $buildInfo.serviceInstallerSha256 -and ([string]$buildInfo.serviceInstallerSha256).ToLowerInvariant() -ne $sibHash) {
+                    throw "Bundled service installer gpui-proxy-service-setup.exe SHA-256 does not match build-info.json."
+                }
+            }
         }
     }
 
@@ -490,12 +513,90 @@ try {
         Copy-Item -LiteralPath $existingExe -Destination $stageAppExe -Force
     }
 
+    $stageServiceExe = Join-Path $stageAppDir 'gpui-proxy-service.exe'
+    if (-not [string]::IsNullOrWhiteSpace($ServiceBinaryPath)) {
+        if (-not (Test-Path -LiteralPath $ServiceBinaryPath -PathType Leaf)) {
+            throw "Specified -ServiceBinaryPath not found: $ServiceBinaryPath"
+        }
+        Copy-Item -LiteralPath $ServiceBinaryPath -Destination $stageServiceExe -Force
+    } else {
+        $existingServiceExe = Join-Path $targetDir "$($Configuration.ToLowerInvariant())\gpui-proxy-service.exe"
+        if (-not $SkipBuild) {
+            $svcCargoArgs = @('build', '--locked', '-p', 'gpui-proxy-service')
+            if ($Configuration -eq 'Release') { $svcCargoArgs += '--release' }
+            $oldSvcPath = $env:PATH
+            try {
+                $env:PATH = Get-SanitizedBuildPath
+                if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
+                    throw "cargo.exe was not found on PATH for building gpui-proxy-service."
+                }
+                Write-Host "Running cargo $($svcCargoArgs -join ' ')..."
+                & cargo.exe @svcCargoArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "cargo build gpui-proxy-service failed with exit code $LASTEXITCODE."
+                }
+            } finally {
+                $env:PATH = $oldSvcPath
+            }
+        }
+        if (-not (Test-Path -LiteralPath $existingServiceExe -PathType Leaf)) {
+            throw "Expected gpui-proxy-service.exe not found at $existingServiceExe (build gpui-proxy-service or pass -ServiceBinaryPath)."
+        }
+        Copy-Item -LiteralPath $existingServiceExe -Destination $stageServiceExe -Force
+    }
+
+    $svcCoreSha = $manifestFiles['mihomo.exe'].sha256
+    if ($svcCoreSha -ne $pinnedExeSha256) {
+        throw "Service core mihomo.exe hash $svcCoreSha does not match pinned core hash $pinnedExeSha256."
+    }
+    $serviceManifestPath = Join-Path $StageRoot 'service-manifest.json'
+    $serviceManifestObj = [ordered]@{
+        schemaVersion     = 1
+        serviceVersion    = $Version
+        mihomoVersion     = $mihomoVersion
+        pinnedCoreSha256  = $pinnedExeSha256
+        serviceName       = 'gpui-proxy-service'
+        files             = [ordered]@{
+            'gpui-proxy-service.exe' = [ordered]@{ sha256 = (Get-Sha256Hex $stageServiceExe); size = [int64](Get-Item -LiteralPath $stageServiceExe).Length }
+            'mihomo.exe'            = [ordered]@{ sha256 = $svcCoreSha; size = [int64]$manifestFiles['mihomo.exe'].size }
+        }
+    }
+    [System.IO.File]::WriteAllText($serviceManifestPath, ($serviceManifestObj | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+
     $iconPath = Join-Path $StageRoot 'gpui-proxy.ico'
     $hasIcon = New-AppIcon -RepoRoot $RepoRoot -IcoPath $iconPath
 
     $makensis = Resolve-Makensis -ExplicitPath $MakensisPath -StageRoot $StageRoot -OfflineMode ([bool]$Offline) -LocalZipPath $NsZipPath
     $nsVersionText = (& $makensis /VERSION 2>&1 | Out-String).Trim()
     Write-Host "Using $makensis ($nsVersionText)"
+
+    $stageServiceSetupExe = Join-Path $StageRoot 'gpui-proxy-service-setup.exe'
+    $serviceSetupName = 'gpui-proxy-service-setup.exe'
+    $serviceSetupOut = Join-Path $OutputDir $serviceSetupName
+    $svcDefines = [ordered]@{
+        APP_VERSION            = $Version
+        APP_VI_VERSION         = (Get-ViVersion $Version)
+        MIHOMO_VERSION         = $mihomoVersion
+        SERVICE_EXE_PATH       = $stageServiceExe
+        SERVICE_MANIFEST_PATH  = $serviceManifestPath
+        SERVICE_SCRIPT_PATH    = (Join-Path $RepoRoot 'packaging\service-setup.ps1')
+        FETCH_CORE_SCRIPT_PATH = (Join-Path $RepoRoot 'scripts\fetch-core.ps1')
+        OUT_FILE               = $stageServiceSetupExe
+    }
+    if ($hasIcon) { $svcDefines['ICON_PATH'] = $iconPath }
+    $svcConfigLines = @()
+    foreach ($k in $svcDefines.Keys) { $svcConfigLines += ('!define {0} "{1}"' -f $k, (ConvertTo-NsDefineString $svcDefines[$k])) }
+    $svcConfigPath = Join-Path $StageRoot 'service-nsis-config.nsh'
+    [System.IO.File]::WriteAllLines($svcConfigPath, $svcConfigLines, (New-Object System.Text.UTF8Encoding($true)))
+    $svcNsiScript = Join-Path $RepoRoot 'packaging\nsis\gpui-proxy-service-setup.nsi'
+    $svcNsisLog = Join-Path $OutputDir 'makensis-service.log'
+    Write-Host "Compiling elevated service NSIS installer -> $serviceSetupOut"
+    & $makensis /WX /V3 "/DCONFIG_NSH=$svcConfigPath" $svcNsiScript 2>&1 | Tee-Object -FilePath $svcNsisLog
+    if ($LASTEXITCODE -ne 0) {
+        throw "service makensis failed with exit code $LASTEXITCODE (see $svcNsisLog)."
+    }
+    $serviceVerified = Test-InstallerArtifact -Path $stageServiceSetupExe -CheckSize:$false
+    Copy-Item -LiteralPath $stageServiceSetupExe -Destination $serviceSetupOut -Force
 
     $installerName = "gpui-proxy-$Version-win-x64.exe"
     $outFile = Join-Path $OutputDir $installerName
@@ -511,6 +612,8 @@ try {
         CORE_MANIFEST_PATH   = $manifestPath
         SYNC_SCRIPT_PATH     = (Join-Path $RepoRoot 'packaging\sync-core.ps1')
         PROCESS_SCRIPT_PATH  = (Join-Path $RepoRoot 'packaging\process-control.ps1')
+        SERVICE_SETUP_EXE_PATH         = $stageServiceSetupExe
+        SERVICE_UNINSTALL_SCRIPT_PATH  = (Join-Path $RepoRoot 'packaging\service-uninstall.ps1')
         OUT_FILE             = $outFile
     }
     if ($hasIcon) { $defines['ICON_PATH'] = $iconPath }
@@ -549,12 +652,22 @@ try {
         sizeLimitPassed   = ($verified.Bytes -le $MaxInstallerBytes)
         installerSha256   = $verified.Sha256
         bundledSha256     = $bundledHashes
+        serviceInstallerFile   = $serviceSetupName
+        serviceInstallerBytes  = $serviceVerified.Bytes
+        serviceInstallerMiB    = $serviceVerified.MiB
+        serviceInstallerSha256 = $serviceVerified.Sha256
+        serviceBundledSha256   = [ordered]@{
+            'gpui-proxy-service.exe' = (Get-Sha256Hex $stageServiceExe)
+            'mihomo.exe'            = $svcCoreSha
+        }
         generatedUtc      = [DateTime]::UtcNow.ToString('o')
     }
     $buildInfoJson = $buildInfo | ConvertTo-Json -Depth 6
     [System.IO.File]::WriteAllText((Join-Path $OutputDir 'build-info.json'), $buildInfoJson, (New-Object System.Text.UTF8Encoding($false)))
     Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $OutputDir 'core-manifest.json') -Force
-    [System.IO.File]::WriteAllText((Join-Path $OutputDir 'SHA256SUMS.txt'), "$($verified.Sha256)  $installerName`r`n", [Text.Encoding]::ASCII)
+    Copy-Item -LiteralPath $serviceManifestPath -Destination (Join-Path $OutputDir 'service-manifest.json') -Force
+    $sumsText = "$($verified.Sha256)  $installerName`r`n$($serviceVerified.Sha256)  $serviceSetupName`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $OutputDir 'SHA256SUMS.txt'), $sumsText, [Text.Encoding]::ASCII)
 
     [Console]::Out.WriteLine("PACKAGE_BUILD_OK path=$($verified.Path) bytes=$($verified.Bytes) mib=$($verified.MiB) maxBytes=$MaxInstallerBytes sha256=$($verified.Sha256)")
 
