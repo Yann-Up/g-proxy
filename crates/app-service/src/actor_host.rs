@@ -2520,59 +2520,152 @@ impl ActorState {
     pub(super) async fn run_unresolved_switch_shutdown_cleanup(&mut self) -> ShutdownReport {
         self.snapshot.phase = ActorPhase::ShuttingDown;
         self.reset_transient_runtime_for_shutdown();
-        let mut errors = Vec::new();
-        let mut local_stopped = true;
-        if let Some(local) = self.local_core.clone() {
-            if let Err(err) = local.stop().await
-                && !matches!(err, SupervisorError::NotRunning)
-            {
-                local_stopped = false;
-                errors.push(AppError::from_supervisor(
-                    &err,
-                    &self.settings.controller_secret,
-                ));
-            }
-            if matches!(local.status().state, CoreState::Running { .. }) {
-                local_stopped = false;
-            }
+        if let Ok(Some(disk_record)) =
+            parse_host_switch(&read_ui_state_map(self.ui_state_path()).unwrap_or_default())
+        {
+            self.host_switch = Some(disk_record);
+            self.snapshot.host_switch = self.host_switch.clone();
         }
 
-        let service_stopped = self.confirm_service_stopped(true).await.is_ok();
-        let sysproxy_restored = if service_stopped {
-            self.restore_owned_system_proxy(&mut errors).await
+        let mut errors = Vec::new();
+        let shutdown_budget = self
+            .options
+            .host_switch_timeout
+            .max(Duration::from_millis(100));
+        let (local_exit_confirmed, local_status_snapshot) = if let Some(local) =
+            self.local_core.clone().or_else(|| {
+                if self.active_host == HostKind::Local {
+                    self.core.clone()
+                } else {
+                    None
+                }
+            }) {
+            let stop_result = self.stop_local_with_budget(shutdown_budget).await;
+            let after = local.status();
+            let confirmed = match &stop_result {
+                Ok(()) => after.state == CoreState::Stopped && after.pid.is_none(),
+                Err(_) => Self::local_exit_confirmed(&after),
+            } && after.pid.is_none();
+            if !confirmed {
+                let stop_detail = match &stop_result {
+                    Ok(()) => format!("local status after stop was {:?}", after.state),
+                    Err(err) => err.message.clone(),
+                };
+                errors.push(AppError::new(
+                        AppErrorKind::HostSwitchFailed,
+                        format!(
+                            "unresolved-switch shutdown could not confirm local process exit (state {:?}, pid {:?}): {stop_detail}; retaining settings flags and host_switch",
+                            after.state, after.pid
+                        ),
+                    ));
+            }
+            (
+                confirmed,
+                Some(CoreStatusSnapshot::from_core_status(
+                    &after,
+                    &self.settings.controller_secret,
+                )),
+            )
+        } else {
+            (true, None)
+        };
+
+        let service_stopped = match self.confirm_service_stopped(true).await {
+            Ok(_) => true,
+            Err(err) => {
+                errors.push(AppError::new(
+                    AppErrorKind::HostSwitchFailed,
+                    format!(
+                        "unresolved-switch shutdown could not confirm service stopped: {}",
+                        err.message
+                    ),
+                ));
+                false
+            }
+        };
+
+        let sides_exit_confirmed = local_exit_confirmed && service_stopped;
+        let mut proxy_errors = Vec::new();
+        let sysproxy_restored = if sides_exit_confirmed {
+            self.restore_owned_system_proxy(&mut proxy_errors).await
         } else {
             false
         };
-        if sysproxy_restored {
-            let mut settings = self.settings.clone();
-            settings.system_proxy_enabled = false;
-            set_tun_enabled_setting(&mut settings, false);
-            if let Err(e) = self.settings_store.save(&settings) {
-                errors.push(AppError::from_store(&e, &self.settings.controller_secret));
-            } else {
-                self.settings = settings;
+        errors.extend(proxy_errors);
+        let proxy_coordinated = sides_exit_confirmed && sysproxy_restored;
+
+        let mut settings_saved = false;
+        if proxy_coordinated {
+            match self.settings_store.load() {
+                Ok(mut settings) => {
+                    settings.system_proxy_enabled = false;
+                    set_tun_enabled_setting(&mut settings, false);
+                    match self.settings_store.save(&settings) {
+                        Ok(()) => {
+                            self.settings = settings;
+                            settings_saved = true;
+                        }
+                        Err(e) => {
+                            errors.push(AppError::from_store(&e, &self.settings.controller_secret))
+                        }
+                    }
+                }
+                Err(e) => errors.push(AppError::from_store(&e, &self.settings.controller_secret)),
+            }
+        } else {
+            self.reload_settings_best_effort();
+        }
+
+        let mut cleared = false;
+        if settings_saved && errors.is_empty() {
+            match self.clear_host_switch() {
+                Ok(()) => cleared = true,
+                Err(err) => errors.push(err),
             }
         }
-        let pre_clean = local_stopped && service_stopped && sysproxy_restored && errors.is_empty();
-        if pre_clean {
-            if let Err(err) = self.clear_host_switch() {
-                errors.push(err);
-            }
-        } else if !service_stopped {
-            errors.push(AppError::new(
-                AppErrorKind::HostSwitchFailed,
-                "could not confirm service core stopped during host-switch shutdown",
-            ));
+        self.host_ownership_unconfirmed = !cleared;
+        let pre_clean = proxy_coordinated
+            && settings_saved
+            && cleared
+            && local_exit_confirmed
+            && service_stopped
+            && errors.is_empty();
+        let write_clean_res = self.write_last_exit_clean(pre_clean);
+        if let Err(err) = write_clean_res {
+            errors.push(err);
         }
-        let _ = self.write_last_exit_clean(pre_clean);
+        let clean_exit = pre_clean && errors.is_empty();
+        if clean_exit {
+            self.recoverable_error = None;
+            self.adoption_failure_recorded = false;
+        } else if let Some(first) = errors.first() {
+            let mut recoverable = first.clone();
+            if recoverable.message.is_empty() {
+                recoverable.message = "unresolved host switch cleanup did not complete".to_string();
+            }
+            self.recoverable_error = Some(RecoverableErrorSnapshot {
+                kind: recoverable.kind,
+                message: redact_text(&recoverable.message, &[&self.settings.controller_secret]),
+                recoverable: true,
+                target_host: self.host_switch.as_ref().map(|r| r.to_host),
+            });
+        }
+
         self.refresh_settings_snapshot();
-        self.refresh_core_snapshot();
         self.refresh_sysproxy_snapshot();
+        if let Some(local_snap) = local_status_snapshot
+            && !local_exit_confirmed
+            && self.active_host == HostKind::Local
+        {
+            self.snapshot.core = local_snap;
+        } else {
+            self.refresh_core_snapshot();
+        }
         self.refresh_host_snapshots();
         ShutdownReport {
-            core_stopped: local_stopped && service_stopped,
-            sysproxy_restored,
-            clean_exit: pre_clean && errors.is_empty(),
+            core_stopped: local_exit_confirmed && service_stopped,
+            sysproxy_restored: proxy_coordinated,
+            clean_exit,
             errors,
         }
     }

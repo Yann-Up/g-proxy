@@ -42,6 +42,7 @@ enum StopFailureKind {
     Crashed,
     Stopping,
     Restarting,
+    StalePidNotRunning,
 }
 
 struct LocalSim {
@@ -140,24 +141,41 @@ fn simulate_local_stop_failure(l: &mut LocalSim, world: &Arc<Mutex<World>>) -> S
             .unwrap_or_else(|| Uuid::new_v4().to_string()),
     };
     let pid = l.status.pid.unwrap_or(66_000);
-    l.status.state = match l.stop_failure_state {
-        StopFailureKind::Crashed => CoreState::Crashed {
-            last_core_generation: Some(core_gen_str),
-        },
-        StopFailureKind::Stopping => CoreState::Stopping {
-            core_generation: core_gen_str,
-        },
-        StopFailureKind::Restarting => CoreState::Restarting {
-            core_generation: core_gen_str,
-            attempt: 1,
-        },
+    let err = match l.stop_failure_state {
+        StopFailureKind::Crashed => {
+            l.status.state = CoreState::Crashed {
+                last_core_generation: Some(core_gen_str),
+            };
+            SupervisorError::CleanupFailed {
+                detail: format!("injected local stop timeout with live pid {pid}"),
+            }
+        }
+        StopFailureKind::Stopping => {
+            l.status.state = CoreState::Stopping {
+                core_generation: core_gen_str,
+            };
+            SupervisorError::CleanupFailed {
+                detail: format!("injected local stop timeout with live pid {pid}"),
+            }
+        }
+        StopFailureKind::Restarting => {
+            l.status.state = CoreState::Restarting {
+                core_generation: core_gen_str,
+                attempt: 1,
+            };
+            SupervisorError::CleanupFailed {
+                detail: format!("injected local stop timeout with live pid {pid}"),
+            }
+        }
+        StopFailureKind::StalePidNotRunning => {
+            l.status.state = CoreState::Stopped;
+            SupervisorError::NotRunning
+        }
     };
     l.status.pid = Some(pid);
     l.status.desired_running = false;
     world.lock().unwrap().local_running = true;
-    SupervisorError::CleanupFailed {
-        detail: format!("injected local stop timeout with live pid {pid}"),
-    }
+    err
 }
 
 fn write_mock_committed(
@@ -2463,4 +2481,106 @@ async fn bootstrap_compensation_proxy_failure_does_not_persist_false_mode_flags(
         crate::SystemProxyOwnership::Unowned
     );
     assert!(!handle.snapshot().tun.enabled);
+}
+
+fn attach_host_switch_preserving_ui_state(paths: &AppPaths, record: &HostSwitchRecord) {
+    let path = paths.root().join("ui-state.json");
+    let mut map: serde_json::Map<String, Value> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    map.insert(
+        "host_switch".to_string(),
+        serde_json::to_value(record).unwrap(),
+    );
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&Value::Object(map)).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unresolved_switch_shutdown_live_pid_and_notrunning_stale_pid_retain_flags_and_switch_until_retry()
+ {
+    for kind in [
+        StopFailureKind::Crashed,
+        StopFailureKind::StalePidNotRunning,
+    ] {
+        let (_tmp, paths, world, local, service, _sim) = fixture_env();
+        let mut opts = base_options(&paths, &local, &service, &world);
+        opts.host_switch_timeout = Duration::from_millis(150);
+        opts.service_poll_interval = Duration::from_secs(30);
+        let handle = spawn_opts(opts).await;
+
+        let local_initial = handle.start_core().await.unwrap();
+        let local_pid = local_initial.pid.unwrap();
+        handle.set_system_proxy(true).await.unwrap();
+        set_tun_setting_file(&paths, "tun_enabled", json!(true));
+
+        {
+            let mut l = local.local.lock().unwrap();
+            l.fail_stops = u64::MAX;
+            l.stop_failure_state = kind;
+        }
+        let record = HostSwitchRecord {
+            operation_id: Uuid::new_v4().to_string(),
+            from_host: HostKind::Local,
+            to_host: HostKind::Service,
+            phase: HostSwitchPhase::Prepared,
+            prev_system_proxy_enabled: true,
+        };
+        attach_host_switch_preserving_ui_state(&paths, &record);
+
+        let report1 = handle.shutdown().await.unwrap();
+        assert!(!report1.clean_exit, "{kind:?}: {report1:?}");
+        assert!(!report1.core_stopped, "{kind:?}: {report1:?}");
+        assert!(!report1.sysproxy_restored, "{kind:?}: {report1:?}");
+        assert!(!report1.errors.is_empty());
+
+        let disk = SettingsStore::from_paths(paths.clone()).load().unwrap();
+        assert!(
+            disk.system_proxy_enabled,
+            "{kind:?}: must not persist system_proxy_enabled=false before confirmed local exit"
+        );
+        assert!(
+            tun_enabled_setting(&disk),
+            "{kind:?}: must not persist tun_enabled=false"
+        );
+        let ui1 = ui_state_json(&paths);
+        assert!(
+            ui1["host_switch"].is_object(),
+            "{kind:?}: host_switch retained"
+        );
+        assert_eq!(ui1["last_exit_clean"], json!(false));
+
+        let snap1 = handle.snapshot();
+        assert!(snap1.host_switch.is_some());
+        assert!(snap1.tun.enabled);
+        assert!(snap1.settings.system_proxy_enabled);
+        assert_eq!(snap1.core.pid, Some(local_pid));
+        assert!(snap1.recoverable_error.is_some());
+        assert!(local.local.lock().unwrap().status.pid.is_some());
+        assert_eq!(
+            world.lock().unwrap().proxy.proxy_enable,
+            Some(RegistryValue::Dword(1))
+        );
+
+        // A second shutdown attempt while the fault persists remains non-clean and idempotent.
+        let report_again = handle.shutdown().await.unwrap();
+        assert!(!report_again.clean_exit && !report_again.core_stopped);
+        assert!(tun_enabled_setting(
+            &SettingsStore::from_paths(paths.clone()).load().unwrap()
+        ));
+        assert!(ui_state_json(&paths)["host_switch"].is_object());
+
+        // Fault clears -> retry confirms exit, coordinates service/proxy, writes false flags and clears.
+        local.local.lock().unwrap().fail_stops = 0;
+        let report2 = handle.shutdown().await.unwrap();
+        assert!(report2.clean_exit, "{kind:?}: {report2:?}");
+        assert!(report2.core_stopped && report2.sysproxy_restored && report2.errors.is_empty());
+        assert_eq!(ui_state_json(&paths)["host_switch"], Value::Null);
+        assert_eq!(ui_state_json(&paths)["last_exit_clean"], json!(true));
+        let disk2 = SettingsStore::from_paths(paths.clone()).load().unwrap();
+        assert!(!disk2.system_proxy_enabled && !tun_enabled_setting(&disk2));
+        assert_eq!(world.lock().unwrap().proxy.proxy_enable, None);
+    }
 }
