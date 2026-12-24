@@ -415,15 +415,7 @@ impl ActorState {
                                 | ServiceCoreState::Restarting
                         ))
                 {
-                    let local_running = self
-                        .local_core
-                        .as_ref()
-                        .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }));
-                    if local_running {
-                        let _ = self.stop_local_for_switch().await;
-                    }
-                    let _ = self.close_system_proxy_for_switch().await;
-                    if self.install_service_backend(st.clone()).is_ok() {
+                    if self.adopt_service_host_fail_closed(st).await.is_ok() {
                         self.push_notification(
                             NotificationLevel::Warning,
                             "检测到服务内核正在运行或恢复，已切换到服务传输并保持系统代理关闭",
@@ -483,9 +475,19 @@ impl ActorState {
         let last_err: AppError = loop {
             match self.fetch_service_status_once().await {
                 Ok(st) => {
-                    self.host_ownership_unconfirmed = self.host_switch.is_some();
-                    if self.host_switch.is_none() {
-                        self.host_ownership_unconfirmed = false;
+                    if self.active_host == HostKind::Local
+                        && self.host_switch.is_none()
+                        && (st.desired_running
+                            || matches!(
+                                st.state,
+                                ServiceCoreState::Starting
+                                    | ServiceCoreState::Running
+                                    | ServiceCoreState::Restarting
+                            ))
+                    {
+                        self.adopt_service_host_fail_closed(st.clone()).await?;
+                    } else {
+                        self.host_ownership_unconfirmed = self.host_switch.is_some();
                     }
                     if self.active_host == HostKind::Service
                         && st.state == ServiceCoreState::Running
@@ -545,10 +547,25 @@ impl ActorState {
         }
         match self.fetch_service_status_once().await {
             Ok(st) => {
-                self.host_ownership_unconfirmed = false;
+                if self.active_host == HostKind::Local
+                    && self.host_switch.is_none()
+                    && (st.desired_running
+                        || matches!(
+                            st.state,
+                            ServiceCoreState::Starting
+                                | ServiceCoreState::Running
+                                | ServiceCoreState::Restarting
+                        ))
+                {
+                    self.adopt_service_host_fail_closed(st).await?;
+                    self.refresh_host_snapshots();
+                    self.publish();
+                    return Ok(());
+                }
                 if self.active_host == HostKind::Service {
                     self.install_service_backend(st)?;
                 }
+                self.host_ownership_unconfirmed = false;
                 self.refresh_host_snapshots();
                 self.publish();
                 Ok(())
@@ -642,9 +659,7 @@ impl ActorState {
                             | ServiceCoreState::Restarting
                     );
                 if service_active || tun_enabled_setting(&self.settings) {
-                    self.close_system_proxy_for_switch().await?;
-                    self.install_service_backend(st)?;
-                    self.host_ownership_unconfirmed = false;
+                    self.adopt_service_host_fail_closed(st).await?;
                 } else {
                     if let Some(local) = self.local_core.clone() {
                         self.install_local_backend_arc(local);
@@ -890,6 +905,147 @@ impl ActorState {
         Ok(())
     }
 
+    async fn close_system_proxy_with_retries(&mut self) -> Result<(), AppError> {
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match self.close_system_proxy_for_switch().await {
+                Ok(()) => {
+                    self.refresh_sysproxy_snapshot();
+                    return Ok(());
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    self.reload_settings_best_effort();
+                    self.refresh_sysproxy_snapshot();
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            AppError::new(
+                AppErrorKind::SystemProxyFailed,
+                "system proxy could not be confirmed disabled",
+            )
+        }))
+    }
+
+    fn local_exit_confirmed(st: &CoreStatus) -> bool {
+        st.pid.is_none() && matches!(st.state, CoreState::Stopped | CoreState::Crashed { .. })
+    }
+
+    fn record_adoption_error(&mut self, err: &AppError) {
+        let first = !self.adoption_failure_recorded;
+        self.adoption_failure_recorded = true;
+        self.host_ownership_unconfirmed = true;
+        let clean =
+            AppError::with_secrets(err.kind, &err.message, &[&self.settings.controller_secret]);
+        self.recoverable_error = Some(RecoverableErrorSnapshot {
+            kind: clean.kind,
+            message: clean.message.clone(),
+            recoverable: true,
+            target_host: None,
+        });
+        self.refresh_settings_snapshot();
+        self.refresh_host_snapshots();
+        if first {
+            self.push_notification(
+                NotificationLevel::Warning,
+                format!("服务宿主接管已拒绝并保持未决状态：{}", clean.message),
+                Some(clean.kind),
+                None,
+                None,
+                None,
+            );
+        }
+        self.publish();
+    }
+
+    async fn adopt_service_host_fail_closed(&mut self, st: ServiceStatus) -> Result<(), AppError> {
+        self.host_ownership_unconfirmed = true;
+        let stop_budget = self
+            .options
+            .host_switch_timeout
+            .min(Duration::from_secs(3))
+            .max(Duration::from_millis(100));
+        if let Err(stop_err) = self.stop_local_with_budget(stop_budget).await {
+            let proxy_note = match self.close_system_proxy_with_retries().await {
+                Ok(()) => String::new(),
+                Err(proxy_err) => format!(
+                    "; system proxy disable also failed (registry state kept unmasked): {}",
+                    proxy_err.message
+                ),
+            };
+            let err = AppError::new(
+                stop_err.kind,
+                format!(
+                    "local core exit is unconfirmed; refusing service adoption: {}{proxy_note}",
+                    stop_err.message
+                ),
+            );
+            self.record_adoption_error(&err);
+            return Err(err);
+        }
+        if let Err(proxy_err) = self.close_system_proxy_with_retries().await {
+            let err = AppError::new(
+                proxy_err.kind,
+                format!(
+                    "system proxy could not be safely disabled; refusing service adoption: {}",
+                    proxy_err.message
+                ),
+            );
+            self.record_adoption_error(&err);
+            return Err(err);
+        }
+        self.install_service_backend(st)?;
+        self.host_ownership_unconfirmed = false;
+        if self.adoption_failure_recorded {
+            self.adoption_failure_recorded = false;
+            if self.host_switch.is_none() {
+                self.recoverable_error = None;
+            }
+        }
+        self.refresh_host_snapshots();
+        self.publish();
+        Ok(())
+    }
+
+    pub(super) async fn handle_internal_sysproxy_mutex_block(&mut self, block_err: AppError) {
+        let mut errors = Vec::new();
+        let restored = self.restore_owned_system_proxy(&mut errors).await;
+        let mut proxy_err: Option<AppError> = if restored {
+            None
+        } else {
+            Some(errors.into_iter().next().unwrap_or_else(|| {
+                AppError::new(
+                    AppErrorKind::SystemProxyFailed,
+                    "app-owned system proxy could not be safely disabled after mutex block",
+                )
+            }))
+        };
+        if restored {
+            self.settings.system_proxy_enabled = false;
+            if let Err(e) = self.settings_store.save(&self.settings) {
+                proxy_err = Some(AppError::from_store(&e, &self.settings.controller_secret));
+            }
+        }
+        self.reload_settings_best_effort();
+        self.refresh_settings_snapshot();
+        self.refresh_sysproxy_snapshot();
+        let combined = match proxy_err {
+            Some(pe) => AppError::new(
+                AppErrorKind::SystemProxyFailed,
+                format!(
+                    "{}; system proxy disable failed: {}",
+                    block_err.message, pe.message
+                ),
+            ),
+            None => block_err,
+        };
+        self.record_recoverable_error(&combined, None);
+    }
+
     async fn confirm_service_stopped(
         &mut self,
         issue_initial_stop: bool,
@@ -962,6 +1118,14 @@ impl ActorState {
     }
 
     async fn stop_local_for_switch(&mut self) -> Result<(), AppError> {
+        let budget = self
+            .options
+            .host_switch_timeout
+            .max(Duration::from_millis(100));
+        self.stop_local_with_budget(budget).await
+    }
+
+    async fn stop_local_with_budget(&mut self, budget: Duration) -> Result<(), AppError> {
         let backend = self.local_core.clone().or_else(|| {
             if self.active_host == HostKind::Local {
                 self.core.clone()
@@ -972,44 +1136,73 @@ impl ActorState {
         let Some(backend) = backend else {
             return Ok(());
         };
-        let status = backend.status();
-        if matches!(status.state, CoreState::Stopped) && status.pid.is_none() {
-            if self.active_host == HostKind::Local {
-                self.refresh_core_snapshot();
-            }
-            return Ok(());
-        }
-        let (res, events) = run_with_core_events(Some(backend.events()), backend.stop()).await;
-        let _ = events;
-        let after = backend.status();
+        let budget = budget.max(Duration::from_millis(50));
+        let deadline = TokioInstant::now() + budget;
         let secret = self.settings.controller_secret.clone();
-        match res {
-            Ok(st) if matches!(st.state, CoreState::Stopped) && st.pid.is_none() => {
+        let last_err: AppError = loop {
+            let current = backend.status();
+            if current.state == CoreState::Stopped && current.pid.is_none() {
                 let rx = backend.events();
                 self.drain_core_receiver(&rx);
                 if self.active_host == HostKind::Local {
-                    self.snapshot.core = CoreStatusSnapshot::from_core_status(&st, &secret);
+                    self.snapshot.core = CoreStatusSnapshot::from_core_status(&current, &secret);
                 }
                 self.reconcile_streams_and_polling().await;
-                Ok(())
+                return Ok(());
             }
-            Ok(st) if matches!(after.state, CoreState::Stopped) && after.pid.is_none() => {
-                let _ = st;
+
+            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            let call_budget = remaining
+                .min(Duration::from_secs(5))
+                .max(Duration::from_millis(10));
+            let call_result = tokio::time::timeout(call_budget, backend.stop()).await;
+            let after = backend.status();
+            if after.state == CoreState::Stopped && after.pid.is_none() {
+                let rx = backend.events();
+                self.drain_core_receiver(&rx);
                 if self.active_host == HostKind::Local {
                     self.snapshot.core = CoreStatusSnapshot::from_core_status(&after, &secret);
                 }
-                Ok(())
+                self.reconcile_streams_and_polling().await;
+                return Ok(());
             }
-            Ok(st) => Err(AppError::new(
-                AppErrorKind::HostSwitchFailed,
-                format!(
-                    "local core did not stop cleanly (state {:?}, pid {:?})",
-                    st.state, st.pid
+
+            let attempt_err = match call_result {
+                Ok(Ok(st)) => AppError::new(
+                    AppErrorKind::HostSwitchFailed,
+                    format!(
+                        "local core stop unconfirmed: state {:?}, pid {:?} still present or not Stopped",
+                        st.state, after.pid
+                    ),
                 ),
-            )),
-            Err(err) if matches!(err, SupervisorError::NotRunning) && after.pid.is_none() => Ok(()),
-            Err(err) => Err(AppError::from_supervisor(&err, &secret)),
+                Ok(Err(SupervisorError::NotRunning)) => AppError::new(
+                    AppErrorKind::HostSwitchFailed,
+                    format!(
+                        "local core NotRunning but exit state unconfirmed (pid {:?})",
+                        after.pid
+                    ),
+                ),
+                Ok(Err(err)) => AppError::from_supervisor(&err, &secret),
+                Err(_) => AppError::new(
+                    AppErrorKind::HostSwitchFailed,
+                    format!("timed out stopping local core (pid {:?})", after.pid),
+                ),
+            };
+
+            if TokioInstant::now() >= deadline {
+                break attempt_err;
+            }
+            let sleep_for = self
+                .switch_poll_interval()
+                .min(deadline.saturating_duration_since(TokioInstant::now()));
+            tokio::time::sleep(sleep_for).await;
+        };
+        let after = backend.status();
+        if self.active_host == HostKind::Local {
+            self.snapshot.core = CoreStatusSnapshot::from_core_status(&after, &secret);
         }
+        self.reconcile_streams_and_polling().await;
+        Err(last_err)
     }
 
     pub(super) async fn switch_tun_inner(
@@ -1591,9 +1784,19 @@ impl ActorState {
             {
                 Ok(st) if matches!(st.state, CoreState::Running { .. }) => {
                     self.drain_core_receiver(&local.events());
+                    if let Err(proxy_err) = self.close_system_proxy_with_retries().await {
+                        let err = AppError::new(
+                            proxy_err.kind,
+                            format!(
+                                "{}; proxy coordination failed during rollback ({}); retaining host_switch",
+                                reason.message, proxy_err.message
+                            ),
+                        );
+                        self.record_recoverable_error(&err, Some(record.to_host));
+                        return Err(err);
+                    }
                     self.coordinate_local_commit_settings(&st, None, false)?;
                     self.install_local_backend_arc(local);
-                    self.close_system_proxy_for_switch().await?;
 
                     let mut proxy_error = None;
                     if record.prev_system_proxy_enabled
@@ -1601,10 +1804,27 @@ impl ActorState {
                             .set_system_proxy_inner_with_permission(true, true)
                             .await
                     {
-                        proxy_error = Some(err);
-                        let _ = self
+                        match self
                             .set_system_proxy_inner_with_permission(false, true)
-                            .await;
+                            .await
+                        {
+                            Ok(()) => proxy_error = Some(err),
+                            Err(off_err) => {
+                                self.settings.system_proxy_enabled = true;
+                                let _ = self.settings_store.save(&self.settings);
+                                self.reload_settings_best_effort();
+                                self.refresh_sysproxy_snapshot();
+                                let combined = AppError::new(
+                                    AppErrorKind::SystemProxyFailed,
+                                    format!(
+                                        "{}; prior system proxy reapply failed ({}) and disable failed ({}); retaining host_switch",
+                                        reason.message, err.message, off_err.message
+                                    ),
+                                );
+                                self.record_recoverable_error(&combined, Some(record.to_host));
+                                return Err(combined);
+                            }
+                        }
                     }
                     self.clear_host_switch()?;
                     let detail = match &proxy_error {
@@ -1650,6 +1870,17 @@ impl ActorState {
             {
                 let _ = temp.stop().await;
             }
+            if let Err(proxy_err) = self.close_system_proxy_with_retries().await {
+                let err = AppError::new(
+                    proxy_err.kind,
+                    format!(
+                        "{}; proxy disable failed while keeping service host ({}); retaining host_switch",
+                        reason.message, proxy_err.message
+                    ),
+                );
+                self.record_recoverable_error(&err, Some(record.to_host));
+                return Err(err);
+            }
             let mut settings = self
                 .settings_store
                 .load()
@@ -1661,7 +1892,6 @@ impl ActorState {
                 .save(&settings)
                 .map_err(|e| AppError::from_store(&e, &secret))?;
             self.settings = settings;
-            self.close_system_proxy_for_switch().await?;
             self.install_service_backend(st)?;
             self.clear_host_switch()?;
             let combined = AppError::new(
@@ -1689,8 +1919,18 @@ impl ActorState {
             Ok(st) if matches!(st.state, CoreState::Running { .. }) => {
                 let rx = local.events();
                 self.drain_core_receiver(&rx);
+                if let Err(proxy_err) = self.close_system_proxy_with_retries().await {
+                    let err = AppError::new(
+                        AppErrorKind::SystemProxyFailed,
+                        format!(
+                            "{}; local active restored but system proxy disable failed ({}); retaining host_switch and mode flags",
+                            reason.message, proxy_err.message
+                        ),
+                    );
+                    self.record_recoverable_error(&err, Some(record.to_host));
+                    return Err(err);
+                }
                 self.coordinate_local_commit_settings(&st, None, false)?;
-                self.close_system_proxy_for_switch().await?;
                 self.install_local_backend_arc(local);
                 self.clear_host_switch()?;
                 let combined = AppError::new(
@@ -1729,30 +1969,67 @@ impl ActorState {
         let local = match self.local_backend_handle() {
             Ok(local) => local,
             Err(err) => {
-                return Err(AppError::new(
+                let err = AppError::new(
                     reason.kind,
                     format!(
                         "{}; safe-stop backend unavailable: {}",
                         reason.message, err.message
                     ),
-                ));
+                );
+                self.record_recoverable_error(&err, Some(record.to_host));
+                return Err(err);
             }
         };
-        let stop_res = local.stop().await;
+        let local_budget = self
+            .options
+            .host_switch_timeout
+            .max(Duration::from_millis(100));
+        let stop_attempt = self.stop_local_with_budget(local_budget).await;
         let st = local.status();
-        if matches!(
-            st.state,
-            CoreState::Running { .. } | CoreState::Starting { .. }
-        ) {
-            return Err(AppError::new(
+        let confirmed_exit = match &stop_attempt {
+            Ok(()) => true,
+            Err(_) => Self::local_exit_confirmed(&st),
+        };
+        if !confirmed_exit {
+            let detail = match stop_attempt {
+                Ok(()) => format!("local status remains {:?}", st.state),
+                Err(stop_err) => stop_err.message,
+            };
+            let err = AppError::new(
                 reason.kind,
-                format!("local core could not be confirmed stopped ({stop_res:?})"),
-            ));
+                format!(
+                    "{}; local process exit is unconfirmed (state {:?}, pid {:?}, {}) — retaining host_switch{}",
+                    reason.message,
+                    st.state,
+                    st.pid,
+                    detail,
+                    extra.map(|e| format!(" ({e})")).unwrap_or_default()
+                ),
+            );
+            self.record_recoverable_error(&err, Some(record.to_host));
+            self.refresh_sysproxy_snapshot();
+            self.publish();
+            return Err(err);
         }
 
-        let _ = self
-            .set_system_proxy_inner_with_permission(false, true)
-            .await;
+        if let Err(proxy_err) = self.close_system_proxy_with_retries().await {
+            self.reload_settings_best_effort();
+            self.refresh_settings_snapshot();
+            self.refresh_sysproxy_snapshot();
+            let err = AppError::new(
+                AppErrorKind::SystemProxyFailed,
+                format!(
+                    "{}; system proxy could not be coordinated off ({}); retaining host_switch and prior persisted flags{}",
+                    reason.message,
+                    proxy_err.message,
+                    extra.map(|e| format!(" ({e})")).unwrap_or_default()
+                ),
+            );
+            self.record_recoverable_error(&err, Some(record.to_host));
+            self.publish();
+            return Err(err);
+        }
+
         let mut settings = self
             .settings_store
             .load()
@@ -1760,14 +2037,21 @@ impl ActorState {
         set_tun_enabled_setting(&mut settings, false);
         settings.system_proxy_enabled = false;
         let secret = self.settings.controller_secret.clone();
-        self.settings_store
-            .save(&settings)
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        if let Err(e) = self.settings_store.save(&settings) {
+            let err = AppError::from_store(&e, &secret);
+            self.record_recoverable_error(&err, Some(record.to_host));
+            return Err(err);
+        }
         self.settings = settings;
         self.install_local_backend_arc(local);
         self.snapshot.core = CoreStatusSnapshot::from_core_status(&st, &secret);
         self.snapshot.proxies = ProxiesSnapshot::default();
-        self.clear_host_switch()?;
+        if let Err(err) = self.clear_host_switch() {
+            self.record_recoverable_error(&err, Some(record.to_host));
+            return Err(err);
+        }
+        self.host_ownership_unconfirmed = false;
+        self.adoption_failure_recorded = false;
         let detail = extra
             .map(|e| format!("{}; {}; entered safe stopped state", reason.message, e))
             .unwrap_or_else(|| format!("{}; entered safe stopped state", reason.message));
@@ -1887,23 +2171,6 @@ impl ActorState {
         self.refresh_host_snapshots();
         self.publish();
         Ok(())
-    }
-
-    pub(super) fn system_proxy_blocked_sync(&self) -> bool {
-        self.active_host == HostKind::Service
-            || self.host_switch.is_some()
-            || self.persisted_host_switch_present()
-            || self.service_status_cache.as_ref().is_some_and(|st| {
-                st.desired_running
-                    || st.pid.is_some()
-                    || matches!(
-                        st.state,
-                        ServiceCoreState::Running
-                            | ServiceCoreState::Starting
-                            | ServiceCoreState::Restarting
-                            | ServiceCoreState::Stopping
-                    )
-            })
     }
 
     pub(super) async fn ensure_system_proxy_mutex_allows(

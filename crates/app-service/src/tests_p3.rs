@@ -22,9 +22,10 @@ use service_ipc::{
 use uuid::Uuid;
 
 use crate::backend::{BoxFut, CoreBackend, ServiceClient, ServiceFut, ServiceUnitFut};
+use crate::host_switch::tun_enabled_setting;
 use crate::{
     AppActor, AppActorHandle, AppActorOptions, AppError, AppErrorKind, HostKind, HostSwitchPhase,
-    HostSwitchRecord,
+    HostSwitchRecord, SettingsPatch,
 };
 
 struct World {
@@ -33,6 +34,14 @@ struct World {
     double_core: bool,
     proxy: ProxySnapshot,
     proxy_writes: usize,
+    fail_proxy_writes_remaining: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StopFailureKind {
+    Crashed,
+    Stopping,
+    Restarting,
 }
 
 struct LocalSim {
@@ -43,6 +52,9 @@ struct LocalSim {
     apply_calls: usize,
     fail_starts: usize,
     fail_restarts: usize,
+    fail_stops: u64,
+    stop_failure_state: StopFailureKind,
+    proxy_fail_on_failed_start: Option<u64>,
     start_delay_ms: u64,
     last_inputs: Vec<CandidateInput>,
 }
@@ -109,6 +121,42 @@ fn local_running_status(
         controller_port: Some(settings.controller_port),
         version: Some("mock-mihomo".to_string()),
         last_error: None,
+    }
+}
+
+fn simulate_local_stop_failure(l: &mut LocalSim, world: &Arc<Mutex<World>>) -> SupervisorError {
+    l.fail_stops = l.fail_stops.saturating_sub(1);
+    let core_gen_str = match &l.status.state {
+        CoreState::Running { core_generation }
+        | CoreState::Starting { core_generation }
+        | CoreState::Restarting {
+            core_generation, ..
+        }
+        | CoreState::Stopping { core_generation } => core_generation.clone(),
+        _ => l
+            .status
+            .last_core_generation
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+    };
+    let pid = l.status.pid.unwrap_or(66_000);
+    l.status.state = match l.stop_failure_state {
+        StopFailureKind::Crashed => CoreState::Crashed {
+            last_core_generation: Some(core_gen_str),
+        },
+        StopFailureKind::Stopping => CoreState::Stopping {
+            core_generation: core_gen_str,
+        },
+        StopFailureKind::Restarting => CoreState::Restarting {
+            core_generation: core_gen_str,
+            attempt: 1,
+        },
+    };
+    l.status.pid = Some(pid);
+    l.status.desired_running = false;
+    world.lock().unwrap().local_running = true;
+    SupervisorError::CleanupFailed {
+        detail: format!("injected local stop timeout with live pid {pid}"),
     }
 }
 
@@ -200,6 +248,13 @@ impl CoreBackend for MockLocalBackend {
             let mut l = self.shared.local.lock().unwrap();
             if l.fail_starts > 0 {
                 l.fail_starts -= 1;
+                if let Some(faults) = l.proxy_fail_on_failed_start.take() {
+                    self.shared
+                        .world
+                        .lock()
+                        .unwrap()
+                        .fail_proxy_writes_remaining = faults;
+                }
                 l.status.state = CoreState::Stopped;
                 l.status.pid = None;
                 l.status.desired_running = false;
@@ -260,6 +315,9 @@ impl CoreBackend for MockLocalBackend {
         Box::pin(async move {
             let mut l = self.shared.local.lock().unwrap();
             l.restart_calls += 1;
+            if l.fail_stops > 0 {
+                return Err(simulate_local_stop_failure(&mut l, &self.shared.world));
+            }
             if l.fail_restarts > 0 {
                 l.fail_restarts -= 1;
                 l.status.state = CoreState::Stopped;
@@ -306,6 +364,9 @@ impl CoreBackend for MockLocalBackend {
         Box::pin(async move {
             let mut l = self.shared.local.lock().unwrap();
             l.stop_calls += 1;
+            if l.fail_stops > 0 {
+                return Err(simulate_local_stop_failure(&mut l, &self.shared.world));
+            }
             l.status.state = CoreState::Stopped;
             l.status.pid = None;
             l.status.desired_running = false;
@@ -753,6 +814,10 @@ impl ProxyBackend for InMemorySysproxy {
 
     fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
         let mut w = self.world.lock().unwrap();
+        if w.fail_proxy_writes_remaining > 0 {
+            w.fail_proxy_writes_remaining -= 1;
+            return Err(anyhow::anyhow!("injected sysproxy registry write failure"));
+        }
         w.proxy.set(key, value.clone());
         w.proxy_writes += 1;
         Ok(())
@@ -790,6 +855,7 @@ fn fixture_env() -> FixtureTuple {
         double_core: false,
         proxy: ProxySnapshot::default(),
         proxy_writes: 0,
+        fail_proxy_writes_remaining: 0,
     }));
     let (tx, rx) = async_channel::bounded(128);
     let local_mocks = LocalMocks {
@@ -802,6 +868,9 @@ fn fixture_env() -> FixtureTuple {
             apply_calls: 0,
             fail_starts: 0,
             fail_restarts: 0,
+            fail_stops: 0,
+            stop_failure_state: StopFailureKind::Crashed,
+            proxy_fail_on_failed_start: None,
             start_delay_ms: 30,
             last_inputs: Vec::new(),
         })),
@@ -1939,4 +2008,459 @@ async fn interrupted_target_operation_recovers_to_previous_local_without_reissui
     assert_eq!(sim.lock().unwrap().start_count, 0);
     assert!(!world.lock().unwrap().double_core);
     let _ = handle.shutdown().await;
+}
+
+fn service_start_cmd_fixture(paths: &AppPaths, op_id: Uuid, op_seq: u64) -> StartCoreCommand {
+    let s = SettingsStore::from_paths(paths.clone()).load().unwrap();
+    StartCoreCommand {
+        operation_id: op_id,
+        op_seq,
+        semantic_yaml: "proxies: []\nrules:\n  - MATCH,DIRECT\n".to_string(),
+        profile_id: None,
+        source_revision: None,
+        settings_revision: 1,
+        core_settings_snapshot: service_ipc::CoreSettingsSnapshot {
+            mixed_port: s.mixed_port,
+            controller_port: s.controller_port,
+            allow_lan: s.allow_lan,
+            mode: s.mode,
+            log_level: s.log_level,
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn poll_timer_local_stop_failure_with_live_pid_never_adopts_service_or_leaves_proxy_on() {
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.service_poll_interval = Duration::from_millis(30);
+    opts.host_switch_timeout = Duration::from_millis(120);
+    let handle = spawn_opts(opts).await;
+
+    let local_initial = handle.start_core().await.unwrap();
+    handle.set_system_proxy(true).await.unwrap();
+    assert_eq!(
+        handle.snapshot().system_proxy.ownership,
+        crate::SystemProxyOwnership::Applied
+    );
+    let local_pid = local_initial.pid.unwrap();
+
+    // Service core starts/recovers externally while local core is live; local stop cannot kill local.
+    let cmd = service_start_cmd_fixture(&paths, Uuid::new_v4(), 11);
+    service.seed_running(&cmd);
+    {
+        let mut l = local.local.lock().unwrap();
+        l.fail_stops = u64::MAX;
+        l.stop_failure_state = StopFailureKind::Crashed;
+    }
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.active_host,
+        HostKind::Local,
+        "must not claim service adoption"
+    );
+    assert_eq!(snap.core.state, crate::CoreLifecycleState::Crashed);
+    assert_eq!(
+        snap.core.pid,
+        Some(local_pid),
+        "live local PID must stay visible"
+    );
+    assert_eq!(snap.service.state, crate::CoreLifecycleState::Running);
+    assert!(
+        snap.service.connected,
+        "service status may be observed without adopting"
+    );
+    assert!(!snap.tun.active);
+    assert!(
+        snap.recoverable_error
+            .as_ref()
+            .is_some_and(|e| e.recoverable)
+    );
+    assert!(
+        snap.recoverable_error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("unconfirmed")
+    );
+    assert_eq!(
+        snap.system_proxy.ownership,
+        crate::SystemProxyOwnership::Unowned,
+        "owned proxy must be taken off when adoption is refused"
+    );
+    assert_ne!(
+        world.lock().unwrap().proxy.proxy_enable,
+        Some(RegistryValue::Dword(1))
+    );
+    assert!(local.local.lock().unwrap().stop_calls > 1);
+    assert_eq!(
+        sim.lock().unwrap().start_count,
+        0,
+        "UI must not start another service core"
+    );
+    assert!(handle.start_core().await.is_err());
+    assert!(handle.set_system_proxy(true).await.is_err());
+    assert!(!world.lock().unwrap().double_core || local.local.lock().unwrap().status.pid.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deterministic_adoption_proxy_disable_failure_keeps_unresolved_and_recovers_on_retry() {
+    let (_tmp, paths, world, local, service, _sim) = fixture_env();
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.service_poll_interval = Duration::from_secs(30);
+    opts.host_switch_timeout = Duration::from_millis(200);
+    let handle = spawn_opts(opts).await;
+    handle.start_core().await.unwrap();
+    handle.set_system_proxy(true).await.unwrap();
+
+    world.lock().unwrap().fail_proxy_writes_remaining = u64::MAX;
+    let cmd = service_start_cmd_fixture(&paths, Uuid::new_v4(), 12);
+    service.seed_running(&cmd);
+
+    let err = handle.refresh_service_status().await.unwrap_err();
+    assert!(matches!(
+        err.kind,
+        AppErrorKind::SystemProxyFailed | AppErrorKind::SystemProxyRecoveryRequired
+    ));
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.active_host,
+        HostKind::Local,
+        "proxy failure forbids adoption claim"
+    );
+    assert!(!snap.tun.active);
+    assert!(snap.recoverable_error.is_some());
+    assert!(
+        SettingsStore::from_paths(paths.clone())
+            .load()
+            .unwrap()
+            .system_proxy_enabled,
+        "failed proxy restore must not persist system_proxy_enabled=false"
+    );
+    assert_eq!(
+        world.lock().unwrap().proxy.proxy_enable,
+        Some(RegistryValue::Dword(1))
+    );
+    // Unresolved ownership blocks local start attempts too.
+    assert!(handle.start_core().await.is_err());
+
+    world.lock().unwrap().fail_proxy_writes_remaining = 0;
+    handle.refresh_service_status().await.unwrap();
+    let recovered = handle.snapshot();
+    assert_eq!(recovered.active_host, HostKind::Service);
+    assert_eq!(
+        recovered.system_proxy.ownership,
+        crate::SystemProxyOwnership::Unowned
+    );
+    assert!(!recovered.settings.system_proxy_enabled);
+    assert!(recovered.recoverable_error.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_stopped_fails_closed_for_crashed_and_transitional_live_pid_states() {
+    for kind in [
+        StopFailureKind::Crashed,
+        StopFailureKind::Stopping,
+        StopFailureKind::Restarting,
+    ] {
+        let (_tmp, paths, world, local, service, _sim) = fixture_env();
+        let mut opts = base_options(&paths, &local, &service, &world);
+        opts.host_switch_timeout = Duration::from_millis(150);
+        let handle = spawn_opts(opts).await;
+        handle.start_core().await.unwrap();
+        handle.set_tun_enabled(true).await.unwrap();
+        assert!(handle.snapshot().tun.enabled);
+
+        {
+            let mut l = local.local.lock().unwrap();
+            l.fail_starts = 1;
+            l.fail_restarts = 1;
+            l.fail_stops = u64::MAX;
+            l.stop_failure_state = kind;
+        }
+        let err = handle.set_tun_enabled(false).await.unwrap_err();
+        assert!(err.message.contains("compensation"));
+        let snap = handle.snapshot();
+        assert!(
+            snap.host_switch.is_some(),
+            "{kind:?} must retain in-memory host_switch"
+        );
+        assert_eq!(
+            ui_state_json(&paths)["host_switch"]["phase"],
+            json!("TargetStarted")
+        );
+        assert!(
+            snap.tun.enabled,
+            "{kind:?} must not persist tun_enabled=false"
+        );
+        assert!(snap.recoverable_error.is_some());
+        assert!(
+            snap.recoverable_error
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("retaining host_switch"),
+            "{kind:?}: {:?}",
+            snap.recoverable_error
+        );
+        let on_disk = SettingsStore::from_paths(paths.clone()).load().unwrap();
+        assert!(tun_enabled_setting(&on_disk));
+        assert!(!on_disk.system_proxy_enabled);
+        let live_pid = local.local.lock().unwrap().status.pid;
+        assert!(live_pid.is_some());
+
+        // Retry while the stop timeout persists must also keep the transaction.
+        assert!(handle.retry_host_switch().await.is_err());
+        assert!(handle.snapshot().host_switch.is_some());
+        assert_eq!(
+            ui_state_json(&paths)["host_switch"]["phase"],
+            json!("TargetStarted")
+        );
+        assert!(tun_enabled_setting(
+            &SettingsStore::from_paths(paths.clone()).load().unwrap()
+        ));
+
+        // Once the stop fault clears, retry reconciles and clears cleanly with proxy off.
+        local.local.lock().unwrap().fail_stops = 0;
+        handle.retry_host_switch().await.unwrap();
+        assert!(handle.snapshot().host_switch.is_none());
+        assert_eq!(ui_state_json(&paths)["host_switch"], Value::Null);
+        assert!(!handle.snapshot().tun.enabled);
+        assert_eq!(
+            handle.snapshot().system_proxy.ownership,
+            crate::SystemProxyOwnership::Unowned
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_stopped_proxy_restore_failure_retains_host_switch_and_prior_flags() {
+    use gpui_proxy_platform::sysproxy::SysproxyManager;
+
+    let (_tmp, paths, world, local, service, _sim) = fixture_env();
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.host_switch_timeout = Duration::from_millis(400);
+    let handle = spawn_opts(opts).await;
+    handle.start_core().await.unwrap();
+    handle.set_tun_enabled(true).await.unwrap();
+    assert!(handle.snapshot().tun.enabled);
+
+    // App-owned proxy is present in registry/store while settings flag is still false.
+    let mixed = SettingsStore::from_paths(paths.clone())
+        .load()
+        .unwrap()
+        .mixed_port;
+    let target = ProxySnapshot::for_local_proxy(mixed, crate::snapshot::DEFAULT_BYPASS).unwrap();
+    SysproxyManager::under_home(paths.root())
+        .apply(
+            &mut InMemorySysproxy {
+                world: world.clone(),
+            },
+            target,
+        )
+        .unwrap();
+    assert_eq!(
+        world.lock().unwrap().proxy.proxy_enable,
+        Some(RegistryValue::Dword(1))
+    );
+
+    {
+        let mut l = local.local.lock().unwrap();
+        l.fail_starts = 1;
+        l.fail_restarts = 1;
+        l.proxy_fail_on_failed_start = Some(u64::MAX);
+    }
+    assert!(handle.set_tun_enabled(false).await.is_err());
+    let snap = handle.snapshot();
+    assert!(snap.host_switch.is_some());
+    assert_eq!(
+        ui_state_json(&paths)["host_switch"]["phase"],
+        json!("TargetStarted")
+    );
+    assert!(snap.tun.enabled);
+    assert!(snap.recoverable_error.is_some());
+    assert_eq!(
+        snap.recoverable_error.as_ref().unwrap().kind,
+        AppErrorKind::SystemProxyFailed
+    );
+    let on_disk = SettingsStore::from_paths(paths.clone()).load().unwrap();
+    assert!(
+        tun_enabled_setting(&on_disk),
+        "tun_enabled must not be rewritten"
+    );
+    assert!(
+        !on_disk.system_proxy_enabled,
+        "prior system_proxy flag kept"
+    );
+    let ui = ui_state_json(&paths);
+    assert!(
+        ui["sysproxy_applied"].is_object() || ui["sysproxy_write_in_progress"].is_object(),
+        "proxy recovery state must remain durable for retry: {ui}"
+    );
+
+    // Clearing the registry fault allows retry/reconciliation to finish safely.
+    world.lock().unwrap().fail_proxy_writes_remaining = 0;
+    handle.retry_host_switch().await.unwrap();
+    assert!(handle.snapshot().host_switch.is_none());
+    assert_eq!(ui_state_json(&paths)["host_switch"], Value::Null);
+    assert_eq!(
+        handle.snapshot().system_proxy.ownership,
+        crate::SystemProxyOwnership::Unowned
+    );
+    assert!(!handle.snapshot().settings.system_proxy_enabled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn internal_sysproxy_sync_live_checks_running_service_despite_stopped_cache() {
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    let handle = spawn_opts(base_options(&paths, &local, &service, &world)).await;
+    handle.start_core().await.unwrap();
+    handle.set_system_proxy(true).await.unwrap();
+    assert_eq!(
+        handle.snapshot().service.state,
+        crate::CoreLifecycleState::Stopped
+    );
+
+    let cmd = service_start_cmd_fixture(&paths, Uuid::new_v4(), 21);
+    service.seed_running(&cmd);
+    assert_eq!(
+        handle.snapshot().service.state,
+        crate::CoreLifecycleState::Stopped,
+        "cache is intentionally stale before internal sync"
+    );
+
+    handle
+        .update_settings(SettingsPatch {
+            system_proxy_bypass: Some("localhost".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.system_proxy.ownership,
+        crate::SystemProxyOwnership::Unowned
+    );
+    assert_ne!(
+        world.lock().unwrap().proxy.proxy_enable,
+        Some(RegistryValue::Dword(1))
+    );
+    assert!(world.lock().unwrap().proxy.proxy_server.is_none());
+    assert!(
+        !SettingsStore::from_paths(paths.clone())
+            .load()
+            .unwrap()
+            .system_proxy_enabled
+    );
+    assert!(snap.recoverable_error.is_some());
+    assert_eq!(
+        snap.recoverable_error.as_ref().unwrap().kind,
+        AppErrorKind::TunSystemProxyConflict
+    );
+    assert_eq!(sim.lock().unwrap().status.state, ServiceCoreState::Running);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn internal_sysproxy_sync_live_checks_desired_running_and_allows_stopped_service() {
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    let handle = spawn_opts(base_options(&paths, &local, &service, &world)).await;
+    handle.start_core().await.unwrap();
+    handle.set_system_proxy(true).await.unwrap();
+
+    // Live service has desired_running=true pending recovery while cached status is Stopped.
+    {
+        let mut s = sim.lock().unwrap();
+        s.status.state = ServiceCoreState::Stopped;
+        s.status.pid = None;
+        s.status.desired_running = true;
+    }
+    handle.set_mode(crate::ProxyMode::Global).await.unwrap();
+    assert_eq!(
+        handle.snapshot().system_proxy.ownership,
+        crate::SystemProxyOwnership::Unowned
+    );
+    assert!(world.lock().unwrap().proxy.proxy_server.is_none());
+    assert!(
+        !SettingsStore::from_paths(paths.clone())
+            .load()
+            .unwrap()
+            .system_proxy_enabled
+    );
+    assert_eq!(
+        handle.snapshot().recoverable_error.as_ref().map(|e| e.kind),
+        Some(AppErrorKind::TunSystemProxyConflict)
+    );
+
+    // Positive control: live service confirmed Stopped/desired=false allows ordinary sync again.
+    {
+        let mut s = sim.lock().unwrap();
+        s.status.state = ServiceCoreState::Stopped;
+        s.status.desired_running = false;
+        s.status.pid = None;
+    }
+    handle.set_system_proxy(true).await.unwrap();
+    handle
+        .update_settings(SettingsPatch {
+            system_proxy_bypass: Some("127.0.0.1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        handle.snapshot().system_proxy.ownership,
+        crate::SystemProxyOwnership::Applied
+    );
+    assert!(handle.snapshot().settings.system_proxy_enabled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_compensation_proxy_failure_does_not_persist_false_mode_flags() {
+    use gpui_proxy_platform::sysproxy::SysproxyManager;
+
+    let (_tmp, paths, world, local, service, _sim) = fixture_env();
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.host_switch_timeout = Duration::from_secs(1);
+    let handle = spawn_opts(opts).await;
+    // Switch to TUN without any prior local committed active so fallback uses DIRECT bootstrap.
+    handle.set_tun_enabled(true).await.unwrap();
+
+    let mixed = SettingsStore::from_paths(paths.clone())
+        .load()
+        .unwrap()
+        .mixed_port;
+    let target = ProxySnapshot::for_local_proxy(mixed, crate::snapshot::DEFAULT_BYPASS).unwrap();
+    SysproxyManager::under_home(paths.root())
+        .apply(
+            &mut InMemorySysproxy {
+                world: world.clone(),
+            },
+            target,
+        )
+        .unwrap();
+
+    local.local.lock().unwrap().fail_starts = 1;
+    local.local.lock().unwrap().proxy_fail_on_failed_start = Some(u64::MAX);
+    assert!(handle.set_tun_enabled(false).await.is_err());
+
+    assert!(handle.snapshot().host_switch.is_some());
+    assert!(ui_state_json(&paths)["host_switch"].is_object());
+    let disk = SettingsStore::from_paths(paths.clone()).load().unwrap();
+    assert!(tun_enabled_setting(&disk));
+    assert!(handle.snapshot().tun.enabled);
+    assert_eq!(
+        handle.snapshot().recoverable_error.as_ref().map(|e| e.kind),
+        Some(AppErrorKind::SystemProxyFailed)
+    );
+
+    world.lock().unwrap().fail_proxy_writes_remaining = 0;
+    handle.retry_host_switch().await.unwrap();
+    assert!(handle.snapshot().host_switch.is_none());
+    assert_eq!(
+        handle.snapshot().system_proxy.ownership,
+        crate::SystemProxyOwnership::Unowned
+    );
+    assert!(!handle.snapshot().tun.enabled);
 }

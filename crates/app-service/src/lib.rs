@@ -136,7 +136,11 @@
 //!   compensation back to the original committed host (or safe stopped state) before clearing
 //!   `host_switch`. Service status is queried at startup whenever the service is installed, regardless
 //!   of `tun_enabled`. Unreachable service endpoints during an unresolved switch leave `host_switch`
-//!   intact, block local core starts and system-proxy enable, and set `recoverable_error`.
+//!   intact, block local core starts and system-proxy enable, and set `recoverable_error`. Background
+//!   service adoption only switches transport after confirmed local PID exit and confirmed proxy-off;
+//!   local stop, proxy coordination or safe-stop verification failures stay unresolved/recoverable and
+//!   never persist unverified false mode flags or clear `host_switch`. Internal core-change proxy sync
+//!   also performs a live fail-closed service/`host_switch` check immediately before writing.
 //! - Service/TUN/progress/repair state lives in `AppSnapshot::service` (`installed`, `install_required`,
 //!   `install_requirement`, `connection`, `connected`, `reconnecting`, `state`, `desired_running`,
 //!   `tun_active`, ports/generations, `recoverable_error`) and `AppSnapshot::recoverable_error`.

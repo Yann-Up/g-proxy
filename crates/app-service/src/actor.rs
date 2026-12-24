@@ -1235,6 +1235,7 @@ struct ActorState {
     last_failed_switch_target: Option<HostKind>,
     host_ownership_unconfirmed: bool,
     host_switch_sysproxy_reconciled: bool,
+    adoption_failure_recorded: bool,
     next_service_poll_at: Option<TokioInstant>,
 }
 
@@ -1404,6 +1405,7 @@ impl ActorState {
             last_failed_switch_target: None,
             host_ownership_unconfirmed: service_installed && initial_host_switch.is_none(),
             host_switch_sysproxy_reconciled: false,
+            adoption_failure_recorded: false,
             next_service_poll_at: Some(TokioInstant::now() + initial_service_poll_interval),
         };
         state.refresh_auto_launch_snapshot();
@@ -2519,8 +2521,20 @@ impl ActorState {
 
     async fn sync_sysproxy_after_core_change(&mut self) {
         self.reload_settings_best_effort();
-        if self.system_proxy_blocked_sync() {
+        let ownership = self
+            .sysproxy_mgr
+            .status(&mut self.sysproxy_backend)
+            .map(|s| s.ownership)
+            .ok();
+        let ownership_applied = ownership == Some(SysproxyOwnership::Applied);
+        let proxy_quiescent =
+            ownership == Some(SysproxyOwnership::Unowned) && !self.settings.system_proxy_enabled;
+        if proxy_quiescent {
             self.refresh_sysproxy_snapshot();
+            return;
+        }
+        if let Err(err) = self.ensure_system_proxy_mutex_allows(false).await {
+            self.handle_internal_sysproxy_mutex_block(err).await;
             return;
         }
         let actual_port = self.core.as_ref().and_then(|c| c.status().mixed_port);
@@ -2528,11 +2542,6 @@ impl ActorState {
             self.refresh_sysproxy_snapshot();
             return;
         };
-        let ownership_applied = self
-            .sysproxy_mgr
-            .status(&mut self.sysproxy_backend)
-            .map(|s| s.ownership == SysproxyOwnership::Applied)
-            .unwrap_or(false);
         if !self.settings.system_proxy_enabled && !ownership_applied {
             self.refresh_sysproxy_snapshot();
             return;
@@ -2551,6 +2560,10 @@ impl ActorState {
         };
 
         for attempt in 0..2 {
+            if let Err(err) = self.ensure_system_proxy_mutex_allows(false).await {
+                self.handle_internal_sysproxy_mutex_block(err).await;
+                return;
+            }
             match self
                 .sysproxy_mgr
                 .apply(&mut self.sysproxy_backend, target.clone())
