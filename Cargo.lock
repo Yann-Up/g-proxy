@@ -2985,6 +2985,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "gpui-proxy-core-api",
+ "gpui-proxy-service-ipc",
  "percent-encoding",
  "rand 0.8.8",
  "reqwest",

@@ -1,23 +1,22 @@
 //! Shared secret, bearer-token, credential-field and subscription/proxy URL redaction.
 //! Used by wire error messages, `Debug` formatting, log events and `get_log_tail`.
+//!
+//! Order matters: URLs/share links are summarized (or replaced) before explicit secret
+//! replacement so a `<redacted>` placeholder is never spliced into the middle of a link.
 
 use std::fmt;
 
-const CREDENTIAL_KEYS: [&str; 11] = [
-    "access_token",
-    "authorization",
-    "password",
-    "api_key",
-    "apikey",
-    "secret",
-    "passwd",
-    "token",
-    "cookie",
-    "auth",
-    "pwd",
-];
+pub const MAX_ERROR_MESSAGE_CHARS: usize = 512;
+pub const MAX_LOG_LINE_CHARS: usize = 2048;
+pub const REDACTED_PLACEHOLDER: &str = "<redacted>";
 
-const LINK_SCHEMES: [&str; 12] = [
+const URL_SCHEMES: [&str; 17] = [
+    "http://",
+    "https://",
+    "ws://",
+    "wss://",
+    "socks://",
+    "socks5://",
     "ss://",
     "ssr://",
     "vmess://",
@@ -27,14 +26,38 @@ const LINK_SCHEMES: [&str; 12] = [
     "hy2://",
     "tuic://",
     "snell://",
-    "socks5://",
+    "wg://",
     "clash://",
-    "http://",
 ];
 
-pub const MAX_ERROR_MESSAGE_CHARS: usize = 512;
-pub const MAX_LOG_LINE_CHARS: usize = 2048;
-pub const REDACTED_PLACEHOLDER: &str = "<redacted>";
+const HTTP_FAMILY_SCHEMES: [&str; 6] = [
+    "http://",
+    "https://",
+    "ws://",
+    "wss://",
+    "socks://",
+    "socks5://",
+];
+
+const CREDENTIAL_KEYS: [&str; 17] = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "authorization",
+    "private-key",
+    "private_key",
+    "api-key",
+    "api_key",
+    "apikey",
+    "cookie",
+    "auth",
+    "pwd",
+    "controller_secret",
+];
 
 pub fn redact_error_message(raw: &str) -> String {
     let redacted = redact_text(raw, &[], MAX_ERROR_MESSAGE_CHARS);
@@ -46,320 +69,289 @@ pub fn redact_log_line(raw: &str, secrets: &[&str]) -> String {
 }
 
 pub fn redact_text(raw: &str, secrets: &[&str], max_chars: usize) -> String {
-    let mut text = raw.to_string();
-    for secret in secrets.iter().copied().filter(|s| s.len() >= 4) {
+    let mut text = redact_urls(raw);
+
+    let mut filtered: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|s| s.chars().count() >= 4)
+        .collect();
+    filtered.sort_unstable_by_key(|s| std::cmp::Reverse(s.chars().count()));
+    filtered.dedup();
+    for secret in filtered {
         if text.contains(secret) {
             text = text.replace(secret, REDACTED_PLACEHOLDER);
         }
     }
-    text = redact_link_schemes(&text);
-    text = redact_embedded_http_urls(&text);
-    text = redact_credential_keys_and_bearer(&text);
 
-    let mut bounded: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
-        bounded.push('…');
+    let text = redact_bearer_tokens(&text);
+    let text = redact_assignments(&text);
+
+    let count = text.chars().count();
+    let mut out: String = text.chars().take(max_chars).collect();
+    if count > max_chars {
+        out.push('…');
     }
-    bounded
+    out
 }
 
 pub fn redact_url_summary(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(u) if u.host_str().is_some() => {
-            let host = u.host_str().unwrap_or_default();
-            let host_clean = if host.contains(':') && !host.starts_with('[') {
-                format!("[{host}]")
-            } else {
-                host.to_string()
-            };
-            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-            format!("{}://{host_clean}{port}/<redacted>", u.scheme())
-        }
-        _ => "<redacted-url>".to_string(),
-    }
+    let lower = url.to_ascii_lowercase();
+    let summary = match URL_SCHEMES.iter().find(|s| lower.starts_with(**s)) {
+        Some(scheme) if HTTP_FAMILY_SCHEMES.contains(scheme) => safe_host_summary(url, false),
+        Some(scheme) => share_host_summary(scheme, url),
+        None => safe_host_summary(url, false),
+    };
+    summary.unwrap_or_else(|| "<redacted-url>".to_string())
 }
 
-fn redact_url_token(token: &str) -> String {
-    if let Ok(u) = url::Url::parse(token)
-        && let Some(host) = u.host_str()
-    {
-        let host_clean = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host.to_string()
-        };
-        let host_port = match u.port() {
-            Some(p) => format!("{host_clean}:{p}"),
-            None => host_clean,
-        };
-        if u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
-            return format!("{}://{host_port}/<redacted>", u.scheme());
-        }
-        return format!("{}://{host_port}", u.scheme());
-    }
-    "<redacted-url>".to_string()
-}
-
-fn is_token_stop_char(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}')
-}
-
-fn is_url_stop_char(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | '(')
-}
-
-fn is_trailing_url_punct(c: char) -> bool {
-    matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ']' | '}' | ')')
-}
-
-fn find_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
-    if from >= haystack.len() {
-        return None;
-    }
-    let slice = &haystack.as_bytes()[from..];
-    let needle = needle_lower.as_bytes();
-    if needle.is_empty() || slice.len() < needle.len() {
-        return None;
-    }
-    for i in 0..=(slice.len() - needle.len()) {
-        if slice[i].is_ascii() && slice[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return Some(from + i);
-        }
-    }
-    None
-}
-
-fn redact_link_schemes(text: &str) -> String {
-    let mut text = text.to_string();
-    for scheme in LINK_SCHEMES {
-        if scheme.starts_with("http") {
-            continue;
-        }
-        while let Some(start) = find_ci(&text, scheme, 0) {
-            let after = start + scheme.len();
-            let mut end = text.len();
-            for (offset, ch) in text[after..].char_indices() {
-                if is_token_stop_char(ch) {
-                    end = after + offset;
-                    break;
-                }
-            }
-            text.replace_range(start..end.max(after), "<redacted-link>");
-        }
-    }
-    text
-}
-
-fn redact_embedded_http_urls(text: &str) -> String {
+fn redact_urls(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    while cursor < text.len() {
-        let next_https = find_ci(text, "https://", cursor);
-        let next_http = find_ci(text, "http://", cursor);
-        let next = match (next_https, next_http) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let Some(start) = next else {
-            out.push_str(&text[cursor..]);
-            break;
-        };
+    let mut cursor = 0;
+    while let Some((start, scheme)) = find_next_url_scheme(&lower, cursor) {
+        let after_scheme = start + scheme.len();
+        let end = url_token_end(text, after_scheme);
         out.push_str(&text[cursor..start]);
-        let mut end = start;
-        for (offset, ch) in text[start..].char_indices() {
-            if offset > 0 && is_url_stop_char(ch) {
-                end = start + offset;
-                break;
-            }
-            end = start + offset + ch.len_utf8();
-        }
-        if end == start {
-            out.push_str("<redacted-url>");
-            cursor = start + 1;
-            continue;
-        }
-        let raw_url = &text[start..end];
-        let trimmed = raw_url.trim_end_matches(is_trailing_url_punct);
-        let trailing = &raw_url[trimmed.len()..];
-        out.push_str(&redact_url_token(trimmed));
-        out.push_str(trailing);
+
+        let raw_link = &text[start..end];
+        let summary = if HTTP_FAMILY_SCHEMES.contains(&scheme) {
+            safe_host_summary(raw_link, false)
+        } else {
+            share_host_summary(scheme, raw_link)
+        };
+        out.push_str(summary.as_deref().unwrap_or("<redacted-link>"));
         cursor = end;
     }
+    out.push_str(&text[cursor..]);
     out
 }
 
-fn prev_is_boundary(s: &str, idx: usize) -> bool {
-    if idx == 0 {
-        return true;
+fn find_next_url_scheme(lower: &str, from: usize) -> Option<(usize, &'static str)> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for scheme in URL_SCHEMES {
+        let mut search = from;
+        while search <= lower.len() {
+            let Some(rel) = lower[search..].find(scheme) else {
+                break;
+            };
+            let pos = search + rel;
+            let boundary_ok = pos == 0
+                || !matches!(
+                    lower.as_bytes()[pos - 1],
+                    b'a'..=b'z' | b'0'..=b'9' | b'_' | b'+' | b'-' | b'.'
+                );
+            if boundary_ok && best.is_none_or(|(b, _)| pos < b) {
+                best = Some((pos, scheme));
+                break;
+            }
+            search = pos + scheme.len();
+        }
     }
-    s[..idx]
-        .chars()
-        .next_back()
-        .map(|c| !c.is_ascii_alphanumeric() && c != '_')
-        .unwrap_or(true)
+    best
 }
 
-fn redact_credential_keys_and_bearer(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    let lower = text.to_ascii_lowercase();
-
-    while i < text.len() {
-        let mut handled = false;
-        if prev_is_boundary(text, i) {
-            if lower[i..].starts_with("bearer")
-                && lower[i + 6..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_whitespace)
-            {
-                let mut j = i + 6;
-                while j < text.len() {
-                    let ch = text[j..].chars().next().unwrap();
-                    if !ch.is_whitespace() {
-                        break;
-                    }
-                    j += ch.len_utf8();
-                }
-                let mut end = text.len();
-                for (off, ch) in text[j..].char_indices() {
-                    if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';') {
-                        end = j + off;
-                        break;
-                    }
-                    end = j + off + ch.len_utf8();
-                }
-                if end == j {
-                    end = text.len();
-                }
-                out.push_str("Bearer <redacted>");
-                i = end;
-                continue;
-            }
-
-            'keys: for key in CREDENTIAL_KEYS {
-                if !lower[i..].starts_with(key) {
-                    continue;
-                }
-                let after_key = i + key.len();
-                let mut j = after_key;
-                if j < text.len() {
-                    let ch = text[j..].chars().next().unwrap();
-                    if ch == '"' || ch == '\'' {
-                        j += 1;
-                    }
-                }
-                while j < text.len() {
-                    let ch = text[j..].chars().next().unwrap();
-                    if ch.is_whitespace() {
-                        j += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                if j >= text.len() {
-                    continue;
-                }
-                let sep = text[j..].chars().next().unwrap();
-                if sep != '=' && sep != ':' {
-                    continue 'keys;
-                }
-                let mut v = j + sep.len_utf8();
-                while v < text.len() {
-                    let ch = text[v..].chars().next().unwrap();
-                    if ch.is_whitespace() {
-                        v += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-
-                if lower[v..].starts_with("bearer")
-                    && lower[v + 6..]
-                        .chars()
-                        .next()
-                        .is_some_and(char::is_whitespace)
-                {
-                    out.push_str(&text[i..v]);
-                    out.push_str("Bearer <redacted>");
-                    let mut t = v + 6;
-                    while t < text.len() {
-                        let ch = text[t..].chars().next().unwrap();
-                        if !ch.is_whitespace() {
-                            break;
-                        }
-                        t += ch.len_utf8();
-                    }
-                    while t < text.len() {
-                        let ch = text[t..].chars().next().unwrap();
-                        if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';') {
-                            break;
-                        }
-                        t += ch.len_utf8();
-                    }
-                    i = t;
-                    handled = true;
-                    break 'keys;
-                }
-
-                out.push_str(&text[i..v]);
-                if v < text.len() {
-                    let first = text[v..].chars().next().unwrap();
-                    if first == '"' || first == '\'' {
-                        let quote = first;
-                        let content_start = v + 1;
-                        let mut close = content_start;
-                        while close < text.len() {
-                            let ch = text[close..].chars().next().unwrap();
-                            if ch == quote {
-                                break;
-                            }
-                            close += ch.len_utf8();
-                        }
-                        if close == content_start {
-                            out.push(quote);
-                            out.push(quote);
-                        } else {
-                            out.push('"');
-                            out.push_str(REDACTED_PLACEHOLDER);
-                            out.push('"');
-                        }
-                        i = if close < text.len() { close + 1 } else { close };
-                    } else {
-                        let mut end = text.len();
-                        for (off, ch) in text[v..].char_indices() {
-                            if ch.is_whitespace() || matches!(ch, '&' | '"' | '\'' | ',' | ';') {
-                                end = v + off;
-                                break;
-                            }
-                            end = v + off + ch.len_utf8();
-                        }
-                        if end == v {
-                            end = text.len();
-                        }
-                        out.push_str(REDACTED_PLACEHOLDER);
-                        i = end;
-                    }
-                } else {
-                    i = v;
-                }
-                handled = true;
-                break 'keys;
-            }
+fn url_token_end(text: &str, from: usize) -> usize {
+    let mut end = from;
+    for (offset, ch) in text[from..].char_indices() {
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '`' | '<' | '>') {
+            break;
         }
+        end = from + offset + ch.len_utf8();
+    }
+    end
+}
 
-        if handled {
+fn share_host_summary(scheme: &str, raw_link: &str) -> Option<String> {
+    if matches!(scheme, "ssr://" | "vmess://" | "wg://" | "clash://") {
+        return None;
+    }
+    let after_scheme = &raw_link[scheme.len()..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    let has_userinfo = after_scheme[..authority_end].contains('@');
+    if scheme == "snell://" {
+        return if has_userinfo {
+            safe_host_summary(raw_link, false)
+        } else {
+            safe_host_summary(raw_link, true)
+        };
+    }
+    if !has_userinfo {
+        return None;
+    }
+    safe_host_summary(raw_link, false)
+}
+
+fn safe_host_summary(raw_link: &str, require_port: bool) -> Option<String> {
+    let parsed = url::Url::parse(raw_link).ok()?;
+    if require_port && parsed.port().is_none() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let host_fmt = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!(
+        "{}://{}{port}/<redacted>",
+        parsed.scheme(),
+        host_fmt
+    ))
+}
+
+fn redact_bearer_tokens(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find("bearer") {
+        let bearer_pos = cursor + rel;
+        if bearer_pos > 0 && {
+            let b = bytes[bearer_pos - 1];
+            b.is_ascii_alphanumeric() || b == b'_'
+        } {
+            cursor = bearer_pos + 6;
             continue;
         }
+        let mut start = bearer_pos + 6;
+        if start >= bytes.len() || !bytes[start].is_ascii_whitespace() {
+            cursor = bearer_pos + 6;
+            continue;
+        }
+        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        out.push_str(&text[cursor..start]);
 
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        if bytes.get(start).is_some_and(|b| *b == b'"' || *b == b'\'') {
+            let quote = bytes[start];
+            out.push(quote as char);
+            let close = quoted_close(bytes, start + 1, quote);
+            out.push_str(REDACTED_PLACEHOLDER);
+            if close < bytes.len() {
+                out.push(quote as char);
+                cursor = close + 1;
+            } else {
+                cursor = close;
+            }
+        } else {
+            let mut end = start;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b',' | b')' | b']' | b'}' | b';' | b'"' | b'\'')
+            {
+                end += 1;
+            }
+            out.push_str(REDACTED_PLACEHOLDER);
+            cursor = end;
+        }
     }
-
+    out.push_str(&text[cursor..]);
     out
+}
+
+fn redact_assignments(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for key in CREDENTIAL_KEYS {
+            let mut search = cursor;
+            while search <= lower.len() {
+                let Some(rel) = lower[search..].find(key) else {
+                    break;
+                };
+                let pos = search + rel;
+                let boundary_ok =
+                    pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
+                let mut q = pos + key.len();
+                if q < bytes.len() && (bytes[q] == b'"' || bytes[q] == b'\'') {
+                    q += 1;
+                }
+                while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if boundary_ok && q < bytes.len() && (bytes[q] == b'=' || bytes[q] == b':') {
+                    q += 1;
+                    while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                        q += 1;
+                    }
+                    if best.is_none_or(|(b, _)| pos < b) {
+                        best = Some((pos, q));
+                    }
+                    break;
+                }
+                search = pos + key.len();
+            }
+        }
+        let Some((_, mut p)) = best else {
+            break;
+        };
+        out.push_str(&text[cursor..p]);
+
+        if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+            let quote = bytes[p];
+            out.push(quote as char);
+            p += 1;
+            let close = quoted_close(bytes, p, quote);
+            if close > p {
+                out.push_str(REDACTED_PLACEHOLDER);
+            }
+            if close < bytes.len() {
+                out.push(quote as char);
+                p = close + 1;
+            } else {
+                p = close;
+            }
+            cursor = p;
+        } else {
+            let start_val = p;
+            while p < bytes.len()
+                && !bytes[p].is_ascii_whitespace()
+                && !matches!(
+                    bytes[p],
+                    b'&' | b',' | b'}' | b'"' | b'\'' | b';' | b']' | b')'
+                )
+            {
+                p += 1;
+            }
+            if p > start_val {
+                out.push_str(REDACTED_PLACEHOLDER);
+            }
+            cursor = p;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn quoted_close(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' {
+            pos += 1;
+            if pos < bytes.len() {
+                pos += 1;
+                while pos < bytes.len() && (bytes[pos] & 0xc0) == 0x80 {
+                    pos += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[pos] == quote {
+            break;
+        }
+        pos += 1;
+    }
+    pos
 }
 
 pub struct RedactedText<'a>(pub &'a str);
@@ -369,5 +361,178 @@ impl fmt::Debug for RedactedText<'_> {
         f.debug_tuple("RedactedText")
             .field(&redact_log_line(self.0, &[]))
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_all_mission_schemes_without_leaking_password_path_or_query() {
+        let links = [
+            (
+                "http://user:httpPassSecret@example.com:8080/private?token=qtok#frag",
+                "httpPassSecret",
+            ),
+            (
+                "https://user:httpsPassSecret@example.com/private?token=qtok2",
+                "httpsPassSecret",
+            ),
+            (
+                "ss://method:ssPassSecret@example.com:8388?plugin=plugSecret#frag",
+                "ssPassSecret",
+            ),
+            (
+                "ssr://c3NyLW9wYXF1ZS1zZWNyZXQtdG9rZW4=",
+                "c3NyLW9wYXF1ZS1zZWNyZXQtdG9rZW4",
+            ),
+            (
+                "vmess://eyJhZGQiOiJleGFtcGxlLmNvbSIsInBhc3MiOiJ2bWVzcy1zZWNyZXQifQ==",
+                "InBhc3MiOiJ2bWVzcy",
+            ),
+            (
+                "vless://vlessUuidSecret@example.com:443?pbk=pbkSecret#frag",
+                "vlessUuidSecret",
+            ),
+            (
+                "trojan://trojanPassSecret@example.com:443?sni=x#frag",
+                "trojanPassSecret",
+            ),
+            (
+                "hysteria2://hy2PassSecret@example.com:443?auth=hyAuthSecret",
+                "hy2PassSecret",
+            ),
+            ("hy2://hyPassSecret@example.com:443", "hyPassSecret"),
+            (
+                "socks://socksUser:socksPassSecret@127.0.0.1:1080",
+                "socksPassSecret",
+            ),
+            (
+                "socks5://socksUser:socks5PassSecret@127.0.0.1:1080",
+                "socks5PassSecret",
+            ),
+            (
+                "ws://user:wsPassSecret@example.com/socket?token=wsTokSecret",
+                "wsPassSecret",
+            ),
+            (
+                "wss://user:wssPassSecret@example.com/socket?token=wssTokSecret",
+                "wssPassSecret",
+            ),
+            (
+                "wg://wireguardPskSecret@example.com:51820",
+                "wireguardPskSecret",
+            ),
+            (
+                "wg://opaqueWireguardBase64BodySecret",
+                "opaqueWireguardBase64BodySecret",
+            ),
+        ];
+        for (link, secret_part) in links {
+            let out = redact_text(&format!("before {link} after"), &[], 600);
+            assert!(
+                !out.contains(secret_part),
+                "{link} leaked {secret_part}: {out}"
+            );
+            assert!(!out.contains("frag"), "{link} leaked fragment: {out}");
+            assert!(out.starts_with("before "), "{out}");
+            assert!(out.ends_with(" after"), "{link} lost suffix: {out}");
+        }
+        assert_eq!(
+            redact_text("trojan://trojanPassSecret@example.com:443", &[], 600),
+            "trojan://example.com:443/<redacted>"
+        );
+        assert_eq!(
+            redact_text("ss://method:ssPassSecret@example.com:8388", &[], 600),
+            "ss://example.com:8388/<redacted>"
+        );
+        assert_eq!(
+            redact_text("SOCKS5://u:socksUpperSecret@127.0.0.1:1080", &[], 600),
+            "socks5://127.0.0.1:1080/<redacted>"
+        );
+        let legacy = redact_text("ss://bGVnYWN5YmFzZTY0c2VjcmV0", &[], 600);
+        assert!(!legacy.contains("bGVnYWN5YmFzZTY0"), "{legacy}");
+        assert!(legacy.contains("<redacted-link>"));
+    }
+
+    #[test]
+    fn secret_replacement_runs_after_urls_and_keeps_link_tail_intact() {
+        let secret = "fake-controller-secret-0123456789abcdef";
+        let cases = [
+            (
+                format!("trojan://node-prefix-{secret}-nodepasswordtail@example.com:443"),
+                "nodepasswordtail",
+            ),
+            (
+                format!("vless://node-prefix-{secret}-uuidtailsecret@example.com:443"),
+                "uuidtailsecret",
+            ),
+            (
+                format!("ss://method-prefix-{secret}-sspasswordtail@example.com:8388"),
+                "sspasswordtail",
+            ),
+            (
+                format!("https://example.com/sub-{secret}-pathtailsecret?token={secret}-querytail"),
+                "querytail",
+            ),
+            (
+                format!("socks5://user:{secret}-sockspw@127.0.0.1:1080"),
+                "sockspw",
+            ),
+        ];
+        for (link, tail) in cases {
+            let out = redact_text(&format!("err {link} done"), &[secret], 600);
+            for bad in [secret, tail] {
+                assert!(!out.contains(bad), "leaked {bad} in {out}");
+            }
+            assert!(out.ends_with("done"), "tail lost: {out}");
+        }
+        assert_eq!(
+            redact_text(
+                &format!("trojan://node-prefix-{secret}-nodepasswordtail@example.com:443"),
+                &[secret],
+                600
+            ),
+            "trojan://example.com:443/<redacted>"
+        );
+    }
+
+    #[test]
+    fn snake_case_keys_and_escaped_quotes_redact_without_tail_leak() {
+        let out = redact_text(
+            r#"{"access_token":"at-sec-1","api_key":"ak-sec-2","private_key":"pk-sec-3","refresh_token":"rt-sec-4"} api_key=plainkey99"#,
+            &[],
+            600,
+        );
+        for s in ["at-sec-1", "ak-sec-2", "pk-sec-3", "rt-sec-4", "plainkey99"] {
+            assert!(!out.contains(s), "leaked {s}: {out}");
+        }
+
+        let escaped = redact_text(
+            r#"password="outer \"inner secret words\" trailingsecret" tailmarker"#,
+            &[],
+            600,
+        );
+        for s in ["outer", "inner", "secret", "trailingsecret"] {
+            assert!(!escaped.contains(s), "escaped quote leaked {s}: {escaped}");
+        }
+        assert!(escaped.contains("tailmarker"), "tail lost: {escaped}");
+
+        let json_escaped = redact_text(
+            r#"{"password":"jsonpass\"morepass\"endpass","token":"tokvalue\"tailend"}"#,
+            &[],
+            600,
+        );
+        for s in ["jsonpass", "morepass", "endpass", "tokvalue", "tailend"] {
+            assert!(
+                !json_escaped.contains(s),
+                "json escaped leaked {s}: {json_escaped}"
+            );
+        }
+        assert!(
+            json_escaped.ends_with('}'),
+            "json structure tail lost: {json_escaped}"
+        );
     }
 }
