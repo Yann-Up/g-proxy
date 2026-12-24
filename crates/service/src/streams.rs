@@ -69,10 +69,34 @@ struct PreparedItem {
     cancel: CancellationToken,
 }
 
+struct SlotReservationGuard {
+    registry: StreamRegistry,
+    stream_ids: Vec<Uuid>,
+    armed: bool,
+}
+
+impl SlotReservationGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SlotReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for id in &self.stream_ids {
+                self.registry
+                    .close_one_internal(*id, StreamEndReason::Unsubscribed);
+            }
+        }
+    }
+}
+
 /// Reserved subscription whose pump tasks start only after the caller writes the IPC response.
 pub struct PreparedSubscription {
     result: SubscribeEventsResult,
     items: Option<Vec<PreparedItem>>,
+    guard: Option<SlotReservationGuard>,
     registry: StreamRegistry,
     core: CoreHandle,
 }
@@ -83,16 +107,20 @@ impl PreparedSubscription {
     }
 
     pub fn activate(mut self, out_tx: mpsc::Sender<ServerFrame>) {
+        if let Some(mut guard) = self.guard.take() {
+            guard.disarm();
+        }
         let Some(items) = self.items.take() else {
             return;
         };
         for item in items {
+            let stream_id = item.stream_id;
+            let registry = self.registry.clone();
             let Some(ws) = item.ws else {
+                registry.close_one_internal(stream_id, StreamEndReason::CoreStopped);
                 continue;
             };
             let status_rx = self.core.watch_status();
-            let registry = self.registry.clone();
-            let stream_id = item.stream_id;
             let stream_out = out_tx.clone();
             tokio::spawn(async move {
                 run_stream_pair(
@@ -110,17 +138,6 @@ impl PreparedSubscription {
                 .await;
                 registry.remove_entry(stream_id);
             });
-        }
-    }
-}
-
-impl Drop for PreparedSubscription {
-    fn drop(&mut self) {
-        if let Some(items) = self.items.take() {
-            for item in items {
-                self.registry
-                    .close_one_internal(item.stream_id, StreamEndReason::Unsubscribed);
-            }
         }
     }
 }
@@ -154,6 +171,47 @@ impl StreamRegistry {
             .with_status(status));
         }
 
+        let (items, result, guard) = self
+            .reserve_slots(conn_id, max_streams, cmd)
+            .map_err(|e| e.with_status(core.status()))?;
+        let mut prepared = PreparedSubscription {
+            result,
+            items: Some(items),
+            guard: Some(guard),
+            registry: self.clone(),
+            core: core.clone(),
+        };
+        let prepared_items = prepared.items.as_mut().expect("reserved items present");
+        for item in prepared_items.iter_mut() {
+            match open_ws_source(core, cmd.core_generation, &item.spec, item.cancel.clone()).await {
+                Ok(ws) => item.ws = Some(ws),
+                Err(_) => {
+                    // Dropping `prepared` releases every reserved slot and cancels opened WS streams.
+                    return Err(ServiceError::new(
+                        ServiceErrorCode::CoreNotRunning,
+                        "failed to open core event stream for subscription",
+                    )
+                    .with_status(core.status()));
+                }
+            }
+        }
+
+        Ok(prepared)
+    }
+
+    fn reserve_slots(
+        &self,
+        conn_id: Uuid,
+        max_streams: usize,
+        cmd: &SubscribeEventsCommand,
+    ) -> Result<
+        (
+            Vec<PreparedItem>,
+            SubscribeEventsResult,
+            SlotReservationGuard,
+        ),
+        ServiceError,
+    > {
         let mut items: Vec<PreparedItem> = Vec::with_capacity(cmd.streams.len());
         {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,8 +219,7 @@ impl StreamRegistry {
                 return Err(ServiceError::new(
                     ServiceErrorCode::Overloaded,
                     "maximum active event streams exceeded",
-                )
-                .with_status(status));
+                ));
             }
             for spec in &cmd.streams {
                 let stream_id = Uuid::new_v4();
@@ -195,23 +252,6 @@ impl StreamRegistry {
             }
         }
 
-        for item in &mut items {
-            match open_ws_source(core, cmd.core_generation, &item.spec, item.cancel.clone()).await {
-                Ok(ws) => item.ws = Some(ws),
-                Err(_) => {
-                    let ids: Vec<Uuid> = items.iter().map(|it| it.stream_id).collect();
-                    for id in ids {
-                        self.close_one_internal(id, StreamEndReason::CoreStopped);
-                    }
-                    return Err(ServiceError::new(
-                        ServiceErrorCode::CoreNotRunning,
-                        "failed to open core event stream for subscription",
-                    )
-                    .with_status(core.status()));
-                }
-            }
-        }
-
         let result = SubscribeEventsResult {
             core_generation: cmd.core_generation,
             streams: items
@@ -223,12 +263,13 @@ impl StreamRegistry {
                 })
                 .collect(),
         };
-        Ok(PreparedSubscription {
-            result,
-            items: Some(items),
+        let stream_ids = items.iter().map(|it| it.stream_id).collect();
+        let guard = SlotReservationGuard {
             registry: self.clone(),
-            core: core.clone(),
-        })
+            stream_ids,
+            armed: true,
+        };
+        Ok((items, result, guard))
     }
 
     pub fn unsubscribe(&self, conn_id: Uuid, stream_id: Uuid) -> bool {
@@ -434,6 +475,12 @@ async fn run_sink(
     cancel: CancellationToken,
 ) {
     loop {
+        // Register Notify interest before checking buffer/closed state so neither notify_waiters
+        // (which stores no permit) nor a concurrent cancel can be lost between check and wait.
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         let next = buffer.lock().unwrap_or_else(|e| e.into_inner()).pop();
         match next {
             Some(event) => {
@@ -442,6 +489,8 @@ async fn run_sink(
                     tokio::time::timeout(SINK_SEND_TIMEOUT, out_tx.send(ServerFrame::Event(env)))
                         .await;
                 if !matches!(sent, Ok(Ok(()))) {
+                    close_buffer(&buffer, StreamEndReason::Disconnected);
+                    notify.notify_waiters();
                     cancel.cancel();
                     return;
                 }
@@ -466,9 +515,9 @@ async fn run_sink(
                     return;
                 }
                 tokio::select! {
-                    _ = notify.notified() => {}
+                    _ = &mut notified => {}
                     _ = cancel.cancelled() => {
-                        close_buffer(&buffer, StreamEndReason::Disconnected);
+                        close_buffer(&buffer, StreamEndReason::Unsubscribed);
                         notify.notify_waiters();
                     }
                 }
@@ -495,6 +544,96 @@ pub(crate) fn map_ws_log_event(entry: &core_api::LogEntry, secret: &str) -> Serv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sink_never_misses_close_without_permit_or_cancel_race() {
+        for iteration in 0..40 {
+            let buffer = Arc::new(Mutex::new(EventStreamBuffer::new(
+                EventStreamKind::Logs,
+                LOG_STREAM_CAPACITY,
+            )));
+            let notify = Arc::new(Notify::new());
+            let cancel = CancellationToken::new();
+            let (tx, mut rx) = mpsc::channel(8);
+            let stream_id = Uuid::new_v4();
+            let handle = tokio::spawn(run_sink(
+                Uuid::new_v4(),
+                buffer.clone(),
+                notify.clone(),
+                stream_id,
+                tx,
+                cancel.clone(),
+            ));
+
+            // Alternate close+notify_waiters-only and bare cancel (both without notify_one permit).
+            if iteration % 2 == 0 {
+                close_buffer(&buffer, StreamEndReason::CoreStopped);
+                notify.notify_waiters();
+            } else {
+                cancel.cancel();
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("sink exited without hanging on lost wakeup")
+                .expect("sink task did not panic");
+            let mut saw_end = false;
+            while let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
+                if let ServerFrame::Event(env) = frame
+                    && matches!(
+                        env.event,
+                        ServiceEvent::StreamEnded {
+                            reason: StreamEndReason::CoreStopped | StreamEndReason::Unsubscribed
+                        }
+                    )
+                {
+                    saw_end = true;
+                }
+            }
+            assert!(
+                saw_end,
+                "expected terminal StreamEnded frame on iteration {iteration}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_slot_reservation_releases_all_slots_and_cancels_streams() {
+        let registry = StreamRegistry::default();
+        let cmd = SubscribeEventsCommand {
+            operation_id: Uuid::new_v4(),
+            op_seq: 1,
+            core_generation: Uuid::new_v4(),
+            streams: vec![
+                EventStreamSpec {
+                    kind: EventStreamKind::Traffic,
+                    level: None,
+                },
+                EventStreamSpec {
+                    kind: EventStreamKind::Logs,
+                    level: Some(service_ipc::LogLevel::Info),
+                },
+            ],
+        };
+        let (items, _res, guard) = registry.reserve_slots(Uuid::new_v4(), 2, &cmd).unwrap();
+        assert_eq!(registry.active_count(), 2);
+        assert!(registry.reserve_slots(Uuid::new_v4(), 2, &cmd).is_err());
+
+        drop((items, guard));
+        assert_eq!(registry.active_count(), 0);
+
+        let (items2, _res2, guard2) = registry.reserve_slots(Uuid::new_v4(), 2, &cmd).unwrap();
+        let tokens: Vec<CancellationToken> = items2.iter().map(|it| it.cancel.clone()).collect();
+        for it in &items2 {
+            assert!(!it.cancel.is_cancelled());
+            assert_eq!(it.buffer.lock().unwrap().closed_reason(), None);
+        }
+        drop((items2, guard2));
+        assert_eq!(registry.active_count(), 0);
+        assert!(tokens.iter().all(CancellationToken::is_cancelled));
+    }
 
     #[test]
     fn ws_log_event_redacts_bare_service_secret_without_key_prefix() {

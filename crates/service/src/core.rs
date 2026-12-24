@@ -1062,6 +1062,15 @@ impl CoreActor {
         controller_port: u16,
         expected: &CoreSettingsSnapshot,
     ) -> Result<RunningInstance, (ServiceError, bool)> {
+        self.options
+            .verify_runtime_core_boundary()
+            .map_err(|e| {
+                self.service_err(
+                    ServiceErrorCode::CoreNotRunning,
+                    &format!("core binary boundary verification before spawn failed: {e}"),
+                )
+            })
+            .map_err(|e| (e, false))?;
         let core_home = &self.options.paths.core_home_dir;
         std::fs::create_dir_all(core_home).map_err(|e| {
             (
@@ -1479,10 +1488,13 @@ impl CoreActor {
                     cleanup_stale_launch_files(&launch_dir, core_gen.simple().to_string());
                     return Ok(());
                 }
-                Err((e, _retryable_port)) => {
+                Err((e, retryable_port)) => {
                     let _ = std::fs::remove_file(&launch_path);
                     last_err = e.message;
                     self.publish(|st| st.last_error = Some(last_err.clone()));
+                    if !retryable_port {
+                        break;
+                    }
                 }
             }
         }
@@ -1616,9 +1628,19 @@ impl CoreActor {
                         st.actual_controller_port = Some(cur_ctrl);
                         st.last_error = None;
                     });
-                    if let Some(inst) = self.running.as_mut() {
+                    let old_cfg_gen = if let Some(inst) = self.running.as_mut() {
+                        let old =
+                            std::mem::replace(&mut inst.config_generation, config_gen_str.clone());
                         inst.mixed_port = mixed_target;
-                        inst.config_generation = config_gen_str.clone();
+                        Some(old)
+                    } else {
+                        None
+                    };
+                    self.runtime_store.protect_generation(&config_gen_str);
+                    if let Some(old_id) = old_cfg_gen
+                        && old_id != config_gen_str
+                    {
+                        self.runtime_store.unprotect_generation(&old_id);
                     }
                     *self.endpoint.write().unwrap_or_else(|e| e.into_inner()) =
                         Some(RunningEndpoint {

@@ -10,7 +10,32 @@ use service_ipc::{
     ServiceRequest, read_server_frame, write_request,
 };
 use tokio::io::{ReadHalf, WriteHalf};
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::net::windows::named_pipe::NamedPipeClient;
+
+fn open_minimal_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    const ACCESS_ALLOWED_USER_PIPE_MASK: u32 = 0x0012_0083;
+    const SECURITY_IDENTIFICATION_SQOS: u32 = 0x0003_0000;
+    let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let h = CreateFileW(
+            wide.as_ptr(),
+            ACCESS_ALLOWED_USER_PIPE_MASK,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_IDENTIFICATION_SQOS,
+            std::ptr::null_mut(),
+        );
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        NamedPipeClient::from_raw_handle(h)
+    }
+}
 use uuid::Uuid;
 
 pub fn workspace_core_path() -> Option<PathBuf> {
@@ -102,7 +127,7 @@ impl PipeTestClient {
     pub async fn connect_timeout(pipe_name: &str, max_wait: Duration) -> std::io::Result<Self> {
         let start = Instant::now();
         loop {
-            match ClientOptions::new().open(pipe_name) {
+            match open_minimal_pipe_client(pipe_name) {
                 Ok(client) => {
                     let (r, w) = tokio::io::split(client);
                     return Ok(Self {
@@ -124,7 +149,7 @@ impl PipeTestClient {
     }
 
     pub async fn try_open_once(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
-        ClientOptions::new().open(pipe_name)
+        open_minimal_pipe_client(pipe_name)
     }
 
     pub async fn send_request(&mut self, request: &ServiceRequest) {

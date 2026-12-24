@@ -1,0 +1,304 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui_proxy_platform::privilege::sha256_file;
+use service_host::{HostOptions, ServiceHost};
+use service_ipc::{ServiceCommand, ServiceCoreState, ServiceRequest, ServiceResult};
+use uuid::Uuid;
+
+mod common;
+use common::{
+    apply_cmd, basic_semantic_yaml, core_snapshot, free_ports, start_cmd, test_sid,
+    unique_pipe_name,
+};
+
+fn real_opts(dir: &Path, pipe: &str) -> HostOptions {
+    let core = common::workspace_core_path().expect("mihomo.exe available for service tests");
+    let mut o = HostOptions::for_testing(dir, core, pipe, test_sid()).with_force_tun(false);
+    o.startup_timeout = Duration::from_secs(15);
+    o.verify_timeout = Duration::from_secs(6);
+    o
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_config_swaps_protected_generation_set_and_stop_releases_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = real_opts(tmp.path(), &unique_pipe_name("prot-gen"));
+    let host = ServiceHost::open(opts).await.unwrap();
+    let ports = free_ports(2);
+    let snap = core_snapshot(ports[0], ports[1]);
+
+    let started = host
+        .handle_request(ServiceRequest::new(start_cmd(
+            Uuid::new_v4(),
+            1,
+            &basic_semantic_yaml(),
+            "prot",
+            "r1",
+            1,
+            snap.clone(),
+        )))
+        .await
+        .into_result()
+        .expect("initial start_core");
+    let (core_gen, cfg_gen_1) = match started {
+        ServiceResult::StartCore(r) => (r.core_generation, r.config_generation),
+        _ => panic!("expected StartCore result"),
+    };
+    let g1_str = cfg_gen_1.to_string();
+    assert_eq!(host.protected_config_generations(), vec![g1_str.clone()]);
+
+    // First hot apply: new generation protected, previous generation unprotected.
+    let yaml2 = format!("{}\n# hot-apply-generation-2\n", basic_semantic_yaml());
+    let applied = host
+        .handle_request(ServiceRequest::new(apply_cmd(
+            Uuid::new_v4(),
+            2,
+            core_gen,
+            &yaml2,
+            "prot",
+            "r2",
+            2,
+            snap.clone(),
+        )))
+        .await
+        .into_result()
+        .expect("first apply_config");
+    let cfg_gen_2 = match applied {
+        ServiceResult::ApplyConfig(r) => r.config_generation,
+        _ => panic!("expected ApplyConfig result"),
+    };
+    let g2_str = cfg_gen_2.to_string();
+    assert_ne!(g2_str, g1_str);
+    assert_eq!(
+        host.protected_config_generations(),
+        vec![g2_str.clone()],
+        "protected set must hold only current generation after hot apply"
+    );
+
+    // Second hot apply must not leak an accumulating set of protected generations either.
+    let yaml3 = format!("{}\n# hot-apply-generation-3\n", basic_semantic_yaml());
+    let applied2 = host
+        .handle_request(ServiceRequest::new(apply_cmd(
+            Uuid::new_v4(),
+            3,
+            core_gen,
+            &yaml3,
+            "prot",
+            "r3",
+            3,
+            snap,
+        )))
+        .await
+        .into_result()
+        .expect("second apply_config");
+    let cfg_gen_3 = match applied2 {
+        ServiceResult::ApplyConfig(r) => r.config_generation,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        host.protected_config_generations(),
+        vec![cfg_gen_3.to_string()]
+    );
+
+    let stopped = host
+        .handle_request(ServiceRequest::new(ServiceCommand::StopCore {
+            operation_id: Uuid::new_v4(),
+            op_seq: 4,
+        }))
+        .await;
+    assert!(stopped.error.is_none(), "stop failed: {:?}", stopped.error);
+    assert!(
+        host.protected_config_generations().is_empty(),
+        "protected set released on core stop"
+    );
+    host.shutdown_for_service_stop().await.unwrap();
+}
+
+#[test]
+fn protected_mode_missing_or_tampered_core_hash_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core_copy = tmp.path().join("core-bin");
+    // Place under non-user-writable style path: only test boundary helper directly so ACL is bypassed.
+    let core_src = common::workspace_core_path().unwrap();
+    std::fs::copy(&core_src, &core_copy).unwrap();
+    let real_sha = sha256_file(&core_src).unwrap();
+
+    let base = HostOptions::for_testing(
+        tmp.path().join("data"),
+        &core_copy,
+        unique_pipe_name("hash-boundary"),
+        test_sid(),
+    )
+    .with_expected_core_sha256(Some(real_sha.clone()));
+    assert!(base.verify_runtime_core_boundary().is_ok());
+
+    let wrong_hash = "a".repeat(64);
+    let pinned_bad = base.clone().with_expected_core_sha256(Some(wrong_hash));
+    assert!(pinned_bad.verify_runtime_core_boundary().is_err());
+
+    // Production (enforce_protected_acl=true) refuses missing core_sha256 fail-closed before ACL/path skips.
+    let prod_missing_pin = base
+        .clone()
+        .with_enforce_binary_boundary(true)
+        .with_enforce_acl(true)
+        .with_expected_core_sha256(None);
+    let err = prod_missing_pin
+        .verify_runtime_core_boundary()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("core_sha256 is not configured"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_file_tampered_after_stop_fails_boundary_check_before_next_spawn() {
+    let core_src = common::workspace_core_path().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    // Put copy under non-Temp path? for_testing without enforce_binary_boundary skips user-writable check.
+    let core_copy: PathBuf = tmp.path().join("mihomo.exe");
+    std::fs::copy(&core_src, &core_copy).unwrap();
+    let real_sha = sha256_file(&core_src).unwrap();
+
+    let mut opts = real_opts(tmp.path(), &unique_pipe_name("tamper-respawn"));
+    opts.core_exe = core_copy.clone();
+    opts.expected_core_sha256 = Some(real_sha);
+    let host = ServiceHost::open(opts).await.unwrap();
+    let ports = free_ports(2);
+
+    let started = host
+        .handle_request(ServiceRequest::new(start_cmd(
+            Uuid::new_v4(),
+            1,
+            &basic_semantic_yaml(),
+            "tamper",
+            "r1",
+            1,
+            core_snapshot(ports[0], ports[1]),
+        )))
+        .await
+        .into_result()
+        .expect("start with matching hash");
+    assert!(matches!(started, ServiceResult::StartCore(_)));
+
+    // Stop core so its exe file is unlocked, then replace binary with tampered content.
+    let stop = host
+        .handle_request(ServiceRequest::new(ServiceCommand::StopCore {
+            operation_id: Uuid::new_v4(),
+            op_seq: 2,
+        }))
+        .await;
+    assert!(stop.error.is_none());
+    std::fs::write(&core_copy, b"tampered-not-a-valid-mihomo-binary").unwrap();
+
+    let start_again = host
+        .handle_request(ServiceRequest::new(start_cmd(
+            Uuid::new_v4(),
+            3,
+            &basic_semantic_yaml(),
+            "tamper",
+            "r2",
+            2,
+            core_snapshot(ports[0], ports[1]),
+        )))
+        .await;
+    assert!(
+        start_again.error.is_some(),
+        "tampered core binary must fail pre-spawn hash check"
+    );
+    assert_ne!(host.status().state, ServiceCoreState::Running);
+    assert!(host.status().pid.is_none(), "no tampered process spawned");
+
+    host.shutdown_for_service_stop().await.unwrap();
+}
+
+#[test]
+fn scm_error_log_helper_writes_append_lines_and_unstarted_scm_reports_win32_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("nested").join("scm-error.log");
+    assert!(service_host::scm::append_scm_error_line(
+        &log_path,
+        "epoch=1 context=test detail=first\n"
+    ));
+    assert!(service_host::scm::append_scm_error_line(
+        &log_path,
+        "epoch=2 context=test detail=second\n"
+    ));
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert!(content.contains("detail=first") && content.contains("detail=second"));
+
+    // Running service binary with no args outside SCM must fail non-zero with recorded Win32 code.
+    let bin = env!("CARGO_BIN_EXE_gpui-proxy-service");
+    let log_dir = tmp.path().join("child-logs");
+    let out = std::process::Command::new(bin)
+        .env("GPUI_PROXY_SCM_ERROR_LOG_DIR", &log_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("spawn service binary without SCM");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("StartServiceCtrlDispatcherW failed with Win32 error"),
+        "expected recorded SCM Win32 error in stderr, got: {stderr}"
+    );
+    let child_log = std::fs::read_to_string(log_dir.join("scm-error.log")).unwrap();
+    assert!(
+        child_log.contains("StartServiceCtrlDispatcherW") && child_log.contains("Win32 error"),
+        "SCM error persisted to log file: {child_log}"
+    );
+}
+
+#[test]
+fn console_cli_refuses_unguarded_or_production_arguments() {
+    let bin = env!("CARGO_BIN_EXE_gpui-proxy-service");
+    let core = common::workspace_core_path().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let cases: Vec<Vec<String>> = vec![
+        // Missing explicit pipe name -> unguarded default pipe refused.
+        vec![
+            "--console".into(),
+            "--data-dir".into(),
+            tmp.path().to_string_lossy().to_string(),
+            "--core-exe".into(),
+            core.to_string_lossy().to_string(),
+        ],
+        // Production pipe name refused.
+        vec![
+            "--console".into(),
+            "--data-dir".into(),
+            tmp.path().to_string_lossy().to_string(),
+            "--core-exe".into(),
+            core.to_string_lossy().to_string(),
+            "--pipe-name".into(),
+            r"\\.\pipe\gpui-proxy-service".into(),
+        ],
+        // Unknown flags refused.
+        vec![
+            "--console".into(),
+            "--data-dir".into(),
+            tmp.path().to_string_lossy().to_string(),
+            "--core-exe".into(),
+            core.to_string_lossy().to_string(),
+            "--pipe-name".into(),
+            unique_pipe_name("unguarded"),
+            "--unknown".into(),
+        ],
+    ];
+    for args in cases {
+        let out = std::process::Command::new(bin)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("run service binary with console args");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected CLI rejection (exit 2), stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

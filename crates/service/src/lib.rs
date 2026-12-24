@@ -48,14 +48,19 @@
 //!   `desired_running`/`stop_core` (`service_keep_running_on_ui_exit`). Service status exposes
 //!   `core_generation`, `active_config_generation`, actual ports, `pid`, `committed`, `pending`,
 //!   `last_operation` and watermarks.
-//! - M25 (elevated installer): write `ServiceConfigFile` to `<ProgramData>/gpui-proxy/service/settings.json`
-//!   (`authorized_user_sid`, optional `core_sha256`) with `service_runtime_dacl_sddl` DACL, place
-//!   `mihomo.exe` and `gpui-proxy-service.exe` in `<ProgramFiles>/gpui-proxy/service/` with binary ACLs,
-//!   and register quoted service binary path (`platform::privilege::install_service`). The service
-//!   verifies fixed paths, protected ACLs, and optional SHA-256 before starting mihomo.
+//! - Elevated installer (`gpui-proxy-service-setup.exe`, `setup` module): install/repair/upgrade/
+//!   uninstall writes `ServiceConfigFile` (with pinned `core_sha256` — never null in production) to
+//!   `<ProgramData>/gpui-proxy/service/settings.json` with `service_runtime_dacl_sddl` DACL, stages and
+//!   places `mihomo.exe` and `gpui-proxy-service.exe` in `<ProgramFiles>/gpui-proxy/service/` with
+//!   protected binary ACLs, and registers the quoted OWN_PROCESS service binary path. In production
+//!   (`enforce_protected_acl`) the host fails closed when `core_sha256` is unconfigured, always checks
+//!   binary ancestor ACLs, and re-verifies binary path/reparse/ACL/SHA-256 immediately before every
+//!   core spawn (initial start, restart, crash backoff and LKG recovery).
 
+mod boundary;
 pub mod candidate;
 pub mod config;
+pub mod console;
 mod convert;
 mod core;
 pub mod error;
@@ -64,6 +69,7 @@ pub mod host;
 pub mod pipe;
 pub mod scm;
 mod secret;
+pub mod setup;
 pub mod state;
 mod streams;
 
