@@ -5,6 +5,7 @@ members = [
     "crates/core-api",
     "crates/core-manager",
     "crates/platform",
+    "crates/service",
     "crates/service-ipc",
 ]
 resolver = "2"
