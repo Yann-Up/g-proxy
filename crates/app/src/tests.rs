@@ -110,6 +110,7 @@ impl FixtureServer {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let mut buf = [0u8; 8192];
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let mut read_total = 0usize;
                             loop {
@@ -117,7 +118,7 @@ impl FixtureServer {
                                     Ok(0) | Err(_) => break,
                                     Ok(n) => {
                                         read_total += n;
-                                        if read_total >= 4
+                                        if read_total >= buf.len()
                                             || buf[..read_total].windows(4).any(|w| w == b"\r\n\r\n")
                                         {
                                             break;
