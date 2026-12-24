@@ -6,7 +6,7 @@ use std::time::Duration;
 use core_api::ReconnectPolicy;
 use core_api::{ApiErrorKind, LogLevel, ServiceTransport, ServiceTransportOptions, StreamOptions};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1867,4 +1867,518 @@ async fn apply_config_metadata_mismatch_reconciles_committed_without_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn core_request_metadata_mismatch_reconciles_before_notfound_retry() {
     assert_mismatch_reconciles_committed(false).await;
+}
+
+fn subscribe_ok(req: &ServiceRequest, core_gen: Uuid, stream_id: Uuid) -> ResponseEnvelope {
+    req.ok_response(ServiceResult::SubscribeEvents(SubscribeEventsResult {
+        core_generation: core_gen,
+        streams: vec![SubscribedStream {
+            stream_id,
+            kind: Kind::Traffic,
+            level: None,
+        }],
+    }))
+}
+
+fn unsubscribe_ok(req: &ServiceRequest, stream_id: Uuid) -> ResponseEnvelope {
+    req.ok_response(ServiceResult::UnsubscribeEvents(UnsubscribeEventsResult {
+        stream_id,
+        removed: true,
+    }))
+}
+
+async fn wait_cancelled(stream: &core_api::RealtimeStream<core_api::TrafficSample>) {
+    stream.cancel();
+    let mut status_rx = stream.watch_status();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(*status_rx.borrow(), core_api::StreamStatus::Cancelled) {
+                break;
+            }
+            status_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("stream reaches Cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_timeout_unsubscribes_old_stream_before_reconnect_on_same_pipe() {
+    let mut pipe = start_mock_pipe("read-timeout-unsub");
+    let gen1 = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(gen1);
+
+    let server_task = tokio::spawn(async move {
+        let mut c1 = next_server(&mut pipe).await;
+        let mut active = HashSet::new();
+
+        let sub1 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(sub1.command, ServiceCommand::SubscribeEvents(_)));
+        let sid1 = Uuid::new_v4();
+        active.insert(sid1);
+        c1.send_resp(&subscribe_ok(&sub1, gen1, sid1)).await;
+
+        let un = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        let ServiceCommand::UnsubscribeEvents(u) = &un.command else {
+            panic!(
+                "expected UnsubscribeEvents after read_timeout, got {:?}",
+                un.command
+            );
+        };
+        assert_eq!(
+            u.stream_id, sid1,
+            "read_timeout must unsubscribe old stream_id"
+        );
+        active.remove(&u.stream_id);
+        c1.send_resp(&unsubscribe_ok(&un, sid1)).await;
+
+        let st = c1.read_req_or_panic(Duration::from_secs(5)).await;
+        assert!(
+            matches!(st.command, ServiceCommand::Status { .. }),
+            "status must run on same pipe after confirmed unsubscribe, got {:?}",
+            st.command
+        );
+        c1.send_resp(&st.ok_response(ServiceResult::status(running_status(gen1))))
+            .await;
+
+        let sub2 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(
+            matches!(sub2.command, ServiceCommand::SubscribeEvents(_)),
+            "expected second subscribe on clean existing pipe, got {:?}",
+            sub2.command
+        );
+        assert!(
+            active.is_empty(),
+            "old subscription must be removed server-side before resubscribing"
+        );
+        let sid2 = Uuid::new_v4();
+        active.insert(sid2);
+        c1.send_resp(&subscribe_ok(&sub2, gen1, sid2)).await;
+        c1.send_ev(&EventEnvelope::new(
+            gen1,
+            sid2,
+            ServiceEvent::Traffic { up: 77, down: 7 },
+        ))
+        .await;
+
+        let un2 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(un2.command, ServiceCommand::UnsubscribeEvents(_)));
+        active.remove(&sid2);
+        assert!(active.is_empty());
+        c1.send_resp(&unsubscribe_ok(&un2, sid2)).await;
+    });
+
+    let options = StreamOptions::default()
+        .with_read_timeout(Some(Duration::from_millis(200)))
+        .with_reconnect_policy(
+            ReconnectPolicy::new(Duration::from_secs(1), Duration::from_secs(1))
+                .with_max_attempts(Some(3)),
+        );
+    let stream = client.traffic_stream_with_options(options).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(8), stream.recv())
+        .await
+        .expect("event after read_timeout reconnect")
+        .unwrap();
+    assert_eq!(ev.payload.up, 77);
+    assert_eq!(stream.status(), core_api::StreamStatus::Connected);
+
+    wait_cancelled(&stream).await;
+    server_task.await.unwrap();
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_timeout_unsubscribe_failure_closes_pipe_and_never_reuses_old_connection() {
+    let mut pipe = start_mock_pipe("read-timeout-unsub-fail");
+    let gen1 = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(gen1);
+
+    let server_task = tokio::spawn(async move {
+        let mut c1 = next_server(&mut pipe).await;
+        let sub1 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        let sid1 = Uuid::new_v4();
+        c1.send_resp(&subscribe_ok(&sub1, gen1, sid1)).await;
+
+        let un = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        let ServiceCommand::UnsubscribeEvents(u) = &un.command else {
+            panic!(
+                "expected UnsubscribeEvents attempt on read_timeout, got {:?}",
+                un.command
+            );
+        };
+        assert_eq!(u.stream_id, sid1);
+        // Never answer unsubscribe: client must time out, close this pipe, and never resubscribe on it.
+
+        let server2 = tokio::time::timeout(Duration::from_secs(10), pipe.connections.recv())
+            .await
+            .expect("fresh pipe accepted within timeout")
+            .expect("pipe channel open");
+        let mut c2 = ServerStream::new(server2);
+        let st = c2.read_req_or_panic(Duration::from_secs(8)).await;
+        assert!(
+            matches!(st.command, ServiceCommand::Status { .. }),
+            "status after failed unsubscribe must use a fresh pipe, got {:?}",
+            st.command
+        );
+        c2.send_resp(&st.ok_response(ServiceResult::status(running_status(gen1))))
+            .await;
+
+        let sub2 = c2.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(
+            matches!(sub2.command, ServiceCommand::SubscribeEvents(_)),
+            "resubscribe must happen on fresh pipe, got {:?}",
+            sub2.command
+        );
+        let sid2 = Uuid::new_v4();
+        assert_ne!(sid2, sid1);
+        c2.send_resp(&subscribe_ok(&sub2, gen1, sid2)).await;
+        c2.send_ev(&EventEnvelope::new(
+            gen1,
+            sid2,
+            ServiceEvent::Traffic { up: 88, down: 8 },
+        ))
+        .await;
+
+        assert!(
+            c1.read_req(Duration::from_millis(300)).await.is_none(),
+            "old pipe carrying leaked subscription must never receive new requests/subscribes"
+        );
+
+        let un2 = c2.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(un2.command, ServiceCommand::UnsubscribeEvents(_)));
+        c2.send_resp(&unsubscribe_ok(&un2, sid2)).await;
+    });
+
+    let options = StreamOptions::default()
+        .with_read_timeout(Some(Duration::from_millis(200)))
+        .with_reconnect_policy(
+            ReconnectPolicy::new(Duration::from_secs(1), Duration::from_secs(1))
+                .with_max_attempts(Some(3)),
+        );
+    let stream = client.traffic_stream_with_options(options).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(12), stream.recv())
+        .await
+        .expect("event on fresh pipe after failed unsubscribe")
+        .unwrap();
+    assert_eq!(ev.payload.up, 88);
+
+    wait_cancelled(&stream).await;
+    server_task.await.unwrap();
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_op_seq_recovery_preserves_real_transport_retry_budget() {
+    let mut pipe = start_mock_pipe("stale-then-real-retry");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let fixed_op = Uuid::new_v4();
+    let server_task = tokio::spawn(async move {
+        let mut highest: u64 = 50;
+        let mut admitted_seqs = Vec::new();
+
+        let mut c1 = next_server(&mut pipe).await;
+        let first = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(first.command, ServiceCommand::CoreRequest(_)));
+        assert_eq!(first.operation_id(), Some(fixed_op));
+        assert_eq!(
+            first.op_seq(),
+            Some(10),
+            "explicit non-zero op_seq is preserved on initial attempt"
+        );
+        assert!(10 <= highest);
+        let st = ServiceStatus {
+            highest_received_op_seq: highest,
+            last_completed_op_seq: 50,
+            ..running_status(core_gen)
+        };
+        let stale_err =
+            ServiceError::new(ServiceErrorCode::StaleOperation, "stale seq").with_status(st);
+        c1.send_resp(&first.error_response(stale_err)).await;
+
+        let probe1 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(
+            probe1.command,
+            ServiceCommand::OperationStatus { operation_id } if operation_id == fixed_op
+        ));
+        let nf1 = core_report(fixed_op, None, OperationState::NotFound, None, highest);
+        c1.send_resp(&probe1.ok_response(ServiceResult::OperationStatus(nf1)))
+            .await;
+
+        let second = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(second.command, ServiceCommand::CoreRequest(_)));
+        assert_eq!(second.operation_id(), Some(fixed_op));
+        let second_seq = second.op_seq().unwrap();
+        assert!(
+            second_seq > 50,
+            "stale retry must allocate seq > server highest"
+        );
+        admitted_seqs.push(second_seq);
+        // Simulate disconnect before the journal record is persisted (only watermark advanced).
+        highest = highest.max(second_seq);
+        drop(c1);
+
+        let mut c2 = next_server(&mut pipe).await;
+        let probe2 = c2.read_req_or_panic(Duration::from_secs(5)).await;
+        assert!(
+            matches!(probe2.command, ServiceCommand::OperationStatus { operation_id } if operation_id == fixed_op),
+            "must reconcile after disconnect before retrying, got {:?}",
+            probe2.command
+        );
+        let nf2 = core_report(fixed_op, None, OperationState::NotFound, None, highest);
+        c2.send_resp(&probe2.ok_response(ServiceResult::OperationStatus(nf2)))
+            .await;
+
+        let third = c2.read_req_or_panic(Duration::from_secs(5)).await;
+        assert!(
+            matches!(third.command, ServiceCommand::CoreRequest(_)),
+            "real transport retry after NotFound must be sent even though StaleOperation happened first, got {:?}",
+            third.command
+        );
+        assert_eq!(third.operation_id(), Some(fixed_op));
+        let third_seq = third.op_seq().unwrap();
+        assert!(third_seq > second_seq);
+        admitted_seqs.push(third_seq);
+        c2.send_resp(&core_result(
+            &third,
+            200,
+            json!({ "version": "recovered-real-retry" }),
+        ))
+        .await;
+
+        assert!(
+            c2.read_req(Duration::from_millis(300)).await.is_none(),
+            "no extra requests after success"
+        );
+        admitted_seqs
+    });
+
+    let res = client
+        .core_request(CoreRequestCommand {
+            operation_id: fixed_op,
+            op_seq: 10,
+            core_generation: core_gen,
+            method: CoreMethod::Get,
+            path: "/version".to_string(),
+            query: String::new(),
+            body: None,
+        })
+        .await
+        .expect("core_request recovers from StaleOperation and still has a real transport retry");
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body, Some(json!({ "version": "recovered-real-retry" })));
+    let seqs = server_task.await.unwrap();
+    assert_eq!(seqs.len(), 2);
+    assert!(seqs[0] > 50 && seqs[1] > seqs[0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_explicit_op_seq_and_concurrent_out_of_order_auto_seq() {
+    let mut pipe = start_mock_pipe("dup-ooo-op-seq");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let stale_count = Arc::new(AtomicUsize::new(0));
+    let admitted_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let exec_s = exec_count.clone();
+    let stale_s = stale_count.clone();
+    let seqs_s = admitted_seqs.clone();
+
+    let server_task = tokio::spawn(async move {
+        let mut journal = OperationJournal::new();
+        let mut conn = next_server(&mut pipe).await;
+        while let Some(req) = conn.read_req(Duration::from_secs(5)).await {
+            let st = ServiceStatus {
+                highest_received_op_seq: journal.highest_received_op_seq(),
+                last_completed_op_seq: journal.last_completed_op_seq(),
+                ..running_status(core_gen)
+            };
+            if let ServiceCommand::OperationStatus { operation_id } = req.command {
+                let report = journal.operation_status(operation_id);
+                conn.send_resp(&req.ok_response(ServiceResult::OperationStatus(report)))
+                    .await;
+                continue;
+            }
+            let (Some(op_id), Some(op_seq)) = (req.operation_id(), req.op_seq()) else {
+                panic!("expected journaled request, got {:?}", req.command);
+            };
+            let hash = req.request_hash().unwrap();
+            match journal.admit(op_id, op_seq, &hash) {
+                Ok(AdmissionDecision::Execute) => {
+                    exec_s.fetch_add(1, Ordering::SeqCst);
+                    seqs_s.lock().unwrap().push(op_seq);
+                    let result = ServiceResult::CoreRequest(CoreResponseResult {
+                        status: 200,
+                        body: Some(json!({ "version": format!("seq-{op_seq}") })),
+                    });
+                    journal
+                        .finish(
+                            op_id,
+                            OperationState::Completed,
+                            Some(serde_json::to_value(&result).unwrap()),
+                            None,
+                        )
+                        .unwrap();
+                    conn.send_resp(&req.ok_response(result)).await;
+                }
+                Ok(AdmissionDecision::Replay(record)) => {
+                    let r: ServiceResult = serde_json::from_value(record.result.unwrap()).unwrap();
+                    conn.send_resp(&req.ok_response(r)).await;
+                }
+                Ok(AdmissionDecision::InProgress(_) | AdmissionDecision::Interrupted(_)) => {
+                    let report = journal.operation_status(op_id);
+                    conn.send_resp(&req.ok_response(ServiceResult::OperationStatus(report)))
+                        .await;
+                }
+                Err(ae) => {
+                    if ae.to_service_error(None).code == ServiceErrorCode::StaleOperation {
+                        stale_s.fetch_add(1, Ordering::SeqCst);
+                    }
+                    conn.send_resp(&req.error_response(ae.to_service_error(Some(st))))
+                        .await;
+                }
+            }
+        }
+    });
+
+    let base_cmd = |op_id: Uuid, seq: u64, path: &str| CoreRequestCommand {
+        operation_id: op_id,
+        op_seq: seq,
+        core_generation: core_gen,
+        method: CoreMethod::Get,
+        path: path.to_string(),
+        query: String::new(),
+        body: None,
+    };
+
+    let op_a = Uuid::new_v4();
+    let r_a1 = client
+        .core_request(base_cmd(op_a, 600, "/version"))
+        .await
+        .unwrap();
+    assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+
+    // Duplicate explicit op_seq under a NEW operation_id: server rejects StaleOperation; transport
+    // must allocate a fresh sequence without re-executing the earlier command.
+    let op_b = Uuid::new_v4();
+    let r_b1 = client
+        .core_request(base_cmd(op_b, 600, "/version"))
+        .await
+        .unwrap();
+    assert_ne!(r_b1, r_a1);
+    assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+
+    // Replaying original (operation_id, op_seq) verbatim replays journal without re-execution.
+    let r_a2 = client
+        .core_request(base_cmd(op_a, 600, "/version"))
+        .await
+        .unwrap();
+    assert_eq!(r_a1, r_a2);
+    assert_eq!(exec_count.load(Ordering::SeqCst), 2);
+
+    // Concurrent auto-seq requests must arrive in strictly increasing sequence order (allocated
+    // while holding the pipe writer lock) and trigger zero self-inflicted StaleOperation.
+    let before_stale = stale_count.load(Ordering::SeqCst);
+    let before_exec = exec_count.load(Ordering::SeqCst);
+    let results = futures_util::future::join_all((0..12).map(|_| client.version())).await;
+    for r in results {
+        assert!(r.is_ok(), "concurrent version failed: {r:?}");
+    }
+    assert_eq!(exec_count.load(Ordering::SeqCst), before_exec + 12);
+    assert_eq!(
+        stale_count.load(Ordering::SeqCst),
+        before_stale,
+        "concurrent auto-allocated op_seq must not go out of order on the wire"
+    );
+
+    client.close().await;
+    server_task.await.unwrap();
+
+    let seqs = admitted_seqs.lock().unwrap();
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "admitted seqs not sorted: {seqs:?}"
+    );
+    // 600, fresh > 600 for op_b, then 12 strictly increasing auto seqs (auto seq 601.. may include
+    // status/op-status bumps, all unique and increasing here).
+    assert_eq!(seqs[0], 600);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_watermark_sync_prevents_first_request_stale_operation() {
+    let mut pipe = start_mock_pipe("status-watermark");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name)).unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let mut journal = OperationJournal::new();
+        let seed = Uuid::new_v4();
+        journal.admit(seed, 900, "seed-hash").unwrap();
+        journal
+            .finish(
+                seed,
+                OperationState::Completed,
+                Some(json!({"type":"stop_core"})),
+                None,
+            )
+            .unwrap();
+
+        let mut conn = next_server(&mut pipe).await;
+        while let Some(req) = conn.read_req(Duration::from_secs(3)).await {
+            let st = ServiceStatus {
+                highest_received_op_seq: journal.highest_received_op_seq(),
+                last_completed_op_seq: journal.last_completed_op_seq(),
+                ..running_status(core_gen)
+            };
+            match &req.command {
+                ServiceCommand::Status { .. } => {
+                    conn.send_resp(&req.ok_response(ServiceResult::status(st)))
+                        .await;
+                }
+                ServiceCommand::CoreRequest(_) => {
+                    let op_id = req.operation_id().unwrap();
+                    let op_seq = req.op_seq().unwrap();
+                    assert!(
+                        op_seq > 900,
+                        "first core_request seq must exceed 900, got {op_seq}"
+                    );
+                    let hash = req.request_hash().unwrap();
+                    match journal.admit(op_id, op_seq, &hash) {
+                        Ok(AdmissionDecision::Execute) => {
+                            let result = ServiceResult::CoreRequest(CoreResponseResult {
+                                status: 200,
+                                body: Some(json!({ "version": "fresh-no-stale" })),
+                            });
+                            journal
+                                .finish(
+                                    op_id,
+                                    OperationState::Completed,
+                                    Some(serde_json::to_value(&result).unwrap()),
+                                    None,
+                                )
+                                .unwrap();
+                            conn.send_resp(&req.ok_response(result)).await;
+                        }
+                        other => panic!("unexpected admission outcome: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    });
+
+    let v = client.version().await.unwrap();
+    assert_eq!(v.version, "fresh-no-stale");
+    client.close().await;
+    server_task.await.unwrap();
 }

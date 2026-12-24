@@ -54,6 +54,7 @@ const MAX_CONNECTIONS: usize = 16_384;
 const MAX_PROXY_PROVIDERS: usize = 4_096;
 const MAX_PROVIDER_PROXIES: usize = 65_536;
 const MAX_JOURNALED_RETRIES: u32 = 1;
+const MAX_STALE_OP_RETRIES: u32 = 3;
 const ERROR_PIPE_BUSY: i32 = 231;
 
 type PipeReader = Box<dyn AsyncRead + Send + Unpin>;
@@ -432,11 +433,33 @@ impl ServiceTransport {
     async fn open_pipe_stream(&self) -> Result<(PipeReader, PipeWriter), ApiError> {
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ClientOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::io::IntoRawHandle;
+            use tokio::net::windows::named_pipe::NamedPipeClient;
+
+            const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+            const SECURITY_IDENTIFICATION_SQOS: u32 = 0x0011_0000;
+            // FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL.
+            // Avoid GENERIC_READ/GENERIC_WRITE, which also request FILE_CREATE_PIPE_INSTANCE (0x4)
+            // and are rejected by the service pipe DACL for ordinary users.
+            const SERVICE_PIPE_ACCESS_MASK: u32 = 0x0012_0083;
+
+            fn open_client(name: &str) -> std::io::Result<NamedPipeClient> {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .access_mode(SERVICE_PIPE_ACCESS_MASK)
+                    .share_mode(0)
+                    .custom_flags(FILE_FLAG_OVERLAPPED)
+                    .security_qos_flags(SECURITY_IDENTIFICATION_SQOS)
+                    .open(name)?;
+                unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+            }
+
             let deadline = tokio::time::Instant::now() + self.inner.options.connect_timeout;
             let name = &self.inner.options.pipe_name;
             loop {
-                match ClientOptions::new().open(name.as_str()) {
+                match open_client(name.as_str()) {
                     Ok(client) => {
                         let (r, w) = tokio::io::split(client);
                         let r: PipeReader = Box::new(r);
@@ -741,6 +764,7 @@ impl ServiceTransport {
             .await?;
         match res {
             ServiceResult::Status(st) => {
+                self.bump_op_watermark(st.highest_received_op_seq);
                 if self.core_generation().is_none() {
                     self.set_core_generation(st.core_generation);
                 }
@@ -762,6 +786,7 @@ impl ServiceTransport {
             .await?;
         match res {
             ServiceResult::OperationStatus(report) if report.operation_id == operation_id => {
+                self.bump_op_watermark(report.highest_received_op_seq);
                 Ok(report)
             }
             _ => Err(self.invalid_response("expected matching operation_status result", None)),
@@ -788,6 +813,13 @@ impl ServiceTransport {
         ))
     }
 
+    /// Executes a core HTTP request through the journaled service channel.
+    ///
+    /// `cmd.op_seq == 0` allocates a sequence number from the transport watermark (kept above server
+    /// `highest_received_op_seq` observed via status/journal responses). Non-zero `cmd.op_seq` is sent
+    /// as-is for explicit idempotent replay. `StaleOperation` rejections refresh the watermark and
+    /// re-submit with a fresh `op_seq` without consuming `MAX_JOURNALED_RETRIES`; timeout/disconnect
+    /// retries run only after `operation_status` confirms `NotFound` and use a fresh `op_seq`.
     pub async fn core_request(
         &self,
         cmd: CoreRequestCommand,
@@ -893,23 +925,22 @@ impl ServiceTransport {
             return Err(invalid_config("journaled command requires operation_id"));
         };
         let is_journaled = command.op_seq().is_some();
+        let mut explicit_seq = command.op_seq().filter(|s| *s != 0);
+        let mut stale_retries = 0u32;
+        let mut transport_retries = 0u32;
         let mut broken: Option<Arc<Connection>> = None;
 
-        for attempt in 0..=MAX_JOURNALED_RETRIES {
+        loop {
             let conn = match self.get_connection(broken.as_ref()).await {
                 Ok(c) => c,
                 Err(e) => {
-                    if attempt < MAX_JOURNALED_RETRIES {
+                    if transport_retries < MAX_JOURNALED_RETRIES {
+                        transport_retries += 1;
                         broken = None;
                         continue;
                     }
                     return Err(self.tag(e, None));
                 }
-            };
-            let explicit_seq = if attempt == 0 {
-                command.op_seq().filter(|s| *s != 0)
-            } else {
-                None
             };
             let round = match self
                 .roundtrip_on_conn(&conn, &command, timeout_dur, explicit_seq)
@@ -931,30 +962,37 @@ impl ServiceTransport {
             match round {
                 Ok(env) => match env.into_result() {
                     Ok(ServiceResult::OperationStatus(report)) => {
+                        self.bump_op_watermark(report.highest_received_op_seq);
                         return self.reconcile_from_report(op_id, report, timeout_dur).await;
                     }
                     Ok(result) => return Ok(result),
                     Err(err) => {
-                        if err.code == ServiceErrorCode::StaleOperation
-                            && is_journaled
-                            && attempt < MAX_JOURNALED_RETRIES
-                        {
+                        if err.code == ServiceErrorCode::StaleOperation && is_journaled {
+                            if stale_retries >= MAX_STALE_OP_RETRIES {
+                                return Err(self.map_service_error(err, None));
+                            }
+                            stale_retries += 1;
                             if let Some(st) = &err.status {
                                 self.bump_op_watermark(st.highest_received_op_seq);
                             }
                             broken = if conn.is_closed() { Some(conn) } else { None };
+                            // StaleOperation rejects before journal admission. Confirm NotFound
+                            // when possible and re-submit with a freshly allocated sequence
+                            // number without consuming MAX_JOURNALED_RETRIES.
                             match self.operation_status(op_id).await {
                                 Ok(report) if report.state == OperationState::NotFound => {
                                     self.bump_op_watermark(report.highest_received_op_seq);
-                                    continue;
                                 }
                                 Ok(report) => {
+                                    self.bump_op_watermark(report.highest_received_op_seq);
                                     return self
                                         .reconcile_from_report(op_id, report, timeout_dur)
                                         .await;
                                 }
-                                Err(_) => continue,
+                                Err(_) => {}
                             }
+                            explicit_seq = None;
+                            continue;
                         }
                         return Err(self.map_service_error(err, None));
                     }
@@ -975,7 +1013,9 @@ impl ServiceTransport {
                             highest_received_op_seq,
                         } => {
                             self.bump_op_watermark(highest_received_op_seq);
-                            if attempt < MAX_JOURNALED_RETRIES {
+                            if transport_retries < MAX_JOURNALED_RETRIES {
+                                transport_retries += 1;
+                                explicit_seq = None;
                                 continue;
                             }
                         }
@@ -985,7 +1025,6 @@ impl ServiceTransport {
                 }
             }
         }
-        Err(self.tag(ApiError::new(ApiErrorKind::Timeout), None))
     }
 
     fn bump_op_watermark(&self, highest_received_op_seq: u64) {
@@ -1079,6 +1118,7 @@ impl ServiceTransport {
                             None,
                         )));
                     }
+                    self.bump_op_watermark(report.highest_received_op_seq);
                     if let Some(outcome) = self.classify_report(operation_id, report) {
                         return outcome;
                     }
@@ -1146,7 +1186,8 @@ impl ServiceTransport {
         Some(outcome)
     }
 
-    /// Starts the service core. Non-zero `cmd.op_seq` is preserved for explicit idempotent replay.
+    /// Starts the service core. `op_seq == 0` is auto-allocated above the server watermark;
+    /// non-zero `cmd.op_seq` is preserved for explicit idempotent replay.
     pub async fn start_core(&self, mut cmd: StartCoreCommand) -> Result<StartCoreResult, ApiError> {
         if cmd.operation_id.is_nil() {
             cmd.operation_id = Uuid::new_v4();
@@ -1651,26 +1692,6 @@ impl ServiceTransport {
         }
     }
 
-    async fn best_effort_unsubscribe(&self, conn: &Arc<Connection>, stream_id: Uuid) {
-        conn.remove_route(stream_id);
-        if conn.is_closed() {
-            return;
-        }
-        let cmd = UnsubscribeEventsCommand {
-            operation_id: Uuid::new_v4(),
-            op_seq: 0,
-            stream_id,
-        };
-        let _ = self
-            .roundtrip_on_conn(
-                conn,
-                &ServiceCommand::UnsubscribeEvents(cmd),
-                UNSUBSCRIBE_TIMEOUT,
-                None,
-            )
-            .await;
-    }
-
     pub async fn traffic_stream(&self) -> Result<RealtimeStream<TrafficSample>, ApiError> {
         self.traffic_stream_with_options(StreamOptions::default())
             .await
@@ -2064,9 +2085,13 @@ where
         task.conn.remove_route(task.stream_id);
         let reason = match end {
             StreamSessionEnd::Cancelled => {
-                task.transport
-                    .best_effort_unsubscribe(&task.conn, task.stream_id)
-                    .await;
+                if !task
+                    .transport
+                    .confirmed_unsubscribe(&task.conn, task.stream_id)
+                    .await
+                {
+                    task.conn.close();
+                }
                 let st = if task.cancel.is_cancelled() {
                     StreamStatus::Cancelled
                 } else {
@@ -2099,6 +2124,17 @@ where
                 });
             }
             return;
+        }
+
+        if !task
+            .transport
+            .confirmed_unsubscribe(&task.conn, task.stream_id)
+            .await
+        {
+            // read_timeout or stream failure left server cleanup unconfirmed: close the pipe so
+            // neither this stream nor status()/subscribe_one() reuses a connection that may still
+            // carry the old subscription, forcing server-side connection cleanup.
+            task.conn.close();
         }
 
         if session_started.elapsed() >= RECONNECT_RESET_AFTER {

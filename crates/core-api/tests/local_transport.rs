@@ -25,6 +25,7 @@ struct MockResponse {
     status: u16,
     content_type: &'static str,
     body: Vec<u8>,
+    location: Option<String>,
 }
 
 impl MockResponse {
@@ -33,6 +34,7 @@ impl MockResponse {
             status,
             content_type: "application/json",
             body: body.into(),
+            location: None,
         }
     }
 
@@ -41,6 +43,7 @@ impl MockResponse {
             status,
             content_type: "text/plain",
             body: body.as_bytes().to_vec(),
+            location: None,
         }
     }
 
@@ -49,6 +52,16 @@ impl MockResponse {
             status,
             content_type: "application/json",
             body: Vec::new(),
+            location: None,
+        }
+    }
+
+    fn redirect(status: u16, location: &str) -> Self {
+        Self {
+            status,
+            content_type: "text/plain",
+            body: Vec::new(),
+            location: Some(location.to_string()),
         }
     }
 }
@@ -159,8 +172,13 @@ async fn serve_conn(
         500 => "Internal Server Error",
         _ => "Status",
     };
+    let location_header = response
+        .location
+        .as_deref()
+        .map(|loc| format!("Location: {loc}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{location_header}Connection: close\r\n\r\n",
         response.status,
         reason,
         response.content_type,
@@ -589,4 +607,58 @@ async fn no_proxy_prevents_http_proxy_env_hijack() {
 
     assert!(version.is_ok(), "loopback call failed: {version:?}");
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn redirects_are_returned_as_http_status_and_never_followed() {
+    let target = spawn_mock(ok_handler).await;
+    let target_port = target.url.port().unwrap();
+    let loopback_target = format!("http://127.0.0.1:{target_port}/version");
+
+    let cases = [
+        (301u16, loopback_target.clone()),
+        (302, loopback_target.clone()),
+        (303, loopback_target.clone()),
+        (307, loopback_target.clone()),
+        (308, loopback_target.clone()),
+        (302, format!("https://127.0.0.1:{target_port}/version")),
+        (
+            307,
+            "http://169.254.169.254/latest/meta-data/iam".to_string(),
+        ),
+        (301, "http://example.com/steal-bearer".to_string()),
+    ];
+
+    for (code, location) in cases {
+        let loc_clone = location.clone();
+        let origin = spawn_mock(move |_| MockResponse::redirect(code, &loc_clone)).await;
+        let transport = LocalTransport::with_base_url(origin.url.clone(), "topsecret").unwrap();
+
+        let get_err = transport.version().await.unwrap_err();
+        assert!(
+            matches!(get_err.kind, ApiErrorKind::HttpStatus { status, .. } if status == code),
+            "GET redirect {code} -> {location} must surface HttpStatus, got {get_err:?}"
+        );
+
+        let put_err = transport
+            .reload_configs(Path::new("config.yaml"), false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(put_err.kind, ApiErrorKind::HttpStatus { status, .. } if status == code),
+            "PUT redirect {code} -> {location} must surface HttpStatus, got {put_err:?}"
+        );
+
+        assert_eq!(
+            origin.requests.lock().unwrap().len(),
+            2,
+            "origin must receive exactly the two initial requests"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        target.requests.lock().unwrap().is_empty(),
+        "redirect target must never receive requests (no SSRF, downgrade, or Bearer leak)"
+    );
 }
