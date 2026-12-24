@@ -3,36 +3,19 @@ use std::io;
 use std::ptr;
 
 use anyhow::{Context, bail};
-use single_instance::SingleInstance;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::PWSTR;
 
+pub mod autolaunch;
+pub mod deeplink;
+pub mod single_instance;
 pub mod sysproxy;
+mod win_reg;
 
-pub struct SingleInstanceGuard {
-    _instance: SingleInstance,
-}
-
-pub enum InstanceStatus {
-    Primary(SingleInstanceGuard),
-    AlreadyRunning,
-}
-
-pub fn acquire_single_instance() -> anyhow::Result<InstanceStatus> {
-    let sid = current_user_sid()?;
-    let instance = SingleInstance::new(&format!("gpui-proxy-{sid}"))
-        .context("failed to create single-instance mutex")?;
-    if instance.is_single() {
-        Ok(InstanceStatus::Primary(SingleInstanceGuard {
-            _instance: instance,
-        }))
-    } else {
-        Ok(InstanceStatus::AlreadyRunning)
-    }
-}
+pub use single_instance::{InstanceStatus, SingleInstanceGuard, acquire_single_instance};
 
 struct TokenHandle(HANDLE);
 
@@ -44,7 +27,7 @@ impl Drop for TokenHandle {
     }
 }
 
-fn current_user_sid() -> anyhow::Result<String> {
+pub fn current_user_sid() -> anyhow::Result<String> {
     unsafe {
         let mut token = ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
