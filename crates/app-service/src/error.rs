@@ -27,6 +27,13 @@ pub enum AppErrorKind {
     SystemProxyExternalModified,
     SystemProxyRecoveryRequired,
     SystemProxyFailed,
+    CoreQueryFailed,
+    ConnectionCloseFailed,
+    StreamFailed,
+    DeepLinkInvalid,
+    DeepLinkConfirmationMismatch,
+    AutoLaunchFailed,
+    DeepLinkRegistrationFailed,
 }
 
 #[derive(Clone, PartialEq, Eq)]

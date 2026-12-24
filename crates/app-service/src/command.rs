@@ -1,7 +1,11 @@
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
+use core_api::LogLevel;
 use serde::{Deserialize, Serialize};
+
+use crate::snapshot::StreamKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -92,6 +96,25 @@ pub enum CommandKind {
     UpdateSettings,
     SetSystemProxy,
     ToggleSystemProxy,
+    FetchConnections,
+    FetchRules,
+    CloseConnection,
+    CloseAllConnections,
+    SetConnectionsPageVisible,
+    SetWindowVisible,
+    SetConnectionsVisibility,
+    StartStream,
+    StopStream,
+    ClearLogs,
+    SetSubscriptionAutoUpdate,
+    SetSubscriptionInterval,
+    SetAutoLaunch,
+    SetDeepLinkRegistration,
+    RequestDeepLinkImport,
+    RequestImportUrl,
+    ConfirmDeepLinkImport,
+    DismissDeepLinkImport,
+    SetCustomCorePath,
     Shutdown,
     ForceShutdown,
 }
@@ -146,6 +169,61 @@ pub enum AppCommand {
         enabled: bool,
     },
     ToggleSystemProxy,
+    FetchConnections,
+    FetchRules,
+    CloseConnection {
+        id: String,
+    },
+    CloseAllConnections,
+    SetConnectionsPageVisible {
+        visible: bool,
+    },
+    SetWindowVisible {
+        visible: bool,
+    },
+    SetConnectionsVisibility {
+        page_visible: bool,
+        window_visible: bool,
+    },
+    StartStream {
+        kind: StreamKind,
+        log_level: Option<LogLevel>,
+    },
+    StopStream {
+        kind: StreamKind,
+    },
+    ClearLogs,
+    SetSubscriptionAutoUpdate {
+        profile_id: String,
+        auto_update: bool,
+    },
+    SetSubscriptionInterval {
+        profile_id: String,
+        interval_hours: Option<u64>,
+    },
+    SetAutoLaunch {
+        enabled: bool,
+    },
+    SetDeepLinkRegistration {
+        enabled: bool,
+    },
+    RequestDeepLinkImport {
+        deep_link: String,
+    },
+    RequestImportUrl {
+        url: String,
+    },
+    ConfirmDeepLinkImport {
+        request_id: String,
+        name: Option<String>,
+        activate: bool,
+    },
+    DismissDeepLinkImport {
+        request_id: String,
+    },
+    SetCustomCorePath {
+        path: Option<PathBuf>,
+    },
     Shutdown,
     ForceShutdown,
 }
@@ -170,6 +248,25 @@ impl AppCommand {
             Self::UpdateSettings { .. } => CommandKind::UpdateSettings,
             Self::SetSystemProxy { .. } => CommandKind::SetSystemProxy,
             Self::ToggleSystemProxy => CommandKind::ToggleSystemProxy,
+            Self::FetchConnections => CommandKind::FetchConnections,
+            Self::FetchRules => CommandKind::FetchRules,
+            Self::CloseConnection { .. } => CommandKind::CloseConnection,
+            Self::CloseAllConnections => CommandKind::CloseAllConnections,
+            Self::SetConnectionsPageVisible { .. } => CommandKind::SetConnectionsPageVisible,
+            Self::SetWindowVisible { .. } => CommandKind::SetWindowVisible,
+            Self::SetConnectionsVisibility { .. } => CommandKind::SetConnectionsVisibility,
+            Self::StartStream { .. } => CommandKind::StartStream,
+            Self::StopStream { .. } => CommandKind::StopStream,
+            Self::ClearLogs => CommandKind::ClearLogs,
+            Self::SetSubscriptionAutoUpdate { .. } => CommandKind::SetSubscriptionAutoUpdate,
+            Self::SetSubscriptionInterval { .. } => CommandKind::SetSubscriptionInterval,
+            Self::SetAutoLaunch { .. } => CommandKind::SetAutoLaunch,
+            Self::SetDeepLinkRegistration { .. } => CommandKind::SetDeepLinkRegistration,
+            Self::RequestDeepLinkImport { .. } => CommandKind::RequestDeepLinkImport,
+            Self::RequestImportUrl { .. } => CommandKind::RequestImportUrl,
+            Self::ConfirmDeepLinkImport { .. } => CommandKind::ConfirmDeepLinkImport,
+            Self::DismissDeepLinkImport { .. } => CommandKind::DismissDeepLinkImport,
+            Self::SetCustomCorePath { .. } => CommandKind::SetCustomCorePath,
             Self::Shutdown => CommandKind::Shutdown,
             Self::ForceShutdown => CommandKind::ForceShutdown,
         }
@@ -179,6 +276,9 @@ impl AppCommand {
         match self {
             Self::SelectNode { group, .. } => Some(format!("select:{group}")),
             Self::SetMode { .. } => Some("set-mode".to_string()),
+            Self::RefreshSubscription { profile_id } => {
+                Some(format!("refresh-subscription:{profile_id}"))
+            }
             _ => None,
         }
     }
@@ -260,6 +360,81 @@ impl fmt::Debug for AppCommand {
                         .field("enabled", enabled)
                         .finish(),
                     Self::ToggleSystemProxy => f.debug_tuple("ToggleSystemProxy").finish(),
+                    Self::CloseConnection { id } => {
+                        f.debug_struct("CloseConnection").field("id", id).finish()
+                    }
+                    Self::StartStream { kind, log_level } => f
+                        .debug_struct("StartStream")
+                        .field("kind", kind)
+                        .field("log_level", log_level)
+                        .finish(),
+                    Self::StopStream { kind } => f.debug_tuple("StopStream").field(kind).finish(),
+                    Self::SetConnectionsPageVisible { visible } => f
+                        .debug_struct("SetConnectionsPageVisible")
+                        .field("visible", visible)
+                        .finish(),
+                    Self::SetWindowVisible { visible } => f
+                        .debug_struct("SetWindowVisible")
+                        .field("visible", visible)
+                        .finish(),
+                    Self::SetConnectionsVisibility {
+                        page_visible,
+                        window_visible,
+                    } => f
+                        .debug_struct("SetConnectionsVisibility")
+                        .field("page_visible", page_visible)
+                        .field("window_visible", window_visible)
+                        .finish(),
+                    Self::SetSubscriptionAutoUpdate {
+                        profile_id,
+                        auto_update,
+                    } => f
+                        .debug_struct("SetSubscriptionAutoUpdate")
+                        .field("profile_id", profile_id)
+                        .field("auto_update", auto_update)
+                        .finish(),
+                    Self::SetSubscriptionInterval {
+                        profile_id,
+                        interval_hours,
+                    } => f
+                        .debug_struct("SetSubscriptionInterval")
+                        .field("profile_id", profile_id)
+                        .field("interval_hours", interval_hours)
+                        .finish(),
+                    Self::SetAutoLaunch { enabled } => f
+                        .debug_struct("SetAutoLaunch")
+                        .field("enabled", enabled)
+                        .finish(),
+                    Self::SetDeepLinkRegistration { enabled } => f
+                        .debug_struct("SetDeepLinkRegistration")
+                        .field("enabled", enabled)
+                        .finish(),
+                    Self::RequestDeepLinkImport { .. } => f
+                        .debug_struct("RequestDeepLinkImport")
+                        .field("deep_link", &"<redacted>")
+                        .finish(),
+                    Self::RequestImportUrl { .. } => f
+                        .debug_struct("RequestImportUrl")
+                        .field("url", &"<redacted>")
+                        .finish(),
+                    Self::ConfirmDeepLinkImport {
+                        request_id,
+                        name,
+                        activate,
+                    } => f
+                        .debug_struct("ConfirmDeepLinkImport")
+                        .field("request_id", request_id)
+                        .field("name", name)
+                        .field("activate", activate)
+                        .finish(),
+                    Self::DismissDeepLinkImport { request_id } => f
+                        .debug_struct("DismissDeepLinkImport")
+                        .field("request_id", request_id)
+                        .finish(),
+                    Self::SetCustomCorePath { path } => f
+                        .debug_struct("SetCustomCorePath")
+                        .field("path", path)
+                        .finish(),
                     Self::RefreshSubscription { profile_id } => f
                         .debug_tuple("RefreshSubscription")
                         .field(profile_id)
