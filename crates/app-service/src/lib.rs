@@ -118,6 +118,46 @@
 //!   `DeepLinkRegistrar`. Inject `with_auto_launch_backend` / `with_deep_link_backend` (and
 //!   `with_platform_exe_path`) with mock backends in tests so HKCU is never touched.
 //!
+//! # Additive P3 host-switching contract (TUN / privileged service)
+//!
+//! - Enable/disable TUN with [`AppActorHandle::set_tun_enabled`] (`true` = ordinary local host to
+//!   service TUN host; `false` = explicit service stop to ordinary host). [`AppActorHandle::set_tun_stack`]
+//!   validates and saves `tun_stack` (`system`/`gvisor`/`mixed`). Repeated `set_tun_enabled` for an
+//!   already-active mode is idempotent and does not issue duplicate `start_core` calls or port changes.
+//! - `AppSnapshot.active_host` is the currently attached host. `SettingsSnapshot::tun_enabled` (and
+//!   `AppSnapshot::tun.enabled`) is the last committed/rolled-back user mode flag; it is never used as
+//!   switch progress. `AppSnapshot::tun.active` becomes `true` only after target commit and host switch.
+//!   `AppSnapshot::host_switch` exposes `{ operation_id, from_host, to_host, phase, prev_system_proxy_enabled }`
+//!   with phases `Prepared`, `OldStopped`, `TargetStarted`, `Committed`, persisted atomically in
+//!   `ui-state.json` in that order.
+//! - Startup reconciles persisted `host_switch` in `finalize_startup` before the handle is returned and
+//!   before any local core or system-proxy start. Target `operation_status` Committed completes the
+//!   switch; InProgress is bounded-polled; Failed/Interrupted/NotFound or unverified targets run bounded
+//!   compensation back to the original committed host (or safe stopped state) before clearing
+//!   `host_switch`. Service status is queried at startup whenever the service is installed, regardless
+//!   of `tun_enabled`. Unreachable service endpoints during an unresolved switch leave `host_switch`
+//!   intact, block local core starts and system-proxy enable, and set `recoverable_error`. Background
+//!   service adoption only switches transport after confirmed local PID exit and confirmed proxy-off;
+//!   local stop, proxy coordination or safe-stop verification failures stay unresolved/recoverable and
+//!   never persist unverified false mode flags or clear `host_switch`. Internal core-change proxy sync
+//!   also performs a live fail-closed service/`host_switch` check immediately before writing.
+//! - Service/TUN/progress/repair state lives in `AppSnapshot::service` (`installed`, `install_required`,
+//!   `install_requirement`, `connection`, `connected`, `reconnecting`, `state`, `desired_running`,
+//!   `tun_active`, ports/generations, `recoverable_error`) and `AppSnapshot::recoverable_error`.
+//!   Recoverable errors stay in snapshots after compensation until a successful switch or
+//!   [`AppActorHandle::clear_recoverable_error`]. Repair entry points: [`AppActorHandle::retry_host_switch`],
+//!   [`AppActorHandle::reconnect_service`], [`AppActorHandle::refresh_service_status`], and safe return to
+//!   ordinary via `set_tun_enabled(false)`. TUN mode shutdown honors `service_keep_running_on_ui_exit`
+//!   (default `true`: IPC disconnect only; `false`: explicit service stop with confirmed TUN release).
+//! - TUN and user system proxy are mutually exclusive in both explicit set/toggle commands and internal
+//!   core-change sysproxy sync: enabling system proxy is rejected (`TunSystemProxyConflict` or
+//!   `HostSwitchInProgress`) while service TUN is active, `desired_running=true`, or `host_switch` is
+//!   pending. The privileged service never writes user HKCU; the UI only closes/restores app-owned proxy.
+//! - Production service access uses `core-api::ServiceTransport` (`service_transport_options` /
+//!   `with_service_pipe_name`). Tests can inject any [`ServiceClient`] with `with_service_client` and set
+//!   installation state via `with_service_installed` so no SCM service installation, UAC, TUN adapter, or
+//!   route changes occur.
+//!
 //! Failed subscription input: on `add_subscription` failure (bad URL, HTTP error, or candidate
 //! commit rejection), the returned `AppError` is redacted and the URL is not written to `profiles`
 //! or snapshots (an already-downloaded source revision may exist with `active_revision == None`).
@@ -139,6 +179,7 @@ mod backend;
 mod command;
 mod error;
 mod event;
+mod host_switch;
 mod redact;
 mod snapshot;
 mod streams;
@@ -147,9 +188,12 @@ mod streams;
 mod tests;
 #[cfg(test)]
 mod tests_p2;
+#[cfg(test)]
+mod tests_p3;
 
 pub use actor::{AppActor, AppActorHandle, AppActorOptions};
 pub use backend::AutoLaunchRestoreBackend;
+pub use backend::{ServiceClient, ServiceFut, ServiceUnitFut};
 pub use command::{AppCommand, CommandKind, ProxyMode, SettingsPatch};
 pub use core_api::LogLevel;
 pub use core_manager::AppPaths;
@@ -164,15 +208,17 @@ pub use event::{
     SysproxyRecoveryStatus,
 };
 pub use gpui_proxy_platform::autolaunch::RunValueEntry;
+pub use host_switch::{HostKind, HostSwitchPhase, HostSwitchRecord};
 pub use snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
     ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
     DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_RULES, DeepLinkImportPrompt,
     DeepLinkRegistrationStatus, DeepLinkSnapshot, LogLine, LogSnapshot, MAX_LOG_ENTRIES,
     MemorySnapshot, ProfileSummary, ProfilesSnapshot, ProxiesSnapshot, ProxyGroupSnapshot,
-    ProxyNodeSnapshot, RuleEntry, RulesSnapshot, SettingsSnapshot, StreamConnectionStatus,
+    ProxyNodeSnapshot, RecoverableErrorSnapshot, RuleEntry, RulesSnapshot, ServiceConnectionState,
+    ServiceInstallRequirement, ServiceSnapshot, SettingsSnapshot, StreamConnectionStatus,
     StreamKind, StreamStateSummary, StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot,
-    TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot, VisibilitySnapshot,
+    TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
 };
 
 #[derive(Debug)]

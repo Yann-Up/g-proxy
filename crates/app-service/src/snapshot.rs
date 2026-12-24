@@ -9,7 +9,9 @@ use core_manager::settings::AppSettings;
 use core_manager::supervisor::{CoreState, CoreStatus};
 
 use crate::command::{CommandKind, ProxyMode};
+use crate::error::AppErrorKind;
 use crate::event::AppNotification;
+use crate::host_switch::{HostKind, HostSwitchRecord, tun_enabled_setting, tun_stack_setting};
 use crate::redact::{redact_text, url_display};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,32 @@ impl CoreStatusSnapshot {
 
     pub fn is_running(&self) -> bool {
         self.state == CoreLifecycleState::Running
+    }
+
+    pub(crate) fn from_service_status(status: &service_ipc::ServiceStatus) -> Self {
+        let core_generation = status.core_generation.map(|g| g.to_string());
+        let state = match status.state {
+            service_ipc::ServiceCoreState::Stopped => CoreLifecycleState::Stopped,
+            service_ipc::ServiceCoreState::Starting => CoreLifecycleState::Starting,
+            service_ipc::ServiceCoreState::Running => CoreLifecycleState::Running,
+            service_ipc::ServiceCoreState::Restarting => {
+                CoreLifecycleState::Restarting { attempt: 1 }
+            }
+            service_ipc::ServiceCoreState::Stopping => CoreLifecycleState::Stopping,
+            service_ipc::ServiceCoreState::Crashed => CoreLifecycleState::Crashed,
+        };
+        Self {
+            state,
+            core_generation: core_generation.clone(),
+            last_core_generation: core_generation,
+            active_config_generation: status.active_config_generation.map(|g| g.to_string()),
+            desired_running: status.desired_running,
+            pid: status.pid,
+            mixed_port: status.actual_mixed_port,
+            controller_port: status.actual_controller_port,
+            version: status.version.clone(),
+            last_error: status.last_error.clone(),
+        }
     }
 
     pub(crate) fn default_stopped() -> Self {
@@ -199,6 +227,8 @@ pub struct SettingsSnapshot {
     pub close_to_tray: bool,
     pub auto_launch: bool,
     pub custom_core_path: Option<PathBuf>,
+    pub tun_enabled: bool,
+    pub tun_stack: String,
 }
 
 pub(crate) const DEFAULT_BYPASS: &str = "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
@@ -243,6 +273,8 @@ impl SettingsSnapshot {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             custom_core_path: settings.custom_core_path.clone(),
+            tun_enabled: tun_enabled_setting(settings),
+            tun_stack: tun_stack_setting(settings),
         }
     }
 }
@@ -661,11 +693,109 @@ pub struct DeepLinkSnapshot {
     pub matches_current_exe: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceInstallRequirement {
+    #[default]
+    NotRequired,
+    NotInstalled,
+    FilesIncomplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverableErrorSnapshot {
+    pub kind: AppErrorKind,
+    pub message: String,
+    pub recoverable: bool,
+    pub target_host: Option<HostKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSnapshot {
+    pub installed: bool,
+    pub install_required: bool,
+    pub install_requirement: ServiceInstallRequirement,
+    pub connection: ServiceConnectionState,
+    pub connected: bool,
+    pub reconnecting: bool,
+    pub state: CoreLifecycleState,
+    pub desired_running: bool,
+    pub tun_active: bool,
+    pub core_generation: Option<String>,
+    pub active_config_generation: Option<String>,
+    pub pid: Option<u32>,
+    pub mixed_port: Option<u16>,
+    pub controller_port: Option<u16>,
+    pub last_error: Option<String>,
+    pub last_operation_id: Option<String>,
+    pub last_operation_status: Option<String>,
+    pub recoverable_error: Option<RecoverableErrorSnapshot>,
+}
+
+impl Default for ServiceSnapshot {
+    fn default() -> Self {
+        Self {
+            installed: false,
+            install_required: true,
+            install_requirement: ServiceInstallRequirement::NotInstalled,
+            connection: ServiceConnectionState::Disconnected,
+            connected: false,
+            reconnecting: false,
+            state: CoreLifecycleState::Stopped,
+            desired_running: false,
+            tun_active: false,
+            core_generation: None,
+            active_config_generation: None,
+            pid: None,
+            mixed_port: None,
+            controller_port: None,
+            last_error: None,
+            last_operation_id: None,
+            last_operation_status: None,
+            recoverable_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunSnapshot {
+    pub enabled: bool,
+    pub active: bool,
+    pub switching: bool,
+    pub stack: String,
+    pub last_error: Option<String>,
+}
+
+impl Default for TunSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active: false,
+            switching: false,
+            stack: "mixed".to_string(),
+            last_error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSnapshot {
     pub revision: u64,
     pub phase: ActorPhase,
     pub unclean_exit_detected: bool,
+    pub active_host: HostKind,
+    pub tun: TunSnapshot,
+    pub service: ServiceSnapshot,
+    pub host_switch: Option<HostSwitchRecord>,
+    pub recoverable_error: Option<RecoverableErrorSnapshot>,
     pub core: CoreStatusSnapshot,
     pub profiles: ProfilesSnapshot,
     pub proxies: ProxiesSnapshot,

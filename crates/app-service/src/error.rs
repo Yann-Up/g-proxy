@@ -34,6 +34,12 @@ pub enum AppErrorKind {
     DeepLinkConfirmationMismatch,
     AutoLaunchFailed,
     DeepLinkRegistrationFailed,
+    HostSwitchFailed,
+    HostSwitchInProgress,
+    TunSystemProxyConflict,
+    ServiceUnavailable,
+    ServiceNotInstalled,
+    ServiceReconnectFailed,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -120,6 +126,28 @@ impl AppError {
 
     pub(crate) fn from_api(kind: AppErrorKind, err: &ApiError, secret: &str) -> Self {
         Self::with_secrets(kind, err.to_string(), &[secret])
+    }
+
+    pub(crate) fn from_service_api(default_kind: AppErrorKind, err: &ApiError) -> Self {
+        use core_api::ApiErrorKind;
+        use service_ipc::ServiceErrorCode;
+        let kind = match err.service_code() {
+            Some(ServiceErrorCode::CoreNotRunning) => AppErrorKind::CoreNotRunning,
+            Some(ServiceErrorCode::AlreadyRunning) => AppErrorKind::CoreAlreadyRunning,
+            Some(ServiceErrorCode::InvalidRequest | ServiceErrorCode::InvalidPath) => {
+                AppErrorKind::CoreConfigRejected
+            }
+            Some(ServiceErrorCode::StaleOperation | ServiceErrorCode::IdempotencyConflict) => {
+                AppErrorKind::HostSwitchFailed
+            }
+            _ => match &err.kind {
+                ApiErrorKind::Timeout | ApiErrorKind::Transport { .. } => {
+                    AppErrorKind::ServiceUnavailable
+                }
+                _ => default_kind,
+            },
+        };
+        Self::with_secrets(kind, err.to_string(), &[])
     }
 
     pub(crate) fn from_supervisor(err: &SupervisorError, secret: &str) -> Self {

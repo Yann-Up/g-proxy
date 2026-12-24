@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
-use core_api::{ConnectionsResponse, LocalTransport, ProxiesResponse, RulesResponse};
+use core_api::{
+    ApiError, ApiErrorKind, ConnectionsResponse, LocalTransport, LogEntry, LogLevel, MemorySample,
+    ProxiesResponse, RealtimeStream, RulesResponse, ServiceTransport, StreamOptions, TrafficSample,
+};
 use core_manager::CoreStatus;
 use core_manager::SupervisorError;
 use core_manager::supervisor::{
@@ -13,6 +16,10 @@ use core_manager::supervisor::{
 use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry, WindowsAutoLaunchBackend};
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+use service_ipc::{
+    ApplyConfigCommand, ApplyConfigResult, OperationStatusReport, ServiceStatus, StartCoreCommand,
+    StartCoreResult,
+};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppErrorKind};
@@ -89,6 +96,599 @@ pub(crate) trait CoreBackend: Send + Sync {
             AppErrorKind::CoreNotRunning,
             "realtime streams are unavailable for this core backend",
         ))
+    }
+
+    fn realtime_source(&self) -> Result<RealtimeTransport, AppError> {
+        self.realtime_transport().map(RealtimeTransport::Local)
+    }
+
+    fn update_service_status(&self, _status: &ServiceStatus) {}
+}
+
+#[derive(Clone)]
+pub(crate) enum RealtimeTransport {
+    Local(LocalTransport),
+    Service(ServiceTransport),
+}
+
+impl From<LocalTransport> for RealtimeTransport {
+    fn from(value: LocalTransport) -> Self {
+        Self::Local(value)
+    }
+}
+
+impl From<ServiceTransport> for RealtimeTransport {
+    fn from(value: ServiceTransport) -> Self {
+        Self::Service(value)
+    }
+}
+
+impl RealtimeTransport {
+    pub fn core_generation(&self) -> Uuid {
+        match self {
+            Self::Local(t) => t.core_generation(),
+            Self::Service(t) => t.core_generation().unwrap_or_else(Uuid::nil),
+        }
+    }
+
+    pub async fn traffic_stream_with_options(
+        &self,
+        opts: StreamOptions,
+    ) -> Result<RealtimeStream<TrafficSample>, ApiError> {
+        match self {
+            Self::Local(t) => t.traffic_stream_with_options(opts).await,
+            Self::Service(t) => t.traffic_stream_with_options(opts).await,
+        }
+    }
+
+    pub async fn memory_stream_with_options(
+        &self,
+        opts: StreamOptions,
+    ) -> Result<RealtimeStream<MemorySample>, ApiError> {
+        match self {
+            Self::Local(t) => t.memory_stream_with_options(opts).await,
+            Self::Service(t) => t.memory_stream_with_options(opts).await,
+        }
+    }
+
+    pub async fn logs_stream_with_options(
+        &self,
+        level: Option<LogLevel>,
+        opts: StreamOptions,
+    ) -> Result<RealtimeStream<LogEntry>, ApiError> {
+        match self {
+            Self::Local(t) => t.logs_stream_with_options(level, opts).await,
+            Self::Service(t) => t.logs_stream_with_options(level, opts).await,
+        }
+    }
+}
+
+pub type ServiceFut<'a, T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + Send + 'a>>;
+pub type ServiceUnitFut<'a> = Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>>;
+
+/// Injectable service control/data seam. Production wraps `ServiceTransport`; tests can inject an
+/// in-memory or fault-driven implementation without installing a Windows service.
+pub trait ServiceClient: Send + Sync {
+    fn status(&self) -> ServiceFut<'_, ServiceStatus>;
+    fn operation_status(&self, operation_id: Uuid) -> ServiceFut<'_, OperationStatusReport>;
+    fn start_core(&self, cmd: StartCoreCommand) -> ServiceFut<'_, StartCoreResult>;
+    fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult>;
+    fn stop_core(&self) -> ServiceUnitFut<'_>;
+    fn restart_core(&self) -> ServiceUnitFut<'_>;
+
+    fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn transport(&self) -> Option<ServiceTransport> {
+        None
+    }
+
+    fn proxies(&self) -> ServiceFut<'_, ProxiesResponse> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.proxies().await
+        })
+    }
+
+    fn connections(&self) -> ServiceFut<'_, ConnectionsResponse> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.connections().await
+        })
+    }
+
+    fn rules(&self) -> ServiceFut<'_, RulesResponse> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.rules().await
+        })
+    }
+
+    fn close_connection<'a>(&'a self, id: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.close_connection(id).await
+        })
+    }
+
+    fn close_all_connections(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.close_all_connections().await
+        })
+    }
+
+    fn select_proxy<'a>(&'a self, group: &'a str, node: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.select_proxy(group, node).await
+        })
+    }
+
+    fn node_delay<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> ServiceFut<'a, u32> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.node_delay(name, test_url, timeout_ms).await
+        })
+    }
+
+    fn group_delay<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> ServiceFut<'a, BTreeMap<String, u32>> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.group_delay(group, test_url, timeout_ms).await
+        })
+    }
+}
+
+fn unavailable_transport_error() -> ApiError {
+    ApiError::new(ApiErrorKind::Transport {
+        detail: "service transport is not available for this client".to_string(),
+    })
+}
+
+struct ServiceTransportClient {
+    transport: ServiceTransport,
+}
+
+impl ServiceTransportClient {
+    fn new(transport: ServiceTransport) -> Self {
+        Self { transport }
+    }
+}
+
+impl ServiceClient for ServiceTransportClient {
+    fn status(&self) -> ServiceFut<'_, ServiceStatus> {
+        Box::pin(async move { self.transport.status().await })
+    }
+
+    fn operation_status(&self, operation_id: Uuid) -> ServiceFut<'_, OperationStatusReport> {
+        Box::pin(async move { self.transport.operation_status(operation_id).await })
+    }
+
+    fn start_core(&self, cmd: StartCoreCommand) -> ServiceFut<'_, StartCoreResult> {
+        Box::pin(async move { self.transport.start_core(cmd).await })
+    }
+
+    fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
+        Box::pin(async move { self.transport.apply_config(cmd).await })
+    }
+
+    fn stop_core(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move { self.transport.stop_core().await })
+    }
+
+    fn restart_core(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move { self.transport.restart_core().await })
+    }
+
+    fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move { self.transport.close().await })
+    }
+
+    fn transport(&self) -> Option<ServiceTransport> {
+        Some(self.transport.clone())
+    }
+
+    fn proxies(&self) -> ServiceFut<'_, ProxiesResponse> {
+        Box::pin(async move { self.transport.proxies().await })
+    }
+
+    fn connections(&self) -> ServiceFut<'_, ConnectionsResponse> {
+        Box::pin(async move { self.transport.connections().await })
+    }
+
+    fn rules(&self) -> ServiceFut<'_, RulesResponse> {
+        Box::pin(async move { self.transport.rules().await })
+    }
+
+    fn close_connection<'a>(&'a self, id: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move { self.transport.close_connection(id).await })
+    }
+
+    fn close_all_connections(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move { self.transport.close_all_connections().await })
+    }
+
+    fn select_proxy<'a>(&'a self, group: &'a str, node: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move { self.transport.select_proxy(group, node).await })
+    }
+
+    fn node_delay<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> ServiceFut<'a, u32> {
+        Box::pin(async move { self.transport.node_delay(name, test_url, timeout_ms).await })
+    }
+
+    fn group_delay<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> ServiceFut<'a, BTreeMap<String, u32>> {
+        Box::pin(async move {
+            self.transport
+                .group_delay(group, test_url, timeout_ms)
+                .await
+        })
+    }
+}
+
+pub(crate) fn service_client_from_transport(transport: ServiceTransport) -> Arc<dyn ServiceClient> {
+    Arc::new(ServiceTransportClient::new(transport))
+}
+
+pub(crate) fn core_status_from_service(st: &ServiceStatus) -> CoreStatus {
+    let generation = st.core_generation.map(|g| g.to_string());
+    let state = match st.state {
+        service_ipc::ServiceCoreState::Stopped => CoreState::Stopped,
+        service_ipc::ServiceCoreState::Starting => CoreState::Starting {
+            core_generation: generation.clone().unwrap_or_default(),
+        },
+        service_ipc::ServiceCoreState::Running => CoreState::Running {
+            core_generation: generation.clone().unwrap_or_default(),
+        },
+        service_ipc::ServiceCoreState::Restarting => CoreState::Restarting {
+            core_generation: generation.clone().unwrap_or_default(),
+            attempt: 1,
+        },
+        service_ipc::ServiceCoreState::Stopping => CoreState::Stopping {
+            core_generation: generation.clone().unwrap_or_default(),
+        },
+        service_ipc::ServiceCoreState::Crashed => CoreState::Crashed {
+            last_core_generation: generation.clone(),
+        },
+    };
+    CoreStatus {
+        state,
+        desired_running: st.desired_running,
+        last_core_generation: generation,
+        active_config_generation: st.active_config_generation.map(|g| g.to_string()),
+        pid: st.pid,
+        mixed_port: st.actual_mixed_port,
+        controller_port: st.actual_controller_port,
+        version: st.version.clone(),
+        last_error: st.last_error.clone(),
+    }
+}
+
+pub(crate) struct ServiceCoreBackend {
+    client: Arc<dyn ServiceClient>,
+    status: RwLock<ServiceStatus>,
+    events_rx: async_channel::Receiver<CoreRuntimeEvent>,
+    _events_tx: async_channel::Sender<CoreRuntimeEvent>,
+    tun_stack: RwLock<String>,
+    keep_running_on_exit: bool,
+}
+
+impl ServiceCoreBackend {
+    pub fn new(
+        client: Arc<dyn ServiceClient>,
+        initial: ServiceStatus,
+        tun_stack: String,
+        keep_running_on_exit: bool,
+    ) -> Self {
+        let (tx, rx) = async_channel::bounded(1);
+        Self {
+            client,
+            status: RwLock::new(initial),
+            events_rx: rx,
+            _events_tx: tx,
+            tun_stack: RwLock::new(tun_stack),
+            keep_running_on_exit,
+        }
+    }
+
+    pub fn set_tun_stack(&self, stack: String) {
+        *self.tun_stack.write().unwrap_or_else(|p| p.into_inner()) = stack;
+    }
+
+    fn cached(&self) -> ServiceStatus {
+        self.status
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    async fn refresh(&self) -> Result<ServiceStatus, ApiError> {
+        let st = self.client.status().await?;
+        *self.status.write().unwrap_or_else(|p| p.into_inner()) = st.clone();
+        Ok(st)
+    }
+}
+
+impl CoreBackend for ServiceCoreBackend {
+    fn status(&self) -> CoreStatus {
+        core_status_from_service(&self.cached())
+    }
+
+    fn events(&self) -> async_channel::Receiver<CoreRuntimeEvent> {
+        self.events_rx.clone()
+    }
+
+    fn start<'a>(
+        &'a self,
+        input: CandidateInput,
+    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+        Box::pin(async move {
+            let stack = self
+                .tun_stack
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let semantic_yaml = crate::host_switch::generate_forward_semantic_candidate(
+                &input,
+                crate::host_switch::HostKind::Service,
+                &stack,
+            )
+            .map_err(|e| SupervisorError::Io {
+                operation: "service semantic candidate",
+                path: std::path::PathBuf::new(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, e.message),
+            })?;
+            let cmd = StartCoreCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: input.op_seq.max(1),
+                semantic_yaml,
+                profile_id: input.profile_id,
+                source_revision: input.source_revision,
+                settings_revision: input.settings_revision,
+                core_settings_snapshot: crate::host_switch::to_service_core_snapshot(
+                    &input.settings,
+                ),
+            };
+            self.client.start_core(cmd).await?;
+            let st = self.refresh().await?;
+            Ok(core_status_from_service(&st))
+        })
+    }
+
+    fn apply<'a>(
+        &'a self,
+        input: CandidateInput,
+    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+        Box::pin(async move {
+            let stack = self
+                .tun_stack
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let semantic_yaml = crate::host_switch::generate_forward_semantic_candidate(
+                &input,
+                crate::host_switch::HostKind::Service,
+                &stack,
+            )
+            .map_err(|e| SupervisorError::Io {
+                operation: "service semantic candidate",
+                path: std::path::PathBuf::new(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, e.message),
+            })?;
+            let expected = self
+                .cached()
+                .core_generation
+                .or_else(|| self.client.transport().and_then(|t| t.core_generation()))
+                .unwrap_or_else(Uuid::nil);
+            let cmd = ApplyConfigCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: input.op_seq.max(1),
+                expected_core_generation: expected,
+                semantic_yaml,
+                profile_id: input.profile_id,
+                source_revision: input.source_revision,
+                settings_revision: input.settings_revision,
+                core_settings_snapshot: crate::host_switch::to_service_core_snapshot(
+                    &input.settings,
+                ),
+            };
+            self.client.apply_config(cmd).await?;
+            let st = self.refresh().await?;
+            Ok(core_status_from_service(&st))
+        })
+    }
+
+    fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+        Box::pin(async move {
+            self.client.restart_core().await?;
+            let st = self.refresh().await?;
+            Ok(core_status_from_service(&st))
+        })
+    }
+
+    fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+        Box::pin(async move {
+            if self.cached().active_config_generation.is_none() {
+                return Err(SupervisorError::NotRunning);
+            }
+            self.client.restart_core().await?;
+            let st = self.refresh().await?;
+            Ok(core_status_from_service(&st))
+        })
+    }
+
+    fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+        Box::pin(async move {
+            self.client.stop_core().await?;
+            let st = self.refresh().await?;
+            Ok(core_status_from_service(&st))
+        })
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+        Box::pin(async move {
+            if self.keep_running_on_exit {
+                self.client.close().await;
+                Ok(self.status())
+            } else {
+                self.client.stop_core().await?;
+                let st = self.refresh().await?;
+                Ok(core_status_from_service(&st))
+            }
+        })
+    }
+
+    fn switch_node<'a>(
+        &'a self,
+        group: &'a str,
+        node: &'a str,
+    ) -> BoxFut<'a, Result<SelectionOutcome, SupervisorError>> {
+        Box::pin(async move {
+            self.client.select_proxy(group, node).await?;
+            let core_generation = self
+                .client
+                .transport()
+                .and_then(|t| t.core_generation())
+                .or_else(|| self.cached().core_generation)
+                .unwrap_or_else(Uuid::nil);
+            let proxies = self.client.proxies().await?;
+            Ok(SelectionOutcome {
+                core_generation,
+                proxies,
+            })
+        })
+    }
+
+    fn delay_test<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>> {
+        Box::pin(async move {
+            let delay_ms = self.client.node_delay(name, test_url, timeout_ms).await?;
+            let core_generation = self
+                .client
+                .transport()
+                .and_then(|t| t.core_generation())
+                .or_else(|| self.cached().core_generation)
+                .unwrap_or_else(Uuid::nil);
+            Ok(DelayOutcome {
+                core_generation,
+                delay_ms,
+                usable: delay_ms != 0 && delay_ms < timeout_ms,
+            })
+        })
+    }
+
+    fn group_delay_test<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
+        Box::pin(async move {
+            self.client
+                .group_delay(group, test_url, timeout_ms)
+                .await
+                .map_err(SupervisorError::from)
+        })
+    }
+
+    fn proxies<'a>(&'a self) -> BoxFut<'a, Result<ProxiesResponse, AppError>> {
+        Box::pin(async move {
+            self.client
+                .proxies()
+                .await
+                .map_err(|e| AppError::from_service_api(AppErrorKind::CoreQueryFailed, &e))
+        })
+    }
+
+    fn connections<'a>(&'a self) -> BoxFut<'a, Result<ConnectionsResponse, AppError>> {
+        Box::pin(async move {
+            self.client
+                .connections()
+                .await
+                .map_err(|e| AppError::from_service_api(AppErrorKind::CoreQueryFailed, &e))
+        })
+    }
+
+    fn rules<'a>(&'a self) -> BoxFut<'a, Result<RulesResponse, AppError>> {
+        Box::pin(async move {
+            self.client
+                .rules()
+                .await
+                .map_err(|e| AppError::from_service_api(AppErrorKind::CoreQueryFailed, &e))
+        })
+    }
+
+    fn close_connection<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            self.client
+                .close_connection(id)
+                .await
+                .map_err(|e| AppError::from_service_api(AppErrorKind::ConnectionCloseFailed, &e))
+        })
+    }
+
+    fn close_all_connections<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            self.client
+                .close_all_connections()
+                .await
+                .map_err(|e| AppError::from_service_api(AppErrorKind::ConnectionCloseFailed, &e))
+        })
+    }
+
+    fn realtime_transport(&self) -> Result<LocalTransport, AppError> {
+        Err(AppError::new(
+            AppErrorKind::CoreNotRunning,
+            "service core uses IPC realtime streams",
+        ))
+    }
+
+    fn realtime_source(&self) -> Result<RealtimeTransport, AppError> {
+        let st = self.cached();
+        let generation = st.core_generation.ok_or_else(|| {
+            AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "service core generation is unavailable",
+            )
+        })?;
+        let transport = self.client.transport().ok_or_else(|| {
+            AppError::new(
+                AppErrorKind::StreamFailed,
+                "service streams are unavailable without ServiceTransport",
+            )
+        })?;
+        Ok(RealtimeTransport::Service(
+            transport.with_core_generation(generation),
+        ))
+    }
+
+    fn update_service_status(&self, status: &ServiceStatus) {
+        *self.status.write().unwrap_or_else(|p| p.into_inner()) = status.clone();
     }
 }
 

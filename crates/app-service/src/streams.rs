@@ -2,9 +2,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::backend::RealtimeTransport;
 use core_api::{
-    CancellationToken, LocalTransport, LogLevel, MemorySample, RealtimeStream, StreamOptions,
-    StreamStatus, TrafficSample,
+    CancellationToken, LogLevel, MemorySample, RealtimeStream, StreamOptions, StreamStatus,
+    TrafficSample,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -259,12 +260,13 @@ impl StreamsRuntime {
     pub async fn start_kind(
         &mut self,
         kind: StreamKind,
-        transport: LocalTransport,
+        transport: impl Into<RealtimeTransport>,
         mut opts: StreamOptions,
         secret: &str,
         log_level: Option<LogLevel>,
         force_new: bool,
     ) -> Result<StreamStateSummary, AppError> {
+        let transport = transport.into();
         let gen_str = transport.core_generation().to_string();
         let i = idx(kind);
         let expected_level = if kind == StreamKind::Logs {
@@ -408,7 +410,7 @@ impl StreamsRuntime {
     pub async fn reconcile_with_core(
         &mut self,
         running: Option<(Uuid, String)>,
-        transport: Option<LocalTransport>,
+        transport: Option<RealtimeTransport>,
         opts: StreamOptions,
         secret: &str,
     ) {
