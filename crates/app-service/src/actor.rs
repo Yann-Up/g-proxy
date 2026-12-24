@@ -19,7 +19,9 @@ use core_manager::supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreRuntimeEventKind, CoreState, CoreStatus,
     SupervisorOptions,
 };
-use core_manager::transaction::{RuntimeStore, reconcile_committed_metadata};
+use core_manager::transaction::{
+    CommittedMetadataHost, RuntimeStore, reconcile_committed_metadata_for_host,
+};
 use core_manager::{AppPaths, StoreError, SupervisorError};
 use gpui_proxy_platform::autolaunch::{
     AutoLaunchBackend, AutoLaunchManager, DEFAULT_AUTOLAUNCH_VALUE_NAME, RunValueEntry,
@@ -125,6 +127,8 @@ pub struct AppActorOptions {
     pub(crate) fail_next_settings_save: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     pub(crate) fail_last_exit_clean_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) fail_host_switch_clears: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for AppActorOptions {
@@ -164,6 +168,8 @@ impl Default for AppActorOptions {
             fail_last_exit_clean_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             )),
+            #[cfg(test)]
+            fail_host_switch_clears: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 }
@@ -466,6 +472,42 @@ impl AppActorHandle {
     /// Latest snapshot synchronously from a `watch` slot (never blocks the actor).
     pub fn snapshot(&self) -> AppSnapshot {
         self.inner.snap_rx.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_command_count(&self) -> usize {
+        self.inner.cmd_tx.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_submit_selection_seq(
+        &self,
+        group: &str,
+        node: &str,
+        selection_seq: u64,
+    ) -> Submission {
+        let operation_id = Uuid::new_v4().to_string();
+        let (reply_tx, receiver) = oneshot::channel();
+        let env = Envelope {
+            command: AppCommand::SelectNode {
+                group: group.to_string(),
+                node: node.to_string(),
+            },
+            operation_id: operation_id.clone(),
+            selection_seq: Some(selection_seq),
+            reply: reply_tx,
+            op_seq: None,
+            follow_winner: false,
+            followers: Vec::new(),
+        };
+        match self.inner.cmd_tx.try_send(env) {
+            Ok(()) => Submission {
+                operation_id,
+                selection_seq: Some(selection_seq),
+                receiver,
+            },
+            Err(_) => Submission::completed(operation_id, Err(AppError::queue_full())),
+        }
     }
 
     /// Latest-only snapshot stream. In `cx.spawn`, await `changed().await` then call
@@ -1216,6 +1258,9 @@ struct ActorState {
     poll_session: u64,
     next_auto_refresh_at: Option<TokioInstant>,
     auto_refresh_backoff: HashMap<String, TokioInstant>,
+    active_auto_refresh: Option<ActiveAutoRefresh>,
+    shutdown_saved_streams: Option<([bool; 3], Option<LogLevel>)>,
+    preferred_group_order_cache: Option<PreferredGroupOrderCache>,
     streams_rt: StreamsRuntime,
     stream_notices_rx: async_channel::Receiver<StreamNotice>,
     auto_launch_backend: Arc<Mutex<Box<dyn AutoLaunchRestoreBackend + Send>>>,
@@ -1231,6 +1276,7 @@ struct ActorState {
     service_core_backend: Option<Arc<ServiceCoreBackend>>,
     local_core: Option<Arc<dyn CoreBackend>>,
     host_switch: Option<HostSwitchRecord>,
+    cleared_host_switch_operation_id: Option<String>,
     recoverable_error: Option<RecoverableErrorSnapshot>,
     last_failed_switch_target: Option<HostKind>,
     host_ownership_unconfirmed: bool,
@@ -1386,6 +1432,9 @@ impl ActorState {
             poll_session: 0,
             next_auto_refresh_at,
             auto_refresh_backoff: HashMap::new(),
+            active_auto_refresh: None,
+            shutdown_saved_streams: None,
+            preferred_group_order_cache: None,
             streams_rt,
             stream_notices_rx,
             auto_launch_backend: Arc::new(Mutex::new(auto_launch_backend)),
@@ -1401,6 +1450,7 @@ impl ActorState {
             service_core_backend: None,
             local_core: None,
             host_switch: initial_host_switch.clone(),
+            cleared_host_switch_operation_id: None,
             recoverable_error: None,
             last_failed_switch_target: None,
             host_ownership_unconfirmed: service_installed && initial_host_switch.is_none(),
@@ -1410,10 +1460,6 @@ impl ActorState {
         };
         state.refresh_auto_launch_snapshot();
         state.refresh_deep_link_registration_snapshot();
-        if let Err(err) = state.ensure_core_backend() {
-            state.snapshot.core.last_error = Some(err.message.clone());
-            state.core_init_error = Some(err);
-        }
         Ok(state)
     }
 
@@ -1428,6 +1474,14 @@ impl ActorState {
                 None,
                 None,
             );
+        }
+        if self.host_switch.is_none()
+            && !self.host_ownership_unconfirmed
+            && self.active_host == HostKind::Local
+            && let Err(err) = self.ensure_core_backend()
+        {
+            self.snapshot.core.last_error = Some(err.message.clone());
+            self.core_init_error = Some(err);
         }
         self.refresh_profiles_snapshot()?;
         self.refresh_core_snapshot();
@@ -1449,6 +1503,14 @@ impl ActorState {
             }
             return Ok(());
         }
+        if let Some(local) = self.local_core.clone() {
+            if self.core.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &local)) {
+                self.core_events_rx = Some(local.events());
+                self.core = Some(local);
+                self.refresh_core_snapshot();
+            }
+            return Ok(());
+        }
         if self.core.is_some() {
             return Ok(());
         }
@@ -1457,14 +1519,12 @@ impl ActorState {
             .load()
             .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
         let secret = settings.controller_secret.clone();
-        let sup_options = match &self.options.supervisor_options {
+        let mut sup_options = match &self.options.supervisor_options {
             Some(template) => {
                 let mut opts = template.clone();
                 opts.settings = settings.clone();
-                opts.core_path = match &self.options.core_path {
-                    Some(p) => make_absolute(p),
-                    None => resolve_core_path(None, &settings, &self.paths),
-                };
+                opts.core_path =
+                    resolve_core_path(self.options.core_path.as_deref(), &settings, &self.paths);
                 opts
             }
             None => {
@@ -1473,6 +1533,7 @@ impl ActorState {
                 SupervisorOptions::new(core_path, settings.clone())
             }
         };
+        self.apply_local_metadata_policy(&mut sup_options);
 
         let built: Result<Box<dyn CoreBackend>, AppError> = match &self.options.core_factory {
             Some(factory) => factory(&self.paths, settings.clone(), &sup_options),
@@ -1605,6 +1666,7 @@ impl ActorState {
     async fn run_loop(&mut self, cmd_rx: async_channel::Receiver<Envelope>) {
         let max_backlog = self.options.command_capacity.max(1);
         let mut pending: VecDeque<Envelope> = VecDeque::new();
+        let open_done_rx = self.streams_rt.open_done_receiver();
 
         loop {
             drain_bounded(&cmd_rx, &mut pending, max_backlog);
@@ -1619,7 +1681,8 @@ impl ActorState {
                 let auto_timer = !matches!(
                     self.snapshot.phase,
                     ActorPhase::ShuttingDown | ActorPhase::Stopped
-                );
+                ) && self.active_auto_refresh.is_none();
+                let has_auto_refresh = self.active_auto_refresh.is_some();
                 let streams_running = self.streams_rt.active_count() > 0;
                 tokio::select! {
                     recv = cmd_rx.recv() => {
@@ -1646,8 +1709,18 @@ impl ActorState {
                         self.complete_active_poll_from(out);
                         continue;
                     }
+                    out = next_auto_refresh_output(&mut self.active_auto_refresh), if has_auto_refresh => {
+                        self.complete_active_auto_refresh(out).await;
+                        continue;
+                    }
                     _ = sleep_until_opt(next_auto_refresh_at), if auto_timer => {
                         self.run_auto_refresh_tick().await;
+                        continue;
+                    }
+                    open = open_done_rx.recv() => {
+                        if let Ok(open) = open {
+                            self.handle_open_finished(open);
+                        }
                         continue;
                     }
                     _ = sleep_until_opt(next_service_poll_at), if service_poll_enabled => {
@@ -1679,6 +1752,18 @@ impl ActorState {
                 }
             }
             self.drain_finished_poll();
+            let mut open_changed = false;
+            for _ in 0..32 {
+                match open_done_rx.try_recv() {
+                    Ok(open) => {
+                        open_changed |= self.apply_open_finished(open);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if open_changed {
+                self.publish();
+            }
             let mut notice_changed = false;
             for _ in 0..64 {
                 match self.stream_notices_rx.try_recv() {
@@ -1751,6 +1836,7 @@ impl ActorState {
                 self.next_poll_at = None;
                 self.next_auto_refresh_at = None;
                 self.cancel_active_poll();
+                self.cancel_active_auto_refresh();
                 self.snapshot.visibility.connection_polling = false;
                 self.publish();
 
@@ -1835,8 +1921,11 @@ impl ActorState {
                 self.snapshot.phase = ActorPhase::Ready;
                 self.snapshot.busy.active = None;
                 self.snapshot.busy.queued = pending.len().min(u32::MAX as usize) as u32;
+                if let Some((enabled, log_level)) = self.shutdown_saved_streams.take() {
+                    self.streams_rt.restore_enabled_config(enabled, log_level);
+                }
                 self.rearm_auto_refresh_timer();
-                self.sync_connection_polling();
+                self.reconcile_streams_and_polling().await;
                 self.publish();
                 send_envelope_completion(env, op_seq, Ok(CommandOutcome::Shutdown(report)));
                 continue;
@@ -2191,13 +2280,7 @@ impl ActorState {
         }
 
         self.ensure_core_backend().ok();
-        let reconcile_res = reconcile_committed_metadata(&self.paths).map_err(|e| {
-            AppError::with_secrets(
-                AppErrorKind::StorageFailed,
-                e.to_string(),
-                &[&self.settings.controller_secret],
-            )
-        });
+        let reconcile_res = self.reconcile_metadata_for_current_host();
         if let Err(err) = reconcile_res {
             self.push_notification(
                 NotificationLevel::Error,
@@ -2241,7 +2324,7 @@ impl ActorState {
                 }
                 match res {
                     Ok(st) => {
-                        let _ = reconcile_committed_metadata(&self.paths);
+                        let _ = self.reconcile_metadata_for_current_host();
                         self.reload_settings_best_effort();
                         self.refresh_core_snapshot();
                         let _ = self.refresh_proxies_from_core().await;
@@ -2273,6 +2356,7 @@ impl ActorState {
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
         self.refresh_sysproxy_snapshot();
+        self.reconcile_streams_and_polling().await;
         self.publish();
 
         let core_running = matches!(self.snapshot.core.state, CoreLifecycleState::Running);
@@ -2296,7 +2380,9 @@ impl ActorState {
         self.next_poll_at = None;
         self.next_auto_refresh_at = None;
         self.cancel_active_poll();
+        self.cancel_active_auto_refresh();
         self.snapshot.visibility.connection_polling = false;
+        self.shutdown_saved_streams = Some(self.streams_rt.enabled_config());
         self.streams_rt
             .stop_all(crate::snapshot::StreamConnectionStatus::Cancelled);
         for kind in StreamKind::ALL {
@@ -2389,6 +2475,21 @@ impl ActorState {
         }
     }
 
+    fn reconcile_metadata_for_current_host(&self) -> Result<bool, AppError> {
+        let host = if self.active_host == HostKind::Local {
+            CommittedMetadataHost::Local
+        } else {
+            CommittedMetadataHost::Service
+        };
+        reconcile_committed_metadata_for_host(&self.paths, host).map_err(|e| {
+            AppError::with_secrets(
+                AppErrorKind::StorageFailed,
+                e.to_string(),
+                &[&self.settings.controller_secret],
+            )
+        })
+    }
+
     fn write_last_exit_clean(&self, clean: bool) -> Result<(), AppError> {
         #[cfg(test)]
         if self
@@ -2428,7 +2529,9 @@ impl ActorState {
     }
 
     async fn restore_owned_system_proxy(&mut self, errors: &mut Vec<AppError>) -> bool {
-        for attempt in 0..2 {
+        const MAX_ATTEMPTS: u32 = 4;
+        let mut last_err: Option<AppError> = None;
+        for attempt in 0..MAX_ATTEMPTS {
             match self.sysproxy_mgr.restore(&mut self.sysproxy_backend) {
                 Ok(RestoreOutcome::Restored { .. } | RestoreOutcome::AlreadyRestored { .. }) => {
                     self.refresh_sysproxy_snapshot();
@@ -2442,30 +2545,32 @@ impl ActorState {
                     ));
                     return false;
                 }
-                Ok(RestoreOutcome::RecoveryRequired(_)) if attempt == 0 => {
-                    let _ = self
-                        .sysproxy_mgr
-                        .recover_startup(&mut self.sysproxy_backend);
-                    continue;
-                }
                 Ok(RestoreOutcome::RecoveryRequired(_)) => {
-                    self.refresh_sysproxy_snapshot();
-                    errors.push(AppError::new(
+                    last_err = Some(AppError::new(
                         AppErrorKind::SystemProxyRecoveryRequired,
                         "system proxy recovery is required before it can be restored",
                     ));
-                    return false;
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        let _ = self
+                            .sysproxy_mgr
+                            .recover_startup(&mut self.sysproxy_backend);
+                    }
                 }
                 Err(e) => {
-                    self.refresh_sysproxy_snapshot();
-                    errors.push(AppError::from_anyhow(
+                    last_err = Some(AppError::from_anyhow(
                         AppErrorKind::SystemProxyFailed,
                         &e,
                         &[&self.settings.controller_secret],
                     ));
-                    return false;
                 }
             }
+            if attempt + 1 < MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.refresh_sysproxy_snapshot();
+        if let Some(err) = last_err {
+            errors.push(err);
         }
         false
     }
@@ -2762,7 +2867,7 @@ impl ActorState {
                 }
                 match res {
                     Ok(_) => {
-                        let _ = reconcile_committed_metadata(&self.paths);
+                        let _ = self.reconcile_metadata_for_current_host();
                         self.finish_lifecycle_success().await;
                         Ok(CommandOutcome::CoreStatus(self.snapshot.core.clone()))
                     }
@@ -3086,6 +3191,12 @@ impl ActorState {
     }
 
     async fn apply_candidate(&mut self, input: CandidateInput) -> Result<CoreStatus, AppError> {
+        if self.active_host == HostKind::Local && self.host_ownership_unconfirmed {
+            return Err(AppError::new(
+                AppErrorKind::HostSwitchInProgress,
+                "service core ownership is unconfirmed; refusing local candidate apply/start",
+            ));
+        }
         self.ensure_core_backend()?;
         let events_rx = self.core_events_rx.clone();
         let (in_profile_id, in_source_rev, in_settings) = (
@@ -3341,6 +3452,15 @@ impl ActorState {
         op_seq: u64,
     ) -> Result<SubscriptionResult, AppError> {
         let secret = self.settings.controller_secret.clone();
+        if self.host_switch.is_some()
+            || self.persisted_host_switch_present()
+            || self.host_ownership_unconfirmed
+        {
+            return Err(AppError::new(
+                AppErrorKind::HostSwitchInProgress,
+                "cannot refresh subscription while host switch or service ownership is unconfirmed",
+            ));
+        }
         let _ = self
             .profile_store
             .find_profile(profile_id)
@@ -3470,25 +3590,12 @@ impl ActorState {
                 })?;
         }
 
-        let target_path = self.paths.profiles_json();
-        let previous_bytes = std::fs::read(&target_path).ok();
         let mut updated = profiles;
         updated.profiles.retain(|p| p.id != profile_id);
         if updated.active_profile_id.as_deref() == Some(profile_id) {
             updated.active_profile_id = None;
         }
-        let mut bytes = serde_json::to_vec_pretty(&updated)
-            .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))?;
-        bytes.push(b'\n');
-        atomic_write_bytes_with_backup(&target_path, &bytes, previous_bytes.as_deref()).map_err(
-            |e| {
-                AppError::with_secrets(
-                    AppErrorKind::StorageFailed,
-                    format!("failed to write profiles.json: {e}"),
-                    &[&secret],
-                )
-            },
-        )?;
+        self.write_profiles_file_atomic(&updated)?;
 
         if let Ok(dir) = self.paths.profile_dir(profile_id)
             && dir.exists()
@@ -3576,6 +3683,15 @@ impl ActorState {
         node: &str,
         selection_seq: u64,
     ) -> Result<SelectionResult, AppError> {
+        let latest = self.group_selection_seq.get(group).copied().unwrap_or(0);
+        if selection_seq < latest {
+            return Err(AppError::new(
+                AppErrorKind::SelectionFailed,
+                format!(
+                    "stale selection_seq {selection_seq} for group '{group}' is below latest {latest}"
+                ),
+            ));
+        }
         self.ensure_core_backend()?;
         if !self
             .core
@@ -3876,38 +3992,64 @@ impl ActorState {
         Ok(())
     }
 
-    fn preferred_group_order(&self) -> Vec<String> {
-        let Ok(profiles) = self.profile_store.load_profiles() else {
+    fn preferred_group_order(&mut self) -> Vec<String> {
+        let Some(active_id) = self.snapshot.profiles.active_profile_id.clone() else {
+            self.preferred_group_order_cache = None;
             return Vec::new();
         };
-        let Some(active_id) = profiles.active_profile_id else {
-            return Vec::new();
-        };
-        let Ok(Some(entry)) = self.profile_store.find_profile(&active_id) else {
-            return Vec::new();
-        };
-        let Some(rev) = entry.active_revision else {
-            return Vec::new();
-        };
-        let Ok(source_yaml) = self.profile_store.read_source_revision(&active_id, &rev) else {
-            return Vec::new();
-        };
-        let merge_yaml = self
-            .paths
-            .merge_yaml(&active_id)
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok());
+        let rev = self
+            .snapshot
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.id == active_id)
+            .and_then(|p| p.active_revision.clone());
+        let merge_path = self.paths.merge_yaml(&active_id).ok();
+        let merge_stamp = merge_path.as_ref().and_then(|p| {
+            std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()))
+        });
         let core_snap = self.settings.core_settings_snapshot();
-        if let Ok((semantic, _, _)) = core_manager::merge::generate_semantic_candidate(
-            Some(&source_yaml),
-            merge_yaml.as_deref(),
-            &core_snap,
-            &core_manager::subscription::ParseLimits::default(),
-        ) && let Some(names) = extract_group_names(&semantic)
+        if let Some(cached) = self.preferred_group_order_cache.as_ref()
+            && cached.active_id == active_id
+            && cached.rev == rev
+            && cached.settings == core_snap
+            && cached.merge_stamp == merge_stamp
         {
-            return names;
+            return cached.names.clone();
         }
-        extract_group_names(&source_yaml).unwrap_or_default()
+
+        let names = match rev.as_deref() {
+            Some(rev) => match self.profile_store.read_source_revision(&active_id, rev) {
+                Ok(source_yaml) => {
+                    let merge_yaml = merge_path
+                        .as_ref()
+                        .and_then(|p| std::fs::read_to_string(p).ok());
+                    if let Ok((semantic, _, _)) = core_manager::merge::generate_semantic_candidate(
+                        Some(&source_yaml),
+                        merge_yaml.as_deref(),
+                        &core_snap,
+                        &core_manager::subscription::ParseLimits::default(),
+                    ) && let Some(names) = extract_group_names(&semantic)
+                    {
+                        names
+                    } else {
+                        extract_group_names(&source_yaml).unwrap_or_default()
+                    }
+                }
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        self.preferred_group_order_cache = Some(PreferredGroupOrderCache {
+            active_id,
+            rev,
+            settings: core_snap,
+            merge_stamp,
+            names: names.clone(),
+        });
+        names
     }
 
     async fn set_mode_inner(&mut self, mode: ProxyMode, op_seq: u64) -> Result<(), AppError> {
@@ -4500,6 +4642,25 @@ impl ActorState {
         }
     }
 
+    fn handle_open_finished(&mut self, open: crate::streams::OpenFinished) {
+        if self.apply_open_finished(open) {
+            self.publish();
+        }
+    }
+
+    fn apply_open_finished(&mut self, open: crate::streams::OpenFinished) -> bool {
+        let kind = open.kind;
+        if self
+            .streams_rt
+            .complete_open(open, &self.settings.controller_secret)
+        {
+            *self.snapshot.streams.get_mut(kind) = self.streams_rt.summary(kind);
+            true
+        } else {
+            false
+        }
+    }
+
     async fn reconcile_streams_and_polling(&mut self) {
         if matches!(
             self.snapshot.phase,
@@ -4541,14 +4702,11 @@ impl ActorState {
         let transport = running
             .as_ref()
             .and_then(|_| self.core.as_ref().and_then(|c| c.realtime_source().ok()));
-        self.streams_rt
-            .reconcile_with_core(
-                running,
-                transport,
-                self.options.stream_options.clone(),
-                &self.settings.controller_secret,
-            )
-            .await;
+        self.streams_rt.reconcile_with_core(
+            running,
+            transport,
+            self.options.stream_options.clone(),
+        );
         for kind in StreamKind::ALL {
             *self.snapshot.streams.get_mut(kind) = self.streams_rt.summary(kind);
         }
@@ -4870,7 +5028,14 @@ impl ActorState {
             None => None,
         };
 
-        if self.core.as_ref().is_some_and(|c| {
+        let local_running_backend = self.local_core.clone().or_else(|| {
+            if self.active_host == HostKind::Local {
+                self.core.clone()
+            } else {
+                None
+            }
+        });
+        if local_running_backend.as_ref().is_some_and(|c| {
             matches!(
                 c.status().state,
                 CoreState::Running { .. }
@@ -4894,16 +5059,24 @@ impl ActorState {
             .map_err(|e| AppError::from_store(&e, &secret))?;
         self.settings = settings;
 
-        if let Some(core) = self.core.as_ref() {
-            let events_rx = self.core_events_rx.clone();
-            let (_, events) = run_with_core_events(events_rx, core.shutdown()).await;
+        if let Some(local) = self.local_core.take() {
+            let events_rx = self.core_events_rx.clone().or_else(|| Some(local.events()));
+            let (_, events) = run_with_core_events(events_rx, local.shutdown()).await;
             for ev in events {
-                self.handle_core_event(ev).await;
+                if self.active_host == HostKind::Local
+                    && self.core.as_ref().is_some_and(|c| Arc::ptr_eq(c, &local))
+                {
+                    self.handle_core_event(ev).await;
+                }
             }
         }
-        self.core = None;
-        self.core_events_rx = None;
-        self.ensure_core_backend()?;
+        self.local_core = None;
+        self.core_init_error = None;
+        if self.active_host == HostKind::Local {
+            self.core = None;
+            self.core_events_rx = None;
+            self.ensure_core_backend()?;
+        }
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
         self.reconcile_streams_and_polling().await;
@@ -4914,22 +5087,54 @@ impl ActorState {
     fn write_profiles_file_atomic(
         &self,
         updated: &core_manager::profile::ProfilesFile,
-        previous_bytes: Option<&[u8]>,
     ) -> Result<(), AppError> {
         let secret = &self.settings.controller_secret;
+        let target_path = self.paths.profiles_json();
+        let main_bytes = match std::fs::read(&target_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(AppError::new(
+                    AppErrorKind::StorageFailed,
+                    format!("failed to read profiles.json: {err}"),
+                ));
+            }
+        };
+        let main_valid = main_bytes
+            .as_deref()
+            .filter(|b| serde_json::from_slice::<core_manager::profile::ProfilesFile>(b).is_ok());
+        if main_bytes.is_some() && main_valid.is_none() {
+            let bak_ok = std::fs::read(backup_path(&target_path))
+                .ok()
+                .is_some_and(|b| {
+                    serde_json::from_slice::<core_manager::profile::ProfilesFile>(&b).is_ok()
+                });
+            if !bak_ok {
+                return Err(AppError::with_secrets(
+                    AppErrorKind::StorageFailed,
+                    "profiles.json is corrupt and has no valid backup; files were preserved",
+                    &[secret],
+                ));
+            }
+        }
         let mut bytes = serde_json::to_vec_pretty(updated).map_err(|e| {
             AppError::with_secrets(AppErrorKind::StorageFailed, e.to_string(), &[secret])
         })?;
         bytes.push(b'\n');
-        atomic_write_bytes_with_backup(&self.paths.profiles_json(), &bytes, previous_bytes).map_err(
-            |e| {
-                AppError::with_secrets(
-                    AppErrorKind::StorageFailed,
-                    format!("failed to write profiles.json: {e}"),
-                    &[secret],
-                )
-            },
-        )
+        let bak_bytes: Option<Vec<u8>> = std::fs::read(backup_path(&target_path))
+            .ok()
+            .filter(|b| serde_json::from_slice::<core_manager::profile::ProfilesFile>(b).is_ok());
+        let backup: Option<&[u8]> = match main_valid {
+            Some(valid) => Some(valid),
+            None => bak_bytes.as_deref(),
+        };
+        atomic_write_bytes_with_backup(&target_path, &bytes, backup).map_err(|e| {
+            AppError::with_secrets(
+                AppErrorKind::StorageFailed,
+                format!("failed to write profiles.json: {e}"),
+                &[secret],
+            )
+        })
     }
 
     async fn set_subscription_auto_update_inner(
@@ -4938,8 +5143,6 @@ impl ActorState {
         auto_update: bool,
     ) -> Result<ProfileSummary, AppError> {
         let secret = self.settings.controller_secret.clone();
-        let target_path = self.paths.profiles_json();
-        let previous_bytes = std::fs::read(&target_path).ok();
         let mut file = self
             .profile_store
             .load_profiles()
@@ -4957,7 +5160,7 @@ impl ActorState {
                 )
             })?;
         entry.auto_update = auto_update;
-        self.write_profiles_file_atomic(&file, previous_bytes.as_deref())?;
+        self.write_profiles_file_atomic(&file)?;
         if !auto_update {
             self.auto_refresh_backoff.remove(profile_id);
         }
@@ -5041,7 +5244,12 @@ impl ActorState {
             .clamp(Duration::from_millis(30), Duration::from_secs(3600));
         self.next_auto_refresh_at = Some(TokioInstant::now() + tick);
 
-        if self.snapshot.phase != ActorPhase::Ready {
+        if self.snapshot.phase != ActorPhase::Ready
+            || self.active_auto_refresh.is_some()
+            || self.host_switch.is_some()
+            || self.persisted_host_switch_present()
+            || self.host_ownership_unconfirmed
+        {
             return;
         }
         let global_enabled = self
@@ -5105,26 +5313,134 @@ impl ActorState {
             return;
         };
 
-        let Ok(op_seq) = self.allocate_persisted_op_seq() else {
-            self.push_notification(
-                NotificationLevel::Warning,
-                "无法持久化操作序号，跳过本轮订阅自动更新",
-                Some(AppErrorKind::StorageFailed),
-                None,
-                None,
-                Some(profile_id.clone()),
-            );
+        let service = match self.profile_service() {
+            Ok(service) => service,
+            Err(err) => {
+                self.snapshot.auto_update.failed_refreshes =
+                    self.snapshot.auto_update.failed_refreshes.saturating_add(1);
+                self.snapshot.auto_update.last_error = Some(err.message.clone());
+                self.push_notification(
+                    NotificationLevel::Error,
+                    format!("订阅自动更新失败：{}", err.message),
+                    Some(err.kind),
+                    None,
+                    None,
+                    Some(profile_id.clone()),
+                );
+                self.publish();
+                return;
+            }
+        };
+
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let secret = self.settings.controller_secret.clone();
+        let task_pid = profile_id.clone();
+        let (tx, result_rx) = oneshot::channel();
+        let join = tokio::spawn(async move {
+            let fetch = service.refresh_profile(&task_pid, Some(&task_cancel));
+            tokio::pin!(fetch);
+            let res = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => return,
+                r = &mut fetch => r.map_err(|e| AppError::from_subscription(&e, &[&secret])),
+            };
+            let _ = tx.send(res);
+        });
+
+        self.active_auto_refresh = Some(ActiveAutoRefresh {
+            profile_id: profile_id.clone(),
+            cancel,
+            join,
+            result_rx,
+        });
+        self.snapshot
+            .busy
+            .refreshing_profiles
+            .insert(profile_id.clone());
+        self.snapshot.auto_update.running_profile_id = Some(profile_id);
+        self.publish();
+    }
+
+    fn auto_refresh_can_apply(&self) -> bool {
+        self.snapshot.phase == ActorPhase::Ready
+            && self.host_switch.is_none()
+            && !self.persisted_host_switch_present()
+            && !self.host_ownership_unconfirmed
+    }
+
+    fn cancel_active_auto_refresh(&mut self) {
+        if let Some(active) = self.active_auto_refresh.take() {
+            active.cancel.cancel();
+            active.join.abort();
+            self.snapshot
+                .busy
+                .refreshing_profiles
+                .remove(&active.profile_id);
+            if self.snapshot.auto_update.running_profile_id.as_deref()
+                == Some(active.profile_id.as_str())
+            {
+                self.snapshot.auto_update.running_profile_id = None;
+            }
+        }
+    }
+
+    async fn complete_active_auto_refresh(
+        &mut self,
+        outcome: Option<Result<ProfileFetchOutcome, AppError>>,
+    ) {
+        let Some(active) = self.active_auto_refresh.take() else {
+            return;
+        };
+        let profile_id = active.profile_id;
+        let tick = self
+            .options
+            .auto_refresh_tick_interval
+            .clamp(Duration::from_millis(30), Duration::from_secs(3600));
+        self.snapshot.busy.refreshing_profiles.remove(&profile_id);
+        if self.snapshot.auto_update.running_profile_id.as_deref() == Some(profile_id.as_str()) {
+            self.snapshot.auto_update.running_profile_id = None;
+        }
+        self.rearm_auto_refresh_timer();
+
+        if !self.auto_refresh_can_apply() {
+            self.publish();
+            return;
+        }
+        let Some(fetch_res) = outcome else {
             self.publish();
             return;
         };
+        let fetch = match fetch_res {
+            Ok(fetch) => fetch,
+            Err(err) => {
+                if err.kind != AppErrorKind::ShuttingDown {
+                    self.record_auto_refresh_failure(&profile_id, tick, &err);
+                }
+                self.publish();
+                return;
+            }
+        };
 
-        self.snapshot.auto_update.running_profile_id = Some(profile_id.clone());
-        self.publish();
-        let result = self.refresh_subscription_inner(&profile_id, op_seq).await;
-        self.snapshot.busy.refreshing_profiles.remove(&profile_id);
-        self.snapshot.auto_update.running_profile_id = None;
-        match result {
-            Ok(_) => {
+        let is_active = self
+            .profile_store
+            .load_profiles()
+            .map(|f| f.active_profile_id.as_deref() == Some(profile_id.as_str()))
+            .unwrap_or(false);
+
+        let apply_res: Result<(), AppError> = if is_active {
+            match self.allocate_persisted_op_seq() {
+                Ok(op_seq) => {
+                    self.apply_profile_revision_inner(&profile_id, &fetch.source_revision, op_seq)
+                        .await
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            Ok(())
+        };
+        match apply_res {
+            Ok(()) => {
                 self.snapshot.auto_update.completed_refreshes = self
                     .snapshot
                     .auto_update
@@ -5132,26 +5448,54 @@ impl ActorState {
                     .saturating_add(1);
                 self.snapshot.auto_update.last_error = None;
                 self.auto_refresh_backoff.remove(&profile_id);
+                self.refresh_profiles_snapshot().ok();
             }
             Err(err) => {
-                self.snapshot.auto_update.failed_refreshes =
-                    self.snapshot.auto_update.failed_refreshes.saturating_add(1);
-                self.snapshot.auto_update.last_error = Some(err.message.clone());
-                let retry_after = tick.saturating_mul(5).max(Duration::from_millis(150));
-                self.auto_refresh_backoff
-                    .insert(profile_id.clone(), TokioInstant::now() + retry_after);
-                self.push_notification(
-                    NotificationLevel::Error,
-                    format!("订阅自动更新失败：{}", err.message),
-                    Some(err.kind),
-                    None,
-                    Some(op_seq),
-                    Some(profile_id.clone()),
-                );
+                self.record_auto_refresh_failure(&profile_id, tick, &err);
+                self.refresh_profiles_snapshot().ok();
             }
         }
         self.publish();
     }
+
+    fn record_auto_refresh_failure(&mut self, profile_id: &str, tick: Duration, err: &AppError) {
+        let retry_after = tick.saturating_mul(5).max(Duration::from_millis(150));
+        self.snapshot.auto_update.failed_refreshes =
+            self.snapshot.auto_update.failed_refreshes.saturating_add(1);
+        self.snapshot.auto_update.last_error = Some(err.message.clone());
+        self.auto_refresh_backoff
+            .insert(profile_id.to_string(), TokioInstant::now() + retry_after);
+        self.push_notification(
+            NotificationLevel::Error,
+            format!("订阅自动更新失败：{}", err.message),
+            Some(err.kind),
+            None,
+            None,
+            Some(profile_id.to_string()),
+        );
+    }
+}
+
+struct ActiveAutoRefresh {
+    profile_id: String,
+    cancel: CancellationToken,
+    join: JoinHandle<()>,
+    result_rx: oneshot::Receiver<Result<ProfileFetchOutcome, AppError>>,
+}
+
+async fn next_auto_refresh_output(
+    slot: &mut Option<ActiveAutoRefresh>,
+) -> Option<Result<ProfileFetchOutcome, AppError>> {
+    let active = slot.as_mut()?;
+    (&mut active.result_rx).await.ok()
+}
+
+struct PreferredGroupOrderCache {
+    active_id: String,
+    rev: Option<String>,
+    settings: CoreSettingsSnapshot,
+    merge_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    names: Vec<String>,
 }
 
 struct ActivePoll {
@@ -5619,12 +5963,25 @@ fn write_ui_state_fields(path: &Path, updates: &[(&str, Value)]) -> Result<(), A
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(map))
         .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))?;
     bytes.push(b'\n');
-    atomic_write_bytes_with_backup(path, &bytes, main_valid).map_err(|e| {
-        AppError::new(
-            AppErrorKind::StorageFailed,
-            format!("failed to update ui-state.json: {e}"),
-        )
-    })
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match atomic_write_bytes_with_backup(path, &bytes, main_valid) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(AppError::new(
+        AppErrorKind::StorageFailed,
+        format!(
+            "failed to update ui-state.json: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ),
+    ))
 }
 
 fn default_app_paths() -> AppPaths {

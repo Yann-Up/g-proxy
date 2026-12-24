@@ -459,9 +459,10 @@ impl CoreBackend for ServiceCoreBackend {
                 path: std::path::PathBuf::new(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidInput, e.message),
             })?;
+            let _ = self.refresh().await;
             let cmd = StartCoreCommand {
                 operation_id: Uuid::new_v4(),
-                op_seq: input.op_seq.max(1),
+                op_seq: 0,
                 semantic_yaml,
                 profile_id: input.profile_id,
                 source_revision: input.source_revision,
@@ -496,6 +497,7 @@ impl CoreBackend for ServiceCoreBackend {
                 path: std::path::PathBuf::new(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidInput, e.message),
             })?;
+            let _ = self.refresh().await;
             let expected = self
                 .cached()
                 .core_generation
@@ -503,7 +505,7 @@ impl CoreBackend for ServiceCoreBackend {
                 .unwrap_or_else(Uuid::nil);
             let cmd = ApplyConfigCommand {
                 operation_id: Uuid::new_v4(),
-                op_seq: input.op_seq.max(1),
+                op_seq: 0,
                 expected_core_generation: expected,
                 semantic_yaml,
                 profile_id: input.profile_id,

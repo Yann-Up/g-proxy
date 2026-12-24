@@ -93,10 +93,13 @@
 //! - Subscription scheduling: `SetSubscriptionAutoUpdate` / `set_subscription_auto_update` and
 //!   `SetSubscriptionInterval` / `set_subscription_interval` (persisted user override via
 //!   `ProfileStore::set_user_interval`, 1..=8760 hours) update per-profile fields. The scheduler
-//!   runs inside the actor loop and submits at most one due remote profile refresh per tick
-//!   (`auto_refresh_tick_interval`), never concurrently with any other refresh on the actor, with
-//!   in-memory failure backoff and respecting global `auto_update_subscriptions` and per-profile
-//!   `auto_update`. Active profile `active_revision` advances only after candidate commit.
+//!   runs on a scheduler timer inside the actor loop and starts at most one due remote profile
+//!   refresh per tick (`auto_refresh_tick_interval`). Network downloads run on a spawned background
+//!   task with a cancellation token (off the actor loop, so UI commands and shutdown never block on
+//!   download timeouts) and are cancelled on shutdown or host switch. Both starting and applying a
+//!   background refresh are skipped while `host_switch` or `host_ownership_unconfirmed` is pending,
+//!   with in-memory failure backoff and respecting global `auto_update_subscriptions` and
+//!   per-profile `auto_update`. Active profile `active_revision` advances only after candidate commit.
 //! - Auto-launch & deep link: `set_auto_launch(bool)` writes via `platform` `AutoLaunchManager`
 //!   (with readback verification) and persists `settings.auto_launch` only after success (on any
 //!   post-mutation failure the exact prior `RunValueEntry` — absence/type/data — is restored and
@@ -136,7 +139,11 @@
 //!   compensation back to the original committed host (or safe stopped state) before clearing
 //!   `host_switch`. Service status is queried at startup whenever the service is installed, regardless
 //!   of `tun_enabled`. Unreachable service endpoints during an unresolved switch leave `host_switch`
-//!   intact, block local core starts and system-proxy enable, and set `recoverable_error`. Background
+//!   intact, block local core starts and system-proxy enable, and set `recoverable_error`. A failed
+//!   in-process switch whose compensation cannot reach the service clears `host_switch` (releasing
+//!   the command mutex and retrying any stale disk clear for that operation id) while keeping
+//!   `host_ownership_unconfirmed` until live service status or trusted SCM state confirms safety, so
+//!   local core starts and manual/auto refresh apply stay blocked meanwhile. Background
 //!   service adoption only switches transport after confirmed local PID exit and confirmed proxy-off;
 //!   local stop, proxy coordination or safe-stop verification failures stay unresolved/recoverable and
 //!   never persist unverified false mode flags or clear `host_switch`. Internal core-change proxy sync

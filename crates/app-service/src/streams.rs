@@ -40,6 +40,41 @@ struct ActiveStream {
     log_level: Option<LogLevel>,
 }
 
+struct OpenedSessionMeta {
+    kind: StreamKind,
+    epoch: u64,
+    transport_gen: Uuid,
+    gen_str: String,
+    log_level: Option<LogLevel>,
+    cancel: CancellationToken,
+}
+
+struct PendingOpen {
+    epoch: u64,
+    generation: String,
+    join: JoinHandle<()>,
+}
+
+struct PreparedOpen {
+    kind: StreamKind,
+    epoch: u64,
+    transport: RealtimeTransport,
+    opts: StreamOptions,
+    log_level: Option<LogLevel>,
+    gen_str: String,
+    cancel: CancellationToken,
+}
+
+pub(crate) struct OpenFinished {
+    pub(crate) kind: StreamKind,
+    epoch: u64,
+    generation: String,
+    transport_gen: Uuid,
+    log_level: Option<LogLevel>,
+    cancel: CancellationToken,
+    result: Result<StreamSource, core_api::ApiError>,
+}
+
 #[derive(Default)]
 struct LogBuffer {
     entries: VecDeque<LogLine>,
@@ -54,6 +89,9 @@ pub(crate) struct StreamsRuntime {
     log_flush_interval: Duration,
     last_auto_start_gen: [Option<String>; 3],
     active: [Option<ActiveStream>; 3],
+    pending_opens: [Option<PendingOpen>; 3],
+    open_tx: async_channel::Sender<OpenFinished>,
+    open_rx: async_channel::Receiver<OpenFinished>,
     next_epoch: u64,
     epochs: [u64; 3],
     epoch_gate: Arc<Mutex<[u64; 3]>>,
@@ -93,12 +131,16 @@ impl StreamsRuntime {
         let (memory_tx, memory_rx) = watch::channel(MemorySnapshot::default());
         let (logs_tx, logs_rx) = watch::channel(LogSnapshot::default());
         let (notice_tx, notice_rx) = async_channel::bounded(64);
+        let (open_tx, open_rx) = async_channel::unbounded();
         let runtime = Self {
             enabled: [false; 3],
             log_level: None,
             log_flush_interval: log_flush_interval.max(Duration::from_millis(10)),
             last_auto_start_gen: [None, None, None],
             active: [None, None, None],
+            pending_opens: [None, None, None],
+            open_tx,
+            open_rx,
             next_epoch: 1,
             epochs: [0; 3],
             epoch_gate: Arc::new(Mutex::new([0; 3])),
@@ -133,10 +175,17 @@ impl StreamsRuntime {
         *self.summaries.get_mut(kind) = summary;
     }
 
+    pub fn open_done_receiver(&self) -> async_channel::Receiver<OpenFinished> {
+        self.open_rx.clone()
+    }
+
     fn stop_active(&mut self, kind: StreamKind) {
         if let Some(entry) = self.active[idx(kind)].take() {
             entry.cancel.cancel();
             entry.join.abort();
+        }
+        if let Some(pending) = self.pending_opens[idx(kind)].take() {
+            pending.join.abort();
         }
     }
 
@@ -211,12 +260,21 @@ impl StreamsRuntime {
         }
     }
 
+    pub fn enabled_config(&self) -> ([bool; 3], Option<LogLevel>) {
+        (self.enabled, self.log_level)
+    }
+
+    pub fn restore_enabled_config(&mut self, enabled: [bool; 3], log_level: Option<LogLevel>) {
+        self.enabled = enabled;
+        self.log_level = log_level;
+        self.last_auto_start_gen = [None, None, None];
+    }
+
     pub fn enable_waiting(&mut self, kind: StreamKind, log_level: Option<LogLevel>) {
         if kind == StreamKind::Logs {
             self.log_level = log_level;
         }
         self.enabled[idx(kind)] = true;
-        self.last_auto_start_gen[idx(kind)] = None;
         self.mark_waiting_for_core(kind);
         self.last_auto_start_gen[idx(kind)] = None;
     }
@@ -257,36 +315,15 @@ impl StreamsRuntime {
         self.clear_data_snapshot(kind, None, status);
     }
 
-    pub async fn start_kind(
+    fn prepare_open(
         &mut self,
         kind: StreamKind,
-        transport: impl Into<RealtimeTransport>,
+        transport: RealtimeTransport,
         mut opts: StreamOptions,
-        secret: &str,
         log_level: Option<LogLevel>,
-        force_new: bool,
-    ) -> Result<StreamStateSummary, AppError> {
-        let transport = transport.into();
+    ) -> PreparedOpen {
         let gen_str = transport.core_generation().to_string();
         let i = idx(kind);
-        let expected_level = if kind == StreamKind::Logs {
-            log_level
-        } else {
-            None
-        };
-        if !force_new
-            && let Some(active) = self.active[i].as_ref()
-            && active.generation == gen_str
-            && active.log_level == expected_level
-            && !active.join.is_finished()
-            && !matches!(
-                self.summaries.get(kind).status,
-                StreamConnectionStatus::Closed { .. }
-            )
-        {
-            return Ok(self.summary(kind));
-        }
-
         let epoch = self.invalidate_session(kind);
         self.enabled[i] = true;
         self.last_auto_start_gen[i] = Some(gen_str.clone());
@@ -312,48 +349,32 @@ impl StreamsRuntime {
             StreamConnectionStatus::Connecting,
         );
 
-        let opened = match kind {
-            StreamKind::Traffic => transport
-                .traffic_stream_with_options(opts)
-                .await
-                .map(StreamSource::Traffic),
-            StreamKind::Memory => transport
-                .memory_stream_with_options(opts)
-                .await
-                .map(StreamSource::Memory),
-            StreamKind::Logs => transport
-                .logs_stream_with_options(log_level, opts)
-                .await
-                .map(StreamSource::Logs),
-        };
+        PreparedOpen {
+            kind,
+            epoch,
+            transport,
+            opts,
+            log_level,
+            gen_str,
+            cancel,
+        }
+    }
 
-        let source = match opened {
-            Ok(source) => source,
-            Err(err) => {
-                let msg = redact_text(&err.to_string(), &[secret]);
-                let summary = StreamStateSummary {
-                    enabled: true,
-                    status: StreamConnectionStatus::Closed {
-                        error: Some(msg.clone()),
-                    },
-                    core_generation: Some(gen_str),
-                    dropped_frames: 0,
-                    invalid_frames: 0,
-                };
-                self.set_summary(kind, summary.clone());
-                self.clear_data_snapshot(
-                    kind,
-                    summary.core_generation.clone(),
-                    summary.status.clone(),
-                );
-                return Err(AppError::with_secrets(
-                    AppErrorKind::StreamFailed,
-                    format!("failed to open {} stream: {msg}", kind.as_str()),
-                    &[secret],
-                ));
-            }
-        };
-
+    fn install_opened_source(
+        &mut self,
+        meta: OpenedSessionMeta,
+        source: StreamSource,
+        secret: &str,
+    ) -> StreamStateSummary {
+        let OpenedSessionMeta {
+            kind,
+            epoch,
+            transport_gen,
+            gen_str,
+            log_level,
+            cancel,
+        } = meta;
+        let i = idx(kind);
         let initial_status = map_stream_status(source_status(&source), secret);
         let summary = StreamStateSummary {
             enabled: true,
@@ -368,7 +389,7 @@ impl StreamsRuntime {
             kind,
             epoch,
             epoch_gate: Arc::clone(&self.epoch_gate),
-            gen_uuid: transport.core_generation(),
+            gen_uuid: transport_gen,
             gen_str: gen_str.clone(),
             cancel: cancel.clone(),
             notice_tx: self.notice_tx.clone(),
@@ -402,17 +423,138 @@ impl StreamsRuntime {
             epoch,
             cancel,
             join,
-            log_level: expected_level,
+            log_level,
         });
-        Ok(summary)
+        summary
     }
 
-    pub async fn reconcile_with_core(
+    fn record_open_error(
+        &mut self,
+        kind: StreamKind,
+        gen_str: String,
+        err: core_api::ApiError,
+        secret: &str,
+    ) -> StreamStateSummary {
+        let msg = redact_text(&err.to_string(), &[secret]);
+        let summary = StreamStateSummary {
+            enabled: true,
+            status: StreamConnectionStatus::Closed {
+                error: Some(msg.clone()),
+            },
+            core_generation: Some(gen_str),
+            dropped_frames: 0,
+            invalid_frames: 0,
+        };
+        self.set_summary(kind, summary.clone());
+        self.clear_data_snapshot(
+            kind,
+            summary.core_generation.clone(),
+            summary.status.clone(),
+        );
+        summary
+    }
+
+    pub async fn start_kind(
+        &mut self,
+        kind: StreamKind,
+        transport: impl Into<RealtimeTransport>,
+        opts: StreamOptions,
+        secret: &str,
+        log_level: Option<LogLevel>,
+        force_new: bool,
+    ) -> Result<StreamStateSummary, AppError> {
+        let transport = transport.into();
+        let gen_str = transport.core_generation().to_string();
+        let i = idx(kind);
+        let expected_level = if kind == StreamKind::Logs {
+            log_level
+        } else {
+            None
+        };
+        if !force_new
+            && let Some(active) = self.active[i].as_ref()
+            && active.generation == gen_str
+            && active.log_level == expected_level
+            && !active.join.is_finished()
+            && !matches!(
+                self.summaries.get(kind).status,
+                StreamConnectionStatus::Closed { .. }
+            )
+        {
+            return Ok(self.summary(kind));
+        }
+
+        let prepared = self.prepare_open(kind, transport, opts, log_level);
+        let opened = open_stream_source(&prepared).await;
+        if self.epochs[i] != prepared.epoch || !self.enabled[i] {
+            prepared.cancel.cancel();
+            return Ok(self.summary(kind));
+        }
+        match opened {
+            Ok(source) => Ok(self.install_opened_source(
+                OpenedSessionMeta {
+                    kind,
+                    epoch: prepared.epoch,
+                    transport_gen: prepared.transport.core_generation(),
+                    gen_str: prepared.gen_str,
+                    log_level: expected_level,
+                    cancel: prepared.cancel,
+                },
+                source,
+                secret,
+            )),
+            Err(err) => {
+                let msg = redact_text(&err.to_string(), &[secret]);
+                self.record_open_error(kind, prepared.gen_str, err, secret);
+                Err(AppError::with_secrets(
+                    AppErrorKind::StreamFailed,
+                    format!("failed to open {} stream: {msg}", kind.as_str()),
+                    &[secret],
+                ))
+            }
+        }
+    }
+
+    pub fn complete_open(&mut self, finished: OpenFinished, secret: &str) -> bool {
+        let i = idx(finished.kind);
+        if self.pending_opens[i]
+            .as_ref()
+            .is_some_and(|p| p.epoch == finished.epoch)
+        {
+            self.pending_opens[i] = None;
+        }
+        if self.epochs[i] != finished.epoch || !self.enabled[i] {
+            finished.cancel.cancel();
+            return false;
+        }
+        let previous = self.summary(finished.kind);
+        match finished.result {
+            Ok(source) => {
+                self.install_opened_source(
+                    OpenedSessionMeta {
+                        kind: finished.kind,
+                        epoch: finished.epoch,
+                        transport_gen: finished.transport_gen,
+                        gen_str: finished.generation,
+                        log_level: finished.log_level,
+                        cancel: finished.cancel,
+                    },
+                    source,
+                    secret,
+                );
+            }
+            Err(err) => {
+                self.record_open_error(finished.kind, finished.generation, err, secret);
+            }
+        }
+        self.summary(finished.kind) != previous
+    }
+
+    pub fn reconcile_with_core(
         &mut self,
         running: Option<(Uuid, String)>,
         transport: Option<RealtimeTransport>,
         opts: StreamOptions,
-        secret: &str,
     ) {
         for kind in StreamKind::ALL {
             let i = idx(kind);
@@ -420,11 +562,16 @@ impl StreamsRuntime {
                 Some(active.generation.as_str()) == running.as_ref().map(|(_, s)| s.as_str())
                     && !active.join.is_finished()
             });
-            if active_matches {
+            let pending_matches = self.pending_opens[i].as_ref().is_some_and(|p| {
+                self.enabled[i]
+                    && p.epoch == self.epochs[i]
+                    && running.as_ref().is_some_and(|(_, s)| p.generation == *s)
+            });
+            if active_matches || pending_matches {
                 continue;
             }
 
-            if self.active[i].is_some() {
+            if self.active[i].is_some() || self.pending_opens[i].is_some() {
                 self.invalidate_session(kind);
                 let enabled = self.enabled[i];
                 let already_attempted_for_current_gen = running.as_ref().is_some_and(|(_, g)| {
@@ -466,16 +613,36 @@ impl StreamsRuntime {
                         continue;
                     }
                     if let Some(transport_ref) = transport.as_ref() {
-                        let _ = self
-                            .start_kind(
-                                kind,
-                                transport_ref.clone(),
-                                opts.clone(),
-                                secret,
-                                self.log_level,
-                                true,
-                            )
-                            .await;
+                        let log_level = if kind == StreamKind::Logs {
+                            self.log_level
+                        } else {
+                            None
+                        };
+                        let prepared =
+                            self.prepare_open(kind, transport_ref.clone(), opts.clone(), log_level);
+                        let epoch = prepared.epoch;
+                        let generation = prepared.gen_str.clone();
+                        let open_tx = self.open_tx.clone();
+                        let join = tokio::spawn(async move {
+                            let transport_gen = prepared.transport.core_generation();
+                            let result = open_stream_source(&prepared).await;
+                            let _ = open_tx
+                                .send(OpenFinished {
+                                    kind: prepared.kind,
+                                    epoch: prepared.epoch,
+                                    generation: prepared.gen_str,
+                                    transport_gen,
+                                    log_level: prepared.log_level,
+                                    cancel: prepared.cancel,
+                                    result,
+                                })
+                                .await;
+                        });
+                        self.pending_opens[i] = Some(PendingOpen {
+                            epoch,
+                            generation,
+                            join,
+                        });
                     } else {
                         self.mark_waiting_for_core(kind);
                     }
@@ -585,6 +752,29 @@ impl Drop for StreamsRuntime {
             entry.cancel.cancel();
             entry.join.abort();
         }
+        for pending in self.pending_opens.iter_mut().flatten() {
+            pending.join.abort();
+        }
+    }
+}
+
+async fn open_stream_source(prepared: &PreparedOpen) -> Result<StreamSource, core_api::ApiError> {
+    match prepared.kind {
+        StreamKind::Traffic => prepared
+            .transport
+            .traffic_stream_with_options(prepared.opts.clone())
+            .await
+            .map(StreamSource::Traffic),
+        StreamKind::Memory => prepared
+            .transport
+            .memory_stream_with_options(prepared.opts.clone())
+            .await
+            .map(StreamSource::Memory),
+        StreamKind::Logs => prepared
+            .transport
+            .logs_stream_with_options(prepared.log_level, prepared.opts.clone())
+            .await
+            .map(StreamSource::Logs),
     }
 }
 
