@@ -2993,6 +2993,7 @@ dependencies = [
  "serde",
  "serde_json",
  "single-instance",
+ "url",
  "windows-sys 0.61.2",
 ]
 
