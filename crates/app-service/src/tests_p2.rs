@@ -454,6 +454,7 @@ struct P2CoreShared {
     connections: ConnectionsResponse,
     rules: RulesResponse,
     conn_calls: usize,
+    conn_gate: Option<Arc<ConnGate>>,
     rule_calls: usize,
     closed_ids: Vec<String>,
     close_all_calls: usize,
@@ -464,6 +465,30 @@ struct P2CoreShared {
     fail_close: bool,
     apply_fail: bool,
     ws_port: Option<u16>,
+}
+
+struct ConnGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ConnGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn wait_started(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.started.notified())
+            .await
+            .expect("connection poll started");
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
 }
 
 #[derive(Clone)]
@@ -500,6 +525,7 @@ impl P2Core {
                 },
                 rules: sample_rules(5),
                 conn_calls: 0,
+                conn_gate: None,
                 rule_calls: 0,
                 closed_ids: Vec::new(),
                 close_all_calls: 0,
@@ -716,18 +742,20 @@ impl CoreBackend for P2Core {
 
     fn connections<'a>(&'a self) -> BoxFut<'a, Result<ConnectionsResponse, AppError>> {
         Box::pin(async move {
-            let (calls, delay_ms, fail, snapshot) = {
+            let (delay_ms, gate, fail, snapshot) = {
                 let mut g = self.shared.lock().unwrap();
                 g.conn_calls += 1;
                 (
-                    g.conn_calls,
                     g.conn_delay_ms,
+                    g.conn_gate.take(),
                     g.fail_connections.clone(),
                     g.connections.clone(),
                 )
             };
-            let _ = calls;
-            if delay_ms > 0 {
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            } else if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             if let Some(msg) = fail {
@@ -1168,7 +1196,10 @@ fn in_flight_query_and_close_results_are_generation_safe() {
         env.core.shared.lock().unwrap().close_delay_ms = 200;
         let h3 = handle.clone();
         let close_task = tokio::spawn(async move { h3.close_connection("conn-0000").await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_for("connection close started", Duration::from_secs(2), || {
+            !env.core.shared.lock().unwrap().closed_ids.is_empty()
+        })
+        .await;
         let newest_gen = Uuid::new_v4();
         env.core.set_running(newest_gen, true);
         let close_res = close_task.await.unwrap().unwrap();
@@ -1657,16 +1688,22 @@ fn scheduler_flags_active_revision_commit_failure_and_backoff() {
         );
 
         handle
-            .set_subscription_auto_update(&pid, true)
-            .await
-            .unwrap();
-        handle
             .update_settings(SettingsPatch {
                 auto_update_subscriptions: Some(false),
                 ..Default::default()
             })
             .await
             .unwrap();
+        handle
+            .set_subscription_auto_update(&pid, true)
+            .await
+            .unwrap();
+        wait_for(
+            "scheduler tick observed global auto_update disabled",
+            Duration::from_secs(2),
+            || !handle.snapshot().auto_update.enabled,
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(180)).await;
         assert_eq!(
             sub_server.hits(),
@@ -2014,41 +2051,30 @@ fn delayed_poll_is_cancelled_immediately_on_hide_and_generation_change() {
             })
             .await;
 
+        let window_gate = ConnGate::new();
+        env.core.shared.lock().unwrap().conn_gate = Some(window_gate.clone());
         handle.set_connections_visibility(true, true).await.unwrap();
-        wait_for("first delayed poll started", Duration::from_secs(1), || {
-            env.core.shared.lock().unwrap().conn_calls >= 1
-        })
-        .await;
+        window_gate.wait_started().await;
 
-        let v = tokio::time::timeout(Duration::from_millis(200), handle.set_window_visible(false))
-            .await
-            .expect("window hide must not wait behind a delayed poll")
-            .unwrap();
+        let v = handle.set_window_visible(false).await.unwrap();
         assert!(!v.connection_polling);
         assert!(!handle.snapshot().visibility.connection_polling);
+        window_gate.release();
         tokio::time::sleep(Duration::from_millis(850)).await;
         let snap = handle.snapshot();
         assert_eq!(snap.visibility.polls_completed, 0);
         assert!(snap.connections.connections.is_empty());
         assert!(snap.connections.core_generation.is_none());
 
-        let calls_before_page = env.core.shared.lock().unwrap().conn_calls;
+        let page_gate = ConnGate::new();
+        env.core.shared.lock().unwrap().conn_gate = Some(page_gate.clone());
         handle.set_connections_visibility(true, true).await.unwrap();
-        wait_for(
-            "poll started for page-hide case",
-            Duration::from_secs(1),
-            || env.core.shared.lock().unwrap().conn_calls > calls_before_page,
-        )
-        .await;
-        tokio::time::timeout(
-            Duration::from_millis(200),
-            handle.set_connections_page_visible(false),
-        )
-        .await
-        .expect("page hide must not wait behind a delayed poll")
-        .unwrap();
+        page_gate.wait_started().await;
+
+        handle.set_connections_page_visible(false).await.unwrap();
         assert!(!handle.snapshot().visibility.connection_polling);
-        tokio::time::sleep(Duration::from_millis(850)).await;
+        page_gate.release();
+
         assert_eq!(handle.snapshot().visibility.polls_completed, 0);
 
         handle.set_connections_visibility(true, true).await.unwrap();

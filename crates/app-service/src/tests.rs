@@ -146,6 +146,31 @@ struct MockCoreShared {
     bump_actual_mixed_by: u16,
     stop_calls: usize,
     shutdown_calls: usize,
+    op_gate: Option<Arc<MockOpGate>>,
+}
+
+struct MockOpGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl MockOpGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn wait_started(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.started.notified())
+            .await
+            .expect("gated mock operation started");
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
 }
 
 #[derive(Clone)]
@@ -192,6 +217,7 @@ impl MockCore {
                 bump_actual_mixed_by: 0,
                 stop_calls: 0,
                 shutdown_calls: 0,
+                op_gate: None,
             })),
         }
         .with_running_gen(initial_gen)
@@ -323,11 +349,19 @@ impl CoreBackend for MockCore {
     ) -> BoxFut<'a, Result<SelectionOutcome, SupervisorError>> {
         Box::pin(async move {
             let _guard = self.enter();
-            let (delay_ms, start_gen_str) = {
+            let (delay_ms, start_gen_str, gate) = {
                 let mut g = self.shared.lock().unwrap();
                 g.switch_calls.push((group.to_string(), node.to_string()));
-                (g.switch_delay_ms, MockCore::gen_string(&g))
+                (
+                    g.switch_delay_ms,
+                    MockCore::gen_string(&g),
+                    g.op_gate.take(),
+                )
             };
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
@@ -381,7 +415,14 @@ impl CoreBackend for MockCore {
     ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
         Box::pin(async move {
             let _guard = self.enter();
-            let delay_ms = self.shared.lock().unwrap().group_delay_delay_ms;
+            let (delay_ms, gate) = {
+                let mut g = self.shared.lock().unwrap();
+                (g.group_delay_delay_ms, g.op_gate.take())
+            };
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
@@ -812,7 +853,8 @@ async fn stale_selection_and_old_generation_events_ignored() {
     let gen1 = Uuid::new_v4();
     let gen2 = Uuid::new_v4();
     env.core.set_running_gen(gen1);
-    env.core.shared.lock().unwrap().switch_delay_ms = 200;
+    let gate = MockOpGate::new();
+    env.core.shared.lock().unwrap().op_gate = Some(gate.clone());
 
     let runtime = rt();
     let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
@@ -822,17 +864,20 @@ async fn stale_selection_and_old_generation_events_ignored() {
         Some(gen1.to_string().as_str())
     );
 
-    let core_for_switch = env.core.clone();
-    let flip = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        core_for_switch.set_running_gen(gen2);
-    });
-    let selection = handle.select_node("Proxy", "NodeB").await;
-    flip.await.unwrap();
-    assert!(selection.is_ok());
+    let handle_for_selection = handle.clone();
+    let selection_task =
+        tokio::spawn(async move { handle_for_selection.select_node("Proxy", "NodeB").await });
+    gate.wait_started().await;
+    env.core.set_running_gen(gen2);
+    gate.release();
+    let selection = tokio::time::timeout(Duration::from_secs(5), selection_task)
+        .await
+        .expect("selection completed")
+        .unwrap();
+    let selection = selection.unwrap();
+    assert_eq!(selection.core_generation, gen1.to_string());
 
     env.core.shared.lock().unwrap().proxies = sample_proxies("NodeA");
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let snap_after = handle.snapshot();
     assert_eq!(
         snap_after
@@ -2068,7 +2113,8 @@ async fn stale_group_delay_never_relabels_delays_with_new_generation() {
     let gen1 = Uuid::new_v4();
     let gen2 = Uuid::new_v4();
     env.core.set_running_gen(gen1);
-    env.core.shared.lock().unwrap().group_delay_delay_ms = 200;
+    let gate = MockOpGate::new();
+    env.core.shared.lock().unwrap().op_gate = Some(gate.clone());
     let runtime = rt();
     let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
     let before_delay = handle
@@ -2078,16 +2124,20 @@ async fn stale_group_delay_never_relabels_delays_with_new_generation() {
         .unwrap()
         .delay_ms;
 
-    let core_for_flip = env.core.clone();
-    let flip = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        core_for_flip.set_running_gen(gen2);
+    let handle_for_delay = handle.clone();
+    let delay_task = tokio::spawn(async move {
+        handle_for_delay
+            .test_group_delay("Proxy", None, Some(3000))
+            .await
     });
-    let res = handle
-        .test_group_delay("Proxy", None, Some(3000))
+    gate.wait_started().await;
+    env.core.set_running_gen(gen2);
+    gate.release();
+    let res = tokio::time::timeout(Duration::from_secs(5), delay_task)
         .await
+        .expect("group delay completed")
+        .unwrap()
         .unwrap();
-    flip.await.unwrap();
     assert_eq!(
         res.core_generation,
         gen1.to_string(),
