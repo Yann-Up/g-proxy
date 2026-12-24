@@ -426,13 +426,15 @@ enum PartialRequestPrefix {
 }
 
 fn assess_partial_request_prefix(payload: &[u8]) -> Result<PartialRequestPrefix, FrameError> {
-    match crate::strict_json::check_canonical_prefix(payload) {
+    let probe_end = payload.len().min(MAX_CANONICAL_REQUEST_PREFIX_BYTES);
+    let probe = &payload[..probe_end];
+    match crate::strict_json::check_canonical_prefix(probe) {
         crate::strict_json::PrefixCheck::Invalid(reason) => {
             Err(FrameError::NonCanonicalFieldOrder(reason))
         }
         crate::strict_json::PrefixCheck::NeedMore => Ok(PartialRequestPrefix::Incomplete),
         crate::strict_json::PrefixCheck::Complete(ty) => {
-            scan_early_top_level(payload)?;
+            scan_early_top_level(probe)?;
             Ok(PartialRequestPrefix::Classified {
                 limit: command_type_frame_limit(&ty),
             })
@@ -442,9 +444,12 @@ fn assess_partial_request_prefix(payload: &[u8]) -> Result<PartialRequestPrefix,
 
 /// Incremental length-prefixed frame decoder for requests with bounded buffer and fail-fast prefix
 /// validation. `push` and `next_request` validate the canonical request_id/type prefix, per-class
-/// frame limit and early duplicate keys on partial bytes before full body buffering or cloning.
-/// Errors are sticky; create a new decoder for a fresh connection. Use `for_server_frames` for raw
-/// response/event frames without request-prefix validation.
+/// frame limit and early duplicate keys within the small bounded probe before full body buffering
+/// or cloning; once a frame's prefix is validated, body trickle pushes do not reparse it (linear per
+/// byte). Every request-decoding failure (length prefix, capacity, prefix, class, or full-body
+/// UTF-8/duplicate/schema validation) is recorded in sticky state so repeated `push` or
+/// `next_request` calls return the error rather than `Ok` / `Ok(None)`. Create a fresh decoder for a
+/// new connection. Use `for_server_frames` for raw response/event frames.
 #[derive(Debug, Clone)]
 pub struct FrameDecoder {
     buffer: Vec<u8>,
@@ -453,6 +458,7 @@ pub struct FrameDecoder {
     max_buffered_bytes: usize,
     validate_requests: bool,
     sticky_error: Option<FrameError>,
+    validated_front_declared: Option<usize>,
 }
 
 impl FrameDecoder {
@@ -465,6 +471,7 @@ impl FrameDecoder {
             max_buffered_bytes: max_frame_bytes + LENGTH_PREFIX_BYTES,
             validate_requests: true,
             sticky_error: None,
+            validated_front_declared: None,
         }
     }
 
@@ -500,6 +507,11 @@ impl FrameDecoder {
         self.max_buffered_bytes
     }
 
+    fn fail<T>(&mut self, err: FrameError) -> Result<T, FrameError> {
+        let stored = self.sticky_error.get_or_insert(err).clone();
+        Err(stored)
+    }
+
     fn check_front_request(&mut self) -> Result<(), FrameError> {
         if let Some(err) = &self.sticky_error {
             return Err(err.clone());
@@ -507,16 +519,34 @@ impl FrameDecoder {
         if !self.validate_requests {
             return Ok(());
         }
-        let check: Result<(), FrameError> = (|| {
+        if let Some(checked_len) = self.validated_front_declared {
+            let unconsumed = &self.buffer[self.consumed..];
+            if unconsumed.len() >= LENGTH_PREFIX_BYTES {
+                let cur = u32::from_le_bytes([
+                    unconsumed[0],
+                    unconsumed[1],
+                    unconsumed[2],
+                    unconsumed[3],
+                ]) as usize;
+                if cur == checked_len {
+                    return Ok(());
+                }
+            }
+        }
+        self.validated_front_declared = None;
+
+        let check: Result<Option<usize>, FrameError> = (|| {
             let unconsumed = &self.buffer[self.consumed..];
             if unconsumed.len() < LENGTH_PREFIX_BYTES {
-                return Ok(());
+                return Ok(None);
             }
             let declared = decode_length_prefix(&unconsumed[..4], self.max_frame_bytes)?;
-            let payload_end = unconsumed.len().min(LENGTH_PREFIX_BYTES + declared);
-            let partial_payload = &unconsumed[LENGTH_PREFIX_BYTES..payload_end];
-            match assess_partial_request_prefix(partial_payload)? {
-                PartialRequestPrefix::Incomplete => Ok(()),
+            let probe_end = unconsumed
+                .len()
+                .min(LENGTH_PREFIX_BYTES + MAX_CANONICAL_REQUEST_PREFIX_BYTES);
+            let partial_probe = &unconsumed[LENGTH_PREFIX_BYTES..probe_end];
+            match assess_partial_request_prefix(partial_probe)? {
+                PartialRequestPrefix::Incomplete => Ok(None),
                 PartialRequestPrefix::Classified { limit } => {
                     if declared > limit {
                         Err(FrameError::FrameTooLarge {
@@ -524,15 +554,19 @@ impl FrameDecoder {
                             limit,
                         })
                     } else {
-                        Ok(())
+                        Ok(Some(declared))
                     }
                 }
             }
         })();
-        if let Err(ref err) = check {
-            self.sticky_error = Some(err.clone());
+        match check {
+            Ok(Some(declared)) => {
+                self.validated_front_declared = Some(declared);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => self.fail(err),
         }
-        check
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
@@ -548,7 +582,7 @@ impl FrameDecoder {
         }
         let incoming_total = self.buffer.len().saturating_add(bytes.len());
         if incoming_total > self.max_buffered_bytes {
-            return Err(FrameError::FrameTooLarge {
+            return self.fail(FrameError::FrameTooLarge {
                 size: incoming_total,
                 limit: self.max_buffered_bytes,
             });
@@ -556,14 +590,15 @@ impl FrameDecoder {
         let old_len = self.buffer.len();
         self.buffer.extend_from_slice(bytes);
         let unconsumed = self.buffer.len() - self.consumed;
-        if unconsumed >= LENGTH_PREFIX_BYTES
-            && let Err(err) = decode_length_prefix(
+        if unconsumed >= LENGTH_PREFIX_BYTES {
+            let prefix_result = decode_length_prefix(
                 &self.buffer[self.consumed..self.consumed + LENGTH_PREFIX_BYTES],
                 self.max_frame_bytes,
-            )
-        {
-            self.buffer.truncate(old_len);
-            return Err(err);
+            );
+            if let Err(err) = prefix_result {
+                self.buffer.truncate(old_len);
+                return self.fail(err);
+            }
         }
         if let Err(err) = self.check_front_request() {
             self.buffer.truncate(old_len);
@@ -573,30 +608,49 @@ impl FrameDecoder {
     }
 
     pub fn next_payload(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
-        let remaining = &self.buffer[self.consumed..];
-        if remaining.len() < LENGTH_PREFIX_BYTES {
-            return Ok(None);
+        if let Some(err) = &self.sticky_error {
+            return Err(err.clone());
         }
-        let len = decode_length_prefix(&remaining[..4], self.max_frame_bytes)?;
-        if remaining.len() < LENGTH_PREFIX_BYTES + len {
-            return Ok(None);
+        let result: Result<Option<Vec<u8>>, FrameError> = (|| {
+            let remaining = &self.buffer[self.consumed..];
+            if remaining.len() < LENGTH_PREFIX_BYTES {
+                return Ok(None);
+            }
+            let len = decode_length_prefix(&remaining[..4], self.max_frame_bytes)?;
+            if remaining.len() < LENGTH_PREFIX_BYTES + len {
+                return Ok(None);
+            }
+            let payload = remaining[4..4 + len].to_vec();
+            self.consumed += 4 + len;
+            if self.consumed == self.buffer.len() {
+                self.buffer.clear();
+                self.consumed = 0;
+            }
+            Ok(Some(payload))
+        })();
+        match result {
+            Ok(Some(payload)) => {
+                self.validated_front_declared = None;
+                Ok(Some(payload))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => self.fail(err),
         }
-        let payload = remaining[4..4 + len].to_vec();
-        self.consumed += 4 + len;
-        if self.consumed == self.buffer.len() {
-            self.buffer.clear();
-            self.consumed = 0;
-        }
-        Ok(Some(payload))
     }
 
     /// Extracts the next complete request after fail-fast partial prefix/class validation, then
-    /// enforces full canonical prefix and schema checks via `decode_request_payload`.
+    /// enforces full canonical prefix, duplicate-key and schema checks via `decode_request_payload`.
+    /// Any failure is sticky across subsequent `next_request` and `push` calls.
     pub fn next_request(&mut self) -> Result<Option<ServiceRequest>, FrameError> {
         self.check_front_request()?;
-        match self.next_payload()? {
-            Some(payload) => decode_request_payload(&payload).map(Some),
-            None => Ok(None),
+        let payload = match self.next_payload() {
+            Ok(Some(payload)) => payload,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        match decode_request_payload(&payload) {
+            Ok(request) => Ok(Some(request)),
+            Err(err) => self.fail(err),
         }
     }
 
