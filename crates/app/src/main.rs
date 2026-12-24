@@ -391,6 +391,12 @@ fn main() -> Result<()> {
                                     true
                                 }
                                 InstanceCommand::ShowWindow => true,
+                                InstanceCommand::Exit => {
+                                    let _ = view_weak_pipe.update(cx, |view, cx| {
+                                        view.request_exit(false, cx);
+                                    });
+                                    false
+                                }
                             };
                             let _ = window_handle_pipe.update(cx, |_, window, _| {
                                 window::show_and_activate(window);
