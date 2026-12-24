@@ -7,6 +7,8 @@ use service_ipc::{OperationJournal, OperationJournalSnapshot, OperationStatusRep
 use uuid::Uuid;
 
 use crate::error::HostError;
+use crate::faults::ServiceFaultHooks;
+use std::sync::Arc;
 
 pub const SERVICE_STATE_VERSION: u32 = 1;
 
@@ -38,11 +40,20 @@ struct StateInner {
 pub struct ServiceStateStore {
     path: PathBuf,
     apply_acl: bool,
+    fault_hooks: Arc<ServiceFaultHooks>,
     inner: Mutex<StateInner>,
 }
 
 impl ServiceStateStore {
     pub fn open(path: &Path, apply_acl: bool) -> Result<Self, HostError> {
+        Self::open_with_hooks(path, apply_acl, ServiceFaultHooks::shared())
+    }
+
+    pub fn open_with_hooks(
+        path: &Path,
+        apply_acl: bool,
+        fault_hooks: Arc<ServiceFaultHooks>,
+    ) -> Result<Self, HostError> {
         let mut persisted = load_state_file(path)?;
         persisted.version = SERVICE_STATE_VERSION;
         let journal = OperationJournal::from_snapshot(persisted.journal.clone())
@@ -51,6 +62,7 @@ impl ServiceStateStore {
         let store = Self {
             path: path.to_path_buf(),
             apply_acl,
+            fault_hooks,
             inner: Mutex::new(StateInner { persisted, journal }),
         };
         Ok(store)
@@ -71,10 +83,19 @@ impl ServiceStateStore {
 
     pub fn persist_current(&self) -> Result<(), HostError> {
         let inner = self.lock();
-        self.persist_locked(&inner)
+        self.persist_locked(&inner, false)
     }
 
-    fn persist_locked(&self, inner: &StateInner) -> Result<(), HostError> {
+    fn persist_locked(&self, inner: &StateInner, is_completion: bool) -> Result<(), HostError> {
+        let fail_general = ServiceFaultHooks::take(&self.fault_hooks.fail_service_state_writes);
+        let fail_completion = is_completion
+            && ServiceFaultHooks::take(&self.fault_hooks.fail_journal_completion_writes);
+        if fail_general || fail_completion {
+            return Err(HostError::ProtectedPath {
+                path: self.path.clone(),
+                detail: "injected service-state.json write failure".to_string(),
+            });
+        }
         let mut bytes = serde_json::to_vec_pretty(&inner.persisted)
             .map_err(|e| HostError::State(e.to_string()))?;
         bytes.push(b'\n');
@@ -111,7 +132,7 @@ impl ServiceStateStore {
         let backup = guard.persisted.clone();
         f(&mut guard.persisted);
         guard.persisted.journal = guard.journal.snapshot();
-        if let Err(e) = self.persist_locked(&guard) {
+        if let Err(e) = self.persist_locked(&guard, false) {
             guard.persisted = backup;
             return Err(e);
         }
@@ -120,18 +141,32 @@ impl ServiceStateStore {
 
     pub fn with_journal<R, F>(&self, f: F) -> Result<R, HostError>
     where
-        F: FnOnce(&mut OperationJournal) -> R,
+        F: FnOnce(&mut OperationJournal) -> Result<R, HostError>,
+    {
+        self.with_journal_inner(false, f)
+    }
+
+    pub fn with_completion_journal<R, F>(&self, f: F) -> Result<R, HostError>
+    where
+        F: FnOnce(&mut OperationJournal) -> Result<R, HostError>,
+    {
+        self.with_journal_inner(true, f)
+    }
+
+    fn with_journal_inner<R, F>(&self, is_completion: bool, f: F) -> Result<R, HostError>
+    where
+        F: FnOnce(&mut OperationJournal) -> Result<R, HostError>,
     {
         let mut guard = self.lock();
         let mut next_journal = guard.journal.clone();
-        let out = f(&mut next_journal);
+        let out = f(&mut next_journal)?;
         let mut next_persisted = guard.persisted.clone();
         next_persisted.journal = next_journal.snapshot();
         let next_inner = StateInner {
             persisted: next_persisted,
             journal: next_journal,
         };
-        self.persist_locked(&next_inner)?;
+        self.persist_locked(&next_inner, is_completion)?;
         *guard = next_inner;
         Ok(out)
     }

@@ -31,6 +31,7 @@ use crate::convert::{
     to_cm_snapshot, to_ipc_committed, to_ipc_last_operation, to_ipc_pending, to_ipc_snapshot,
 };
 use crate::error::HostError;
+use crate::faults::ServiceFaultHooks;
 use crate::secret::ServiceSecret;
 use crate::state::ServiceStateStore;
 
@@ -119,6 +120,7 @@ pub(crate) struct CoreHandle {
     http: reqwest::Client,
     secret: Arc<ServiceSecret>,
     options: Arc<HostOptions>,
+    state_store: Arc<ServiceStateStore>,
 }
 
 impl fmt::Debug for CoreHandle {
@@ -180,6 +182,7 @@ impl CoreHandle {
             http,
             secret: secret.clone(),
             options: options.clone(),
+            state_store: state_store.clone(),
         };
 
         let actor = CoreActor {
@@ -298,6 +301,46 @@ impl CoreHandle {
             }
             _ => Err(self.core_gen_error("core_generation is not running")),
         }
+    }
+
+    pub fn options_fault_hooks(&self) -> Arc<ServiceFaultHooks> {
+        self.options.fault_hooks.clone()
+    }
+
+    pub fn log_secret_for_redaction(&self) -> String {
+        self.secret.as_str().to_string()
+    }
+
+    pub fn mark_boot_restore_failed(&self, msg: &str) {
+        let clean = self.redact_msg(msg);
+        if let Err(e) = self.state_store.update_persisted(|s| {
+            s.desired_running = false;
+        }) {
+            self.publish_persistence_warning(format!("persist desired_running=false failed: {e}"));
+        }
+        let mut st = self.status_tx.borrow().clone();
+        st.state = ServiceCoreState::Crashed;
+        st.desired_running = false;
+        st.pid = None;
+        st.core_generation = None;
+        st.actual_mixed_port = None;
+        st.actual_controller_port = None;
+        st.last_error = Some(clean);
+        self.status_tx.send_replace(st);
+    }
+
+    pub fn publish_persistence_warning(&self, msg: String) {
+        let clean = self.redact_msg(&msg);
+        let mut st = self.status_tx.borrow().clone();
+        st.last_error = Some(clean);
+        self.status_tx.send_replace(st);
+    }
+
+    fn redact_msg(&self, raw: &str) -> String {
+        service_ipc::redact::redact_log_line(raw, &[self.secret.as_str()])
+            .chars()
+            .take(500)
+            .collect()
     }
 
     fn core_gen_error(&self, msg: &str) -> ServiceError {
@@ -714,9 +757,17 @@ impl CoreActor {
                     )
                 });
                 if let Err(err) = &res {
+                    self.restart_at = None;
+                    self.restart_attempt = 0;
                     let _ = self.set_desired(false);
                     self.publish(|st| {
                         st.state = ServiceCoreState::Crashed;
+                        st.desired_running = false;
+                        st.pid = None;
+                        st.core_generation = None;
+                        st.actual_mixed_port = None;
+                        st.actual_controller_port = None;
+                        st.version = None;
                         st.last_error = Some(err.message.clone());
                     });
                 }
@@ -1317,34 +1368,67 @@ impl CoreActor {
                 )
             })?;
         }
-        self.launch_active_lkg().await.map_err(|e| {
-            self.service_err(ServiceErrorCode::Internal, &format!("restart failed: {e}"))
-        })
+        match self.launch_active_lkg().await {
+            Ok(()) => Ok(()),
+            Err(detail) => {
+                self.restart_at = None;
+                self.restart_attempt = 0;
+                let clean = self.redacted(&format!(
+                    "manual restart failed to restore committed active config: {detail}"
+                ));
+                let _ = self.set_desired(false);
+                self.publish(|st| {
+                    st.state = ServiceCoreState::Crashed;
+                    st.desired_running = false;
+                    st.pid = None;
+                    st.core_generation = None;
+                    st.actual_mixed_port = None;
+                    st.actual_controller_port = None;
+                    st.version = None;
+                    st.last_error = Some(clean.clone());
+                });
+                Err(self.service_err(ServiceErrorCode::Internal, &clean))
+            }
+        }
     }
 
     async fn launch_active_lkg(&mut self) -> Result<(), String> {
-        let active = self
-            .runtime_store
-            .active_generation_path()
-            .map_err(|e| format!("active generation verify failed: {e}"))?
-            .ok_or_else(|| "no committed active generation available".to_string())?;
         let state = self.runtime_store.load_state().map_err(|e| e.to_string())?;
+        let active_gen_str = state
+            .active_config_generation
+            .clone()
+            .ok_or_else(|| "no committed active generation available".to_string())?;
+        let active_sha = state
+            .active_config_sha256
+            .clone()
+            .ok_or_else(|| "committed active config hash missing".to_string())?;
+        let verified_path = self
+            .runtime_store
+            .verify_generation(&active_gen_str, &active_sha)
+            .map_err(|e| format!("active generation verify failed: {e}"))?;
+        let verified_final = std::fs::read(&verified_path)
+            .map_err(|e| format!("read verified active final YAML: {e}"))?;
+        if core_manager::merge::sha256_hex(&verified_final) != active_sha.to_ascii_lowercase() {
+            return Err("verified active final hash mismatch".to_string());
+        }
         let committed = state
             .committed_metadata
             .clone()
             .ok_or_else(|| "committed metadata missing for active generation".to_string())?;
-        let semantic_path = self
-            .runtime_store
-            .paths()
-            .candidate_yaml(&active.0)
-            .map_err(|e| e.to_string())?;
-
         let expected_snap = to_ipc_snapshot(&committed.core_settings_snapshot);
         let max_attempts = self.options.max_port_attempts.clamp(1, 20);
         let mut excluded = HashSet::new();
         let mut last_err = String::new();
 
         for attempt in 0..max_attempts {
+            if ServiceFaultHooks::take(&self.options.fault_hooks.fail_lkg_launch_attempts) {
+                last_err = "injected LKG launch failure".to_string();
+                self.publish(|st| {
+                    st.state = ServiceCoreState::Restarting;
+                    st.last_error = Some(last_err.clone());
+                });
+                continue;
+            }
             let (mixed, ctrl) = select_port_pair(
                 shift_port(expected_snap.mixed_port, attempt),
                 shift_port(expected_snap.controller_port, attempt),
@@ -1352,45 +1436,15 @@ impl CoreActor {
             );
             excluded.insert(mixed);
             excluded.insert(ctrl);
-            let final_bytes = if let Ok(semantic) = std::fs::read_to_string(&semantic_path) {
-                match compile_service_candidate(&CandidateCompileInput {
-                    input_yaml: &semantic,
-                    profile_id: committed.profile_id.as_deref(),
-                    snapshot: &expected_snap,
-                    providers_root: &self.options.paths.providers_dir,
-                    secret: self.secret.as_str(),
-                    actual_controller_port: ctrl,
-                    actual_mixed_port: mixed,
-                    force_tun: self.options.force_tun,
-                }) {
-                    Ok(c) => c.final_yaml,
-                    Err(e) => {
-                        last_err = format!("compile LKG launch candidate failed: {}", e.message);
-                        continue;
-                    }
-                }
-            } else {
-                let raw = match std::fs::read(&active.1) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        last_err = format!("read active final YAML: {e}");
-                        continue;
-                    }
-                };
-                match rehost_final_yaml(
-                    &raw,
-                    ctrl,
-                    mixed,
-                    self.secret.as_str(),
-                    self.options.force_tun,
-                ) {
+            // Derive recovery ONLY from verified active final bytes; never trust semantic candidates.
+            let final_bytes =
+                match rehost_final_yaml(&verified_final, ctrl, mixed, self.secret.as_str()) {
                     Ok(b) => b,
                     Err(e) => {
                         last_err = e;
                         continue;
                     }
-                }
-            };
+                };
 
             let launch_dir = self.options.paths.runtime_dir.join("launch");
             if let Err(e) = std::fs::create_dir_all(&launch_dir) {
@@ -1414,7 +1468,7 @@ impl CoreActor {
             {
                 Ok(inst) => {
                     let mut inst = inst;
-                    inst.config_generation = active.0.clone();
+                    inst.config_generation = active_gen_str.clone();
                     self.install_running(inst, &state);
                     cleanup_stale_launch_files(&launch_dir, core_gen.simple().to_string());
                     return Ok(());
@@ -1422,6 +1476,7 @@ impl CoreActor {
                 Err((e, _retryable_port)) => {
                     let _ = std::fs::remove_file(&launch_path);
                     last_err = e.message;
+                    self.publish(|st| st.last_error = Some(last_err.clone()));
                 }
             }
         }
@@ -1809,7 +1864,6 @@ fn rehost_final_yaml(
     ctrl_port: u16,
     mixed_port: u16,
     secret: &str,
-    force_tun: bool,
 ) -> Result<Vec<u8>, String> {
     let mut value: serde_norway::Value =
         serde_norway::from_slice(bytes).map_err(|e| format!("parse stored final YAML: {e}"))?;
@@ -1834,15 +1888,6 @@ fn rehost_final_yaml(
     map.remove(serde_norway::Value::String(
         "external-controller-pipe".into(),
     ));
-    if let Some(tun) = map
-        .get_mut(serde_norway::Value::String("tun".into()))
-        .and_then(serde_norway::Value::as_mapping_mut)
-    {
-        tun.insert(
-            serde_norway::Value::String("enable".into()),
-            serde_norway::Value::Bool(force_tun),
-        );
-    }
     let text = serde_norway::to_string(&value).map_err(|e| e.to_string())?;
     Ok(text.into_bytes())
 }

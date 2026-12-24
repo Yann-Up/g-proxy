@@ -225,13 +225,17 @@ fn binary_boundary_hash_and_user_writable_rejection() {
     let mut hash_opts =
         HostOptions::for_testing(tmp.path(), &copied, unique_pipe_name("bin2"), test_sid());
     hash_opts.enforce_binary_boundary = true;
+    assert!(
+        hash_opts.verify_core_boundary().is_err(),
+        "user-writable core path rejected"
+    );
     hash_opts.expected_core_sha256 = Some("0".repeat(64));
-    assert!(hash_opts.verify_core_boundary().is_err());
+    assert!(hash_opts.verify_core_hash().is_err());
     let actual = gpui_proxy_platform::privilege::sha256_file(&copied).unwrap();
     hash_opts.expected_core_sha256 = Some(actual);
-    assert!(hash_opts.verify_core_boundary().is_ok());
+    assert!(hash_opts.verify_core_hash().is_ok());
 
-    // Corrupting a byte changes hash and fails verification.
+    // Wrong hash fails verification.
     hash_opts.expected_core_sha256 = Some("f".repeat(64));
-    assert!(hash_opts.verify_core_boundary().is_err());
+    assert!(hash_opts.verify_core_hash().is_err());
 }

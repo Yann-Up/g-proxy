@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::config::{HostOptions, HostPaths};
 use crate::core::CoreHandle;
 use crate::error::HostError;
+use crate::faults::ServiceFaultHooks;
 use crate::secret::ServiceSecret;
 use crate::state::ServiceStateStore;
 use crate::streams::StreamRegistry;
@@ -67,9 +68,10 @@ impl ServiceHost {
             options.enforce_protected_acl,
         )?);
         let runtime_store = RuntimeStore::new(options.paths.root.clone());
-        let state_store = Arc::new(ServiceStateStore::open(
+        let state_store = Arc::new(ServiceStateStore::open_with_hooks(
             &options.paths.service_state_file,
             options.enforce_protected_acl,
+            options.fault_hooks.clone(),
         )?);
 
         // Interrupted config candidates never become active on restart: keep committed LKG only.
@@ -96,7 +98,7 @@ impl ServiceHost {
                     && let Some(rec) = j.get(id)
                     && !rec.state.is_terminal()
                 {
-                    let _ = j.finish(
+                    j.finish(
                         id,
                         OperationState::RolledBack,
                         None,
@@ -104,8 +106,12 @@ impl ServiceHost {
                             ServiceErrorCode::Internal,
                             "service restarted during apply; rolled back to last-known-good",
                         )),
-                    );
+                    )
+                    .map_err(|e| {
+                        HostError::State(format!("finish interrupted journal entry: {e}"))
+                    })?;
                 }
+                Ok(())
             })
             .map_err(|e| HostError::State(format!("persist recovered journal: {e}")))?;
 
@@ -136,18 +142,26 @@ impl ServiceHost {
             }),
         };
 
-        if host.inner.state_store.desired_running()
-            && host
-                .inner
-                .runtime_store
-                .active_generation_path()
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            tracing::info!("restoring service core from committed last-known-good active config");
-            if let Err(err) = host.inner.core.restore_active().await {
-                tracing::warn!(error = %err.message, "service desired_running restore failed");
+        if host.inner.state_store.desired_running() {
+            match host.inner.runtime_store.active_generation_path() {
+                Ok(Some(_)) => {
+                    tracing::info!(
+                        "restoring service core from committed last-known-good active config"
+                    );
+                    if let Err(err) = host.inner.core.restore_active().await {
+                        tracing::warn!(error = %err.message, "service desired_running restore failed");
+                    }
+                }
+                Ok(None) => {
+                    host.inner.core.mark_boot_restore_failed(
+                        "desired_running=true but no committed active config exists; refusing auto-start",
+                    );
+                }
+                Err(e) => {
+                    host.inner.core.mark_boot_restore_failed(&format!(
+                        "desired_running=true but committed active verification failed: {e}"
+                    ));
+                }
             }
         }
 
@@ -288,7 +302,7 @@ impl ServiceHost {
         let admission = match self
             .inner
             .state_store
-            .with_journal(|j| j.admit(op_id, op_seq, &hash))
+            .with_journal(|j| Ok(j.admit(op_id, op_seq, &hash)))
         {
             Ok(Ok(d)) => d,
             Ok(Err(ae)) => {
@@ -296,10 +310,13 @@ impl ServiceHost {
                 return request.error_response(ae.to_service_error(Some(st)));
             }
             Err(e) => {
-                return request.error_response(ServiceError::new(
-                    ServiceErrorCode::Internal,
-                    format!("failed to persist operation admission: {e}"),
-                ));
+                return request.error_response(
+                    ServiceError::new(
+                        ServiceErrorCode::Internal,
+                        format!("failed to persist operation admission: {e}"),
+                    )
+                    .with_status(self.status()),
+                );
             }
         };
 
@@ -378,9 +395,16 @@ impl ServiceHost {
         match outcome {
             Ok((op_state, result)) => {
                 let result_json = serde_json::to_value(&result).ok();
-                self.finish_operation(op_id, op_state, result_json, None);
-                self.refresh_watermarks();
-                request.ok_response(result)
+                match self.persist_completion(op_id, op_state, result_json, None) {
+                    Ok(()) => {
+                        self.refresh_watermarks();
+                        request.ok_response(result)
+                    }
+                    Err(e) => {
+                        let rerr = self.reconcile_after_persist_failure(op_id, &e.to_string());
+                        request.error_response(rerr)
+                    }
+                }
             }
             Err(err) => {
                 let journal_state = if matches!(request.command, ServiceCommand::ApplyConfig(_))
@@ -390,7 +414,15 @@ impl ServiceHost {
                 } else {
                     OperationState::Failed
                 };
-                self.finish_operation(op_id, journal_state, None, Some(err.clone()));
+                if let Err(e) =
+                    self.persist_completion(op_id, journal_state, None, Some(err.clone()))
+                {
+                    let rerr = self.reconcile_after_persist_failure(
+                        op_id,
+                        &format!("{e}; original operation error: {}", err.message),
+                    );
+                    return request.error_response(rerr);
+                }
                 self.refresh_watermarks();
                 let err = err.with_status(self.status());
                 request.error_response(err)
@@ -454,7 +486,7 @@ impl ServiceHost {
         let admission = self
             .inner
             .state_store
-            .with_journal(|j| j.admit(op_id, op_seq, &hash));
+            .with_journal(|j| Ok(j.admit(op_id, op_seq, &hash)));
         let decision = match admission {
             Ok(Ok(d)) => d,
             Ok(Err(ae)) => {
@@ -500,17 +532,34 @@ impl ServiceHost {
         {
             Ok(prepared) => {
                 let result = prepared.result().clone();
-                self.finish_operation(
+                if let Err(e) = self.persist_completion(
                     op_id,
                     OperationState::Completed,
                     serde_json::to_value(ServiceResult::SubscribeEvents(result.clone())).ok(),
                     None,
-                );
+                ) {
+                    let rerr = self.reconcile_after_persist_failure(op_id, &e.to_string());
+                    drop(prepared);
+                    self.refresh_watermarks();
+                    return (request.error_response(rerr), None);
+                }
                 self.refresh_watermarks();
                 let response = request.ok_response(ServiceResult::SubscribeEvents(result));
                 (response, Some(prepared))
             }
-            Err(e) => (request.error_response(e), None),
+            Err(e) => {
+                match self.persist_completion(op_id, OperationState::Failed, None, Some(e.clone()))
+                {
+                    Ok(()) => {
+                        self.refresh_watermarks();
+                        (request.error_response(e), None)
+                    }
+                    Err(fe) => {
+                        let rerr = self.reconcile_after_persist_failure(op_id, &fe.to_string());
+                        (request.error_response(rerr), None)
+                    }
+                }
+            }
         }
     }
 
@@ -518,19 +567,41 @@ impl ServiceHost {
         self.inner.streams.clone()
     }
 
-    fn finish_operation(
+    fn persist_completion(
         &self,
         op_id: Uuid,
         state: OperationState,
         result: Option<Value>,
         error: Option<ServiceError>,
-    ) {
-        let res = self.inner.state_store.with_journal(|j| {
-            let _ = j.finish(op_id, state, result, error);
-        });
-        if let Err(e) = res {
-            tracing::warn!(error = %e, "failed to persist operation completion");
+    ) -> Result<(), HostError> {
+        if ServiceFaultHooks::take(&self.inner.options.fault_hooks.fail_journal_finishes) {
+            return Err(HostError::State(
+                "injected journal finish failure".to_string(),
+            ));
         }
+        self.inner.state_store.with_completion_journal(|j| {
+            j.finish(op_id, state, result, error)
+                .map_err(|e| HostError::State(format!("journal finish rejected: {e}")))
+        })
+    }
+
+    fn reconcile_after_persist_failure(&self, op_id: Uuid, detail: &str) -> ServiceError {
+        let clean_detail = service_ipc::redact::redact_log_line(detail, &[]);
+        let msg = format!(
+            "operation completion journal persistence failed; reconcile via operation_status/status ({clean_detail})"
+        );
+        let secondary = self.persist_completion(
+            op_id,
+            OperationState::Failed,
+            None,
+            Some(ServiceError::new(ServiceErrorCode::Internal, msg.clone())),
+        );
+        self.inner.core.publish_persistence_warning(msg.clone());
+        self.refresh_watermarks();
+        if let Err(e) = secondary {
+            tracing::error!(error = %e, "secondary journal failure marker persistence also failed");
+        }
+        ServiceError::new(ServiceErrorCode::Internal, msg).with_status(self.status())
     }
 
     fn refresh_watermarks(&self) {

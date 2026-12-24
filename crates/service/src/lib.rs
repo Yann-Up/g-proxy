@@ -30,7 +30,15 @@
 //!   Rejected/failed commands also return an error envelope (`RouteDenied`/`MethodDenied`/`AlreadyRunning`/
 //!   `StaleOperation`/`IdempotencyConflict`/`CoreGenerationMismatch`/`InvalidRequest`/`Internal` etc.); route
 //!   or schema denials carry the matching `request_id` and leave the pipe connection open, while framing
-//!   violations close it after an error frame.
+//!   violations close it after an error frame. If terminal journal completion cannot be persisted,
+//!   callers receive an `Internal` reconciliation error (never hidden success); a follow-up terminal
+//!   `Failed` record is persisted when possible so `operation_status` reconciles deterministically;
+//!   if both writes fail, the error envelope and `status.last_error` still surface the failure and a
+//!   later restart marks the entry `Interrupted`. Manual `restart_core` that exhausts LKG attempts
+//!   publishes `Crashed` + `last_error` and persists `desired_running=false` (no lingering
+//!   `Restarting` or background loop). Recovery launches only verified active final YAML bytes
+//!   (rehosted for loopback port/secret) and never recompiles unverified semantic candidates.
+//!   Production ACL validation requires trusted owner (Administrators/SYSTEM) and protected DACL.
 //!   `UnsubscribeEventsResult` carries `removed: bool`. `core_request` returns `CoreResponseResult` with
 //!   HTTP `status` (including non-2xx) and JSON/text `body`. `core_api::LocalTransport` and `StreamOptions`
 //!   are used internally by the service; `ServiceTransport` never receives the secret or `reload_configs`.
@@ -51,6 +59,7 @@ pub mod config;
 mod convert;
 mod core;
 pub mod error;
+mod faults;
 pub mod host;
 pub mod pipe;
 pub mod scm;
@@ -64,8 +73,10 @@ pub use candidate::{
 };
 pub use config::{
     HostOptions, HostPaths, SERVICE_CONFIG_VERSION, SERVICE_SCM_NAME, ServiceConfigFile,
+    service_runtime_acl_policy,
 };
 pub use error::HostError;
+pub use faults::ServiceFaultHooks;
 pub use host::ServiceHost;
 pub use pipe::{PipeServerConfig, PipeServerHandle, evaluate_client_access, start_pipe_server};
 pub use secret::ServiceSecret;

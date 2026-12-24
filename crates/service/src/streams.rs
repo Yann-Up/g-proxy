@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::core::CoreHandle;
+use crate::faults::ServiceFaultHooks;
 
 const SOURCE_WS_CHANNEL_CAPACITY: usize = 64;
 const SINK_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,7 +34,10 @@ pub struct StreamRegistry {
 enum WsSource {
     Traffic(RealtimeStream<core_api::TrafficSample>),
     Memory(RealtimeStream<core_api::MemorySample>),
-    Logs(RealtimeStream<core_api::LogEntry>),
+    Logs {
+        stream: RealtimeStream<core_api::LogEntry>,
+        secret: String,
+    },
 }
 
 impl WsSource {
@@ -47,16 +51,10 @@ impl WsSource {
                 inuse: e.payload.in_use,
                 oslimit: e.payload.oslimit,
             }),
-            Self::Logs(s) => s.recv().await.map(|e| {
-                let level = match e.payload.log_type.as_str() {
-                    "debug" => service_ipc::LogLevel::Debug,
-                    "warning" | "warn" => service_ipc::LogLevel::Warning,
-                    "error" => service_ipc::LogLevel::Error,
-                    "silent" => service_ipc::LogLevel::Silent,
-                    _ => service_ipc::LogLevel::Info,
-                };
-                ServiceEvent::log(level, &e.payload.payload, &[])
-            }),
+            Self::Logs { stream, secret } => stream
+                .recv()
+                .await
+                .map(|e| map_ws_log_event(&e.payload, secret.as_str())),
         }
     }
 }
@@ -317,6 +315,11 @@ async fn open_ws_source(
             core_api::ReconnectPolicy::new(Duration::from_secs(1), Duration::from_secs(5))
                 .with_max_attempts(Some(3)),
         );
+    if ServiceFaultHooks::take(&core.options_fault_hooks().fail_ws_open_attempts) {
+        return Err(core_api::ApiError::from(
+            core_api::ApiErrorKind::InvalidControllerUrl,
+        ));
+    }
     match spec.kind {
         EventStreamKind::Traffic => transport
             .traffic_stream_with_options(opts)
@@ -334,10 +337,11 @@ async fn open_ws_source(
                 service_ipc::LogLevel::Error => CoreLogLevel::Error,
                 service_ipc::LogLevel::Silent => CoreLogLevel::Silent,
             });
+            let secret = core.log_secret_for_redaction();
             transport
                 .logs_stream_with_options(core_level, opts)
                 .await
-                .map(WsSource::Logs)
+                .map(|stream| WsSource::Logs { stream, secret })
         }
     }
 }
@@ -475,4 +479,40 @@ async fn run_sink(
 
 fn close_buffer(buf: &Arc<Mutex<EventStreamBuffer>>, reason: StreamEndReason) {
     buf.lock().unwrap_or_else(|e| e.into_inner()).close(reason);
+}
+
+pub(crate) fn map_ws_log_event(entry: &core_api::LogEntry, secret: &str) -> ServiceEvent {
+    let level = match entry.log_type.as_str() {
+        "debug" => service_ipc::LogLevel::Debug,
+        "warning" | "warn" => service_ipc::LogLevel::Warning,
+        "error" => service_ipc::LogLevel::Error,
+        "silent" => service_ipc::LogLevel::Silent,
+        _ => service_ipc::LogLevel::Info,
+    };
+    ServiceEvent::log(level, &entry.payload, &[secret])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_log_event_redacts_bare_service_secret_without_key_prefix() {
+        let secret = "9f4a1c2e7b8d6039f4a1c2e7b8d6039f4a1c2e7b8d6039f4a1c2e7b8d6039";
+        let entry = core_api::LogEntry {
+            log_type: "info".to_string(),
+            payload: format!("upstream selected route token value {secret} complete"),
+        };
+        let ev = map_ws_log_event(&entry, secret);
+        match ev {
+            ServiceEvent::Log { payload, .. } => {
+                assert!(
+                    !payload.contains(secret),
+                    "bare secret leaked in log event: {payload}"
+                );
+                assert!(payload.contains("<redacted>"));
+            }
+            other => panic!("expected Log event, got {other:?}"),
+        }
+    }
 }

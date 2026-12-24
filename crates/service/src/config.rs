@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_proxy_platform::privilege::{
@@ -10,8 +11,16 @@ use serde::{Deserialize, Serialize};
 use service_ipc::SERVICE_PIPE_NAME;
 
 use crate::error::HostError;
+use crate::faults::ServiceFaultHooks;
 
 pub const SERVICE_CONFIG_VERSION: u32 = 1;
+
+pub fn service_runtime_acl_policy() -> ProtectedAclPolicy {
+    ProtectedAclPolicy {
+        require_admin_owner: true,
+        require_protected_dacl: true,
+    }
+}
 const SERVICE_CONFIG_FILE_NAME: &str = "settings.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,14 +151,8 @@ impl HostPaths {
                     detail: format!("reparse check: {e}"),
                 })?;
                 apply_runtime_dacl(dir)?;
-                validate_protected_directory_acl(
-                    dir,
-                    ProtectedAclPolicy {
-                        require_admin_owner: false,
-                        require_protected_dacl: true,
-                    },
-                )
-                .map_err(|e| HostError::Acl(format!("dir {} ACL: {e}", dir.display())))?;
+                validate_protected_directory_acl(dir, service_runtime_acl_policy())
+                    .map_err(|e| HostError::Acl(format!("dir {} ACL: {e}", dir.display())))?;
             }
         }
         Ok(())
@@ -190,6 +193,7 @@ pub struct HostOptions {
     pub max_restarts_per_minute: usize,
     pub log_max_file_bytes: u64,
     pub log_max_backups: usize,
+    pub fault_hooks: Arc<ServiceFaultHooks>,
 }
 
 impl HostOptions {
@@ -227,6 +231,7 @@ impl HostOptions {
             max_restarts_per_minute: 5,
             log_max_file_bytes: core_manager::logs::DEFAULT_CORE_LOG_MAX_BYTES,
             log_max_backups: core_manager::logs::DEFAULT_CORE_LOG_BACKUPS,
+            fault_hooks: ServiceFaultHooks::shared(),
         })
     }
 
@@ -266,7 +271,13 @@ impl HostOptions {
             max_restarts_per_minute: 5,
             log_max_file_bytes: core_manager::logs::DEFAULT_CORE_LOG_MAX_BYTES,
             log_max_backups: core_manager::logs::DEFAULT_CORE_LOG_BACKUPS,
+            fault_hooks: ServiceFaultHooks::shared(),
         }
+    }
+
+    pub fn with_fault_hooks(mut self, hooks: Arc<ServiceFaultHooks>) -> Self {
+        self.fault_hooks = hooks;
+        self
     }
 
     pub fn with_force_tun(mut self, force_tun: bool) -> Self {
@@ -339,19 +350,42 @@ impl HostOptions {
         }
         verify_no_reparse_points(&self.core_exe)
             .map_err(|e| HostError::CoreBoundary(format!("core reparse check: {e}")))?;
+        if gpui_proxy_platform::privilege::is_user_writable_location(&self.core_exe) {
+            return Err(HostError::CoreBoundary(
+                "core executable is in a user-writable location".to_string(),
+            ));
+        }
         if self.enforce_protected_acl {
             let snapshot = gpui_proxy_platform::privilege::read_path_acl(&self.core_exe)
                 .map_err(|e| HostError::CoreBoundary(format!("core ACL read: {e}")))?;
             gpui_proxy_platform::privilege::evaluate_protected_acl(
                 &snapshot,
-                ProtectedAclPolicy {
-                    require_admin_owner: false,
-                    require_protected_dacl: true,
-                },
+                service_runtime_acl_policy(),
                 gpui_proxy_platform::privilege::AclTarget::File,
             )
             .map_err(|e| HostError::CoreBoundary(format!("core ACL policy: {e}")))?;
+            if let Some(hash) = self.expected_core_sha256.as_deref()
+                && let Ok(sp) = ServicePaths::discover()
+                && gpui_proxy_platform::privilege::paths_lexically_equal(
+                    &self.core_exe,
+                    &sp.core_exe,
+                )
+            {
+                gpui_proxy_platform::privilege::validate_service_binary(
+                    &sp,
+                    gpui_proxy_platform::privilege::ServiceBinaryKind::CoreExecutable,
+                    &self.core_exe,
+                    hash,
+                )
+                .map_err(|e| {
+                    HostError::CoreBoundary(format!("pinned core binary validation: {e}"))
+                })?;
+            }
         }
+        self.verify_core_hash()
+    }
+
+    pub fn verify_core_hash(&self) -> Result<(), HostError> {
         if let Some(expected) = self.expected_core_sha256.as_deref() {
             gpui_proxy_platform::privilege::verify_sha256_hex(&self.core_exe, expected)
                 .map_err(|e| HostError::CoreBoundary(format!("core SHA-256 mismatch: {e}")))?;
