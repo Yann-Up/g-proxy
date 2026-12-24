@@ -1,0 +1,620 @@
+use std::ffi::c_void;
+use std::fmt;
+use std::path::Path;
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, GetSecurityInfo,
+    SDDL_REVISION, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetNamedSecurityInfoW,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+    IsValidSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT, SE_DACL_PROTECTED,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+};
+
+pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+pub const SYSTEM_SID: &str = "S-1-5-18";
+pub const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+pub const CREATOR_OWNER_SID: &str = "S-1-3-0";
+
+pub const ACE_TYPE_ACCESS_ALLOWED: u8 = 0;
+pub const ACE_TYPE_ACCESS_DENIED: u8 = 1;
+const ACE_FLAG_INHERIT_ONLY: u8 = 8;
+
+/// File/directory rights that let a principal alter, replace, delete, or re-ACL protected binaries.
+pub const WRITE_ACCESS_MASK: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_ATTRIBUTES
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AceEntry {
+    pub sid: String,
+    pub access_mask: u32,
+    pub ace_type: u8,
+    pub ace_flags: u8,
+}
+
+impl AceEntry {
+    pub fn allowed(sid: &str, access_mask: u32) -> Self {
+        Self {
+            sid: sid.to_string(),
+            access_mask,
+            ace_type: ACE_TYPE_ACCESS_ALLOWED,
+            ace_flags: 0,
+        }
+    }
+
+    pub fn is_deny(&self) -> bool {
+        matches!(self.ace_type, 1 | 6 | 10 | 12)
+    }
+
+    pub fn grants_write(&self) -> bool {
+        !self.is_deny() && self.access_mask & WRITE_ACCESS_MASK != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclSnapshot {
+    pub owner_sid: Option<String>,
+    pub dacl_present: bool,
+    pub dacl_protected: bool,
+    pub dacl_defaulted: bool,
+    pub entries: Vec<AceEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AclTarget {
+    Directory,
+    File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectedAclPolicy {
+    pub require_admin_owner: bool,
+    pub require_protected_dacl: bool,
+}
+
+impl Default for ProtectedAclPolicy {
+    fn default() -> Self {
+        Self {
+            require_admin_owner: true,
+            require_protected_dacl: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AclViolation {
+    OwnerMissing,
+    UntrustedOwner { owner_sid: String },
+    DaclMissingOrNull,
+    DaclNotProtected,
+    UntrustedWriteAce { sid: String, access_mask: u32 },
+    UnsupportedAllowAce { ace_type: u8, access_mask: u32 },
+}
+
+impl fmt::Display for AclViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OwnerMissing => write!(f, "security descriptor has no owner"),
+            Self::UntrustedOwner { owner_sid } => {
+                write!(f, "owner {owner_sid} is not Administrators or SYSTEM")
+            }
+            Self::DaclMissingOrNull => write!(f, "DACL is missing or NULL (world-writable)"),
+            Self::DaclNotProtected => {
+                write!(f, "DACL inherits uncontrolled parent ACEs (not protected)")
+            }
+            Self::UntrustedWriteAce { sid, access_mask } => write!(
+                f,
+                "principal {sid} is granted write-capable access (mask 0x{access_mask:08x})"
+            ),
+            Self::UnsupportedAllowAce {
+                ace_type,
+                access_mask,
+            } => write!(
+                f,
+                "allow ACE type {ace_type} with write mask 0x{access_mask:08x} cannot be verified safely"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AclViolation {}
+
+pub fn is_trusted_write_sid(sid: &str) -> bool {
+    sid.eq_ignore_ascii_case(ADMINISTRATORS_SID) || sid.eq_ignore_ascii_case(SYSTEM_SID)
+}
+
+/// Strict numeric SID form `S-1-<authority>-<subauth>...` with u32 subauthorities, safe for SDDL.
+pub fn is_strict_sid_string(sid: &str) -> bool {
+    if sid.len() > 128 {
+        return false;
+    }
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(authority) = parts.next() else {
+        return false;
+    };
+    if authority.is_empty() || !authority.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let subauths: Vec<&str> = parts.collect();
+    if subauths.is_empty() {
+        return false;
+    }
+    subauths.iter().all(|part| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+            && part.parse::<u32>().is_ok()
+    })
+}
+
+/// Pure policy check: only Administrators/SYSTEM may be granted write-capable rights (and own the object).
+pub fn evaluate_protected_acl(
+    snapshot: &AclSnapshot,
+    policy: ProtectedAclPolicy,
+    target: AclTarget,
+) -> Result<(), AclViolation> {
+    if policy.require_admin_owner {
+        match snapshot.owner_sid.as_deref() {
+            Some(owner) if is_trusted_write_sid(owner) => {}
+            Some(owner) => {
+                return Err(AclViolation::UntrustedOwner {
+                    owner_sid: owner.to_string(),
+                });
+            }
+            None => return Err(AclViolation::OwnerMissing),
+        }
+    }
+    if !snapshot.dacl_present {
+        return Err(AclViolation::DaclMissingOrNull);
+    }
+    if policy.require_protected_dacl && !snapshot.dacl_protected {
+        return Err(AclViolation::DaclNotProtected);
+    }
+    for ace in &snapshot.entries {
+        if ace.is_deny() {
+            continue;
+        }
+        if ace.access_mask & WRITE_ACCESS_MASK == 0 {
+            continue;
+        }
+        if !matches!(ace.ace_type, 0 | 4 | 5 | 9 | 11) {
+            continue;
+        }
+        if ace.ace_type != ACE_TYPE_ACCESS_ALLOWED {
+            return Err(AclViolation::UnsupportedAllowAce {
+                ace_type: ace.ace_type,
+                access_mask: ace.access_mask,
+            });
+        }
+        if target == AclTarget::File && ace.ace_flags & ACE_FLAG_INHERIT_ONLY != 0 {
+            continue;
+        }
+        if !is_trusted_write_sid(&ace.sid) {
+            return Err(AclViolation::UntrustedWriteAce {
+                sid: ace.sid.clone(),
+                access_mask: ace.access_mask,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Rights that let a principal on an OS root directory delete/rename a protected subtree or take
+/// over its ACL. `FILE_APPEND_DATA` alone (default on `C:\` for Authenticated Users) only creates a
+/// new sibling subdirectory and cannot replace an existing protected directory.
+pub const ANCESTOR_UNSAFE_MASK: u32 = FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | FILE_WRITE_DATA
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+pub fn is_trusted_os_root_owner(sid: &str) -> bool {
+    is_trusted_write_sid(sid) || sid.eq_ignore_ascii_case(TRUSTED_INSTALLER_SID)
+}
+
+/// Policy for OS root ancestors from drive root through `program_files_root` (e.g. `C:\` and
+/// `C:\Program Files`). Stock Windows roots are owned by TrustedInstaller and carry OS-specific ACEs
+/// such as `C:\` Authenticated Users `AD` (add subdirectory) and `C:\Program Files` CREATOR OWNER
+/// inheritance templates. Those cannot replace a child subtree whose owner and DACL are verified
+/// strictly by `evaluate_protected_acl`; this policy still rejects user owners, NULL DACLs, and any
+/// non-system grant of delete-child, delete-on-directory, generic-write or ACL/owner-write rights.
+pub fn evaluate_os_ancestor_acl(snapshot: &AclSnapshot) -> Result<(), AclViolation> {
+    match snapshot.owner_sid.as_deref() {
+        Some(owner) if is_trusted_os_root_owner(owner) => {}
+        Some(owner) => {
+            return Err(AclViolation::UntrustedOwner {
+                owner_sid: owner.to_string(),
+            });
+        }
+        None => return Err(AclViolation::OwnerMissing),
+    }
+    if !snapshot.dacl_present {
+        return Err(AclViolation::DaclMissingOrNull);
+    }
+    for ace in &snapshot.entries {
+        if ace.is_deny() || ace.access_mask & ANCESTOR_UNSAFE_MASK == 0 {
+            continue;
+        }
+        if !matches!(ace.ace_type, 0 | 4 | 5 | 9 | 11) {
+            continue;
+        }
+        if ace.ace_flags & ACE_FLAG_INHERIT_ONLY != 0 {
+            continue;
+        }
+        if ace.ace_type != ACE_TYPE_ACCESS_ALLOWED {
+            return Err(AclViolation::UnsupportedAllowAce {
+                ace_type: ace.ace_type,
+                access_mask: ace.access_mask,
+            });
+        }
+        if ace.sid.eq_ignore_ascii_case(CREATOR_OWNER_SID) || is_trusted_os_root_owner(&ace.sid) {
+            continue;
+        }
+        return Err(AclViolation::UntrustedWriteAce {
+            sid: ace.sid.clone(),
+            access_mask: ace.access_mask,
+        });
+    }
+    Ok(())
+}
+
+/// Protected DACL for service/core binaries and their install directory: Administrators and SYSTEM
+/// have full control; builtin users receive read and execute (FRFX -> 0x1200A9) with no write bits.
+pub fn service_binary_dacl_sddl() -> String {
+    format!("D:P(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})(A;;FRFX;;;BU)")
+}
+
+/// Protected DACL for ProgramData service settings/runtime: Administrators and SYSTEM only,
+/// so ordinary users cannot read or replace secrets or configuration.
+pub fn service_runtime_dacl_sddl() -> String {
+    format!("D:P(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityDescriptorError {
+    Os { operation: &'static str, code: u32 },
+    Win32 { operation: &'static str, code: u32 },
+    InvalidSid,
+    NullDescriptor,
+}
+
+impl fmt::Display for SecurityDescriptorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Os { operation, code } => {
+                write!(f, "{operation} failed with OS error {code}")
+            }
+            Self::Win32 { operation, code } => {
+                write!(f, "{operation} failed with Win32 error {code}")
+            }
+            Self::InvalidSid => write!(f, "invalid SID in security descriptor"),
+            Self::NullDescriptor => write!(f, "null security descriptor"),
+        }
+    }
+}
+
+impl std::error::Error for SecurityDescriptorError {}
+
+pub struct LocalSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl LocalSecurityDescriptor {
+    pub fn from_sddl(sddl: &str) -> Result<Self, SecurityDescriptorError> {
+        if sddl.contains('\0') {
+            return Err(SecurityDescriptorError::Win32 {
+                operation: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                code: 87,
+            });
+        }
+        let sddl_w = wide_null(sddl);
+        unsafe {
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION,
+                &mut sd,
+                ptr::null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                return Err(SecurityDescriptorError::Os {
+                    operation: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                    code: windows_sys::Win32::Foundation::GetLastError(),
+                });
+            }
+            Ok(Self(sd))
+        }
+    }
+
+    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
+    pub fn snapshot(&self) -> Result<AclSnapshot, SecurityDescriptorError> {
+        unsafe { snapshot_from_security_descriptor(self.0) }
+    }
+
+    pub fn dacl_ptr(&self) -> Result<*mut ACL, SecurityDescriptorError> {
+        unsafe {
+            let mut present = 0;
+            let mut dacl: *mut ACL = ptr::null_mut();
+            let mut defaulted = 0;
+            if GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) == 0
+                || present == 0
+                || dacl.is_null()
+            {
+                return Err(SecurityDescriptorError::NullDescriptor);
+            }
+            Ok(dacl)
+        }
+    }
+}
+
+impl Drop for LocalSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(self.0.cast::<c_void>());
+            }
+        }
+    }
+}
+
+/// Applies a protected DACL to an existing object. Intended for the elevated installer/service
+/// only; tests never point this at host directories or other users' objects.
+pub fn apply_protected_dacl(
+    object_name: &Path,
+    object_type: SE_OBJECT_TYPE,
+    dacl_sddl: &str,
+) -> Result<(), SecurityDescriptorError> {
+    let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
+    let dacl = sd.dacl_ptr()?;
+    let name_w = wide_null(&object_name.to_string_lossy());
+    unsafe {
+        let rc = SetNamedSecurityInfoW(
+            name_w.as_ptr(),
+            object_type,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        );
+        if rc != 0 {
+            return Err(SecurityDescriptorError::Win32 {
+                operation: "SetNamedSecurityInfoW",
+                code: rc,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn read_path_acl(path: &Path) -> Result<AclSnapshot, SecurityDescriptorError> {
+    let path_w = wide_null(&path.to_string_lossy());
+    read_named_acl(&path_w, SE_FILE_OBJECT)
+}
+
+/// # Safety
+/// `handle` must be a valid open kernel object handle supporting `GetSecurityInfo`.
+pub unsafe fn read_handle_acl(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<AclSnapshot, SecurityDescriptorError> {
+    unsafe { read_security_info_for_handle(handle, SE_KERNEL_OBJECT) }
+}
+
+/// Reads a file/directory ACL from a pinned handle (opened with `READ_CONTROL`) so the checked DACL
+/// belongs to the exact object whose contents are hashed.
+///
+/// # Safety
+/// `handle` must be a valid open file or directory handle with `READ_CONTROL` access.
+pub unsafe fn read_file_handle_acl(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<AclSnapshot, SecurityDescriptorError> {
+    unsafe { read_security_info_for_handle(handle, SE_FILE_OBJECT) }
+}
+
+unsafe fn read_security_info_for_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    object_type: SE_OBJECT_TYPE,
+) -> Result<AclSnapshot, SecurityDescriptorError> {
+    unsafe {
+        let mut owner: PSID = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let rc = GetSecurityInfo(
+            handle,
+            object_type,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 {
+            return Err(SecurityDescriptorError::Win32 {
+                operation: "GetSecurityInfo",
+                code: rc,
+            });
+        }
+        let guard = LocalAllocSd(sd);
+        snapshot_from_security_descriptor(guard.0)
+    }
+}
+
+struct LocalAllocSd(PSECURITY_DESCRIPTOR);
+
+impl Drop for LocalAllocSd {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(self.0.cast::<c_void>());
+            }
+        }
+    }
+}
+
+fn read_named_acl(
+    name_w: &[u16],
+    object_type: SE_OBJECT_TYPE,
+) -> Result<AclSnapshot, SecurityDescriptorError> {
+    unsafe {
+        let mut owner: PSID = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let rc = GetNamedSecurityInfoW(
+            name_w.as_ptr(),
+            object_type,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 {
+            return Err(SecurityDescriptorError::Win32 {
+                operation: "GetNamedSecurityInfoW",
+                code: rc,
+            });
+        }
+        let guard = LocalAllocSd(sd);
+        snapshot_from_security_descriptor(guard.0)
+    }
+}
+
+/// # Safety
+/// `sd` must point to a valid self-relative or absolute Windows security descriptor that remains
+/// alive for the duration of the call.
+pub unsafe fn snapshot_from_security_descriptor(
+    sd: PSECURITY_DESCRIPTOR,
+) -> Result<AclSnapshot, SecurityDescriptorError> {
+    if sd.is_null() {
+        return Err(SecurityDescriptorError::NullDescriptor);
+    }
+    unsafe {
+        let mut control: u16 = 0;
+        let mut revision = 0u32;
+        if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == 0 {
+            return Err(SecurityDescriptorError::Os {
+                operation: "GetSecurityDescriptorControl",
+                code: windows_sys::Win32::Foundation::GetLastError(),
+            });
+        }
+
+        let mut owner_sid: PSID = ptr::null_mut();
+        let mut owner_defaulted = 0;
+        let mut owner_string = None;
+        if GetSecurityDescriptorOwner(sd, &mut owner_sid, &mut owner_defaulted) != 0
+            && !owner_sid.is_null()
+        {
+            owner_string = Some(sid_to_string(owner_sid)?);
+        }
+
+        let mut present = 0;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0;
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 {
+            return Err(SecurityDescriptorError::Os {
+                operation: "GetSecurityDescriptorDacl",
+                code: windows_sys::Win32::Foundation::GetLastError(),
+            });
+        }
+        let dacl_present = present != 0 && control & SE_DACL_PRESENT != 0 && !dacl.is_null();
+        let mut entries = Vec::new();
+        if dacl_present {
+            let count = (*dacl).AceCount;
+            for index in 0..count {
+                let mut ace_ptr: *mut c_void = ptr::null_mut();
+                if GetAce(dacl, u32::from(index), &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                    return Err(SecurityDescriptorError::Os {
+                        operation: "GetAce",
+                        code: windows_sys::Win32::Foundation::GetLastError(),
+                    });
+                }
+                let header = ace_ptr.cast::<ACE_HEADER>();
+                let ace_type = (*header).AceType;
+                let ace_flags = (*header).AceFlags;
+                let access_mask = ptr::read_unaligned(ace_ptr.cast::<u8>().add(4).cast::<u32>());
+                let sid = match ace_type {
+                    0 | 1 => {
+                        let sid_ptr = (&raw mut (*ace_ptr.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
+                            .cast::<c_void>();
+                        if IsValidSid(sid_ptr) == 0 {
+                            return Err(SecurityDescriptorError::InvalidSid);
+                        }
+                        sid_to_string(sid_ptr)?
+                    }
+                    _ => format!("<non-standard-ace-{ace_type}>"),
+                };
+                entries.push(AceEntry {
+                    sid,
+                    access_mask,
+                    ace_type,
+                    ace_flags,
+                });
+            }
+        }
+
+        Ok(AclSnapshot {
+            owner_sid: owner_string,
+            dacl_present,
+            dacl_protected: control & SE_DACL_PROTECTED != 0,
+            dacl_defaulted: defaulted != 0,
+            entries,
+        })
+    }
+}
+
+/// # Safety
+/// `sid` must be a valid, readable SID pointer.
+pub unsafe fn sid_to_string(sid: PSID) -> Result<String, SecurityDescriptorError> {
+    unsafe {
+        if sid.is_null() || IsValidSid(sid) == 0 {
+            return Err(SecurityDescriptorError::InvalidSid);
+        }
+        let mut out: *mut u16 = ptr::null_mut();
+        if windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut out) == 0
+            || out.is_null()
+        {
+            return Err(SecurityDescriptorError::Os {
+                operation: "ConvertSidToStringSidW",
+                code: windows_sys::Win32::Foundation::GetLastError(),
+            });
+        }
+        let mut len = 0usize;
+        while *out.add(len) != 0 {
+            len += 1;
+        }
+        let result = String::from_utf16(std::slice::from_raw_parts(out, len))
+            .map_err(|_| SecurityDescriptorError::InvalidSid);
+        let _ = LocalFree(out.cast::<c_void>());
+        result
+    }
+}
+
+pub(crate) fn wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
