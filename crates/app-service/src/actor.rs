@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use core_api::{ApiErrorKind, CancellationToken, LogLevel, ProxiesResponse, StreamOptions};
+use core_api::{
+    ApiError, ApiErrorKind, CancellationToken, LogLevel, ProxiesResponse, ServiceTransport,
+    ServiceTransportOptions, StreamOptions,
+};
 use core_manager::atomic_write::{atomic_write_bytes_with_backup, backup_path};
 use core_manager::download::{DownloadOptions, SubscriptionDownloader};
 use core_manager::profile::{ProfileKind, ProfileStore};
@@ -31,6 +34,7 @@ use gpui_proxy_platform::sysproxy::{
     SysproxyOwnership, WindowsSystemProxy,
 };
 use serde_json::{Map, Value, json};
+use service_ipc::{OperationState, ServiceCoreState, ServiceStatus, StartCoreCommand};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep_until};
@@ -38,9 +42,10 @@ use uuid::Uuid;
 
 use crate::RuntimeHandle;
 use crate::backend::{
-    AutoLaunchRestoreBackend, CoreBackend, DynProxyBackend, PlainAutoLaunchRestore,
-    SharedAutoLaunchBackend, SharedDeepLinkBackend, SupervisorCoreBackend,
-    WindowsAutoLaunchRestoreBackend, status_core_generation,
+    AutoLaunchRestoreBackend, CoreBackend, DynProxyBackend, PlainAutoLaunchRestore, ServiceClient,
+    ServiceCoreBackend, SharedAutoLaunchBackend, SharedDeepLinkBackend, SupervisorCoreBackend,
+    WindowsAutoLaunchRestoreBackend, core_status_from_service, service_client_from_transport,
+    status_core_generation,
 };
 use crate::command::{AppCommand, ProxyMode, SettingsPatch};
 use crate::error::{AppError, AppErrorKind};
@@ -50,17 +55,27 @@ use crate::event::{
     SelectionResult, ShutdownReport, SkippedNodeSummary, Submission, SubscriptionResult,
     SysproxyRecoveryStatus,
 };
+use crate::host_switch::{
+    HostKind, HostSwitchPhase, HostSwitchRecord, generate_forward_semantic_candidate,
+    parse_host_switch, set_tun_enabled_setting, to_service_core_snapshot, tun_enabled_setting,
+    tun_stack_setting, validate_tun_stack,
+};
 use crate::redact::{redact_text, url_display, url_host_hint};
 use crate::snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
     ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
     DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_RULES, DeepLinkImportPrompt,
     DeepLinkRegistrationStatus, DeepLinkSnapshot, LogSnapshot, MemorySnapshot, ProfileSummary,
-    ProfilesSnapshot, ProxiesSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot, RuleEntry,
-    RulesSnapshot, SettingsSnapshot, StreamKind, StreamStateSummary, StreamsSnapshot,
-    SystemProxyOwnership, SystemProxySnapshot, TrafficSnapshot, VisibilitySnapshot,
+    ProfilesSnapshot, ProxiesSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot,
+    RecoverableErrorSnapshot, RuleEntry, RulesSnapshot, ServiceConnectionState,
+    ServiceInstallRequirement, ServiceSnapshot, SettingsSnapshot, StreamKind, StreamStateSummary,
+    StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot, TrafficSnapshot,
+    VisibilitySnapshot,
 };
 use crate::streams::{StreamNotice, StreamsRuntime};
+
+#[path = "actor_host.rs"]
+mod host_ops;
 
 const DEFAULT_COMMAND_CAPACITY: usize = 64;
 const DEFAULT_EVENT_CAPACITY: usize = 256;
@@ -71,7 +86,7 @@ const DEFAULT_AUTO_REFRESH_TICK: Duration = Duration::from_secs(30);
 const DEFAULT_AUTO_REFRESH_INITIAL_DELAY: Duration = Duration::from_secs(10);
 const DEFAULT_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 
-type CoreFactory = Arc<
+pub(crate) type CoreFactory = Arc<
     dyn Fn(&AppPaths, AppSettings, &SupervisorOptions) -> Result<Box<dyn CoreBackend>, AppError>
         + Send
         + Sync,
@@ -93,7 +108,17 @@ pub struct AppActorOptions {
     pub auto_refresh_initial_delay: Duration,
     pub stream_options: StreamOptions,
     pub platform_exe_path: Option<PathBuf>,
+    pub service_transport_options: Option<ServiceTransportOptions>,
+    pub service_installed_override: Option<bool>,
+    pub host_switch_timeout: Duration,
+    pub host_switch_reconcile_timeout: Duration,
+    pub host_switch_poll_interval: Duration,
+    pub service_poll_interval: Duration,
+    pub service_status_timeout: Duration,
+    pub(crate) service_client: Option<Arc<dyn ServiceClient>>,
     pub(crate) core_factory: Option<CoreFactory>,
+    #[cfg(test)]
+    pub(crate) host_switch_phase_observer: Option<Arc<dyn Fn(HostSwitchPhase) + Send + Sync>>,
     pub(crate) sysproxy_backend: Option<Box<dyn ProxyBackend + Send>>,
     pub(crate) auto_launch_backend: Option<Box<dyn AutoLaunchRestoreBackend + Send>>,
     pub(crate) deep_link_backend: Option<Box<dyn DeepLinkBackend + Send>>,
@@ -120,7 +145,17 @@ impl Default for AppActorOptions {
             auto_refresh_initial_delay: DEFAULT_AUTO_REFRESH_INITIAL_DELAY,
             stream_options: StreamOptions::default(),
             platform_exe_path: None,
+            service_transport_options: None,
+            service_installed_override: None,
+            host_switch_timeout: Duration::from_secs(30),
+            host_switch_reconcile_timeout: Duration::from_secs(5),
+            host_switch_poll_interval: Duration::from_millis(50),
+            service_poll_interval: Duration::from_secs(1),
+            service_status_timeout: Duration::from_secs(3),
+            service_client: None,
             core_factory: None,
+            #[cfg(test)]
+            host_switch_phase_observer: None,
             sysproxy_backend: None,
             auto_launch_backend: None,
             deep_link_backend: None,
@@ -196,6 +231,39 @@ impl AppActorOptions {
 
     pub fn with_stream_options(mut self, options: StreamOptions) -> Self {
         self.stream_options = options;
+        self
+    }
+
+    pub fn with_service_client(mut self, client: Arc<dyn ServiceClient>) -> Self {
+        self.service_client = Some(client);
+        self.service_installed_override.get_or_insert(true);
+        self
+    }
+
+    pub fn with_service_transport_options(mut self, options: ServiceTransportOptions) -> Self {
+        self.service_transport_options = Some(options);
+        self
+    }
+
+    pub fn with_service_pipe_name(mut self, pipe_name: impl Into<String>) -> Self {
+        let mut options = self.service_transport_options.unwrap_or_default();
+        options.pipe_name = pipe_name.into();
+        self.service_transport_options = Some(options);
+        self
+    }
+
+    pub fn with_service_installed(mut self, installed: bool) -> Self {
+        self.service_installed_override = Some(installed);
+        self
+    }
+
+    pub fn with_host_switch_timeouts(
+        mut self,
+        switch_timeout: Duration,
+        reconcile_timeout: Duration,
+    ) -> Self {
+        self.host_switch_timeout = switch_timeout.max(Duration::from_millis(100));
+        self.host_switch_reconcile_timeout = reconcile_timeout.max(Duration::from_millis(50));
         self
     }
 }
@@ -304,6 +372,11 @@ fn initial_placeholder_snapshot() -> AppSnapshot {
         revision: 0,
         phase: ActorPhase::Starting,
         unclean_exit_detected: false,
+        active_host: crate::host_switch::HostKind::Local,
+        tun: crate::snapshot::TunSnapshot::default(),
+        service: crate::snapshot::ServiceSnapshot::default(),
+        host_switch: None,
+        recoverable_error: None,
         core: CoreStatusSnapshot::default_stopped(),
         profiles: ProfilesSnapshot::default(),
         proxies: ProxiesSnapshot::default(),
@@ -324,6 +397,8 @@ fn initial_placeholder_snapshot() -> AppSnapshot {
             close_to_tray: true,
             auto_launch: false,
             custom_core_path: None,
+            tun_enabled: false,
+            tun_stack: "mixed".to_string(),
         },
         system_proxy: SystemProxySnapshot {
             enabled: false,
@@ -985,6 +1060,51 @@ impl AppActorHandle {
         Ok(self.snapshot().settings)
     }
 
+    pub async fn set_tun_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        self.execute_for_typed(AppCommand::SetTunEnabled { enabled })
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn set_tun_stack(&self, stack: impl Into<String>) -> Result<(), AppError> {
+        self.execute_for_typed(AppCommand::SetTunStack {
+            stack: stack.into(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn retry_host_switch(&self) -> Result<(), AppError> {
+        self.execute_for_typed(AppCommand::RetryHostSwitch)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn reconnect_service(&self) -> Result<(), AppError> {
+        self.execute_for_typed(AppCommand::ReconnectService)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn refresh_service_status(&self) -> Result<ServiceSnapshot, AppError> {
+        match self
+            .execute_for_typed(AppCommand::RefreshServiceStatus)
+            .await?
+        {
+            CommandOutcome::ServiceStatusChanged(snapshot) => Ok(snapshot),
+            _ => Err(AppError::new(
+                AppErrorKind::CoreQueryFailed,
+                "unexpected outcome for refresh_service_status",
+            )),
+        }
+    }
+
+    pub async fn clear_recoverable_error(&self) -> Result<(), AppError> {
+        self.execute_for_typed(AppCommand::ClearRecoverableError)
+            .await
+            .map(|_| ())
+    }
+
     /// Graceful serialized shutdown: stops the ordinary core and runs platform compare-and-restore
     /// of application-owned system proxy settings (external modifications are preserved).
     /// When `report.clean_exit == true`, also joins the core supervisor, persists
@@ -1102,6 +1222,20 @@ struct ActorState {
     deep_link_backend: Arc<Mutex<Box<dyn DeepLinkBackend + Send>>>,
     platform_exe_path: PathBuf,
     pending_deep_link: Option<(DeepLinkImportPrompt, String)>,
+    active_host: HostKind,
+    service_client: Option<Arc<dyn ServiceClient>>,
+    service_client_initialized: bool,
+    injected_service_client: bool,
+    service_installed: bool,
+    service_status_cache: Option<ServiceStatus>,
+    service_core_backend: Option<Arc<ServiceCoreBackend>>,
+    local_core: Option<Arc<dyn CoreBackend>>,
+    host_switch: Option<HostSwitchRecord>,
+    recoverable_error: Option<RecoverableErrorSnapshot>,
+    last_failed_switch_target: Option<HostKind>,
+    host_ownership_unconfirmed: bool,
+    host_switch_sysproxy_reconciled: bool,
+    next_service_poll_at: Option<TokioInstant>,
 }
 
 impl ActorState {
@@ -1133,6 +1267,15 @@ impl ActorState {
 
         let ui_state_path = sysproxy_mgr.store().path().to_path_buf();
         let ui_map = read_ui_state_map(&ui_state_path)?;
+        let initial_host_switch = parse_host_switch(&ui_map)?;
+        let injected_service_client = options.service_client.is_some();
+        let service_installed = options.service_installed_override.unwrap_or_else(|| {
+            injected_service_client
+                || gpui_proxy_platform::privilege::service_status()
+                    .ok()
+                    .flatten()
+                    .is_some()
+        });
         let unclean_exit_detected =
             ui_map.get("last_exit_clean").and_then(Value::as_bool) == Some(false);
         let next_op_seq = ui_map
@@ -1175,6 +1318,17 @@ impl ActorState {
         };
         snapshot.settings = SettingsSnapshot::from_settings(&settings, &CoreStatus::default());
         snapshot.system_proxy = sysproxy_snapshot;
+        snapshot.host_switch = initial_host_switch.clone();
+        snapshot.tun.enabled = tun_enabled_setting(&settings);
+        snapshot.tun.stack = tun_stack_setting(&settings);
+        snapshot.tun.switching = initial_host_switch.is_some();
+        snapshot.service.installed = service_installed;
+        snapshot.service.install_required = !service_installed;
+        snapshot.service.install_requirement = if service_installed {
+            ServiceInstallRequirement::NotRequired
+        } else {
+            ServiceInstallRequirement::NotInstalled
+        };
         snapshot.auto_update.enabled = settings
             .extra
             .get("auto_update_subscriptions")
@@ -1201,6 +1355,9 @@ impl ActorState {
                     .min(Duration::from_secs(300)),
         );
 
+        let initial_service_client = options.service_client.take();
+        let initial_service_poll_interval =
+            options.service_poll_interval.max(Duration::from_millis(50));
         let mut state = Self {
             options,
             paths,
@@ -1234,6 +1391,20 @@ impl ActorState {
             deep_link_backend: Arc::new(Mutex::new(deep_link_backend)),
             platform_exe_path,
             pending_deep_link: None,
+            active_host: HostKind::Local,
+            service_client: initial_service_client,
+            service_client_initialized: injected_service_client,
+            injected_service_client,
+            service_installed,
+            service_status_cache: None,
+            service_core_backend: None,
+            local_core: None,
+            host_switch: initial_host_switch.clone(),
+            recoverable_error: None,
+            last_failed_switch_target: None,
+            host_ownership_unconfirmed: service_installed && initial_host_switch.is_none(),
+            host_switch_sysproxy_reconciled: false,
+            next_service_poll_at: Some(TokioInstant::now() + initial_service_poll_interval),
         };
         state.refresh_auto_launch_snapshot();
         state.refresh_deep_link_registration_snapshot();
@@ -1245,9 +1416,21 @@ impl ActorState {
     }
 
     async fn finalize_startup(&mut self) -> Result<(), AppError> {
+        if let Err(err) = self.reconcile_startup_hosts().await {
+            self.record_recoverable_error(&err, self.host_switch.as_ref().map(|r| r.to_host));
+            self.push_notification(
+                NotificationLevel::Warning,
+                format!("宿主启动对账未完成：{}", err.message),
+                Some(err.kind),
+                None,
+                None,
+                None,
+            );
+        }
         self.refresh_profiles_snapshot()?;
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
+        self.refresh_host_snapshots();
         if self.snapshot.core.is_running() {
             let _ = self.refresh_proxies_from_core().await;
         }
@@ -1257,6 +1440,13 @@ impl ActorState {
     }
 
     fn ensure_core_backend(&mut self) -> Result<(), AppError> {
+        if self.active_host == HostKind::Service {
+            if self.core.is_none() {
+                let st = self.service_status_cache.clone().unwrap_or_default();
+                self.install_service_backend(st)?;
+            }
+            return Ok(());
+        }
         if self.core.is_some() {
             return Ok(());
         }
@@ -1291,7 +1481,9 @@ impl ActorState {
         match built {
             Ok(backend) => {
                 self.core_events_rx = Some(backend.events());
-                self.core = Some(Arc::from(backend));
+                let shared: Arc<dyn CoreBackend> = Arc::from(backend);
+                self.local_core = Some(shared.clone());
+                self.core = Some(shared);
                 self.core_init_error = None;
                 self.settings = settings;
                 let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
@@ -1369,6 +1561,11 @@ impl ActorState {
         let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
         self.snapshot.settings = SettingsSnapshot::from_settings(&self.settings, &status);
         self.snapshot.system_proxy.enabled = self.settings.system_proxy_enabled;
+        self.snapshot.tun.enabled = tun_enabled_setting(&self.settings);
+        self.snapshot.tun.stack = tun_stack_setting(&self.settings);
+        self.snapshot.tun.switching = self.host_switch.is_some();
+        self.snapshot.host_switch = self.host_switch.clone();
+        self.snapshot.active_host = self.active_host;
     }
 
     fn refresh_sysproxy_snapshot(&mut self) {
@@ -1413,6 +1610,8 @@ impl ActorState {
             if pending.is_empty() {
                 let next_poll_at = self.next_poll_at;
                 let next_auto_refresh_at = self.next_auto_refresh_at;
+                let next_service_poll_at = self.next_service_poll_at;
+                let service_poll_enabled = self.should_poll_service();
                 let has_active_poll = self.active_poll.is_some();
                 let polling = self.should_poll_connections() && !has_active_poll;
                 let auto_timer = !matches!(
@@ -1447,6 +1646,15 @@ impl ActorState {
                     }
                     _ = sleep_until_opt(next_auto_refresh_at), if auto_timer => {
                         self.run_auto_refresh_tick().await;
+                        continue;
+                    }
+                    _ = sleep_until_opt(next_service_poll_at), if service_poll_enabled => {
+                        self.poll_service_status().await;
+                        let interval = self
+                            .options
+                            .service_poll_interval
+                            .clamp(Duration::from_millis(50), Duration::from_secs(60));
+                        self.next_service_poll_at = Some(TokioInstant::now() + interval);
                         continue;
                     }
                     notice = self.stream_notices_rx.recv(), if streams_running => {
@@ -1745,6 +1953,18 @@ impl ActorState {
                     CommandOutcome::CustomCorePathChanged => {
                         Some("自定义内核路径已保存".to_string())
                     }
+                    CommandOutcome::TunChanged { enabled } => Some(if *enabled {
+                        "已切换到 TUN 服务模式".to_string()
+                    } else {
+                        "已切换到普通模式".to_string()
+                    }),
+                    CommandOutcome::ServiceStatusChanged(_) => None,
+                    CommandOutcome::HostSwitchChanged { active } => Some(if *active {
+                        "宿主切换已开始".to_string()
+                    } else {
+                        "宿主切换状态已更新".to_string()
+                    }),
+                    CommandOutcome::RecoverableErrorCleared => None,
                     _ => None,
                 };
                 if let Some(text) = text {
@@ -1863,31 +2083,97 @@ impl ActorState {
             .load()
             .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
 
-        let sysproxy_outcome = self
-            .sysproxy_mgr
-            .recover_startup(&mut self.sysproxy_backend)
-            .map_err(|e| {
-                AppError::from_anyhow(
-                    AppErrorKind::SystemProxyFailed,
-                    &e,
-                    &[&self.settings.controller_secret],
-                )
-            })?;
-        let sysproxy_status = match &sysproxy_outcome {
-            RecoveryOutcome::Clean => SysproxyRecoveryStatus::Clean,
-            RecoveryOutcome::IntentRolledBack { .. } => SysproxyRecoveryStatus::IntentRolledBack,
-            RecoveryOutcome::IntentCompleted { .. } => SysproxyRecoveryStatus::IntentCompleted,
-            RecoveryOutcome::BackupRestored { .. } => SysproxyRecoveryStatus::BackupRestored,
-            RecoveryOutcome::ExternalModification { .. } => {
-                self.push_notification(
-                    NotificationLevel::Warning,
-                    "系统代理已被其他程序修改，启动恢复未覆盖外部设置",
-                    Some(AppErrorKind::SystemProxyExternalModified),
-                    None,
-                    None,
-                    None,
-                );
-                SysproxyRecoveryStatus::ExternalModification
+        let had_host_switch = self.host_switch_sysproxy_reconciled;
+        self.host_switch_sysproxy_reconciled = false;
+        if let Err(err) = self.reconcile_startup_hosts().await {
+            self.record_recoverable_error(&err, self.host_switch.as_ref().map(|r| r.to_host));
+            self.push_notification(
+                NotificationLevel::Warning,
+                format!("启动宿主对账未完成，保持安全等待状态：{}", err.message),
+                Some(err.kind),
+                None,
+                None,
+                None,
+            );
+        }
+        self.refresh_host_snapshots();
+        if self.host_switch.is_some() || self.host_ownership_unconfirmed {
+            self.publish();
+            return Ok(RecoveryReport {
+                sysproxy: SysproxyRecoveryStatus::SkippedHostSwitchUnresolved,
+                core: CoreRecoveryStatus::SkippedHostSwitchUnresolved,
+                core_running: false,
+                unclean_exit_detected: self.unclean_exit_detected,
+            });
+        }
+
+        if self.active_host == HostKind::Service {
+            let mut errors = Vec::new();
+            let restored = self.restore_owned_system_proxy(&mut errors).await;
+            if restored {
+                self.settings.system_proxy_enabled = false;
+                self.settings_store
+                    .save(&self.settings)
+                    .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
+            }
+            self.refresh_settings_snapshot();
+            self.refresh_sysproxy_snapshot();
+            if let Ok(st) = self.query_and_record_service_status(false).await
+                && st.state == ServiceCoreState::Running
+            {
+                self.install_service_backend(st)?;
+                let _ = self.refresh_proxies_from_core().await;
+                self.reconcile_streams_and_polling().await;
+            }
+            self.refresh_host_snapshots();
+            self.publish();
+            let core_running =
+                self.active_host == HostKind::Service && self.snapshot.core.is_running();
+            return Ok(RecoveryReport {
+                sysproxy: if restored {
+                    SysproxyRecoveryStatus::Clean
+                } else {
+                    SysproxyRecoveryStatus::ExternalModification
+                },
+                core: CoreRecoveryStatus::NotNeeded,
+                core_running,
+                unclean_exit_detected: self.unclean_exit_detected,
+            });
+        }
+
+        let sysproxy_status = if had_host_switch {
+            // Host-switch reconciliation/compensation already performed §10.1 sysproxy coordination;
+            // generic crash recovery here would restore the pre-switch backup over a fresh re-apply.
+            SysproxyRecoveryStatus::Clean
+        } else {
+            let sysproxy_outcome = self
+                .sysproxy_mgr
+                .recover_startup(&mut self.sysproxy_backend)
+                .map_err(|e| {
+                    AppError::from_anyhow(
+                        AppErrorKind::SystemProxyFailed,
+                        &e,
+                        &[&self.settings.controller_secret],
+                    )
+                })?;
+            match &sysproxy_outcome {
+                RecoveryOutcome::Clean => SysproxyRecoveryStatus::Clean,
+                RecoveryOutcome::IntentRolledBack { .. } => {
+                    SysproxyRecoveryStatus::IntentRolledBack
+                }
+                RecoveryOutcome::IntentCompleted { .. } => SysproxyRecoveryStatus::IntentCompleted,
+                RecoveryOutcome::BackupRestored { .. } => SysproxyRecoveryStatus::BackupRestored,
+                RecoveryOutcome::ExternalModification { .. } => {
+                    self.push_notification(
+                        NotificationLevel::Warning,
+                        "系统代理已被其他程序修改，启动恢复未覆盖外部设置",
+                        Some(AppErrorKind::SystemProxyExternalModified),
+                        None,
+                        None,
+                        None,
+                    );
+                    SysproxyRecoveryStatus::ExternalModification
+                }
             }
         };
 
@@ -1997,6 +2283,12 @@ impl ActorState {
     }
 
     async fn run_shutdown_cleanup(&mut self, finalize_core: bool) -> ShutdownReport {
+        if self.host_switch.is_some() || self.persisted_host_switch_present() {
+            return self.run_unresolved_switch_shutdown_cleanup().await;
+        }
+        if self.active_host == HostKind::Service {
+            return self.run_service_shutdown_cleanup(finalize_core).await;
+        }
         let mut errors = Vec::new();
         self.snapshot.phase = ActorPhase::ShuttingDown;
         self.next_poll_at = None;
@@ -2114,6 +2406,9 @@ impl ActorState {
     }
 
     async fn join_core_supervisor(&mut self) -> Result<(), AppError> {
+        if self.active_host == HostKind::Service {
+            return Ok(());
+        }
         if self.core.is_none() {
             return Ok(());
         }
@@ -2224,6 +2519,10 @@ impl ActorState {
 
     async fn sync_sysproxy_after_core_change(&mut self) {
         self.reload_settings_best_effort();
+        if self.system_proxy_blocked_sync() {
+            self.refresh_sysproxy_snapshot();
+            return;
+        }
         let actual_port = self.core.as_ref().and_then(|c| c.status().mixed_port);
         let Some(port) = actual_port else {
             self.refresh_sysproxy_snapshot();
@@ -2339,6 +2638,7 @@ impl ActorState {
         op_seq: u64,
         selection_seq: Option<u64>,
     ) -> Result<CommandOutcome, AppError> {
+        self.guard_command_host_mutex(command).await?;
         match command {
             AppCommand::RecoverStartup => self
                 .recover_startup_impl()
@@ -2375,7 +2675,23 @@ impl ActorState {
                     was_active,
                 })
             }
+            AppCommand::StartCore if self.active_host == HostKind::Service => self
+                .start_service_core_inner(op_seq)
+                .await
+                .map(CommandOutcome::CoreStatus),
+            AppCommand::StopCore if self.active_host == HostKind::Service => self
+                .stop_service_core_inner()
+                .await
+                .map(CommandOutcome::CoreStatus),
+            AppCommand::RestartCore | AppCommand::RecoverCore
+                if self.active_host == HostKind::Service =>
+            {
+                self.restart_service_core_inner()
+                    .await
+                    .map(CommandOutcome::CoreStatus)
+            }
             AppCommand::StartCore => {
+                self.ensure_local_start_allowed().await?;
                 self.ensure_core_backend()?;
                 if self
                     .core
@@ -2607,6 +2923,39 @@ impl ActorState {
                 let target = !current;
                 self.set_system_proxy_inner(target).await?;
                 Ok(CommandOutcome::SystemProxyChanged { enabled: target })
+            }
+            AppCommand::SetTunEnabled { enabled } => {
+                self.switch_tun_inner(*enabled, op_seq).await?;
+                Ok(CommandOutcome::TunChanged { enabled: *enabled })
+            }
+            AppCommand::SetTunStack { stack } => {
+                self.set_tun_stack_inner(stack, op_seq).await?;
+                Ok(CommandOutcome::SettingsUpdated)
+            }
+            AppCommand::RetryHostSwitch => {
+                self.retry_host_switch_inner(op_seq).await?;
+                Ok(CommandOutcome::HostSwitchChanged { active: false })
+            }
+            AppCommand::ReconnectService => {
+                self.reconnect_service_inner().await?;
+                Ok(CommandOutcome::ServiceStatusChanged(
+                    self.snapshot.service.clone(),
+                ))
+            }
+            AppCommand::RefreshServiceStatus => {
+                self.refresh_service_status_command_inner().await?;
+                Ok(CommandOutcome::ServiceStatusChanged(
+                    self.snapshot.service.clone(),
+                ))
+            }
+            AppCommand::ClearRecoverableError => {
+                self.recoverable_error = None;
+                self.last_failed_switch_target = None;
+                self.snapshot.recoverable_error = None;
+                self.snapshot.service.recoverable_error = None;
+                self.snapshot.tun.last_error = None;
+                self.publish();
+                Ok(CommandOutcome::RecoverableErrorCleared)
             }
             AppCommand::Shutdown | AppCommand::ForceShutdown => Ok(CommandOutcome::Shutdown(
                 self.run_shutdown_cleanup(true).await,
@@ -3681,7 +4030,20 @@ impl ActorState {
     }
 
     async fn set_system_proxy_inner(&mut self, enabled: bool) -> Result<(), AppError> {
+        self.set_system_proxy_inner_with_permission(enabled, false)
+            .await
+    }
+
+    async fn set_system_proxy_inner_with_permission(
+        &mut self,
+        enabled: bool,
+        allow_host_switch_local_restore: bool,
+    ) -> Result<(), AppError> {
         let secret = self.settings.controller_secret.clone();
+        if enabled {
+            self.ensure_system_proxy_mutex_allows(allow_host_switch_local_restore)
+                .await?;
+        }
         self.settings = self
             .settings_store
             .load()
@@ -4165,7 +4527,7 @@ impl ActorState {
 
         let transport = running
             .as_ref()
-            .and_then(|_| self.core.as_ref().and_then(|c| c.realtime_transport().ok()));
+            .and_then(|_| self.core.as_ref().and_then(|c| c.realtime_source().ok()));
         self.streams_rt
             .reconcile_with_core(
                 running,
@@ -4197,7 +4559,7 @@ impl ActorState {
             self.publish();
             return Ok(summary);
         }
-        let transport = self.core.as_ref().unwrap().realtime_transport()?;
+        let transport = self.core.as_ref().unwrap().realtime_source()?;
         let res = self
             .streams_rt
             .start_kind(

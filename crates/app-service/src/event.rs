@@ -9,8 +9,8 @@ use crate::command::ProxyMode;
 use crate::error::{AppError, AppErrorKind};
 use crate::snapshot::{
     AutoLaunchSnapshot, ConnectionsSnapshot, CoreStatusSnapshot, DeepLinkImportPrompt,
-    DeepLinkRegistrationStatus, ProfileSummary, RulesSnapshot, StreamKind, StreamStateSummary,
-    VisibilitySnapshot,
+    DeepLinkRegistrationStatus, ProfileSummary, RulesSnapshot, ServiceSnapshot, StreamKind,
+    StreamStateSummary, VisibilitySnapshot,
 };
 use core_manager::UserInfo;
 
@@ -56,6 +56,7 @@ pub struct SubscriptionResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SysproxyRecoveryStatus {
     Clean,
+    SkippedHostSwitchUnresolved,
     IntentRolledBack,
     IntentCompleted,
     BackupRestored,
@@ -65,6 +66,7 @@ pub enum SysproxyRecoveryStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreRecoveryStatus {
     NotNeeded,
+    SkippedHostSwitchUnresolved,
     Recovered { core_generation: Option<String> },
     Failed(AppError),
 }
@@ -79,17 +81,21 @@ pub struct RecoveryReport {
 
 impl RecoveryReport {
     pub fn is_clean(&self) -> bool {
-        self.sysproxy != SysproxyRecoveryStatus::ExternalModification
-            && matches!(
-                self.core,
-                CoreRecoveryStatus::NotNeeded | CoreRecoveryStatus::Recovered { .. }
-            )
-            && !self.unclean_exit_detected
+        !matches!(
+            self.sysproxy,
+            SysproxyRecoveryStatus::ExternalModification
+                | SysproxyRecoveryStatus::SkippedHostSwitchUnresolved
+        ) && matches!(
+            self.core,
+            CoreRecoveryStatus::NotNeeded | CoreRecoveryStatus::Recovered { .. }
+        ) && !self.unclean_exit_detected
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShutdownReport {
+    /// True when the active core is stopped; false when a service core is intentionally kept
+    /// running after a clean UI disconnect (`clean_exit` can still be true in that case).
     pub core_stopped: bool,
     pub sysproxy_restored: bool,
     pub clean_exit: bool,
@@ -170,6 +176,14 @@ pub enum CommandOutcome {
         request_id: String,
     },
     CustomCorePathChanged,
+    TunChanged {
+        enabled: bool,
+    },
+    ServiceStatusChanged(ServiceSnapshot),
+    HostSwitchChanged {
+        active: bool,
+    },
+    RecoverableErrorCleared,
     Coalesced {
         superseded_by_operation_id: String,
     },

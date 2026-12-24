@@ -115,6 +115,12 @@ pub enum CommandKind {
     ConfirmDeepLinkImport,
     DismissDeepLinkImport,
     SetCustomCorePath,
+    SetTunEnabled,
+    SetTunStack,
+    RetryHostSwitch,
+    ReconnectService,
+    RefreshServiceStatus,
+    ClearRecoverableError,
     Shutdown,
     ForceShutdown,
 }
@@ -224,6 +230,16 @@ pub enum AppCommand {
     SetCustomCorePath {
         path: Option<PathBuf>,
     },
+    SetTunEnabled {
+        enabled: bool,
+    },
+    SetTunStack {
+        stack: String,
+    },
+    RetryHostSwitch,
+    ReconnectService,
+    RefreshServiceStatus,
+    ClearRecoverableError,
     Shutdown,
     ForceShutdown,
 }
@@ -267,6 +283,12 @@ impl AppCommand {
             Self::ConfirmDeepLinkImport { .. } => CommandKind::ConfirmDeepLinkImport,
             Self::DismissDeepLinkImport { .. } => CommandKind::DismissDeepLinkImport,
             Self::SetCustomCorePath { .. } => CommandKind::SetCustomCorePath,
+            Self::SetTunEnabled { .. } => CommandKind::SetTunEnabled,
+            Self::SetTunStack { .. } => CommandKind::SetTunStack,
+            Self::RetryHostSwitch => CommandKind::RetryHostSwitch,
+            Self::ReconnectService => CommandKind::ReconnectService,
+            Self::RefreshServiceStatus => CommandKind::RefreshServiceStatus,
+            Self::ClearRecoverableError => CommandKind::ClearRecoverableError,
             Self::Shutdown => CommandKind::Shutdown,
             Self::ForceShutdown => CommandKind::ForceShutdown,
         }
