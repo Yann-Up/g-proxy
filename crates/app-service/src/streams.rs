@@ -614,21 +614,29 @@ fn map_stream_status(status: StreamStatus, secret: &str) -> StreamConnectionStat
     }
 }
 
-fn emit_notice_bounded(
+fn emit_notice_if_current(
+    gate: &Arc<Mutex<[u64; 3]>>,
+    kind: StreamKind,
+    epoch: u64,
     tx: &async_channel::Sender<StreamNotice>,
     rx: &async_channel::Receiver<StreamNotice>,
     mut notice: StreamNotice,
-) {
+) -> bool {
+    let guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard[idx(kind)] != epoch {
+        return false;
+    }
     for _ in 0..4 {
         match tx.try_send(notice) {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(async_channel::TrySendError::Full(returned)) => {
                 notice = returned;
                 let _ = rx.try_recv();
             }
-            Err(async_channel::TrySendError::Closed(_)) => return,
+            Err(async_channel::TrySendError::Closed(_)) => return false,
         }
     }
+    false
 }
 
 struct PumpCommon {
@@ -679,7 +687,10 @@ async fn run_traffic_pump(
         };
         if last.as_ref() != Some(&summary) {
             *last = Some(summary.clone());
-            emit_notice_bounded(
+            emit_notice_if_current(
+                &epoch_gate,
+                kind,
+                epoch,
                 &notice_tx,
                 &notice_rx,
                 StreamNotice {
@@ -782,7 +793,10 @@ async fn run_memory_pump(
         };
         if last.as_ref() != Some(&summary) {
             *last = Some(summary.clone());
-            emit_notice_bounded(
+            emit_notice_if_current(
+                &epoch_gate,
+                kind,
+                epoch,
                 &notice_tx,
                 &notice_rx,
                 StreamNotice {
@@ -900,7 +914,10 @@ async fn run_logs_pump(
         publish_if_current(&epoch_gate, kind, epoch, &tx, snap);
         if last.as_ref() != Some(&summary) {
             *last = Some(summary.clone());
-            emit_notice_bounded(
+            emit_notice_if_current(
+                &epoch_gate,
+                kind,
+                epoch,
                 &notice_tx,
                 &notice_rx,
                 StreamNotice {
@@ -993,4 +1010,107 @@ async fn run_logs_pump(
         }
     }
     flush_now(&status, &mut last_summary);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice(epoch: u64, attempt: u32) -> StreamNotice {
+        StreamNotice {
+            kind: StreamKind::Traffic,
+            epoch,
+            summary: StreamStateSummary {
+                enabled: true,
+                status: StreamConnectionStatus::Reconnecting {
+                    attempt: (attempt % 100) + 1,
+                    error: None,
+                },
+                core_generation: None,
+                dropped_frames: 0,
+                invalid_frames: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn stale_epoch_notice_emission_is_rejected_after_stop() {
+        let (mut rt, _bus) = StreamsRuntime::new(Duration::from_millis(40));
+        let stale_epoch = rt.current_epoch_for_test(StreamKind::Traffic);
+        assert!(emit_notice_if_current(
+            &rt.epoch_gate,
+            StreamKind::Traffic,
+            stale_epoch,
+            &rt.notice_tx,
+            &rt.notice_rx,
+            notice(stale_epoch, 1),
+        ));
+
+        rt.set_enabled_off(StreamKind::Traffic);
+        assert_eq!(rt.pending_notice_count_for_test(), 0);
+        assert!(!emit_notice_if_current(
+            &rt.epoch_gate,
+            StreamKind::Traffic,
+            stale_epoch,
+            &rt.notice_tx,
+            &rt.notice_rx,
+            notice(stale_epoch, 2),
+        ));
+        assert_eq!(rt.pending_notice_count_for_test(), 0);
+        assert_eq!(
+            rt.summary(StreamKind::Traffic).status,
+            StreamConnectionStatus::Disabled
+        );
+
+        let current_epoch = rt.current_epoch_for_test(StreamKind::Traffic);
+        assert_ne!(stale_epoch, current_epoch);
+        assert!(emit_notice_if_current(
+            &rt.epoch_gate,
+            StreamKind::Traffic,
+            current_epoch,
+            &rt.notice_tx,
+            &rt.notice_rx,
+            notice(current_epoch, 3),
+        ));
+        assert_eq!(rt.pending_notice_count_for_test(), 1);
+    }
+
+    #[test]
+    fn concurrent_stale_pump_cannot_enqueue_after_stop_returns() {
+        for _ in 0..25 {
+            let (mut rt, _bus) = StreamsRuntime::new(Duration::from_millis(40));
+            let stale_epoch = rt.current_epoch_for_test(StreamKind::Traffic);
+            let gate = Arc::clone(&rt.epoch_gate);
+            let tx = rt.notice_tx.clone();
+            let rx = rt.notice_rx.clone();
+
+            let pump = std::thread::spawn(move || {
+                for attempt in 0..2_000u32 {
+                    emit_notice_if_current(
+                        &gate,
+                        StreamKind::Traffic,
+                        stale_epoch,
+                        &tx,
+                        &rx,
+                        notice(stale_epoch, attempt),
+                    );
+                }
+            });
+
+            for _ in 0..100_000 {
+                if !rt.notice_rx.is_empty() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            rt.set_enabled_off(StreamKind::Traffic);
+            assert_eq!(rt.pending_notice_count_for_test(), 0);
+            pump.join().unwrap();
+            assert_eq!(rt.pending_notice_count_for_test(), 0);
+            assert_eq!(
+                rt.summary(StreamKind::Traffic).status,
+                StreamConnectionStatus::Disabled
+            );
+        }
+    }
 }
