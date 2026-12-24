@@ -9,7 +9,7 @@ Run from worktree root with `--locked` (no `Cargo.lock` changes, no new dependen
 - `cargo test --workspace --locked` — all workspace suites pass (0 failures). For the app crate this includes pure validation/formatting unit tests and `app_actor_profile_proxy_settings_and_shutdown_integration`, which uses an isolated temporary `AppPaths` root, a loopback-only fixture subscription server, and pinned `resources/core/mihomo.exe` (`GPUI_PROXY_TEST_CORE` override supported). The integration test verifies:
   - startup recovery and isolated non-conflicting port settings;
   - failed subscription add (invalid scheme and closed loopback port with a query token marker) returns an error whose display text does not contain the token/query and leaves `profiles` unchanged;
-  - successful fixture add with parsed `userinfo` metadata and redacted `url_display` (`scheme://host:port/<redacted>`), failed refresh (`503`) keeping the active profile, refresh recovery;
+  - successful fixture add with parsed `userinfo` metadata and redacted `url_display` (`scheme://host:port/<redacted>`), followed by an injected `503` refresh failure (asserting error redaction, unchanged `active_revision`, active profile and existing `userinfo` intact) and then a subsequent successful refresh recovery (asserting matching `profile_id`, non-empty `imported_count`, `skipped_count == 0`, non-empty `active_revision` and `userinfo.download == 2_097_152` restored from the subscription header);
   - real mihomo `start_core` to `Running` on the requested mixed port, real `Proxy`/group snapshot population, `select_node`, node/group delay commands, `set_mode` global/rule candidate commits, non-core settings updates, profile delete, and `shutdown()` returning `clean_exit == true` with core `Stopped`.
 
 `GPUI_PROXY_TEST_CORE=<path-to-pinned-mihomo.exe>` pins the core explicitly in tests; without it the test locates `../../resources/core/mihomo.exe` relative to `crates/app` and skips only core-lifecycle steps if the binary is absent.
@@ -28,6 +28,25 @@ Driven with KimiCU native mouse/keyboard input, screenshots, and UIA accessibili
 - **Logs**: shows bounded real UI session events (actor notifications, core transitions, command results, local validation errors) with level filter buttons, clear-view button, UTC timestamps, and no subscription URLs.
 - **Tray and exit**: window `X` with `close_to_tray=true` hid the window while keeping the process and core running (`IsWindowVisible == False`, process alive) and the window could be restored. With `close_to_tray=false` and core running, window `X` ran `shutdown()` and exited cleanly; `Ctrl+Q` with child focus and global `App::on_action` also exited cleanly. After each clean exit, UI process and its `mihomo.exe` child were gone, `ui-state.json` had `last_exit_clean = true`, and `system_proxy_enabled` remained `false`.
 - **Fixed from verification findings**: added `PressEnter` submit on optional subscription name input, moved global shortcuts to `App::on_action`, gave each page its own scroll element id so navigating from a scrolled page does not clip the next page, and removed duplicate captions above settings inputs.
+
+## Review round 1 rework verification
+
+Fixes for the 2 P1 and 3 P2 review findings on `756e31d` and their regression coverage:
+
+- **Unclean forced exit terminal**: `resolve_exit_report(force, result)` returns `ExitResolution::Quit` for any `Ok` report from `force_shutdown` (including `clean_exit == false`) as well as clean normal `shutdown`, and sets `exit_done` before `app.quit()`. Tests: `unclean_forced_exit_is_terminal_while_unclean_normal_exit_can_retry` (synthetic unclean `ShutdownReport` with external-proxy preservation error, normal retryable path, and `Err` path) and `actor_force_shutdown_is_terminal_and_cached_in_real_actor` (real AppActor `force_shutdown` returns cached terminal report).
+- **Unrelated settings edits and post-submit edits preserved**: `update_settings_patch` now takes `SettingsPatchOrigin::{Form, Preference}`. Preference completions never clear `settings_dirty` or sync text inputs. Form submissions capture `settings_edit_seq` (incremented on every `InputEvent::Change`); completion syncs/clears dirty only when `settings_edit_seq` is unchanged, otherwise keeps newer input and dirty banner and reports `已保存刚提交的值；保存期间的新输入尚未保存`. Test: `settings_completion_preserves_unrelated_dirty_form_and_newer_input`. Verified on the launched window:
+  - typed `17890` in mixed port, toggled `自动更新订阅` via focus + `Space` -> switch persisted (`checked=off`, `设置已保存` toast), port input still `17890` and dirty banner still visible;
+  - with core running, clicked `保存网络与测速设置` then appended `?extra=1` to test URL during in-flight candidate apply -> persisted `settings.json` `test_url` was the submitted `http://127.0.0.1:<port>/health` while the UI input retained `http://127.0.0.1:<port>/health?extra=1` and the dirty banner stayed.
+- **Stale selection completions gated**: `NodeSelectionState` tracks latest `{seq, generation}` ticket per group alongside optimistic entry; `complete` returns `None` and changes nothing (including `action_error` and optimistic node) when ticket seq or core generation is superseded, and latest success clears prior error. Tests: `superseded_selection_failure_does_not_pollute_latest_success_in_any_order` (A-fails/B-succeeds in both completion orders) and `latest_selection_success_clears_prior_error_and_ignores_old_generation`. Launched UI check: rapid click A (`Rework-Alpha`) then B (`DIRECT`) converged to `DIRECT` selected with no error banner.
+- **Timeout accessible label**: `accessible_delay_label(delay_ms, tested)` returns `超时` when `tested` and no delay. Test: `accessible_delay_label_reports_timeout_for_tested_timeout_node`. Launched UI check after `当前组测速` completed: UIA button names reported `选择节点 Rework-Alpha，Http，延迟 超时` and `选择节点 Rework-Beta，Http，延迟 超时` matching red visual `超时` pills, while `DIRECT` reported `2 毫秒`.
+- **Refresh recovery tested**: see integration test bullet above — failed refresh now explicitly asserts unchanged revision and redacted error, followed by a real successful refresh and metadata assertions.
+
+Rework checks run with no real HKCU changes and no external subscription contact (user instance PID 13832 remained alive and untouched):
+- `cargo fmt --all -- --check`
+- `cargo check --workspace --all-targets --locked`
+- `cargo clippy -p gpui-proxy --all-targets --locked -- -D warnings`
+- `GPUI_PROXY_TEST_CORE=<pinned mihomo.exe> cargo test --workspace --locked` (11 app tests, all workspace suites 0 failed)
+- Clean exit of the rework UI instance via global `Ctrl+Q` stopped both UI process and its `mihomo.exe` child with `last_exit_clean = true` and `system_proxy_enabled = false`.
 
 ## Platform and scope limitations
 

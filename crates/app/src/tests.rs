@@ -11,11 +11,16 @@ use std::{
 };
 
 use gpui_proxy_app_service::{
-    AppActor, AppActorOptions, AppErrorKind, AppPaths, AppRuntime, CoreLifecycleState, ProxyMode,
-    SettingsPatch,
+    AppActor, AppActorOptions, AppError, AppErrorKind, AppPaths, AppRuntime, CommandOutcome,
+    CoreLifecycleState, NotificationLevel, ProxyMode, SelectionResult, SettingsPatch,
+    ShutdownReport,
 };
 
-use crate::ui::{format_bytes, validate_http_url, validate_port, validate_subscription_url};
+use crate::ui::{
+    ExitResolution, NodeSelectionState, SettingsPatchOrigin, accessible_delay_label, format_bytes,
+    resolve_exit_report, resolve_settings_save, validate_http_url, validate_port,
+    validate_subscription_url,
+};
 
 #[test]
 fn subscription_url_validation_accepts_http_and_https_only() {
@@ -264,10 +269,47 @@ fn app_actor_profile_proxy_settings_and_shutdown_integration() {
                 assert_eq!(info.download, 2_097_152);
             }
 
+            let revision_before_failed_refresh = actor
+                .snapshot()
+                .profiles
+                .active_profile()
+                .and_then(|profile| profile.active_revision.clone())
+                .expect("profile had committed revision before refresh");
             server.fail_next.store(true, Ordering::SeqCst);
             let failed_refresh = actor.refresh_subscription(&added.profile_id).await;
-            assert!(failed_refresh.is_err());
-            assert!(actor.snapshot().profiles.active_profile().is_some());
+            let refresh_err = failed_refresh.expect_err("injected 503 refresh must fail");
+            assert!(!refresh_err.message.contains("fixture-redaction-check"));
+            let after_failed_refresh = actor.snapshot();
+            let profile_after_failure = after_failed_refresh
+                .profiles
+                .active_profile()
+                .expect("failed refresh keeps active profile");
+            assert_eq!(profile_after_failure.id, added.profile_id);
+            assert_eq!(
+                profile_after_failure.active_revision.as_deref(),
+                Some(revision_before_failed_refresh.as_str()),
+                "failed refresh must not advance active revision"
+            );
+            assert!(profile_after_failure.userinfo.is_some());
+
+            let recovered = actor
+                .refresh_subscription(&added.profile_id)
+                .await
+                .expect("successful refresh recovers after transient 503");
+            assert_eq!(recovered.profile_id, added.profile_id);
+            assert!(recovered.imported_count >= 1);
+            assert_eq!(recovered.skipped_count, 0);
+            let snap_after_recovery = actor.snapshot();
+            let profile_after_recovery = snap_after_recovery
+                .profiles
+                .active_profile()
+                .expect("active profile still present after recovered refresh");
+            assert_eq!(profile_after_recovery.id, added.profile_id);
+            assert!(profile_after_recovery.active_revision.is_some());
+            let info_after_recovery = profile_after_recovery
+                .userinfo
+                .expect("userinfo metadata restored on recovered refresh");
+            assert_eq!(info_after_recovery.download, 2_097_152);
 
             if let Some(core_bin) = &core_path {
                 assert!(core_bin.exists());
@@ -362,4 +404,211 @@ fn app_actor_profile_proxy_settings_and_shutdown_integration() {
     drop(server);
     drop(runtime);
     let _ = fs::remove_dir_all(&home);
+}
+
+fn unclean_report() -> ShutdownReport {
+    ShutdownReport {
+        core_stopped: true,
+        sysproxy_restored: false,
+        clean_exit: false,
+        errors: vec![AppError::new(
+            AppErrorKind::SystemProxyExternalModified,
+            "external system proxy change preserved",
+        )],
+    }
+}
+
+#[test]
+fn unclean_forced_exit_is_terminal_while_unclean_normal_exit_can_retry() {
+    let forced = resolve_exit_report(true, Ok(unclean_report()));
+    assert_eq!(forced, ExitResolution::Quit { clean_exit: false });
+
+    match resolve_exit_report(false, Ok(unclean_report())) {
+        ExitResolution::KeepOpen { status } => {
+            assert!(status.contains("重试安全退出"));
+        }
+        ExitResolution::Quit { .. } => {
+            panic!("unclean normal shutdown must keep window open for retry")
+        }
+    }
+
+    assert_eq!(
+        resolve_exit_report(
+            true,
+            Err(AppError::new(AppErrorKind::ActorClosed, "closed"))
+        ),
+        ExitResolution::KeepOpen {
+            status: "退出清理请求失败：closed（可重试安全退出）".to_owned()
+        }
+    );
+}
+
+#[test]
+fn actor_force_shutdown_is_terminal_and_cached_in_real_actor() {
+    let runtime = AppRuntime::new(2).expect("runtime for force shutdown test");
+    let handle = runtime.handle();
+    let home = temp_home("force-exit");
+    handle.tokio_handle().block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut options = AppActorOptions::default();
+            options.paths = Some(AppPaths::new(&home));
+            let actor = AppActor::spawn(&handle, options).expect("spawn actor");
+            let first = actor.force_shutdown().await.expect("first force shutdown");
+            assert_eq!(
+                resolve_exit_report(true, Ok(first.clone())),
+                ExitResolution::Quit {
+                    clean_exit: first.clean_exit
+                }
+            );
+            let second = actor
+                .force_shutdown()
+                .await
+                .expect("second force shutdown returns cached report");
+            assert_eq!(first, second);
+        })
+        .await
+        .expect("force shutdown timed out");
+    });
+    drop(runtime);
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn settings_completion_preserves_unrelated_dirty_form_and_newer_input() {
+    let pref_while_dirty = resolve_settings_save(SettingsPatchOrigin::Preference, None, 4, true);
+    assert!(pref_while_dirty.next_dirty);
+    assert!(!pref_while_dirty.sync_inputs);
+
+    let form_typed_after_submit =
+        resolve_settings_save(SettingsPatchOrigin::Form, Some(4), 5, true);
+    assert!(form_typed_after_submit.next_dirty);
+    assert!(!form_typed_after_submit.sync_inputs);
+
+    let form_untouched_since_submit =
+        resolve_settings_save(SettingsPatchOrigin::Form, Some(4), 4, true);
+    assert!(!form_untouched_since_submit.next_dirty);
+    assert!(form_untouched_since_submit.sync_inputs);
+    assert_eq!(
+        form_untouched_since_submit.level,
+        NotificationLevel::Success
+    );
+}
+
+fn selected_outcome(
+    group: &str,
+    node: &str,
+    seq: u64,
+    generation: &str,
+) -> Result<CommandOutcome, AppError> {
+    Ok(CommandOutcome::NodeSelected(SelectionResult {
+        group: group.to_owned(),
+        node: node.to_owned(),
+        selection_seq: seq,
+        core_generation: generation.to_owned(),
+    }))
+}
+
+#[test]
+fn superseded_selection_failure_does_not_pollute_latest_success_in_any_order() {
+    for reverse_order in [false, true] {
+        let generation = Some("gen-1".to_owned());
+        let mut state = NodeSelectionState::default();
+        state.begin("Proxy", 1, "Node-A", generation.clone());
+        state.begin("Proxy", 2, "Node-B", generation.clone());
+
+        let (first_result, second_result) = (
+            Err(AppError::new(
+                AppErrorKind::SelectionFailed,
+                "fixture selection A failed",
+            )),
+            selected_outcome("Proxy", "Node-B", 2, "gen-1"),
+        );
+
+        if reverse_order {
+            let b_notice = state
+                .complete("Proxy", 2, &generation, "Node-B", second_result)
+                .expect("B completion is latest and applied");
+            assert_eq!(b_notice.level, NotificationLevel::Success);
+            assert!(b_notice.action_error.is_none());
+            let stale_a = state.complete("Proxy", 1, &generation, "Node-A", first_result);
+            assert!(
+                stale_a.is_none(),
+                "late failing A must be ignored after B succeeded"
+            );
+        } else {
+            let stale_a = state.complete("Proxy", 1, &generation, "Node-A", first_result);
+            assert!(stale_a.is_none(), "superseded A failure must be ignored");
+            assert!(state.action_error.is_none());
+            assert!(
+                state.has_optimistic("Proxy"),
+                "B optimistic selection retained"
+            );
+            let b_notice = state
+                .complete("Proxy", 2, &generation, "Node-B", second_result)
+                .expect("B completion applied after ignored A");
+            assert!(b_notice.action_error.is_none());
+        }
+
+        assert!(state.action_error.is_none());
+        assert!(!state.has_optimistic("Proxy"));
+    }
+}
+
+#[test]
+fn latest_selection_success_clears_prior_error_and_ignores_old_generation() {
+    let gen1 = Some("gen-1".to_owned());
+    let mut state = NodeSelectionState::default();
+    state.begin("Proxy", 1, "Node-A", gen1.clone());
+    let err_notice = state
+        .complete(
+            "Proxy",
+            1,
+            &gen1,
+            "Node-A",
+            Err(AppError::new(
+                AppErrorKind::SelectionFailed,
+                "fixture A error",
+            )),
+        )
+        .expect("current A failure reported");
+    assert!(state.action_error.is_some());
+    assert!(err_notice.action_error.is_some());
+
+    state.begin("Proxy", 2, "Node-B", gen1.clone());
+    assert!(
+        state.action_error.is_none(),
+        "newer attempt clears stale error"
+    );
+    let gen2 = Some("gen-2".to_owned());
+    let stale_gen = state.complete(
+        "Proxy",
+        2,
+        &gen2,
+        "Node-B",
+        selected_outcome("Proxy", "Node-B", 2, "gen-1"),
+    );
+    assert!(
+        stale_gen.is_none(),
+        "completion from superseded core generation ignored"
+    );
+
+    let mut state2 = NodeSelectionState::default();
+    state2.begin("Proxy", 3, "Node-B", gen1.clone());
+    let ok_notice = state2
+        .complete(
+            "Proxy",
+            3,
+            &gen1,
+            "Node-B",
+            selected_outcome("Proxy", "Node-B", 3, "gen-1"),
+        )
+        .expect("matching generation success applied");
+    assert!(ok_notice.action_error.is_none());
+}
+
+#[test]
+fn accessible_delay_label_reports_timeout_for_tested_timeout_node() {
+    assert_eq!(accessible_delay_label(None, true), "超时");
+    assert_eq!(accessible_delay_label(None, false), "未测速");
+    assert_eq!(accessible_delay_label(Some(42), true), "42 毫秒");
 }

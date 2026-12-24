@@ -19,9 +19,10 @@ use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable, WindowExt
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::{
-    ActorPhase, AppActorHandle, AppSnapshot, CommandOutcome, CoreLifecycleState, NotificationLevel,
-    ProfileKind, ProfileSummary, ProxyGroupSnapshot, ProxyMode, ProxyNodeSnapshot, SettingsPatch,
-    SettingsSnapshot, SystemProxyOwnership, UiEvent,
+    ActorPhase, AppActorHandle, AppError, AppSnapshot, CommandOutcome, CoreLifecycleState,
+    NotificationLevel, ProfileKind, ProfileSummary, ProxiesSnapshot, ProxyGroupSnapshot, ProxyMode,
+    ProxyNodeSnapshot, SettingsPatch, SettingsSnapshot, ShutdownReport, SystemProxyOwnership,
+    UiEvent,
 };
 
 gpui_kit::actions!(
@@ -145,6 +146,214 @@ struct OptimisticSelection {
     core_generation: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectionTicket {
+    seq: u64,
+    generation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectionNotice {
+    pub(crate) status: String,
+    pub(crate) level: NotificationLevel,
+    pub(crate) action_error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct NodeSelectionState {
+    latest: HashMap<String, SelectionTicket>,
+    optimistic: HashMap<String, OptimisticSelection>,
+    pub(crate) action_error: Option<String>,
+}
+
+impl NodeSelectionState {
+    pub(crate) fn begin(&mut self, group: &str, seq: u64, node: &str, generation: Option<String>) {
+        self.latest.insert(
+            group.to_owned(),
+            SelectionTicket {
+                seq,
+                generation: generation.clone(),
+            },
+        );
+        self.optimistic.insert(
+            group.to_owned(),
+            OptimisticSelection {
+                node: node.to_owned(),
+                selection_seq: seq,
+                core_generation: generation,
+            },
+        );
+        self.action_error = None;
+    }
+
+    pub(crate) fn prune(&mut self, proxies: &ProxiesSnapshot) {
+        self.optimistic.retain(|group_name, opt| {
+            if opt.core_generation != proxies.core_generation {
+                return false;
+            }
+            proxies
+                .find_group(group_name)
+                .is_some_and(|group| group.selection_seq < opt.selection_seq)
+        });
+        self.latest
+            .retain(|_, ticket| ticket.generation == proxies.core_generation);
+    }
+
+    pub(crate) fn has_optimistic(&self, group: &str) -> bool {
+        self.optimistic.contains_key(group)
+    }
+
+    pub(crate) fn display_selected<'a>(
+        &'a self,
+        group: &'a ProxyGroupSnapshot,
+        current_gen: &Option<String>,
+    ) -> Option<&'a str> {
+        if let Some(opt) = self.optimistic.get(&group.name)
+            && &opt.core_generation == current_gen
+            && group.selection_seq < opt.selection_seq
+        {
+            return Some(opt.node.as_str());
+        }
+        group.selected.as_deref()
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        group: &str,
+        completed_seq: u64,
+        current_generation: &Option<String>,
+        node: &str,
+        result: Result<CommandOutcome, AppError>,
+    ) -> Option<SelectionNotice> {
+        let is_current = self.latest.get(group).is_some_and(|ticket| {
+            ticket.seq == completed_seq && &ticket.generation == current_generation
+        });
+        if !is_current {
+            return None;
+        }
+        self.latest.remove(group);
+        if self
+            .optimistic
+            .get(group)
+            .is_some_and(|opt| opt.selection_seq == completed_seq)
+        {
+            self.optimistic.remove(group);
+        }
+        Some(match result {
+            Ok(CommandOutcome::NodeSelected(selected)) => {
+                self.action_error = None;
+                SelectionNotice {
+                    status: format!("已切换 {} → {}", selected.group, selected.node),
+                    level: NotificationLevel::Success,
+                    action_error: None,
+                }
+            }
+            Ok(_) => {
+                self.action_error = None;
+                SelectionNotice {
+                    status: format!("{group} 的节点选择已合并到较新的请求"),
+                    level: NotificationLevel::Info,
+                    action_error: None,
+                }
+            }
+            Err(err) => {
+                let message = format!("切换到 {node} 失败：{}", err.message);
+                self.action_error = Some(message.clone());
+                SelectionNotice {
+                    status: message,
+                    level: NotificationLevel::Error,
+                    action_error: self.action_error.clone(),
+                }
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsPatchOrigin {
+    Form,
+    Preference,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingsCompletion {
+    pub(crate) next_dirty: bool,
+    pub(crate) sync_inputs: bool,
+    pub(crate) status: &'static str,
+    pub(crate) level: NotificationLevel,
+}
+
+pub(crate) fn resolve_settings_save(
+    origin: SettingsPatchOrigin,
+    submitted_seq: Option<u64>,
+    current_seq: u64,
+    current_dirty: bool,
+) -> SettingsCompletion {
+    match origin {
+        SettingsPatchOrigin::Preference => SettingsCompletion {
+            next_dirty: current_dirty,
+            sync_inputs: false,
+            status: "偏好设置已保存",
+            level: NotificationLevel::Success,
+        },
+        SettingsPatchOrigin::Form => {
+            if submitted_seq == Some(current_seq) {
+                SettingsCompletion {
+                    next_dirty: false,
+                    sync_inputs: true,
+                    status: "设置已保存并提交生效",
+                    level: NotificationLevel::Success,
+                }
+            } else {
+                SettingsCompletion {
+                    next_dirty: true,
+                    sync_inputs: false,
+                    status: "已保存刚提交的值；保存期间的新输入尚未保存",
+                    level: NotificationLevel::Info,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExitResolution {
+    Quit { clean_exit: bool },
+    KeepOpen { status: String },
+}
+
+pub(crate) fn resolve_exit_report(
+    force: bool,
+    result: Result<ShutdownReport, AppError>,
+) -> ExitResolution {
+    match result {
+        Ok(report) if force || report.clean_exit => ExitResolution::Quit {
+            clean_exit: report.clean_exit,
+        },
+        Ok(report) => {
+            let detail = report
+                .errors
+                .first()
+                .map(|err| err.message.clone())
+                .unwrap_or_else(|| "部分资源未能确认恢复".to_owned());
+            ExitResolution::KeepOpen {
+                status: format!("退出清理未完成：{detail}（可重试安全退出，或确认后强制退出）"),
+            }
+        }
+        Err(err) => ExitResolution::KeepOpen {
+            status: format!("退出清理请求失败：{}（可重试安全退出）", err.message),
+        },
+    }
+}
+
+pub(crate) fn accessible_delay_label(delay_ms: Option<u32>, tested: bool) -> String {
+    match delay_ms {
+        Some(ms) => format!("{ms} 毫秒"),
+        None if tested => "超时".to_owned(),
+        None => "未测速".to_owned(),
+    }
+}
+
 struct LogEntry {
     stamp: String,
     level: &'static str,
@@ -163,6 +372,7 @@ pub struct AppView {
     pub(crate) action_error: Option<String>,
     pub(crate) profile_errors: HashMap<String, String>,
     pub(crate) settings_dirty: bool,
+    settings_edit_seq: u64,
     pub(crate) activate_on_add: bool,
     pub(crate) confirm_delete: Option<String>,
     pub(crate) shutdown_in_progress: bool,
@@ -171,7 +381,7 @@ pub struct AppView {
     pub(crate) testing_all: bool,
     pub(crate) pending_mode: Option<ProxyMode>,
     pub(crate) pending_core_action: Option<CoreAction>,
-    optimistic: HashMap<String, OptimisticSelection>,
+    selection_state: NodeSelectionState,
     local_busy: BTreeSet<String>,
     ui_logs: VecDeque<LogEntry>,
     last_notification_seq: u64,
@@ -265,6 +475,7 @@ impl AppView {
                 |this, _, event: &InputEvent, cx| match event {
                     InputEvent::Change => {
                         this.settings_dirty = true;
+                        this.settings_edit_seq = this.settings_edit_seq.wrapping_add(1);
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => this.submit_settings_form(cx),
@@ -294,6 +505,7 @@ impl AppView {
             action_error: None,
             profile_errors: HashMap::new(),
             settings_dirty: false,
+            settings_edit_seq: 0,
             activate_on_add: true,
             confirm_delete: None,
             shutdown_in_progress: false,
@@ -302,7 +514,7 @@ impl AppView {
             testing_all: false,
             pending_mode: None,
             pending_core_action: None,
-            optimistic: HashMap::new(),
+            selection_state: NodeSelectionState::default(),
             local_busy: BTreeSet::new(),
             ui_logs: VecDeque::with_capacity(MAX_UI_LOGS),
             last_notification_seq: initial_notification_seq,
@@ -447,15 +659,7 @@ impl AppView {
             self.push_log(level, detail);
         }
 
-        self.optimistic.retain(|group_name, opt| {
-            if opt.core_generation != snapshot.proxies.core_generation {
-                return false;
-            }
-            snapshot
-                .proxies
-                .find_group(group_name)
-                .is_some_and(|group| group.selection_seq < opt.selection_seq)
-        });
+        self.selection_state.prune(&snapshot.proxies);
 
         let group_still_exists = self
             .selected_group
@@ -809,20 +1013,16 @@ impl AppView {
         let submission = self
             .actor
             .submit_select_node(group.to_string(), node.to_string());
-        let seq = submission.selection_seq;
-        if let Some(seq) = seq {
-            self.optimistic.insert(
-                group.to_string(),
-                OptimisticSelection {
-                    node: node.to_string(),
-                    selection_seq: seq,
-                    core_generation: self.snapshot.proxies.core_generation.clone(),
-                },
-            );
-        }
+        let seq = submission.selection_seq.unwrap_or(0);
+        self.selection_state.begin(
+            group,
+            seq,
+            node,
+            self.snapshot.proxies.core_generation.clone(),
+        );
         self.status = format!("正在切换 {group} 到 {node}…");
         self.status_level = NotificationLevel::Info;
-        self.action_error = None;
+        self.action_error = self.selection_state.action_error.clone();
         cx.notify();
 
         let group = group.to_string();
@@ -830,31 +1030,16 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let completion = submission.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(entry) = this.optimistic.get(&group)
-                    && seq.is_some_and(|value| entry.selection_seq == value)
-                {
-                    this.optimistic.remove(&group);
-                }
-                match completion.result {
-                    Ok(CommandOutcome::NodeSelected(selected)) => {
-                        this.apply_status(
-                            format!("已切换 {} → {}", selected.group, selected.node),
-                            NotificationLevel::Success,
-                            cx,
-                        );
-                    }
-                    Ok(_) => {
-                        this.apply_status(
-                            format!("{group} 的节点选择已合并到较新的请求"),
-                            NotificationLevel::Info,
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        let message = format!("切换到 {node} 失败：{}", err.message);
-                        this.action_error = Some(message.clone());
-                        this.apply_status(message, NotificationLevel::Error, cx);
-                    }
+                let current_generation = this.snapshot.proxies.core_generation.clone();
+                if let Some(notice) = this.selection_state.complete(
+                    &group,
+                    seq,
+                    &current_generation,
+                    &node,
+                    completion.result,
+                ) {
+                    this.action_error = notice.action_error;
+                    this.apply_status(notice.status, notice.level, cx);
                 }
             });
         })
@@ -963,12 +1148,24 @@ impl AppView {
         .detach();
     }
 
-    pub(crate) fn update_settings_patch(&mut self, patch: SettingsPatch, cx: &mut Context<Self>) {
+    pub(crate) fn update_settings_patch(
+        &mut self,
+        patch: SettingsPatch,
+        origin: SettingsPatchOrigin,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings_busy() {
             return;
         }
         self.local_busy.insert("settings".to_owned());
-        self.settings_error = None;
+        let submitted_seq = match origin {
+            SettingsPatchOrigin::Form => Some(self.settings_edit_seq),
+            SettingsPatchOrigin::Preference => None,
+        };
+        match origin {
+            SettingsPatchOrigin::Form => self.settings_error = None,
+            SettingsPatchOrigin::Preference => self.action_error = None,
+        }
         self.status = "正在校验并保存设置…".to_owned();
         self.status_level = NotificationLevel::Info;
         cx.notify();
@@ -980,17 +1177,29 @@ impl AppView {
                 this.local_busy.remove("settings");
                 match result {
                     Ok(settings) => {
-                        this.settings_dirty = false;
-                        this.sync_settings_inputs_from(&settings, cx);
-                        this.apply_status(
-                            "设置已保存并提交生效".to_owned(),
-                            NotificationLevel::Success,
-                            cx,
+                        let resolution = resolve_settings_save(
+                            origin,
+                            submitted_seq,
+                            this.settings_edit_seq,
+                            this.settings_dirty,
                         );
+                        this.settings_dirty = resolution.next_dirty;
+                        if resolution.sync_inputs {
+                            this.settings_error = None;
+                            this.sync_settings_inputs_from(&settings, cx);
+                        }
+                        this.apply_status(resolution.status.to_owned(), resolution.level, cx);
                     }
                     Err(err) => {
                         let message = format!("保存设置失败：{}", err.message);
-                        this.settings_error = Some(message.clone());
+                        match origin {
+                            SettingsPatchOrigin::Form => {
+                                this.settings_error = Some(message.clone())
+                            }
+                            SettingsPatchOrigin::Preference => {
+                                this.action_error = Some(message.clone())
+                            }
+                        }
                         this.apply_status(message, NotificationLevel::Error, cx);
                     }
                 }
@@ -1056,6 +1265,7 @@ impl AppView {
                 system_proxy_bypass: Some(bypass),
                 ..Default::default()
             },
+            SettingsPatchOrigin::Form,
             cx,
         );
     }
@@ -1088,34 +1298,27 @@ impl AppView {
             } else {
                 actor.shutdown().await
             };
+            let decision = resolve_exit_report(force, result);
             let mut should_quit = false;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(report) if report.clean_exit => {
+            let _ = this.update(cx, |this, cx| match decision {
+                ExitResolution::Quit { clean_exit } => {
                     should_quit = true;
+                    this.shutdown_in_progress = false;
+                    this.exit_failed = false;
                     exit_done.store(true, Ordering::SeqCst);
+                    if clean_exit {
+                        this.push_log("INFO", "优雅退出清理完成，正在关闭窗口".to_owned());
+                    } else {
+                        this.push_log(
+                            "WARN",
+                            "强制退出终止：部分清理未完成，异常标记已保留供下次启动恢复".to_owned(),
+                        );
+                    }
                 }
-                Ok(report) => {
+                ExitResolution::KeepOpen { status } => {
                     this.shutdown_in_progress = false;
                     this.exit_failed = true;
-                    let detail = report
-                        .errors
-                        .first()
-                        .map(|err| err.message.clone())
-                        .unwrap_or_else(|| "部分资源未能确认恢复".to_owned());
-                    this.apply_status(
-                        format!("退出清理未完成：{detail}（可重试安全退出，或确认后强制退出）"),
-                        NotificationLevel::Error,
-                        cx,
-                    );
-                }
-                Err(err) => {
-                    this.shutdown_in_progress = false;
-                    this.exit_failed = true;
-                    this.apply_status(
-                        format!("退出清理请求失败：{}（可重试安全退出）", err.message),
-                        NotificationLevel::Error,
-                        cx,
-                    );
+                    this.apply_status(status, NotificationLevel::Error, cx);
                 }
             });
             if should_quit {
@@ -1148,13 +1351,8 @@ impl AppView {
     }
 
     fn display_selected_node<'a>(&'a self, group: &'a ProxyGroupSnapshot) -> Option<&'a str> {
-        if let Some(opt) = self.optimistic.get(&group.name)
-            && opt.core_generation == self.snapshot.proxies.core_generation
-            && group.selection_seq < opt.selection_seq
-        {
-            return Some(opt.node.as_str());
-        }
-        group.selected.as_deref()
+        self.selection_state
+            .display_selected(group, &self.snapshot.proxies.core_generation)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1909,7 +2107,7 @@ impl AppView {
                 .children(groups.iter().enumerate().map(|(index, group)| {
                     let selected = self.selected_group_name() == Some(group.name.as_str());
                     let busy = self.snapshot.busy.selecting_groups.contains(&group.name)
-                        || self.optimistic.contains_key(&group.name);
+                        || self.selection_state.has_optimistic(&group.name);
                     let group_name = group.name.clone();
                     let button = Button::new(format!("proxy-group-{index}"))
                         .small()
@@ -2143,9 +2341,7 @@ impl AppView {
             None => ("未测速".to_owned(), theme::HOVER, theme::MUTED_TEXT),
         };
         let badge: String = node.name.chars().take(2).collect();
-        let delay_ms_label = node
-            .delay_ms
-            .map_or("未测速".to_owned(), |ms| format!("{ms} 毫秒"));
+        let delay_ms_label = accessible_delay_label(node.delay_ms, node.tested);
         let status_note = if selected && selecting_group {
             " · 正在应用切换".to_owned()
         } else {
@@ -2996,6 +3192,8 @@ impl AppView {
                                         let settings = this.snapshot.settings.clone();
                                         this.sync_settings_inputs_from(&settings, cx);
                                         this.settings_dirty = false;
+                                        this.settings_edit_seq =
+                                            this.settings_edit_seq.wrapping_add(1);
                                         this.settings_error = None;
                                         cx.notify();
                                     })),
@@ -3048,6 +3246,7 @@ impl AppView {
                                         allow_lan: Some(*checked),
                                         ..Default::default()
                                     },
+                                    SettingsPatchOrigin::Preference,
                                     cx,
                                 );
                             }))
@@ -3155,6 +3354,7 @@ impl AppView {
                                         auto_update_subscriptions: Some(*checked),
                                         ..Default::default()
                                     },
+                                    SettingsPatchOrigin::Preference,
                                     cx,
                                 );
                             }))
@@ -3176,6 +3376,7 @@ impl AppView {
                                         disable_system_proxy_on_core_failure: Some(*checked),
                                         ..Default::default()
                                     },
+                                    SettingsPatchOrigin::Preference,
                                     cx,
                                 );
                             }))
@@ -3197,6 +3398,7 @@ impl AppView {
                                         close_to_tray: Some(*checked),
                                         ..Default::default()
                                     },
+                                    SettingsPatchOrigin::Preference,
                                     cx,
                                 );
                             }))
@@ -3228,6 +3430,7 @@ impl AppView {
                                                         log_level: Some(level.to_owned()),
                                                         ..Default::default()
                                                     },
+                                                    SettingsPatchOrigin::Preference,
                                                     cx,
                                                 );
                                             }));
