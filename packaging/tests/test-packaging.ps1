@@ -6,8 +6,9 @@ Automated safety and functionality tests for gpui-proxy packaging in temporary d
 Never installs or uninstalls on the host machine and never touches real HKCU uninstall/Run keys,
 real shortcuts, or real %APPDATA%/%LOCALAPPDATA% application folders. NSIS installers are compiled
 and verified non-executingly (PE headers, NSIS overlay marker, size limit, build metadata hashes).
-Executable helper scripts (sync-core.ps1 and process-control.ps1) run against isolated temp paths and
-synthetic fixture processes.
+Executable helper scripts (sync-core.ps1, process-control.ps1 and service-setup.ps1) run against isolated
+temp paths, synthetic fixture processes and a file-backed mock SCM. service-setup.ps1 enforces temp-root
+gating in -TestMode so tests can never register/delete real services or touch ProgramFiles/ProgramData/UAC.
 #>
 [CmdletBinding()]
 param(
@@ -15,7 +16,8 @@ param(
     [string]$MakensisPath = '',
     [string]$CoreDir = '',
     [string]$BinaryPath = '',
-    [string]$BuiltInstallerPath = ''
+    [string]$BuiltInstallerPath = '',
+    [string]$ServiceBinaryPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,7 +68,7 @@ function Invoke-ChildScript {
     if (-not (Test-Path -LiteralPath $psExe)) { $psExe = (Get-Command powershell.exe).Source }
     $allArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $ExtraArgs
     $parts = foreach ($a in $allArgs) {
-        if ($a -match '[\s"]') { '"' + $a.Replace('"', '\"') + '"' } else { $a }
+        if ($a -eq '' -or $a -match '[\s"]') { '"' + $a.Replace('"', '\"') + '"' } else { $a }
     }
     $argLine = ($parts -join ' ')
 
@@ -96,6 +98,27 @@ function Invoke-ChildScript {
         }
     } finally {
         $proc.Dispose()
+    }
+}
+
+function Invoke-SilentSyntheticExe([string]$Path, [int]$TimeoutSec = 30) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Path
+    $psi.Arguments = '/S'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = Split-Path -Parent $Path
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        [void]$p.Start()
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "Timed out running synthetic NSIS probe $Path"
+        }
+        return [int]$p.ExitCode
+    } finally {
+        $p.Dispose()
     }
 }
 
@@ -143,6 +166,9 @@ function Assert-NoLeftoverSyncArtifacts([string]$TargetDir) {
 $syncScript = Join-Path $RepoRoot 'packaging\sync-core.ps1'
 $procScript = Join-Path $RepoRoot 'packaging\process-control.ps1'
 $nsiScriptPath = Join-Path $RepoRoot 'packaging\nsis\gpui-proxy.nsi'
+$serviceNsiScriptPath = Join-Path $RepoRoot 'packaging\nsis\gpui-proxy-service-setup.nsi'
+$serviceSetupScript = Join-Path $RepoRoot 'packaging\service-setup.ps1'
+$serviceUninstallScript = Join-Path $RepoRoot 'packaging\service-uninstall.ps1'
 $packageScript = Join-Path $RepoRoot 'scripts\package.ps1'
 
 Invoke-TestCase 'SyncCore: fresh sync into path with spaces/unicode and manifest record' {
@@ -472,7 +498,8 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
     Assert-True ($code.Contains('InstallDir "$LOCALAPPDATA\Programs\gpui-proxy"')) 'InstallDir is per-user LocalAppData Programs path'
     Assert-True ($code -match 'SetShellVarContext current') 'SetShellVarContext current required'
     Assert-True ($code -notmatch 'HKLM|HKEY_LOCAL_MACHINE|HKCR\b') 'only HKCU registry writes allowed'
-    Assert-True ($code -notmatch '\$PROGRAMFILES|\$PROGRAMDATA|ProgramData|ProgramFiles|CreateService|DeleteService|sc\.exe|gpui-proxy-service') 'no P3 service/program-files references in NSIS code'
+    Assert-True ($code -notmatch '\$PROGRAMFILES|\$PROGRAMDATA|ProgramData|ProgramFiles|CreateService|DeleteService|sc\.exe|gpui-proxy-service\.exe') 'P2 per-user NSIS never touches ProgramFiles/ProgramData or installs/runs the service binary'
+    Assert-True ($code.Contains('File /oname=gpui-proxy-service-setup.exe "${SERVICE_SETUP_EXE_PATH}"')) 'P2 bundles sibling gpui-proxy-service-setup.exe for M24 discovery'
 
     $uninstallLine = ($codeLines | Where-Object { $_ -match '"UninstallString"' }) -join ' '
     $quietUninstallLine = ($codeLines | Where-Object { $_ -match '"QuietUninstallString"' }) -join ' '
@@ -531,8 +558,29 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
         'RMDir *',
         'SetOutPath "$INSTDIR*"',
         'WriteRegStr *',
-        'CreateShortcut *'
+        'CreateShortcut *',
+        'File /oname=service-uninstall.ps1*'
     )
+
+    Assert-True ($code -match 'StrCpy \$UnRemoveService \$\{BST_CHECKED\}') 'service removal selected by default for complete uninstall'
+    Assert-True ($code.Contains('File /oname=service-uninstall.ps1 "${SERVICE_UNINSTALL_SCRIPT_PATH}"')) 'uninstall launcher extracted during uninstall'
+    Assert-True ($code.Contains('-InstallerPath "$INSTDIR\gpui-proxy-service-setup.exe"')) 'elevated uninstall uses quoted sibling service setup path'
+    $uStopUi = $uninstallSec.IndexOf('-Action StopUi')
+    $uStopCore = $uninstallSec.IndexOf('-Action StopCore')
+    $uSvcLabel = $uninstallSec.IndexOf('un_svc_uninstall_retry:')
+    $uFirstDelete = [regex]::Match($uninstallSec, '(?m)^\s*(DeleteReg|Delete |RMDir )').Index
+    Assert-True ($uStopUi -ge 0 -and $uStopCore -gt $uStopUi -and $uSvcLabel -gt $uStopCore -and $uFirstDelete -gt $uSvcLabel) 'uninstall order: StopUi -> StopCore -> service shutdown/removal -> UI registry/file deletion'
+
+    $uacIdx = $uninstallSec.IndexOf('${If} $0 == 1223')
+    $partialIdx = $uninstallSec.IndexOf('${ElseIf} $0 != 0', $uacIdx)
+    Assert-True ($uacIdx -gt $uSvcLabel -and $partialIdx -gt $uacIdx) 'explicit 1223 UAC cancel branch before generic non-zero service removal branch'
+    $uacBlock = $uninstallSec.Substring($uacIdx, $partialIdx - $uacIdx)
+    Assert-True ($uacBlock.Contains('SetErrorLevel 1223') -and $uacBlock.Contains('Abort ') -and $uacBlock.Contains('still installed')) 'UAC cancel preserves non-zero 1223 exit and states service still installed'
+    Assert-True ($uacBlock -notmatch 'DeleteReg|Delete "\$INSTDIR|RMDir') 'UAC cancel branch performs no file/registry deletion before Abort'
+    $partEnd = [Math]::Min($uninstallSec.Length, $partialIdx + 2400)
+    $partBlock = $uninstallSec.Substring($partialIdx, $partEnd - $partialIdx)
+    Assert-True ($partBlock.Contains('SetErrorLevel 20') -and $partBlock.Contains('Abort ') -and $partBlock.Contains('NOT a complete uninstall')) 'partial service removal never claims complete uninstall and exits non-zero'
+    Assert-True ($code.Contains('Privileged TUN service kept by user choice')) 'explicit opt-out keeps service with honest log note'
 }
 
 Invoke-TestCase 'PackageScript: refuses unverified mihomo in -Offline mode and missing geo offline' {
@@ -590,7 +638,527 @@ function Resolve-TestCoreDir {
 $resolvedMakensis = Resolve-TestMakensis
 $resolvedCore = Resolve-TestCoreDir
 
+Invoke-TestCase 'NsisServiceScript: static elevated invariants, exact verbs and truthful failure exit' {
+    $raw = Get-Content -LiteralPath $serviceNsiScriptPath -Raw -Encoding UTF8
+    $codeLines = @($raw -split "`r?`n" | Where-Object { $_ -notmatch '^\s*(;|#)' })
+    $code = $codeLines -join "`n"
+
+    Assert-True ($code -match 'RequestExecutionLevel admin') 'service installer manifest requires admin elevation (UAC handled by Windows before run)'
+    Assert-True ($code -notmatch 'RequestExecutionLevel\s+(user|highest)') 'service installer never runs unelevated or highest-available'
+    Assert-True ($code -notmatch '\$PROGRAMFILES\b|\$PROGRAMFILES32') 'service installer never uses 32-bit NSIS PROGRAMFILES (fixed roots resolved by 64-bit helper)'
+    Assert-True ($code -notmatch 'CreateService|DeleteService|sc\.exe|HKLM') 'service NSIS delegates SCM operations to verified PowerShell engine, no raw sc/HKLM shortcuts'
+
+    Assert-True ($code.Contains('"--install-service"') -and $code.Contains('StrCpy $SetupAction "Install"')) 'exact --install-service verb supported'
+    Assert-True ($code.Contains('"--repair-service"') -and $code.Contains('StrCpy $SetupAction "Repair"')) 'exact --repair-service verb supported'
+    Assert-True ($code.Contains('"--upgrade-service"') -and $code.Contains('StrCpy $SetupAction "Upgrade"')) 'exact --upgrade-service verb supported'
+    Assert-True ($code.Contains('"--uninstall-service"') -and $code.Contains('StrCpy $SetupAction "Uninstall"')) 'explicit --uninstall-service verb supported for complete uninstall'
+    Assert-True ($code.Contains('SetErrorLevel 64') -and $code.Contains('No changes were made')) 'unknown arguments rejected with exit code 64 and no changes message'
+
+    Assert-True ($code -match 'nsExec::ExecToLog') 'PowerShell engine executed via nsExec::ExecToLog'
+    Assert-True ($code -notmatch 'nsExec::Exec(?!ToLog)') 'no unlogged nsExec::Exec'
+    foreach ($line in $codeLines) {
+        if ($line -match '-File\s+([^ ]+)') { Assert-True ($line.Contains('-File "$')) "PowerShell -File quoted: $line" }
+        if ($line -match '-PayloadDir\s+([^ ]+)') { Assert-True ($line.Contains('-PayloadDir "$')) "PayloadDir quoted: $line" }
+        if ($line -match '-ManifestPath\s+([^ ]+)') { Assert-True ($line.Contains('-ManifestPath "$')) "ManifestPath quoted: $line" }
+        if ($line -match '-CoreSourceDir\s+([^ ]+)') { Assert-True ($line.Contains('-CoreSourceDir "$')) "CoreSourceDir quoted: $line" }
+        if ($line -match '-ResultPath\s+([^ ]+)') { Assert-True ($line.Contains('-ResultPath "$')) "ResultPath quoted: $line" }
+    }
+
+    $okIdx = $code.IndexOf('${If} $0 == 0')
+    $errIdx = $code.IndexOf('${ElseIf} $0 == error', $okIdx)
+    $toIdx = $code.IndexOf('${ElseIf} $0 == timeout', $errIdx)
+    $failIdx = $code.IndexOf('${Else}', $toIdx)
+    Assert-True ($okIdx -gt 0 -and $errIdx -gt $okIdx -and $toIdx -gt $errIdx -and $failIdx -gt $toIdx) 'zero/error/timeout/numeric failure branch order located'
+    $okBlock = $code.Substring($okIdx, $errIdx - $okIdx)
+    Assert-True ($okBlock.Contains('SetErrorLevel 0') -and -not $okBlock.Contains('MessageBox')) 'success branch only exits 0 after verified helper exit 0, UI confirms via service status'
+    $errBlock = $code.Substring($errIdx, $toIdx - $errIdx)
+    Assert-True ($errBlock.Contains('SetErrorLevel 71') -and $errBlock.Contains('Quit') -and $errBlock.Contains('NOT a complete success')) 'nsExec error launch failure maps to fixed nonzero exit 71 and Quit'
+    $toBlock = $code.Substring($toIdx, $failIdx - $toIdx)
+    Assert-True ($toBlock.Contains('SetErrorLevel 72') -and $toBlock.Contains('Quit') -and $toBlock.Contains('NOT a complete success')) 'nsExec timeout maps to fixed nonzero exit 72 and Quit'
+    $failBlock = $code.Substring($failIdx)
+    $mbIdx = $failBlock.IndexOf('MessageBox MB_OK|MB_ICONEXCLAMATION')
+    $seIdx = $failBlock.IndexOf('SetErrorLevel $0')
+    $qIdx = $failBlock.IndexOf('Quit')
+    Assert-True ($mbIdx -ge 0 -and $seIdx -gt $mbIdx -and $qIdx -gt $seIdx) 'failure branch reports message box then sets helper exit code before Quit'
+    Assert-True ($failBlock.Contains('NOT a complete success')) 'failure dialog explicitly states outcome is NOT a complete success'
+}
+
+if ($resolvedMakensis) {
+    Invoke-TestCase 'NsisServiceScript: compiled nsExec launch-failure/timeout exit-code regression' {
+        $probeRoot = Join-Path $script:TempRoot 'nsis-launch-exit-probes'
+        New-Item -ItemType Directory -Force -Path $probeRoot | Out-Null
+        $rawLines = @(Get-Content -LiteralPath $serviceNsiScriptPath -Encoding UTF8)
+        $nsIdx = -1
+        for ($i = 0; $i -lt $rawLines.Count; $i++) {
+            if ($rawLines[$i].Trim() -eq 'nsExec::ExecToLog $R1') { $nsIdx = $i; break }
+        }
+        Assert-True ($nsIdx -ge 0) 'located nsExec line in real service NSIS script'
+        $popIdx = $nsIdx + 1
+        Assert-Equal 'Pop $0' ($rawLines[$popIdx].Trim()) 'line immediately after nsExec is Pop $0'
+        $endIdx = -1
+        for ($i = $popIdx + 1; $i -lt $rawLines.Count; $i++) {
+            if ($rawLines[$i].Trim() -eq 'SectionEnd') { $endIdx = $i; break }
+        }
+        Assert-True ($endIdx -gt $popIdx) 'SectionEnd after exit handling located'
+        $afterPop = @($rawLines[($popIdx + 1)..($endIdx - 1)])
+
+        function Invoke-BranchProbe([string]$Name, [string[]]$PreLines, [bool]$IncludePop) {
+            $exe = Join-Path $probeRoot ($Name + '.exe')
+            $nsi = Join-Path $probeRoot ($Name + '.nsi')
+            $lines = @(
+                'Unicode true',
+                'RequestExecutionLevel user',
+                '!include "LogicLib.nsh"',
+                '!include "FileFunc.nsh"',
+                ('OutFile "' + $exe + '"'),
+                'Var /GLOBAL SetupAction',
+                'Section "-SyntheticProbe"',
+                '  StrCpy $SetupAction "Install"'
+            ) + $PreLines
+            if ($IncludePop) { $lines += $rawLines[$popIdx] }
+            $lines += $afterPop
+            $lines += 'SectionEnd'
+            [IO.File]::WriteAllLines($nsi, $lines, (New-Object Text.UTF8Encoding($true)))
+            $mkOut = & $resolvedMakensis /WX /V2 $nsi 2>&1 | Out-String
+            Assert-Equal 0 $LASTEXITCODE "makensis failed for probe ${Name}: $mkOut"
+            return (Invoke-SilentSyntheticExe $exe)
+        }
+
+        $missingExe = Join-Path $probeRoot 'definitely-missing-powershell.exe'
+        $realMissingLine = ("  StrCpy `$R1 '" + '"' + $missingExe + '"' + " -NoProfile'")
+        $codeLaunchMissing = Invoke-BranchProbe 'real-missing-exe' @($realMissingLine, '  nsExec::ExecToLog $R1') $true
+        Assert-Equal 71 $codeLaunchMissing 'real nsExec missing-executable launch failure exits fixed nonzero 71, never 0'
+
+        $codeSimError = Invoke-BranchProbe 'sim-error' @('  StrCpy $0 error') $false
+        Assert-Equal 71 $codeSimError 'synthetic nsExec error string exits 71'
+
+        $codeTimeout = Invoke-BranchProbe 'sim-timeout' @('  StrCpy $0 timeout') $false
+        Assert-Equal 72 $codeTimeout 'synthetic nsExec timeout string exits fixed 72, never 0'
+
+        $codeNum = Invoke-BranchProbe 'sim-numeric-37' @('  StrCpy $0 37') $false
+        Assert-Equal 37 $codeNum 'numeric helper exit code 37 propagates unchanged'
+
+        $codeZero = Invoke-BranchProbe 'sim-zero' @('  StrCpy $0 0') $false
+        Assert-Equal 0 $codeZero 'helper exit code 0 still exits 0'
+    }
+} else {
+    $script:Skipped++
+    [Console]::Out.WriteLine('[SKIP] Compiled nsExec exit-code regression skipped (makensis not resolved)')
+}
+
+Invoke-TestCase 'ServiceScripts: static SCM/hash/ACL/elevation boundary invariants' {
+    $setup = Get-Content -LiteralPath $serviceSetupScript -Raw -Encoding UTF8
+    $uninstall = Get-Content -LiteralPath $serviceUninstallScript -Raw -Encoding UTF8
+
+    Assert-True ($setup -notmatch '\bsc\.exe\b') 'service-setup.ps1 never shells out to sc.exe'
+    Assert-True ($setup.Contains('$expectedQuoted = ') -and $setup.Contains('$script:TargetServicePath')) 'expected SCM binary path derived from fixed service executable'
+    Assert-True ($setup.Contains('ServiceType') -and $setup.Contains('-ne 16')) 'verifies SERVICE_WIN32_OWN_PROCESS type 16'
+    Assert-True ($setup.Contains('BinaryPath -cne $expectedQuoted') -or $setup.Contains('$scm.BinaryPath -cne $ExpectedQuoted')) 'uses case-sensitive exact binary path comparison like platform verifier'
+    Assert-True ($setup.Contains('0x1000') -and $setup.Contains('$Script:WriteAccessMask')) 'ACL verifier checks DaclProtected flag and write-capable ACE masks'
+    Assert-True ($setup.Contains('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)') -and $setup.Contains('FRFX;;;BU')) 'runtime DACL grants BA/SY only while binary DACL grants BU FRFX read/execute'
+    Assert-True ($setup.IndexOf('Test-only parameters (roots, mock SCM, fault injection, VerifyAcl) are forbidden outside -TestMode.') -lt $setup.IndexOf('IsInRole')) 'test-only parameters rejected before elevation and before any real root resolution'
+    $elevIdx = $setup.IndexOf('Elevation required: service install/repair/upgrade/uninstall must run elevated.')
+    $privIdx = $setup.IndexOf('[SvcSetupAclNative]::EnablePrivileges()')
+    Assert-True ($elevIdx -gt 0 -and $privIdx -gt $elevIdx) 'production elevation check runs before privilege enablement and path creation'
+    Assert-True ($setup.Contains('Join-Path $script:InstallDir $script:ServiceExeName') -and -not $setup.Contains('RMDir /r')) 'binary removal limited to exact fixed file paths without recursive wildcards on roots'
+    Assert-True ($setup.Contains('-not (Wait-ServiceCoreExit 5)')) 'uninstall confirms fixed-path mihomo exit for TUN/core cleanup before DeleteService'
+    Assert-True ($setup.IndexOf('Wait-ServiceCoreExit 5', $setup.IndexOf('function Invoke-ServiceUninstall')) -lt $setup.IndexOf('Invoke-ScmDelete', $setup.IndexOf('function Invoke-ServiceUninstall'))) 'service core exit confirmed before DeleteService in Uninstall flow'
+    $uFnIdx = $setup.IndexOf('function Invoke-ServiceUninstall')
+    $foreignGuardIdx = $setup.IndexOf('refusedForeignRegistration', $uFnIdx)
+    $firstUninstallStop = $setup.IndexOf('Invoke-ScmStop', $uFnIdx)
+    Assert-True ($foreignGuardIdx -gt $uFnIdx -and $foreignGuardIdx -lt $firstUninstallStop) 'Uninstall validates fixed SCM identity before any Invoke-ScmStop/DeleteService'
+
+    Assert-True ($uninstall.Contains("'-Verb'") -or $uninstall.Contains('-Verb RunAs')) 'uninstall launcher elevates explicitly with runas verb'
+    Assert-True ($uninstall.Contains("'--uninstall-service'")) 'uninstall launcher passes exact --uninstall-service flag'
+    Assert-True ($uninstall.Contains('if ($childExit -eq 0 -and -not $presentAfter)')) 'uninstall success requires both child exit 0 and SCM absence'
+    $qIdx2 = $uninstall.IndexOf("if (`$Action -eq 'QueryService')")
+    $runasIdx2 = $uninstall.IndexOf('Start-Process -FilePath $full')
+    Assert-True ($qIdx2 -ge 0 -and $runasIdx2 -gt $qIdx2 -and $uninstall.IndexOf('exit 3', $qIdx2) -lt $runasIdx2) 'QueryService read-only branch exits before any RunAs elevation'
+}
+
+Invoke-TestCase 'ServiceScripts: helper classification tests without UAC or SCM changes' {
+    $q = Invoke-ChildScript $serviceUninstallScript @('-Action', 'QueryService') -TimeoutSec 60
+    Assert-True ($q.ExitCode -eq 0 -or $q.ExitCode -eq 3) "read-only QueryService returns 0 or 3 on host (got $($q.ExitCode): $($q.StdErr))"
+    Assert-True ($q.StdOut -match 'SERVICE_QUERY present=(true|false)') 'QueryService prints machine-readable presence'
+
+    $bad1 = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeUninstall', '-InstallerPath', (Join-Path $script:TempRoot 'missing\gpui-proxy-service-setup.exe'))
+    Assert-Equal 64 $bad1.ExitCode 'missing service setup exe rejected before any UAC prompt'
+    $bad2 = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeUninstall', '-InstallerPath', (Join-Path $script:TempRoot 'other.exe'))
+    Assert-Equal 64 $bad2.ExitCode 'non-standard filename rejected before any UAC prompt'
+
+    $cancel = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeUninstall', '-TestMode', '-SimulatedLaunchError', '1223')
+    Assert-Equal 1223 $cancel.ExitCode 'full Win32 exit code 1223 preserved for UAC cancel'
+    Assert-True ($cancel.StdOut -match 'UAC_CANCELLED' -and $cancel.StdOut -match 'completeUninstall=false') 'UAC cancel output explicit and not complete'
+
+    $launchFail = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeUninstall', '-TestMode', '-SimulatedLaunchError', '5')
+    Assert-Equal 25 $launchFail.ExitCode 'non-cancel elevation launch failure distinct from UAC cancel (exit 25)'
+
+    $stillThere = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeUninstall', '-TestMode', '-SimulatedChildExit', '0', '-SimulatedServiceAfter', 'true')
+    Assert-Equal 26 $stillThere.ExitCode 'child exit 0 with service still in SCM is never reported as success'
+    Assert-True ($stillThere.StdErr -match 'SERVICE_UNINSTALL_INCOMPLETE' -and $stillThere.StdErr -notmatch 'VERIFIED') 'incomplete uninstall explicitly labeled incomplete'
+
+    $verified = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeUninstall', '-TestMode', '-SimulatedChildExit', '0', '-SimulatedServiceAfter', 'false')
+    Assert-Equal 0 $verified.ExitCode 'child exit 0 and confirmed SCM absence returns 0'
+    Assert-True ($verified.StdOut -match 'SERVICE_UNINSTALL_VERIFIED') 'verified uninstall marker printed only when SCM absent'
+}
+
+$script:ServiceFixtureSeq = 0
+function New-ServiceTestFixture([string]$Name, [string]$Tag = 'v1') {
+    $script:ServiceFixtureSeq++
+    $base = Join-Path $script:TempRoot ("svc-fx\{0}-{1}" -f $Name, $script:ServiceFixtureSeq)
+    $payload = Join-Path $base 'payload dir'
+    $pf = Join-Path $base 'Program Files Test'
+    $pd = Join-Path $base 'ProgramData Test'
+    New-Item -ItemType Directory -Force -Path $payload, $pf, $pd | Out-Null
+    $fx = [pscustomobject]@{
+        Base = $base; Payload = $payload; PF = $pf; PD = $pd
+        Mock = (Join-Path $base 'mock-scm.json')
+        Result = (Join-Path $base 'result.json')
+        InstallDir = (Join-Path $pf 'gpui-proxy\service')
+        DataDir = (Join-Path $pd 'gpui-proxy\service')
+    }
+    Set-ServiceFixtureBinaries $fx $Tag
+    return $fx
+}
+
+function Set-ServiceFixtureBinaries($Fx, [string]$Tag) {
+    $svcBytes = [Text.Encoding]::UTF8.GetBytes(('MZ service binary payload ' + $Tag + ' ') * 50)
+    $coreBytes = [Text.Encoding]::UTF8.GetBytes(('MZ mihomo core payload ' + $Tag + ' ') * 80)
+    [IO.File]::WriteAllBytes((Join-Path $Fx.Payload 'gpui-proxy-service.exe'), $svcBytes)
+    [IO.File]::WriteAllBytes((Join-Path $Fx.Payload 'mihomo.exe'), $coreBytes)
+    $svcSha = Get-Sha256Hex (Join-Path $Fx.Payload 'gpui-proxy-service.exe')
+    $coreSha = Get-Sha256Hex (Join-Path $Fx.Payload 'mihomo.exe')
+    $m = [ordered]@{
+        schemaVersion = 1
+        serviceVersion = '0.1.0'
+        mihomoVersion = 'test'
+        pinnedCoreSha256 = $coreSha
+        files = [ordered]@{
+            'gpui-proxy-service.exe' = [ordered]@{ sha256 = $svcSha; size = [int64]$svcBytes.Length }
+            'mihomo.exe' = [ordered]@{ sha256 = $coreSha; size = [int64]$coreBytes.Length }
+        }
+    }
+    [IO.File]::WriteAllText((Join-Path $Fx.Payload 'service-manifest.json'), ($m | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+}
+
+function Set-MockServiceState($Fx, [hashtable]$Patch) {
+    $m = @{}
+    if (Test-Path -LiteralPath $Fx.Mock -PathType Leaf) {
+        $old = Get-Content -LiteralPath $Fx.Mock -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $old.PSObject.Properties) { $m[$p.Name] = $p.Value }
+    } else {
+        $m = @{ exists = $false; binaryPath = ''; serviceType = 0; startType = 0; state = 'Stopped'; processId = 0 }
+    }
+    foreach ($k in $Patch.Keys) { $m[$k] = $Patch[$k] }
+    [IO.File]::WriteAllText($Fx.Mock, ($m | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+}
+
+function Invoke-ServiceSetup($Fx, [string]$SvcAction, [string[]]$Extra = @(), [bool]$OmitSid = $false, [int]$TimeoutSec = 120) {
+    if (Test-Path -LiteralPath $Fx.Result) { Remove-Item -LiteralPath $Fx.Result -Force }
+    $args = @(
+        '-Action', $SvcAction, '-PayloadDir', $Fx.Payload, '-ProgramFilesRoot', $Fx.PF, '-ProgramDataRoot', $Fx.PD,
+        '-MockScmStatePath', $Fx.Mock, '-TestMode', '-ResultPath', $Fx.Result,
+        '-StopTimeoutSec', '5', '-StartTimeoutSec', '5', '-DeleteTimeoutSec', '2'
+    )
+    if (-not $OmitSid) { $args += @('-AuthorizedUserSid', 'S-1-5-21-100200300-400500-600700-1001') }
+    if ($Extra.Count -gt 0) { $args += $Extra }
+    $r = Invoke-ChildScript $serviceSetupScript $args -TimeoutSec $TimeoutSec
+    $json = if (Test-Path -LiteralPath $Fx.Result) { Get-Content -LiteralPath $Fx.Result -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+    $mock = if (Test-Path -LiteralPath $Fx.Mock) { Get-Content -LiteralPath $Fx.Mock -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+    return [pscustomobject]@{ ExitCode = $r.ExitCode; StdOut = $r.StdOut; StdErr = $r.StdErr; Json = $json; Mock = $mock }
+}
+
+Invoke-TestCase 'ServiceSetup: fresh Install verifies fixed paths, quoted SCM, hashes, ACLs and settings' {
+    $fx = New-ServiceTestFixture 'install-ok' 'v1'
+    $r = Invoke-ServiceSetup $fx 'Install'
+    Assert-Equal 0 $r.ExitCode "Install failed: $($r.StdOut) $($r.StdErr)"
+    Assert-Equal 'succeeded' $r.Json.status 'result status succeeded'
+    Assert-True ([bool]$r.Json.serviceInstalled -and [bool]$r.Json.aclVerified -and [bool]$r.Json.serviceRunning) 'result flags installed/aclVerified/running true'
+
+    $expectedQuoted = '"' + (Join-Path $fx.InstallDir 'gpui-proxy-service.exe') + '"'
+    Assert-Equal $expectedQuoted ([string]$r.Mock.binaryPath) 'SCM binaryPath is exact quoted absolute path with no extra args'
+    Assert-Equal 16 ([int]$r.Mock.serviceType) 'SCM serviceType OWN_PROCESS (16)'
+    Assert-Equal 'Running' ([string]$r.Mock.state) 'mock service Running after install'
+
+    $tSvc = Join-Path $fx.InstallDir 'gpui-proxy-service.exe'
+    $tCore = Join-Path $fx.InstallDir 'mihomo.exe'
+    Assert-Equal (Get-Sha256Hex (Join-Path $fx.Payload 'gpui-proxy-service.exe')) (Get-Sha256Hex $tSvc) 'installed service binary hash matches manifest'
+    Assert-Equal (Get-Sha256Hex (Join-Path $fx.Payload 'mihomo.exe')) (Get-Sha256Hex $tCore) 'installed core binary hash matches manifest'
+    $st = Get-Content -LiteralPath (Join-Path $fx.DataDir 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Equal 1 ([int]$st.version) 'settings.json version 1'
+    Assert-Equal 'S-1-5-21-100200300-400500-600700-1001' ([string]$st.authorized_user_sid) 'settings authorized_user_sid recorded'
+    Assert-Equal (Get-Sha256Hex $tCore) ([string]$st.core_sha256) 'settings core_sha256 matches installed core'
+
+    $leftovers = @(Get-ChildItem -LiteralPath $fx.InstallDir -Force -Directory | Where-Object { $_.Name -like '.staging-*' -or $_.Name -like '.backup-*' })
+    Assert-Equal 0 $leftovers.Count 'no staging/backup dirs left after verified install'
+
+    $va1 = Invoke-ChildScript $serviceSetupScript @('-Action', 'VerifyAcl', '-TargetPath', $tSvc, '-AclKind', 'BinaryFile', '-TestMode', '-ProgramFilesRoot', $fx.PF, '-ProgramDataRoot', $fx.PD, '-MockScmStatePath', $fx.Mock)
+    Assert-Equal 0 $va1.ExitCode 'VerifyAcl confirms installed service binary ACL'
+    $va2 = Invoke-ChildScript $serviceSetupScript @('-Action', 'VerifyAcl', '-TargetPath', (Join-Path $fx.DataDir 'settings.json'), '-AclKind', 'RuntimeFile', '-TestMode', '-ProgramFilesRoot', $fx.PF, '-ProgramDataRoot', $fx.PD, '-MockScmStatePath', $fx.Mock)
+    Assert-Equal 0 $va2.ExitCode 'VerifyAcl confirms runtime settings ACL'
+
+    $rawSddl = (Get-Acl -LiteralPath $tSvc).Sddl
+    Assert-True ($rawSddl -match 'D:P') 'installed service binary DACL protected'
+    $rtSddl = (Get-Acl -LiteralPath (Join-Path $fx.DataDir 'settings.json')).Sddl
+    Assert-True ($rtSddl -notmatch 'S-1-5-32-545') 'runtime settings DACL does not grant Builtin Users access'
+}
+
+Invoke-TestCase 'ServiceSetup: payload hash mismatch aborts before creating files or SCM entry' {
+    foreach ($targetName in @('mihomo.exe', 'gpui-proxy-service.exe')) {
+        $fx = New-ServiceTestFixture ('hash-bad-' + $targetName) 'v1'
+        $p = Join-Path $fx.Payload $targetName
+        [IO.File]::WriteAllBytes($p, [byte[]](77, 90, 222, 173, 190, 239))
+        $r = Invoke-ServiceSetup $fx 'Install'
+        Assert-Equal 20 $r.ExitCode "expected hash mismatch exit 20 for $targetName, got $($r.ExitCode) $($r.StdOut)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $fx.InstallDir $targetName))) "unverified $targetName never copied into ProgramFiles target"
+        $scmInstalled = ($null -ne $r.Mock -and [bool]$r.Mock.exists)
+        Assert-True (-not $scmInstalled) 'no SCM mock service created on payload hash mismatch'
+        Assert-True ($r.Json.message -match 'mismatch|Size mismatch') 'error explains hash/size mismatch'
+    }
+}
+
+Invoke-TestCase 'ServiceSetup: ACL verifier rejects untrusted write ACE and non-protected DACL' {
+    $fx = New-ServiceTestFixture 'acl-negative' 'v1'
+    $testFile = Join-Path $fx.Base 'acl-test.bin'
+    [IO.File]::WriteAllBytes($testFile, [byte[]](1, 2, 3))
+    $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
+    & icacls.exe $testFile /inheritance:r /grant "*$curSid`:F" /grant "*S-1-1-0:F" | Out-Null
+    Assert-Equal 0 $LASTEXITCODE 'icacls granted Everyone write fixture ACL'
+    $badWrite = Invoke-ChildScript $serviceSetupScript @('-Action', 'VerifyAcl', '-TargetPath', $testFile, '-AclKind', 'BinaryFile', '-TestMode', '-ProgramFilesRoot', $fx.PF, '-ProgramDataRoot', $fx.PD, '-MockScmStatePath', $fx.Mock)
+    Assert-True ($badWrite.ExitCode -ne 0) 'ACL verifier rejects Everyone write ACE'
+    Assert-True (($badWrite.StdOut + $badWrite.StdErr) -match 'write-capable|S-1-1-0') 'error names untrusted write principal'
+
+    & icacls.exe $testFile /inheritance:e | Out-Null
+    Assert-Equal 0 $LASTEXITCODE 'icacls re-enabled DACL inheritance for fixture'
+    $badProt = Invoke-ChildScript $serviceSetupScript @('-Action', 'VerifyAcl', '-TargetPath', $testFile, '-AclKind', 'BinaryFile', '-TestMode', '-ProgramFilesRoot', $fx.PF, '-ProgramDataRoot', $fx.PD, '-MockScmStatePath', $fx.Mock)
+    Assert-True ($badProt.ExitCode -ne 0) 'ACL verifier rejects non-protected (inherited) DACL'
+}
+
+Invoke-TestCase 'ServiceSetup: Install refuses foreign SCM registration and enforces TestMode root/elevation guards' {
+    $fx = New-ServiceTestFixture 'foreign-scm' 'v1'
+    Set-MockServiceState $fx @{ exists = $true; binaryPath = '"C:\foreign\other-service.exe"'; serviceType = 16; startType = 2; state = 'Running' }
+    $r = Invoke-ServiceSetup $fx 'Install'
+    Assert-Equal 21 $r.ExitCode 'foreign SCM binary path refused with exit 21'
+    Assert-Equal '"C:\foreign\other-service.exe"' ([string]$r.Mock.binaryPath) 'foreign SCM registration untouched'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fx.InstallDir 'gpui-proxy-service.exe'))) 'no binaries written when refusing foreign registration'
+
+    # Outside -TestMode, test-only root overrides are rejected with exit 64 even if host is elevated.
+    $notest = Invoke-ChildScript $serviceSetupScript @('-Action', 'Install', '-PayloadDir', $fx.Payload, '-ProgramFilesRoot', $fx.PF)
+    Assert-Equal 64 $notest.ExitCode 'test-only root override outside TestMode rejected before real root/SCM work'
+    Assert-True ($notest.StdOut -match 'forbidden outside -TestMode') 'rejection message explicit about TestMode boundary'
+
+    # Inside -TestMode, roots outside user temp are rejected before directory creation.
+    $outside = Join-Path ([IO.Path]::GetPathRoot([IO.Path]::GetTempPath())) ('gpui-outside-temp-' + [guid]::NewGuid().ToString('N'))
+    $fx2 = New-ServiceTestFixture 'outside-temp' 'v1'
+    $outR = Invoke-ChildScript $serviceSetupScript @('-Action', 'Install', '-PayloadDir', $fx2.Payload, '-ProgramFilesRoot', $outside, '-ProgramDataRoot', $fx2.PD, '-MockScmStatePath', $fx2.Mock, '-TestMode')
+    Assert-True ($outR.ExitCode -ne 0) 'TestMode root outside temp rejected'
+    Assert-True (-not (Test-Path -LiteralPath $outside)) 'outside-temp directory was never created'
+}
+
+Invoke-TestCase 'ServiceSetup: Repair fixes unquoted registration and preserves existing authorized SID' {
+    $fx = New-ServiceTestFixture 'repair-ok' 'v1'
+    $r1 = Invoke-ServiceSetup $fx 'Install'
+    Assert-Equal 0 $r1.ExitCode $r1.StdOut
+    $unquoted = Join-Path $fx.InstallDir 'gpui-proxy-service.exe'
+    Set-MockServiceState $fx @{ binaryPath = $unquoted; state = 'Stopped' }
+    $r2 = Invoke-ServiceSetup $fx 'Repair' @() $true
+    Assert-Equal 0 $r2.ExitCode "Repair failed: $($r2.StdOut)"
+    Assert-Equal ('"' + $unquoted + '"') ([string]$r2.Mock.binaryPath) 'Repair re-quotes SCM binaryPath to exact fixed path'
+    Assert-Equal 'Running' ([string]$r2.Mock.state) 'Repair starts service and verifies Running'
+    $st = Get-Content -LiteralPath (Join-Path $fx.DataDir 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Equal 'S-1-5-21-100200300-400500-600700-1001' ([string]$st.authorized_user_sid) 'existing authorized_user_sid preserved on Repair without explicit SID'
+}
+
+Invoke-TestCase 'ServiceSetup: mid-commit and post-settings faults roll back binaries, settings and running state' {
+    foreach ($fault in @('AfterBinaryCommit', 'AfterSettingsCommit')) {
+        $fx = New-ServiceTestFixture ('rollback-' + $fault) 'v1'
+        $r1 = Invoke-ServiceSetup $fx 'Install'
+        Assert-Equal 0 $r1.ExitCode $r1.StdOut
+        $oldSvcSha = Get-Sha256Hex (Join-Path $fx.InstallDir 'gpui-proxy-service.exe')
+        $oldCoreSha = Get-Sha256Hex (Join-Path $fx.InstallDir 'mihomo.exe')
+        Set-ServiceFixtureBinaries $fx 'v2'
+
+        $r2 = Invoke-ServiceSetup $fx 'Upgrade' @('-FailAt', $fault)
+        Assert-Equal 41 $r2.ExitCode "expected rollback exit 41 for $fault, got $($r2.ExitCode) $($r2.StdOut)"
+        Assert-Equal 'failed_rolled_back' $r2.Json.status 'status failed_rolled_back'
+        Assert-True ([bool]$r2.Json.rolledBack -and -not [bool]$r2.Json.partialInstall) 'rolledBack=true and partialInstall=false'
+        Assert-Equal $oldSvcSha (Get-Sha256Hex (Join-Path $fx.InstallDir 'gpui-proxy-service.exe')) 'service binary restored to v1 hash'
+        Assert-Equal $oldCoreSha (Get-Sha256Hex (Join-Path $fx.InstallDir 'mihomo.exe')) 'core binary restored to v1 hash'
+        Assert-Equal 'Running' ([string]$r2.Mock.state) 'prior running service restarted after rollback'
+        $st = Get-Content -LiteralPath (Join-Path $fx.DataDir 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Equal $oldCoreSha ([string]$st.core_sha256) 'settings core_sha256 restored to v1'
+        $leftovers = @(Get-ChildItem -LiteralPath $fx.InstallDir -Force -Directory | Where-Object { $_.Name -like '.staging-*' -or $_.Name -like '.backup-*' })
+        Assert-Equal 0 $leftovers.Count 'staging and backup dirs cleaned after verified rollback'
+    }
+}
+
+Invoke-TestCase 'ServiceSetup: transient start failure rolls back and persistent rollback failure reports partial state' {
+    $fx = New-ServiceTestFixture 'start-fail' 'v1'
+    $r1 = Invoke-ServiceSetup $fx 'Install'
+    Assert-Equal 0 $r1.ExitCode $r1.StdOut
+    $oldSvcSha = Get-Sha256Hex (Join-Path $fx.InstallDir 'gpui-proxy-service.exe')
+    Set-ServiceFixtureBinaries $fx 'v2'
+    Set-MockServiceState $fx @{ failStartOnce = $true }
+    $r2 = Invoke-ServiceSetup $fx 'Upgrade'
+    Assert-Equal 41 $r2.ExitCode "start-once failure should roll back with exit 41: $($r2.StdOut) $($r2.Json.message)"
+    Assert-True ([bool]$r2.Json.rolledBack) 'rollback verified after start failure'
+    Assert-Equal $oldSvcSha (Get-Sha256Hex (Join-Path $fx.InstallDir 'gpui-proxy-service.exe')) 'old binary restored after failed start'
+    Assert-Equal 'Running' ([string]$r2.Mock.state) 'old service running again after rollback'
+
+    $fx2 = New-ServiceTestFixture 'partial-state' 'v1'
+    $p1 = Invoke-ServiceSetup $fx2 'Install'
+    Assert-Equal 0 $p1.ExitCode $p1.StdOut
+    Set-ServiceFixtureBinaries $fx2 'v2'
+    Set-MockServiceState $fx2 @{ failRollbackRestore = $true }
+    $p2 = Invoke-ServiceSetup $fx2 'Upgrade' @('-FailAt', 'AfterBinaryCommit')
+    Assert-Equal 42 $p2.ExitCode "failed rollback must exit 42 (partial), got $($p2.ExitCode)"
+    Assert-Equal 'partial' $p2.Json.status 'partial status reported'
+    Assert-True ([bool]$p2.Json.partialInstall -and -not [bool]$p2.Json.rolledBack) 'partialInstall=true and rolledBack=false never hidden'
+    Assert-True ($null -ne $p2.Json.recoveryBackupDir -and (Test-Path -LiteralPath ([string]$p2.Json.recoveryBackupDir))) 'recovery backup retained and reported for manual recovery'
+    Assert-True ($p2.Json.message -match 'rollback was NOT fully verified') 'partial message explicitly warns rollback not verified'
+}
+
+Invoke-TestCase 'ServiceSetup: stop failure leaves prior binaries intact and reports no-change state' {
+    $fx = New-ServiceTestFixture 'stop-fail' 'v1'
+    $r1 = Invoke-ServiceSetup $fx 'Install'
+    Assert-Equal 0 $r1.ExitCode $r1.StdOut
+    $oldSvcSha = Get-Sha256Hex (Join-Path $fx.InstallDir 'gpui-proxy-service.exe')
+    Set-ServiceFixtureBinaries $fx 'v2'
+    Set-MockServiceState $fx @{ failStop = $true }
+    $r2 = Invoke-ServiceSetup $fx 'Upgrade'
+    Assert-Equal 30 $r2.ExitCode 'stop failure exits 30 before binary commit'
+    Assert-Equal 'failed_no_change' $r2.Json.status 'stop failure status failed_no_change'
+    Assert-Equal $oldSvcSha (Get-Sha256Hex (Join-Path $fx.InstallDir 'gpui-proxy-service.exe')) 'prior service binary untouched after stop failure'
+    Assert-True ([bool]$r2.Json.serviceInstalled) 'service still reported installed'
+}
+
+Invoke-TestCase 'ServiceSetup: Uninstall stops, removes SCM/binaries, preserves runtime by default' {
+    $fx = New-ServiceTestFixture 'uninstall-ok' 'v1'
+    $r1 = Invoke-ServiceSetup $fx 'Install'
+    Assert-Equal 0 $r1.ExitCode $r1.StdOut
+    $r2 = Invoke-ServiceSetup $fx 'Uninstall'
+    Assert-Equal 0 $r2.ExitCode "Uninstall failed: $($r2.StdOut)"
+    Assert-Equal 'uninstalled' $r2.Json.status 'uninstalled status'
+    Assert-True (-not [bool]$r2.Json.serviceInstalled -and -not [bool]$r2.Json.serviceRunning -and -not [bool]$r2.Mock.exists) 'service absent in SCM and result flags false'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fx.InstallDir 'gpui-proxy-service.exe')) -and -not (Test-Path -LiteralPath (Join-Path $fx.InstallDir 'mihomo.exe'))) 'fixed ProgramFiles binaries removed'
+    Assert-True ([bool]$r2.Json.serviceDataPreserved -and (Test-Path -LiteralPath (Join-Path $fx.DataDir 'settings.json'))) 'service settings/runtime preserved by default'
+    Assert-True ([bool]$r2.Json.userDataPreserved) 'user data preserved flag true'
+}
+
+Invoke-TestCase 'ServiceSetup: Uninstall stop failure and deletion-pending never claim complete success' {
+    $fxStop = New-ServiceTestFixture 'uninstall-stopfail' 'v1'
+    Assert-Equal 0 (Invoke-ServiceSetup $fxStop 'Install').ExitCode 'seed install ok'
+    Set-MockServiceState $fxStop @{ failStop = $true }
+    $rStop = Invoke-ServiceSetup $fxStop 'Uninstall'
+    Assert-Equal 50 $rStop.ExitCode 'stop failure during uninstall exits 50'
+    Assert-True ([bool]$rStop.Json.serviceInstalled -and [bool]$rStop.Json.serviceRunning) 'service truthfully reported still installed/running'
+    Assert-True (Test-Path -LiteralPath (Join-Path $fxStop.InstallDir 'gpui-proxy-service.exe')) 'binaries not removed when service failed to stop'
+    Assert-True ($rStop.Json.message -match 'remains installed') 'message states service remains installed'
+
+    $fxDel = New-ServiceTestFixture 'uninstall-delpend' 'v1'
+    Assert-Equal 0 (Invoke-ServiceSetup $fxDel 'Install').ExitCode 'seed install ok'
+    Set-MockServiceState $fxDel @{ failDeletePending = $true }
+    $rDel = Invoke-ServiceSetup $fxDel 'Uninstall'
+    Assert-Equal 53 $rDel.ExitCode 'deletion-pending uninstall exits non-zero 53, never 0'
+    Assert-Equal 'deletion_pending' $rDel.Json.status 'status deletion_pending'
+    Assert-True ([bool]$rDel.Json.serviceInstalled -and [bool]$rDel.Json.deletionPending) 'serviceInstalled and deletionPending truthfully reported'
+    Assert-True (Test-Path -LiteralPath (Join-Path $fxDel.InstallDir 'gpui-proxy-service.exe')) 'binaries retained while SCM deletion still pending'
+}
+
+Invoke-TestCase 'ServiceSetup: Uninstall refuses foreign SCM path or type and leaves service and files untouched' {
+    $fx = New-ServiceTestFixture 'uninstall-foreign' 'v1'
+    New-Item -ItemType Directory -Force -Path $fx.InstallDir | Out-Null
+    $tSvc = Join-Path $fx.InstallDir 'gpui-proxy-service.exe'
+    $tCore = Join-Path $fx.InstallDir 'mihomo.exe'
+    [IO.File]::WriteAllBytes($tSvc, [Text.Encoding]::UTF8.GetBytes('MZ preexisting service marker'))
+    [IO.File]::WriteAllBytes($tCore, [Text.Encoding]::UTF8.GetBytes('MZ preexisting core marker'))
+    $svcHashBefore = Get-Sha256Hex $tSvc
+    $coreHashBefore = Get-Sha256Hex $tCore
+    $expectedFixedQuoted = '"' + $tSvc + '"'
+
+    $foreignBin = '"C:\foreign\other-service.exe"'
+    Set-MockServiceState $fx @{ exists = $true; binaryPath = $foreignBin; serviceType = 16; startType = 2; state = 'Running'; processId = 999 } | Out-Null
+    $r1 = Invoke-ServiceSetup $fx 'Uninstall'
+    Assert-Equal 21 $r1.ExitCode "foreign binaryPath uninstall must exit 21, got $($r1.ExitCode)"
+    Assert-True ([bool]$r1.Json.refusedForeignRegistration -and -not [bool]$r1.Json.binariesRemoved) 'result explicitly flags refused foreign registration and binariesRemoved=false'
+    Assert-Equal $foreignBin ([string]$r1.Mock.binaryPath) 'foreign SCM binaryPath unchanged'
+    Assert-Equal 'Running' ([string]$r1.Mock.state) 'foreign running service was never stopped'
+    Assert-True ([bool]$r1.Mock.exists -and [bool]$r1.Json.serviceInstalled) 'foreign SCM entry still installed'
+    Assert-Equal $svcHashBefore (Get-Sha256Hex $tSvc) 'target service binary file untouched on foreign refusal'
+    Assert-Equal $coreHashBefore (Get-Sha256Hex $tCore) 'target core binary file untouched on foreign refusal'
+
+    # Correct fixed path but wrong (non-OWN_PROCESS) ServiceType must also be refused before stop/delete.
+    Set-MockServiceState $fx @{ exists = $true; binaryPath = $expectedFixedQuoted; serviceType = 32; state = 'Running' } | Out-Null
+    $r2 = Invoke-ServiceSetup $fx 'Uninstall'
+    Assert-Equal 21 $r2.ExitCode 'non-OWN_PROCESS serviceType uninstall refused with exit 21'
+    Assert-Equal 'Running' ([string]$r2.Mock.state) 'wrong-type running service was not stopped'
+    Assert-Equal 32 ([int]$r2.Mock.serviceType) 'wrong-type SCM serviceType untouched'
+    Assert-Equal $svcHashBefore (Get-Sha256Hex $tSvc) 'binaries still untouched on type-mismatch refusal'
+}
+
+Invoke-TestCase 'ServiceSetup: fresh Install and Repair never trust unprotected or reparse preseeded settings SID' {
+    $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $attackerSid = 'S-1-5-21-111-222-333-1001'
+    Assert-True ($curSid -ne $attackerSid) 'test user SID differs from attacker SID'
+    $attackerSettings = [ordered]@{ version = 1; authorized_user_sid = $attackerSid; service_version = '0.1.0'; core_sha256 = $null } | ConvertTo-Json -Compress
+
+    # 1. Fresh Install with pre-existing unprotected settings.json must derive SID, never trust file SID.
+    $fxFresh = New-ServiceTestFixture 'sid-fresh-preseed' 'v1'
+    New-Item -ItemType Directory -Force -Path $fxFresh.DataDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fxFresh.DataDir 'settings.json'), $attackerSettings, (New-Object Text.UTF8Encoding($false)))
+    $rf = Invoke-ServiceSetup $fxFresh 'Install' @() $true
+    Assert-Equal 0 $rf.ExitCode "fresh Install failed: $($rf.StdOut) $($rf.Json.message)"
+    $stF = Get-Content -LiteralPath (Join-Path $fxFresh.DataDir 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Equal $curSid ([string]$stF.authorized_user_sid) 'fresh Install used derived SID rather than preseeded SID'
+    Assert-True ([string]$stF.authorized_user_sid -ne $attackerSid) 'fresh Install did not authorize preseed attacker SID'
+
+    # 2. Repair on UNPROTECTED pre-existing settings.json (inherited DACL) must not preserve its SID.
+    $fxRep = New-ServiceTestFixture 'sid-repair-unprotected' 'v1'
+    New-Item -ItemType Directory -Force -Path $fxRep.DataDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $fxRep.DataDir 'settings.json'), $attackerSettings, (New-Object Text.UTF8Encoding($false)))
+    $rr = Invoke-ServiceSetup $fxRep 'Repair' @() $true
+    Assert-Equal 0 $rr.ExitCode "Repair over unprotected preseed failed: $($rr.StdOut) $($rr.Json.message)"
+    $stR = Get-Content -LiteralPath (Join-Path $fxRep.DataDir 'settings.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Equal $curSid ([string]$stR.authorized_user_sid) 'Repair rejected SID from unprotected settings and derived current user SID'
+    Assert-True ([string]$stR.authorized_user_sid -ne $attackerSid) 'unprotected preseed SID not preserved by Repair'
+
+    # 3. Reparse point (directory junction, no elevation needed) preseeded on data path must fail closed.
+    $fxRepPt = New-ServiceTestFixture 'sid-repair-junction' 'v1'
+    $externalDir = Join-Path $fxRepPt.Base 'external-untrusted-store'
+    New-Item -ItemType Directory -Force -Path $externalDir | Out-Null
+    $extSettings = Join-Path $externalDir 'settings.json'
+    [IO.File]::WriteAllText($extSettings, $attackerSettings, (New-Object Text.UTF8Encoding($false)))
+    $extBefore = [Convert]::ToBase64String([IO.File]::ReadAllBytes($extSettings))
+    New-Item -ItemType Directory -Force -Path (Join-Path $fxRepPt.PD 'gpui-proxy') | Out-Null
+    New-Item -ItemType Junction -Path $fxRepPt.DataDir -Value $externalDir | Out-Null
+    $rj = Invoke-ServiceSetup $fxRepPt 'Repair' @() $true
+    Assert-True ($rj.ExitCode -ne 0) "junction/reparse preseed must fail closed (got exit $($rj.ExitCode))"
+    $extAfter = [Convert]::ToBase64String([IO.File]::ReadAllBytes($extSettings))
+    Assert-Equal $extBefore $extAfter 'external settings behind junction never modified'
+    Assert-True ($rj.Json.message -match 'Reparse point' -or $rj.StdOut -match 'Reparse point') 'failure reason identifies reparse point rejection'
+}
+
 if ($resolvedMakensis -and $resolvedCore) {
+    $stubServiceExe = Join-Path $script:TempRoot 'stub-service-input\gpui-proxy-service.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stubServiceExe) | Out-Null
+    [System.IO.File]::WriteAllBytes($stubServiceExe, [byte[]](0x4D, 0x5A, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56))
+
+    Invoke-TestCase 'PackageScript: missing -ServiceBinaryPath fails specific validation without emitting installers or success metadata' {
+        $missingSvc = Join-Path $script:TempRoot 'does-not-exist-service.exe'
+        $outMiss = Join-Path $script:TempRoot 'missing-service-out'
+        $stubApp2 = Join-Path $script:TempRoot 'stub-app-for-missing-svc\gpui-proxy.exe'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stubApp2) | Out-Null
+        [IO.File]::WriteAllBytes($stubApp2, [byte[]](0x4D, 0x5A, 0x41, 0x42, 0x43, 0x44))
+        Assert-True (Test-Path -LiteralPath $stubApp2 -PathType Leaf) 'app binary fixture exists before invoking package.ps1'
+        $rMiss = Invoke-ChildScript $packageScript @('-Offline', '-BinaryPath', $stubApp2, '-ServiceBinaryPath', $missingSvc, '-CoreDir', $resolvedCore, '-OutputDir', $outMiss, '-MakensisPath', $resolvedMakensis) -TimeoutSec 120
+        Assert-True ($rMiss.ExitCode -ne 0) 'missing service binary must fail packaging'
+        Assert-True ($rMiss.StdErr -match 'ServiceBinaryPath not found' -and $rMiss.StdErr -notmatch '-BinaryPath not found') "expected explicit ServiceBinaryPath validation error, got stderr=$($rMiss.StdErr) stdout=$($rMiss.StdOut)"
+        Assert-True ($rMiss.StdOut -notmatch 'PACKAGE_BUILD_OK') 'no PACKAGE_BUILD_OK marker printed for missing service binary'
+        Assert-Equal 0 (@(Get-ChildItem -LiteralPath $outMiss -Filter '*.exe' -File -ErrorAction SilentlyContinue)).Count 'no installer emitted when service binary missing'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outMiss 'build-info.json'))) 'no build-info.json on failed package'
+    }
+
     Invoke-TestCase 'PackageBuild: end-to-end offline build, verification and metadata in temp output dir' {
         $outDir = Join-Path $script:TempRoot 'e2e output with spaces'
         $testApp = Join-Path $script:TempRoot 'stub-app\gpui-proxy.exe'
@@ -598,7 +1166,7 @@ if ($resolvedMakensis -and $resolvedCore) {
         [System.IO.File]::WriteAllBytes($testApp, [byte[]](0x4D, 0x5A, 0, 0))
 
         $r = Invoke-ChildScript $packageScript @(
-            '-Offline', '-BinaryPath', $testApp, '-CoreDir', $resolvedCore, '-OutputDir', $outDir,
+            '-Offline', '-BinaryPath', $testApp, '-ServiceBinaryPath', $stubServiceExe, '-CoreDir', $resolvedCore, '-OutputDir', $outDir,
             '-MakensisPath', $resolvedMakensis, '-Version', '0.1.0'
         ) -TimeoutSec 300
         Assert-Equal 0 $r.ExitCode "package build failed: $($r.StdOut) $($r.StdErr)"
@@ -614,12 +1182,25 @@ if ($resolvedMakensis -and $resolvedCore) {
         Assert-Equal (Get-Sha256Hex $testApp) $info.bundledSha256.'gpui-proxy.exe' 'bundled gpui-proxy hash recorded matches input'
         Assert-Equal (Get-Sha256Hex (Join-Path $resolvedCore 'mihomo.exe')) $info.bundledSha256.'mihomo.exe' 'bundled mihomo hash matches verified source'
 
+        $svcInstallerFile = Join-Path $outDir 'gpui-proxy-service-setup.exe'
+        Assert-Equal 'gpui-proxy-service-setup.exe' ([string]$info.serviceInstallerFile) 'service installer filename recorded beside main installer'
+        Assert-True (Test-Path -LiteralPath $svcInstallerFile -PathType Leaf) 'gpui-proxy-service-setup.exe emitted into OutputDir'
+        Assert-Equal $info.serviceInstallerSha256 (Get-Sha256Hex $svcInstallerFile) 'service installer sha256 matches build-info.json'
+        Assert-Equal (Get-Sha256Hex $stubServiceExe) $info.serviceBundledSha256.'gpui-proxy-service.exe' 'bundled service binary hash recorded matches input'
+        Assert-Equal (Get-Sha256Hex (Join-Path $resolvedCore 'mihomo.exe')) $info.serviceBundledSha256.'mihomo.exe' 'service manifest core hash matches verified core'
+        $svcManifest = Get-Content -LiteralPath (Join-Path $outDir 'service-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Equal (Get-Sha256Hex (Join-Path $resolvedCore 'mihomo.exe')) ([string]$svcManifest.pinnedCoreSha256) 'service manifest pinnedCoreSha256 matches verified core pin'
+
         $sumsText = Get-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Raw
-        Assert-True ($sumsText.Contains($info.installerSha256)) 'SHA256SUMS.txt contains installer hash'
+        Assert-True ($sumsText.Contains($info.installerSha256) -and $sumsText.Contains($info.serviceInstallerSha256)) 'SHA256SUMS.txt contains both installer hashes'
 
         $v = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $installerFile, '-OutputDir', $outDir) -TimeoutSec 60
         Assert-Equal 0 $v.ExitCode "VerifyOnly failed: $($v.StdOut) $($v.StdErr)"
         Assert-True ($v.StdOut -match 'PACKAGE_VERIFY_OK') 'PACKAGE_VERIFY_OK marker printed'
+
+        $vSvc = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $svcInstallerFile, '-OutputDir', $outDir) -TimeoutSec 60
+        Assert-Equal 0 $vSvc.ExitCode "Service VerifyOnly failed: $($vSvc.StdOut) $($vSvc.StdErr)"
+        Assert-True ($vSvc.StdOut -match 'PACKAGE_VERIFY_OK') 'service installer passes VerifyOnly hash check'
 
         # Corrupt one byte of an installer copy and verify -VerifyOnly rejects it via build-info hash mismatch.
         $vCorruptDir = Join-Path $script:TempRoot 'corrupt-verify-dir'
@@ -658,7 +1239,7 @@ if ($resolvedMakensis -and $resolvedCore) {
         $outDir = Join-Path $script:TempRoot 'oversize-out'
         $testApp = Join-Path $script:TempRoot 'stub-app\gpui-proxy.exe'
         $r = Invoke-ChildScript $packageScript @(
-            '-Offline', '-BinaryPath', $testApp, '-CoreDir', $bigCore, '-OutputDir', $outDir,
+            '-Offline', '-BinaryPath', $testApp, '-ServiceBinaryPath', $stubServiceExe, '-CoreDir', $bigCore, '-OutputDir', $outDir,
             '-MakensisPath', $resolvedMakensis
         ) -TimeoutSec 300
         Assert-True ($r.ExitCode -ne 0) 'oversized installer must fail build'
