@@ -7,6 +7,8 @@ use serde::Deserializer;
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
+use crate::framing::MAX_CANONICAL_REQUEST_PREFIX_BYTES;
+
 pub(crate) fn check_no_duplicate_keys(payload: &[u8]) -> Result<(), serde_json::Error> {
     let mut de = serde_json::Deserializer::from_slice(payload);
     de.deserialize_any(NoDupCheckVisitor)?;
@@ -240,7 +242,7 @@ fn read_prefix_string(
     Err(PrefixCheck::NeedMore)
 }
 
-fn canonical_prefix_inner(b: &[u8]) -> Result<String, PrefixCheck> {
+fn canonical_prefix_inner(b: &[u8]) -> Result<(String, usize), PrefixCheck> {
     let mut i = 0usize;
     skip_json_ws(b, &mut i);
     expect_lit(
@@ -296,12 +298,27 @@ fn canonical_prefix_inner(b: &[u8]) -> Result<String, PrefixCheck> {
             "type tag must contain only ASCII alphanumeric or '_' characters",
         ));
     }
-    String::from_utf8(ty_bytes).map_err(|_| PrefixCheck::Invalid("type tag must be valid ASCII"))
+    let ty = String::from_utf8(ty_bytes)
+        .map_err(|_| PrefixCheck::Invalid("type tag must be valid ASCII"))?;
+    Ok((ty, i))
 }
 
 pub(crate) fn check_canonical_prefix(bytes: &[u8]) -> PrefixCheck {
     match canonical_prefix_inner(bytes) {
-        Ok(ty) => PrefixCheck::Complete(ty),
+        Ok((ty, end_pos)) => {
+            if end_pos > MAX_CANONICAL_REQUEST_PREFIX_BYTES {
+                PrefixCheck::Invalid(
+                    "canonical request_id/type prefix exceeds MAX_CANONICAL_REQUEST_PREFIX_BYTES",
+                )
+            } else {
+                PrefixCheck::Complete(ty)
+            }
+        }
+        Err(PrefixCheck::NeedMore) if bytes.len() >= MAX_CANONICAL_REQUEST_PREFIX_BYTES => {
+            PrefixCheck::Invalid(
+                "canonical request_id/type prefix exceeds MAX_CANONICAL_REQUEST_PREFIX_BYTES",
+            )
+        }
         Err(reason) => reason,
     }
 }

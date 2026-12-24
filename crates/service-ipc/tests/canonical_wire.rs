@@ -181,7 +181,10 @@ fn reordered_and_late_type_rejected_sync_and_incremental_with_dedicated_error() 
     let mut framed = (late_type.len() as u32).to_le_bytes().to_vec();
     framed.extend_from_slice(late_type.as_bytes());
     let mut dec = FrameDecoder::config();
-    dec.push(&framed).unwrap();
+    assert!(matches!(
+        dec.push(&framed),
+        Err(FrameError::NonCanonicalFieldOrder(_))
+    ));
     assert!(matches!(
         dec.next_request(),
         Err(FrameError::NonCanonicalFieldOrder(_))
@@ -297,8 +300,11 @@ fn duplicate_type_in_both_orders_rejected_across_apis() {
             );
 
             let mut dec = FrameDecoder::config();
-            dec.push(&framed).unwrap();
-            assert!(dec.next_request().is_err(), "incremental accepted: {raw}");
+            let push_err = dec.push(&framed).is_err();
+            assert!(
+                push_err || dec.next_request().is_err(),
+                "incremental accepted: {raw}"
+            );
         }
     });
 }

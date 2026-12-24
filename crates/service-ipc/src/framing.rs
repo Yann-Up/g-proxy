@@ -10,11 +10,14 @@
 //! JSON whitespace is allowed around tokens. All request decoders enforce this order so the
 //! 64 KiB normal vs 32 MiB config class is known before large allocations; violations return
 //! `FrameError::NonCanonicalFieldOrder` rather than silently applying a guessed size class.
+//! The canonical prefix (up to the end of the `type` value) is capped at
+//! `MAX_CANONICAL_REQUEST_PREFIX_BYTES` (1024 bytes) identically in sync, async and incremental APIs.
 
 use std::fmt;
 use std::io;
 use std::time::Duration;
 
+use serde::Deserializer as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -351,14 +354,105 @@ fn decode_framed_normal(frame: &[u8]) -> Result<&[u8], FrameError> {
     Ok(&frame[LENGTH_PREFIX_BYTES..])
 }
 
-/// Incremental length-prefixed frame decoder with bounded buffer and fallible ingestion. `push`
-/// validates buffered capacity and any complete length prefix before committing bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlyScan {
+    Clean,
+    Failed,
+}
+
+// MapAccess::Error is generic over serde::de::Error; serde_json renders Category::Eof with this prefix.
+fn is_serde_json_eof<E: fmt::Display>(e: &E) -> bool {
+    e.to_string().starts_with("EOF while parsing")
+}
+
+fn scan_early_top_level(bytes: &[u8]) -> Result<(), FrameError> {
+    struct ScanVisitor<'a>(&'a mut EarlyScan);
+
+    impl<'de> serde::de::Visitor<'de> for ScanVisitor<'_> {
+        type Value = ();
+
+        fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt.write_str("JSON object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                match map.next_key::<String>() {
+                    Ok(None) => {
+                        *self.0 = EarlyScan::Clean;
+                        return Ok(());
+                    }
+                    Ok(Some(key)) => {
+                        if !seen.insert(key) {
+                            *self.0 = EarlyScan::Failed;
+                            return Ok(());
+                        }
+                    }
+                    Err(e) => {
+                        if !is_serde_json_eof(&e) {
+                            *self.0 = EarlyScan::Failed;
+                        }
+                        return Ok(());
+                    }
+                }
+                match map.next_value::<serde::de::IgnoredAny>() {
+                    Ok(_) => continue,
+                    Err(e) => {
+                        if !is_serde_json_eof(&e) {
+                            *self.0 = EarlyScan::Failed;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut outcome = EarlyScan::Clean;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let _ = de.deserialize_map(ScanVisitor(&mut outcome));
+    if outcome == EarlyScan::Failed {
+        Err(FrameError::InvalidSchema { line: 0, column: 0 })
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartialRequestPrefix {
+    Incomplete,
+    Classified { limit: usize },
+}
+
+fn assess_partial_request_prefix(payload: &[u8]) -> Result<PartialRequestPrefix, FrameError> {
+    match crate::strict_json::check_canonical_prefix(payload) {
+        crate::strict_json::PrefixCheck::Invalid(reason) => {
+            Err(FrameError::NonCanonicalFieldOrder(reason))
+        }
+        crate::strict_json::PrefixCheck::NeedMore => Ok(PartialRequestPrefix::Incomplete),
+        crate::strict_json::PrefixCheck::Complete(ty) => {
+            scan_early_top_level(payload)?;
+            Ok(PartialRequestPrefix::Classified {
+                limit: command_type_frame_limit(&ty),
+            })
+        }
+    }
+}
+
+/// Incremental length-prefixed frame decoder for requests with bounded buffer and fail-fast prefix
+/// validation. `push` and `next_request` validate the canonical request_id/type prefix, per-class
+/// frame limit and early duplicate keys on partial bytes before full body buffering or cloning.
+/// Errors are sticky; create a new decoder for a fresh connection. Use `for_server_frames` for raw
+/// response/event frames without request-prefix validation.
 #[derive(Debug, Clone)]
 pub struct FrameDecoder {
     buffer: Vec<u8>,
     consumed: usize,
     max_frame_bytes: usize,
     max_buffered_bytes: usize,
+    validate_requests: bool,
+    sticky_error: Option<FrameError>,
 }
 
 impl FrameDecoder {
@@ -369,6 +463,15 @@ impl FrameDecoder {
             consumed: 0,
             max_frame_bytes,
             max_buffered_bytes: max_frame_bytes + LENGTH_PREFIX_BYTES,
+            validate_requests: true,
+            sticky_error: None,
+        }
+    }
+
+    pub fn for_server_frames(max_frame_bytes: usize) -> Self {
+        Self {
+            validate_requests: false,
+            ..Self::new(max_frame_bytes)
         }
     }
 
@@ -397,7 +500,45 @@ impl FrameDecoder {
         self.max_buffered_bytes
     }
 
+    fn check_front_request(&mut self) -> Result<(), FrameError> {
+        if let Some(err) = &self.sticky_error {
+            return Err(err.clone());
+        }
+        if !self.validate_requests {
+            return Ok(());
+        }
+        let check: Result<(), FrameError> = (|| {
+            let unconsumed = &self.buffer[self.consumed..];
+            if unconsumed.len() < LENGTH_PREFIX_BYTES {
+                return Ok(());
+            }
+            let declared = decode_length_prefix(&unconsumed[..4], self.max_frame_bytes)?;
+            let payload_end = unconsumed.len().min(LENGTH_PREFIX_BYTES + declared);
+            let partial_payload = &unconsumed[LENGTH_PREFIX_BYTES..payload_end];
+            match assess_partial_request_prefix(partial_payload)? {
+                PartialRequestPrefix::Incomplete => Ok(()),
+                PartialRequestPrefix::Classified { limit } => {
+                    if declared > limit {
+                        Err(FrameError::FrameTooLarge {
+                            size: declared,
+                            limit,
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        })();
+        if let Err(ref err) = check {
+            self.sticky_error = Some(err.clone());
+        }
+        check
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
+        if let Some(err) = &self.sticky_error {
+            return Err(err.clone());
+        }
         if self.consumed == self.buffer.len() {
             self.buffer.clear();
             self.consumed = 0;
@@ -424,6 +565,10 @@ impl FrameDecoder {
             self.buffer.truncate(old_len);
             return Err(err);
         }
+        if let Err(err) = self.check_front_request() {
+            self.buffer.truncate(old_len);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -445,9 +590,10 @@ impl FrameDecoder {
         Ok(Some(payload))
     }
 
-    /// Extracts the next complete request and enforces the canonical request_id/type prefix and
-    /// per-class size limits via `decode_request_payload`.
+    /// Extracts the next complete request after fail-fast partial prefix/class validation, then
+    /// enforces full canonical prefix and schema checks via `decode_request_payload`.
     pub fn next_request(&mut self) -> Result<Option<ServiceRequest>, FrameError> {
+        self.check_front_request()?;
         match self.next_payload()? {
             Some(payload) => decode_request_payload(&payload).map(Some),
             None => Ok(None),
@@ -614,10 +760,11 @@ pub async fn read_response<R: AsyncRead + Unpin>(
     decode_response_payload(&payload)
 }
 
-/// Canonical type-first request reader: reads `request_id` then `type` (before any command payload
-/// field) from a bounded prefix probe to select the 64 KiB normal or 32 MiB config limit before
-/// allocating or reading the full payload. Non-canonical prefixes return `NonCanonicalFieldOrder`;
-/// oversized non-config frames return `FrameTooLarge` after the small prefix probe only.
+/// Canonical type-first request reader: validates `request_id` then `type` (within the shared
+/// `MAX_CANONICAL_REQUEST_PREFIX_BYTES` bound) from a bounded probe to select the 64 KiB normal or
+/// 32 MiB config limit before allocating or reading the full payload, and fails fast on early
+/// duplicate keys visible in the probe. Non-canonical prefixes return `NonCanonicalFieldOrder`;
+/// oversized frames for their class return `FrameTooLarge` after the small prefix probe only.
 pub async fn read_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
@@ -626,13 +773,10 @@ pub async fn read_request<R: AsyncRead + Unpin>(
         let prefix = read_length_prefix_bytes(reader).await?;
         let declared = decode_length_prefix(&prefix, MAX_CONFIG_FRAME_BYTES)?;
         let mut probe: Vec<u8> = Vec::new();
-        let command_type = loop {
-            match crate::strict_json::check_canonical_prefix(&probe) {
-                crate::strict_json::PrefixCheck::Complete(ty) => break ty,
-                crate::strict_json::PrefixCheck::Invalid(reason) => {
-                    return Err(FrameError::NonCanonicalFieldOrder(reason));
-                }
-                crate::strict_json::PrefixCheck::NeedMore => {
+        let limit = loop {
+            match assess_partial_request_prefix(&probe)? {
+                PartialRequestPrefix::Classified { limit } => break limit,
+                PartialRequestPrefix::Incomplete => {
                     if probe.len() >= MAX_CANONICAL_REQUEST_PREFIX_BYTES
                         || probe.len() >= declared as usize
                     {
@@ -641,9 +785,9 @@ pub async fn read_request<R: AsyncRead + Unpin>(
                         ));
                     }
                     let want = (MAX_CANONICAL_REQUEST_PREFIX_BYTES - probe.len())
-                        .min(4096)
+                        .min(1024)
                         .min(declared as usize - probe.len());
-                    let mut chunk = [0u8; 4096];
+                    let mut chunk = [0u8; 1024];
                     let n = reader.read(&mut chunk[..want]).await.map_err(|e| {
                         if e.kind() == io::ErrorKind::UnexpectedEof {
                             FrameError::TruncatedFrame
@@ -662,7 +806,6 @@ pub async fn read_request<R: AsyncRead + Unpin>(
             }
         };
 
-        let limit = command_type_frame_limit(&command_type);
         if declared as usize > limit {
             return Err(FrameError::FrameTooLarge {
                 size: declared as usize,
