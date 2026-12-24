@@ -583,16 +583,17 @@ fn make_env(initial: ProxySnapshot, core_running: bool) -> TestEnv {
 
 fn actor_options(env: &TestEnv) -> AppActorOptions {
     let core = env.core.clone();
-    AppActorOptions {
+    let mut opts = AppActorOptions {
         paths: Some(env.paths.clone()),
         command_capacity: 64,
         event_capacity: 64,
         ..AppActorOptions::default()
-    }
-    .with_sysproxy_backend(env.proxy.clone())
-    .with_core_factory_for_test(move |_paths, _settings, _opts| {
-        Ok(Box::new(core.clone()) as Box<dyn crate::backend::CoreBackend>)
-    })
+    };
+    opts.download_options.allow_private_addresses = true;
+    opts.with_sysproxy_backend(env.proxy.clone())
+        .with_core_factory_for_test(move |_paths, _settings, _opts| {
+            Ok(Box::new(core.clone()) as Box<dyn crate::backend::CoreBackend>)
+        })
 }
 
 impl AppActorOptions {
@@ -790,7 +791,7 @@ async fn queued_selection_coalesces_and_superseded_completions_are_explicit() {
         group: "Proxy".into(),
         node: "DIRECT".into(),
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(wait_until(|| handle.queued_command_count() >= 1, 2000).await);
     let s3 = handle.try_submit(AppCommand::SelectNode {
         group: "Proxy".into(),
         node: "NodeB".into(),
@@ -887,6 +888,13 @@ async fn stale_selection_and_old_generation_events_ignored() {
         Some("NodeA")
     );
 
+    let sentinel = || CoreRuntimeEvent {
+        core_generation: gen2,
+        kind: CoreRuntimeEventKind::StateChanged(CoreState::Running {
+            core_generation: gen2.to_string(),
+        }),
+    };
+    let rev_before = handle.snapshot().revision;
     let stale_crashed = CoreRuntimeEvent {
         core_generation: gen1,
         kind: CoreRuntimeEventKind::Crashed {
@@ -900,7 +908,14 @@ async fn stale_selection_and_old_generation_events_ignored() {
         .event_tx
         .try_send(stale_crashed)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    env.core
+        .shared
+        .lock()
+        .unwrap()
+        .event_tx
+        .try_send(sentinel())
+        .unwrap();
+    assert!(wait_until(|| handle.snapshot().revision >= rev_before + 2, 2000).await);
 
     let snap = handle.snapshot();
     assert_eq!(snap.core.state, CoreLifecycleState::Running);
@@ -914,6 +929,7 @@ async fn stale_selection_and_old_generation_events_ignored() {
             .is_none_or(|n| !n.message.contains("stale crash"))
     );
 
+    let rev_before_exit = handle.snapshot().revision;
     env.core
         .shared
         .lock()
@@ -924,7 +940,14 @@ async fn stale_selection_and_old_generation_events_ignored() {
             kind: CoreRuntimeEventKind::Exited { code: Some(1) },
         })
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    env.core
+        .shared
+        .lock()
+        .unwrap()
+        .event_tx
+        .try_send(sentinel())
+        .unwrap();
+    assert!(wait_until(|| handle.snapshot().revision >= rev_before_exit + 2, 2000).await);
     assert_eq!(handle.snapshot().core.state, CoreLifecycleState::Running);
     handle.shutdown().await.unwrap();
 }
@@ -1845,7 +1868,7 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
         )));
     let h1 = handle.clone();
     let t1 = tokio::spawn(async move { h1.set_mode(ProxyMode::Global).await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(wait_until(|| handle.queued_command_count() >= 1, 2000).await);
     let h2 = handle.clone();
     let t2 = tokio::spawn(async move { h2.set_mode(ProxyMode::Direct).await });
     let r1 = t1.await.unwrap();
@@ -1876,7 +1899,7 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
     assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight >= 1, 2000).await);
     let h3 = handle.clone();
     let t3 = tokio::spawn(async move { h3.set_mode(ProxyMode::Global).await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(wait_until(|| handle.queued_command_count() >= 1, 2000).await);
     let h4 = handle.clone();
     let t4 = tokio::spawn(async move { h4.set_mode(ProxyMode::Direct).await });
     assert!(t3.await.unwrap().is_ok());
@@ -1906,7 +1929,7 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
         )));
     let hn1 = handle.clone();
     let tn1 = tokio::spawn(async move { hn1.select_node("Proxy", "DIRECT").await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(wait_until(|| handle.queued_command_count() >= 1, 2000).await);
     let hn2 = handle.clone();
     let tn2 = tokio::spawn(async move { hn2.select_node("Proxy", "NodeB").await });
     let sr1 = tn1.await.unwrap().unwrap_err();
@@ -1926,7 +1949,7 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
     assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight >= 1, 2000).await);
     let hn3 = handle.clone();
     let tn3 = tokio::spawn(async move { hn3.select_node("Proxy", "DIRECT").await });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(wait_until(|| handle.queued_command_count() >= 1, 2000).await);
     let hn4 = handle.clone();
     let tn4 = tokio::spawn(async move { hn4.select_node("Proxy", "NodeB").await });
     let sel1 = tn3.await.unwrap().unwrap();
@@ -2266,4 +2289,108 @@ async fn clean_exit_false_when_last_exit_clean_write_fails_and_retry_succeeds() 
         serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
             .unwrap();
     assert_eq!(main_after["last_exit_clean"], Value::Bool(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn select_node_rejects_stale_selection_seq_without_switching_mihomo() {
+    let env = make_env(original_proxy_snapshot(), true);
+    env.core.set_running_gen(Uuid::new_v4());
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let s_high = handle.try_submit_selection_seq("Proxy", "NodeB", 20);
+    let c_high = tokio::time::timeout(Duration::from_secs(5), s_high)
+        .await
+        .expect("high selection completes");
+    assert!(
+        c_high.result.is_ok(),
+        "unexpected result: {:?}",
+        c_high.result
+    );
+
+    let s_low = handle.try_submit_selection_seq("Proxy", "NodeA", 10);
+    let c_low = tokio::time::timeout(Duration::from_secs(5), s_low)
+        .await
+        .expect("stale selection completes");
+    let err = c_low.result.unwrap_err();
+    assert_eq!(err.kind, AppErrorKind::SelectionFailed);
+
+    {
+        let g = env.core.shared.lock().unwrap();
+        assert_eq!(
+            g.switch_calls,
+            vec![("Proxy".to_string(), "NodeB".to_string())],
+            "stale selection_seq must never reach mihomo switch_node"
+        );
+        let info = g.proxies.proxies.get("Proxy").unwrap();
+        assert_eq!(info.now.as_deref(), Some("NodeB"));
+    }
+    let snap = handle.snapshot();
+    let group = snap.proxies.find_group("Proxy").unwrap();
+    assert_eq!(group.selected.as_deref(), Some("NodeB"));
+    assert_eq!(group.selection_seq, 20);
+    assert!(!snap.busy.selecting_groups.contains("Proxy"));
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profiles_atomic_write_preserves_valid_bak_and_never_writes_corrupt_backup() {
+    use core_manager::atomic_write::{atomic_write_bytes, backup_path};
+    use core_manager::profile::{ProfileStore, ProfilesFile};
+
+    let env = make_env(original_proxy_snapshot(), true);
+    let server = LocalSubServer::start(200, proxies_yaml("First")).await;
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let added = handle
+        .add_subscription(&server.url, Some("Main".into()), true)
+        .await
+        .unwrap();
+    let url2 = format!("http://127.0.0.1:{}/second", server.url_port());
+    let added2 = handle
+        .add_subscription(&url2, Some("Second".into()), false)
+        .await
+        .unwrap();
+
+    handle
+        .delete_subscription(&added2.profile_id)
+        .await
+        .unwrap();
+    let main_path = env.paths.profiles_json();
+    let bak_path = backup_path(&main_path);
+    let main_after_del: ProfilesFile =
+        serde_json::from_slice(&std::fs::read(&main_path).unwrap()).unwrap();
+    let bak_after_del: ProfilesFile =
+        serde_json::from_slice(&std::fs::read(&bak_path).unwrap()).unwrap();
+    assert_eq!(main_after_del.profiles.len(), 1);
+    assert_eq!(bak_after_del.profiles.len(), 2);
+
+    let mut valid_prev = serde_json::to_vec_pretty(&main_after_del).unwrap();
+    valid_prev.push(b'\n');
+    atomic_write_bytes(&bak_path, &valid_prev).unwrap();
+    std::fs::write(&main_path, b"{ torn main json without close").unwrap();
+
+    handle
+        .set_subscription_auto_update(&added.profile_id, false)
+        .await
+        .unwrap();
+
+    let bak_bytes = std::fs::read(&bak_path).unwrap();
+    assert_ne!(bak_bytes, b"{ torn main json without close");
+    let _: ProfilesFile = serde_json::from_slice(&bak_bytes).unwrap();
+    let main_now: ProfilesFile =
+        serde_json::from_slice(&std::fs::read(&main_path).unwrap()).unwrap();
+    assert!(!main_now.profiles[0].auto_update);
+    assert_eq!(
+        ProfileStore::new(env.paths.root())
+            .load_profiles()
+            .unwrap()
+            .profiles
+            .len(),
+        1
+    );
+
+    handle.shutdown().await.unwrap();
 }

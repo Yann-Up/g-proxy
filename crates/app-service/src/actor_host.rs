@@ -60,10 +60,11 @@ impl ActorState {
     }
 
     fn clear_host_switch(&mut self) -> Result<(), AppError> {
-        self.persist_host_switch_disk(None)?;
+        let persist_res = self.persist_host_switch_disk(None);
         self.host_switch = None;
         self.snapshot.host_switch = None;
-        Ok(())
+        self.snapshot.tun.switching = false;
+        persist_res
     }
 
     fn set_switch_phase(&mut self, phase: HostSwitchPhase) -> Result<(), AppError> {
@@ -433,9 +434,7 @@ impl ActorState {
                 }
             }
             Err(err) => {
-                if was_connected || was_active_service {
-                    self.service_status_cache = self.service_status_cache.clone();
-                }
+                self.service_status_cache = None;
                 self.record_service_disconnected(&err.message);
                 self.snapshot.service.reconnecting = was_connected || was_active_service;
                 self.snapshot.service.connection = if self.snapshot.service.reconnecting {
@@ -650,27 +649,34 @@ impl ActorState {
             }
         } else {
             self.host_ownership_unconfirmed = false;
-            if let Some(st) = self.service_status_cache.clone() {
-                let service_active = st.desired_running
+            let service_active = self.service_status_cache.as_ref().is_some_and(|st| {
+                st.desired_running
                     || matches!(
                         st.state,
                         ServiceCoreState::Starting
                             | ServiceCoreState::Running
                             | ServiceCoreState::Restarting
-                    );
-                if service_active || tun_enabled_setting(&self.settings) {
-                    self.adopt_service_host_fail_closed(st).await?;
-                } else {
-                    if let Some(local) = self.local_core.clone() {
-                        self.install_local_backend_arc(local);
-                    } else {
-                        self.ensure_core_backend()?;
-                    }
-                }
-            } else if self.active_host == HostKind::Service
-                && let Some(local) = self.local_core.clone()
+                    )
+            });
+            if let Some(st) = self.service_status_cache.clone()
+                && (service_active || tun_enabled_setting(&self.settings))
             {
-                self.install_local_backend_arc(local);
+                self.adopt_service_host_fail_closed(st).await?;
+            } else if self.active_host == HostKind::Local {
+                if let Some(local) = self.local_core.clone() {
+                    self.install_local_backend_arc(local);
+                } else {
+                    self.ensure_core_backend()?;
+                }
+            } else {
+                self.active_host = HostKind::Local;
+                self.core = None;
+                self.core_events_rx = None;
+                if let Some(local) = self.local_core.clone() {
+                    self.install_local_backend_arc(local);
+                } else {
+                    self.ensure_core_backend()?;
+                }
             }
             self.refresh_host_snapshots();
             self.publish();
@@ -860,18 +866,26 @@ impl ActorState {
         self.build_local_backend()
     }
 
+    pub(super) fn apply_local_metadata_policy(&self, opts: &mut SupervisorOptions) {
+        use core_manager::CommittedMetadataHost;
+        if self.active_host == HostKind::Service {
+            opts.metadata_host = CommittedMetadataHost::Service;
+            opts.reconcile_local_metadata_on_init = false;
+        } else {
+            opts.metadata_host = CommittedMetadataHost::Local;
+            opts.reconcile_local_metadata_on_init =
+                self.host_switch.is_none() && !self.host_ownership_unconfirmed;
+        }
+    }
+
     fn build_local_backend(&self) -> Result<Arc<dyn CoreBackend>, AppError> {
         let secret = self.settings.controller_secret.clone();
         let settings = self
             .settings_store
             .load()
             .map_err(|e| AppError::from_store(&e, &secret))?;
-        let core_path = self
-            .options
-            .core_path
-            .as_ref()
-            .map(|p| make_absolute(p))
-            .unwrap_or_else(|| resolve_core_path(None, &settings, &self.paths));
+        let core_path =
+            resolve_core_path(self.options.core_path.as_deref(), &settings, &self.paths);
         let mut sup_options = match &self.options.supervisor_options {
             Some(template) => {
                 let mut opts = template.clone();
@@ -881,6 +895,7 @@ impl ActorState {
             None => SupervisorOptions::new(core_path, settings.clone()),
         };
         sup_options.settings = settings.clone();
+        self.apply_local_metadata_policy(&mut sup_options);
         let built: Result<Box<dyn CoreBackend>, AppError> = match &self.options.core_factory {
             Some(factory) => factory(&self.paths, settings, &sup_options),
             None => SupervisorCoreBackend::new(&self.paths, sup_options)
@@ -1262,22 +1277,13 @@ impl ActorState {
             if target_host == HostKind::Service
                 && self.active_host == HostKind::Service
                 && tun_enabled_setting(&self.settings)
+                && let Ok(st) = self.fetch_service_status_once().await
+                && st.state == ServiceCoreState::Running
             {
-                if let Ok(st) = self.fetch_service_status_once().await
-                    && st.state == ServiceCoreState::Running
-                {
-                    self.install_service_backend(st)?;
-                    self.refresh_host_snapshots();
-                    self.publish();
-                    return Ok(());
-                }
-                if self
-                    .service_status_cache
-                    .as_ref()
-                    .is_some_and(|s| s.state == ServiceCoreState::Running)
-                {
-                    return Ok(());
-                }
+                self.install_service_backend(st)?;
+                self.refresh_host_snapshots();
+                self.publish();
+                return Ok(());
             }
         }
 
@@ -1317,6 +1323,7 @@ impl ActorState {
             return Ok(());
         }
 
+        self.cancel_active_auto_refresh();
         let from_host = if target_host == HostKind::Service {
             HostKind::Local
         } else {
@@ -1546,78 +1553,83 @@ impl ActorState {
 
         let mut join = tokio::spawn(async move { client.start_core(command).await });
         let deadline = TokioInstant::now() + self.options.host_switch_timeout;
-        let start_result: Result<service_ipc::StartCoreResult, AppError> = loop {
-            let status = self.fetch_service_status_once().await;
-            if let Ok(st) = &status
-                && (st.pid.is_some() || st.state == ServiceCoreState::Running)
-                && self
-                    .host_switch
-                    .as_ref()
-                    .map(|r| r.phase.order())
-                    .unwrap_or(0)
-                    < HostSwitchPhase::TargetStarted.order()
-            {
-                self.set_switch_phase(HostSwitchPhase::TargetStarted)?;
-            }
-
-            if join.is_finished() {
-                if self
-                    .host_switch
-                    .as_ref()
-                    .map(|r| r.phase.order())
-                    .unwrap_or(0)
-                    < HostSwitchPhase::TargetStarted.order()
-                {
-                    let confirmed = match &status {
-                        Ok(st) => st.pid.is_some() || st.state == ServiceCoreState::Running,
-                        Err(_) => false,
-                    };
-                    if !confirmed {
-                        break Err(AppError::new(
+        let start_result: Result<service_ipc::StartCoreResult, AppError> = 'wait: loop {
+            tokio::select! {
+                biased;
+                res = &mut join => {
+                    break 'wait res
+                        .map_err(|e| {
+                            AppError::new(
+                                AppErrorKind::HostSwitchFailed,
+                                format!("service start task failed: {e}"),
+                            )
+                        })?
+                        .map_err(|e| AppError::from_service_api(AppErrorKind::HostSwitchFailed, &e));
+                }
+                _ = tokio::time::sleep(self.switch_poll_interval()) => {
+                    if TokioInstant::now() >= deadline {
+                        join.abort();
+                        let _ = tokio::time::timeout(Duration::from_secs(1), &mut join).await;
+                        break 'wait Err(AppError::new(
                             AppErrorKind::HostSwitchFailed,
-                            "service target finished without a confirmed running process",
+                            "timed out waiting for service target core commit",
                         ));
                     }
-                    self.set_switch_phase(HostSwitchPhase::TargetStarted)?;
+                    if let Ok(st) = self.fetch_service_status_once().await
+                        && (st.pid.is_some() || st.state == ServiceCoreState::Running)
+                        && self
+                            .host_switch
+                            .as_ref()
+                            .map(|r| r.phase.order())
+                            .unwrap_or(0)
+                            < HostSwitchPhase::TargetStarted.order()
+                    {
+                        self.set_switch_phase(HostSwitchPhase::TargetStarted)?;
+                    }
                 }
-                break (&mut join)
-                    .await
-                    .map_err(|e| {
-                        AppError::new(
-                            AppErrorKind::HostSwitchFailed,
-                            format!("service start task failed: {e}"),
-                        )
-                    })?
-                    .map_err(|e| AppError::from_service_api(AppErrorKind::HostSwitchFailed, &e));
             }
-
-            if TokioInstant::now() >= deadline {
-                join.abort();
-                break Err(AppError::new(
-                    AppErrorKind::HostSwitchFailed,
-                    "timed out waiting for service target core commit",
-                ));
-            }
-            tokio::time::sleep(self.switch_poll_interval()).await;
         };
         let start_result = start_result?;
-        let st = match self.fetch_service_status_once().await {
-            Ok(st) => st,
-            Err(_) => self.service_status_cache.clone().ok_or_else(|| {
-                AppError::new(
-                    AppErrorKind::HostSwitchFailed,
-                    "service status unavailable after target start",
-                )
-            })?,
-        };
-        if !is_service_tun_running(&st)
-            || st.active_config_generation != Some(start_result.config_generation)
+        if self
+            .host_switch
+            .as_ref()
+            .map(|r| r.phase.order())
+            .unwrap_or(0)
+            < HostSwitchPhase::TargetStarted.order()
         {
-            return Err(AppError::new(
-                AppErrorKind::HostSwitchFailed,
-                "service target did not verify Running with the committed config generation",
-            ));
+            self.set_switch_phase(HostSwitchPhase::TargetStarted)?;
         }
+        let verify_budget = self
+            .options
+            .host_switch_timeout
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(200));
+        let verify_deadline = TokioInstant::now() + verify_budget;
+        let st = loop {
+            match self.fetch_service_status_once().await {
+                Ok(st)
+                    if is_service_tun_running(&st)
+                        && st.active_config_generation == Some(start_result.config_generation) =>
+                {
+                    break st;
+                }
+                Ok(_) => {
+                    if TokioInstant::now() >= verify_deadline {
+                        return Err(AppError::new(
+                            AppErrorKind::HostSwitchFailed,
+                            "service target did not verify Running with the committed config generation",
+                        ));
+                    }
+                    tokio::time::sleep(self.switch_poll_interval()).await;
+                }
+                Err(err) => {
+                    if TokioInstant::now() >= verify_deadline {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(self.switch_poll_interval()).await;
+                }
+            }
+        };
         Ok(st)
     }
 }
@@ -1633,58 +1645,59 @@ impl ActorState {
             tokio::spawn(async move { backend.start(input).await })
         };
         let deadline = TokioInstant::now() + self.options.host_switch_timeout;
-        let start_result: Result<CoreStatus, AppError> = loop {
-            let status = backend.status();
-            if status.pid.is_some()
-                && self
-                    .host_switch
-                    .as_ref()
-                    .map(|r| r.phase.order())
-                    .unwrap_or(0)
-                    < HostSwitchPhase::TargetStarted.order()
-            {
-                self.set_switch_phase(HostSwitchPhase::TargetStarted)?;
-            }
-            if join.is_finished() {
-                let status_after = backend.status();
-                if self
-                    .host_switch
-                    .as_ref()
-                    .map(|r| r.phase.order())
-                    .unwrap_or(0)
-                    < HostSwitchPhase::TargetStarted.order()
-                {
-                    if status_after.pid.is_none()
-                        && !matches!(status_after.state, CoreState::Running { .. })
-                    {
-                        break Err(AppError::new(
+        let start_result: Result<CoreStatus, AppError> = 'wait: loop {
+            tokio::select! {
+                biased;
+                res = &mut join => {
+                    break 'wait res
+                        .map_err(|e| {
+                            AppError::new(
+                                AppErrorKind::HostSwitchFailed,
+                                format!("local start task failed: {e}"),
+                            )
+                        })?
+                        .map_err(|e| {
+                            AppError::from_supervisor(&e, &self.settings.controller_secret)
+                        });
+                }
+                _ = tokio::time::sleep(self.switch_poll_interval()) => {
+                    if TokioInstant::now() >= deadline {
+                        join.abort();
+                        let _ = join.await;
+                        let stop_budget = self
+                            .options
+                            .host_switch_timeout
+                            .min(Duration::from_secs(2));
+                        let _ = tokio::time::timeout(stop_budget, backend.stop()).await;
+                        break 'wait Err(AppError::new(
                             AppErrorKind::HostSwitchFailed,
-                            "local target finished without a confirmed process",
+                            "timed out waiting for local target core commit",
                         ));
                     }
-                    self.set_switch_phase(HostSwitchPhase::TargetStarted)?;
+                    let status = backend.status();
+                    if status.pid.is_some()
+                        && self
+                            .host_switch
+                            .as_ref()
+                            .map(|r| r.phase.order())
+                            .unwrap_or(0)
+                            < HostSwitchPhase::TargetStarted.order()
+                    {
+                        self.set_switch_phase(HostSwitchPhase::TargetStarted)?;
+                    }
                 }
-                break (&mut join)
-                    .await
-                    .map_err(|e| {
-                        AppError::new(
-                            AppErrorKind::HostSwitchFailed,
-                            format!("local start task failed: {e}"),
-                        )
-                    })?
-                    .map_err(|e| AppError::from_supervisor(&e, &self.settings.controller_secret));
             }
-            if TokioInstant::now() >= deadline {
-                join.abort();
-                let _ = tokio::time::timeout(Duration::from_secs(10), backend.stop()).await;
-                break Err(AppError::new(
-                    AppErrorKind::HostSwitchFailed,
-                    "timed out waiting for local target core commit",
-                ));
-            }
-            tokio::time::sleep(self.switch_poll_interval()).await;
         };
         let status = start_result?;
+        if self
+            .host_switch
+            .as_ref()
+            .map(|r| r.phase.order())
+            .unwrap_or(0)
+            < HostSwitchPhase::TargetStarted.order()
+        {
+            self.set_switch_phase(HostSwitchPhase::TargetStarted)?;
+        }
         if !matches!(status.state, CoreState::Running { .. }) {
             return Err(AppError::new(
                 AppErrorKind::HostSwitchFailed,
@@ -1773,7 +1786,19 @@ impl ActorState {
         local_temp: Option<Arc<dyn CoreBackend>>,
     ) -> Result<(), AppError> {
         if record.to_host == HostKind::Service {
-            self.confirm_service_stopped(true).await?;
+            if let Err(stop_err) = self.confirm_service_stopped(true).await {
+                if self.fetch_service_status_once().await.is_err() {
+                    return self
+                        .rollback_from_service_unreachable(
+                            record,
+                            &reason,
+                            &stop_err,
+                            record.phase == HostSwitchPhase::Prepared,
+                        )
+                        .await;
+                }
+                return Err(stop_err);
+            }
             let local = match self.local_core.clone() {
                 Some(l) => l,
                 None => self.build_local_backend()?,
@@ -1863,7 +1888,19 @@ impl ActorState {
         {
             let _ = tokio::time::timeout(Duration::from_secs(10), temp.stop()).await;
         }
-        let st = self.query_and_record_service_status(false).await?;
+        let st = match self.query_and_record_service_status(false).await {
+            Ok(st) => st,
+            Err(status_err) => {
+                return self
+                    .rollback_to_local_with_service_unreachable(
+                        record,
+                        &reason,
+                        &status_err,
+                        local_temp,
+                    )
+                    .await;
+            }
+        };
         if record.phase == HostSwitchPhase::Prepared && is_service_tun_running(&st) {
             if let Some(temp) = &local_temp
                 && !matches!(temp.status().state, CoreState::Stopped)
@@ -1907,7 +1944,16 @@ impl ActorState {
             return Ok(());
         }
 
-        self.confirm_service_stopped(true).await?;
+        if let Err(stop_err) = self.confirm_service_stopped(true).await {
+            if self.fetch_service_status_once().await.is_err() {
+                return self
+                    .rollback_to_local_with_service_unreachable(
+                        record, &reason, &stop_err, local_temp,
+                    )
+                    .await;
+            }
+            return Err(stop_err);
+        }
         let local = match local_temp {
             Some(temp) => temp,
             None => self.local_backend_handle()?,
@@ -1958,6 +2004,85 @@ impl ActorState {
                     .await
             }
         }
+    }
+
+    async fn rollback_from_service_unreachable(
+        &mut self,
+        record: &HostSwitchRecord,
+        reason: &AppError,
+        service_err: &AppError,
+        local_untouched: bool,
+    ) -> Result<(), AppError> {
+        let detail = format!(
+            "{}; service unreachable during compensation ({}); host_switch cleared and safe state restored",
+            reason.message, service_err.message
+        );
+        if local_untouched {
+            if let Some(local) = self.local_core.clone() {
+                self.install_local_backend_arc(local);
+            } else {
+                self.active_host = HostKind::Local;
+            }
+        } else {
+            if let Some(local) = self.local_core.clone() {
+                let _ = self
+                    .stop_local_with_budget(Duration::from_millis(500))
+                    .await;
+                let _ = self.close_system_proxy_with_retries().await;
+                self.install_local_backend_arc(local);
+            } else {
+                self.active_host = HostKind::Local;
+                self.core = None;
+            }
+            self.snapshot.proxies = ProxiesSnapshot::default();
+        }
+        self.reload_settings_best_effort();
+        if let Err(err) = self.clear_host_switch() {
+            self.record_recoverable_error(&err, Some(record.to_host));
+        }
+        self.record_recoverable_error(&AppError::new(reason.kind, detail), Some(record.to_host));
+        self.reconcile_streams_and_polling().await;
+        self.refresh_settings_snapshot();
+        self.refresh_sysproxy_snapshot();
+        self.refresh_host_snapshots();
+        self.publish();
+        Ok(())
+    }
+
+    async fn rollback_to_local_with_service_unreachable(
+        &mut self,
+        record: &HostSwitchRecord,
+        reason: &AppError,
+        service_err: &AppError,
+        local_temp: Option<Arc<dyn CoreBackend>>,
+    ) -> Result<(), AppError> {
+        if let Some(temp) = &local_temp
+            && !matches!(temp.status().state, CoreState::Stopped)
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), temp.stop()).await;
+        }
+        if let Ok(local) = self.local_backend_handle() {
+            self.install_local_backend_arc(local);
+        } else {
+            self.active_host = HostKind::Local;
+            self.core = None;
+        }
+        self.host_ownership_unconfirmed = self.service_installed;
+        self.snapshot.proxies = ProxiesSnapshot::default();
+        let detail = format!(
+            "{}; service unreachable during rollback ({}); host_switch cleared, local core kept stopped and system proxy guarded until service status confirmed",
+            reason.message, service_err.message
+        );
+        if let Err(err) = self.clear_host_switch() {
+            self.record_recoverable_error(&err, Some(record.to_host));
+        }
+        self.record_recoverable_error(&AppError::new(reason.kind, detail), Some(record.to_host));
+        self.reconcile_streams_and_polling().await;
+        self.refresh_settings_snapshot();
+        self.refresh_sysproxy_snapshot();
+        self.refresh_host_snapshots();
+        self.publish();
+        Ok(())
     }
 
     async fn enter_safe_stopped(
@@ -2215,11 +2340,7 @@ impl ActorState {
                     self.host_ownership_unconfirmed = false;
                 }
                 Err(err) => {
-                    if allow_switch_local_restore
-                        && self.service_status_cache.as_ref().is_some_and(|s| {
-                            s.state == ServiceCoreState::Stopped && !s.desired_running
-                        })
-                    {
+                    if allow_switch_local_restore && self.scm_service_stopped_hint() {
                         return Ok(());
                     }
                     return Err(AppError::new(
@@ -2446,7 +2567,9 @@ impl ActorState {
         self.next_poll_at = None;
         self.next_auto_refresh_at = None;
         self.cancel_active_poll();
+        self.cancel_active_auto_refresh();
         self.snapshot.visibility.connection_polling = false;
+        self.shutdown_saved_streams = Some(self.streams_rt.enabled_config());
         self.streams_rt
             .stop_all(crate::snapshot::StreamConnectionStatus::Cancelled);
         for kind in StreamKind::ALL {

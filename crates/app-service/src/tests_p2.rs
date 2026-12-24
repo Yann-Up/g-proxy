@@ -316,6 +316,15 @@ async fn wait_for<F: Fn() -> bool>(desc: &str, timeout: Duration, pred: F) {
     panic!("timed out waiting for {desc}");
 }
 
+async fn assert_condition_never<F: Fn() -> bool>(desc: &str, window: Duration, pred: F) {
+    let deadline = tokio::time::Instant::now() + window;
+    while tokio::time::Instant::now() < deadline {
+        assert!(!pred(), "condition became true during window: {desc}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!pred(), "condition became true at window end: {desc}");
+}
+
 #[derive(Clone)]
 struct MemSysproxy {
     current: Arc<Mutex<ProxySnapshot>>,
@@ -1020,6 +1029,7 @@ impl P2Env {
         opts.log_flush_interval = Duration::from_millis(40);
         opts.auto_refresh_initial_delay = Duration::from_secs(30);
         opts.fail_next_settings_save = self.fail_settings_save.clone();
+        opts.download_options.allow_private_addresses = true;
         opts.core_factory = Some(Arc::new(move |_paths, _settings, sup_opts| {
             paths_record
                 .lock()
@@ -1077,17 +1087,26 @@ fn visibility_gates_connection_polling_and_bounds_and_close() {
             })
             .await;
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(env.core.shared.lock().unwrap().conn_calls, 0);
-        assert!(!handle.snapshot().visibility.connection_polling);
+        assert_condition_never(
+            "no polling while both hidden",
+            Duration::from_millis(150),
+            || {
+                env.core.shared.lock().unwrap().conn_calls > 0
+                    || handle.snapshot().visibility.connection_polling
+            },
+        )
+        .await;
 
         handle.set_connections_page_visible(true).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            env.core.shared.lock().unwrap().conn_calls,
-            0,
-            "page visible alone must not poll while window hidden"
-        );
+        assert_condition_never(
+            "page visible alone must not poll while window hidden",
+            Duration::from_millis(150),
+            || {
+                env.core.shared.lock().unwrap().conn_calls > 0
+                    || handle.snapshot().visibility.connection_polling
+            },
+        )
+        .await;
 
         let v = handle.set_window_visible(true).await.unwrap();
         assert!(v.connection_polling && v.window_visible && v.connections_page_visible);
@@ -1148,9 +1167,15 @@ fn visibility_gates_connection_polling_and_bounds_and_close() {
         );
         let calls_hidden = env.core.shared.lock().unwrap().conn_calls;
         let polls_hidden = v.polls_completed;
-        tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(env.core.shared.lock().unwrap().conn_calls, calls_hidden);
-        assert_eq!(handle.snapshot().visibility.polls_completed, polls_hidden);
+        assert_condition_never(
+            "no polls while window hidden",
+            Duration::from_millis(180),
+            || {
+                env.core.shared.lock().unwrap().conn_calls != calls_hidden
+                    || handle.snapshot().visibility.polls_completed != polls_hidden
+            },
+        )
+        .await;
 
         handle.set_window_visible(true).await.unwrap();
         wait_for(
@@ -1161,11 +1186,12 @@ fn visibility_gates_connection_polling_and_bounds_and_close() {
         .await;
         handle.set_connections_page_visible(false).await.unwrap();
         let calls_page_hidden = env.core.shared.lock().unwrap().conn_calls;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert_eq!(
-            env.core.shared.lock().unwrap().conn_calls,
-            calls_page_hidden
-        );
+        assert_condition_never(
+            "no polls while page hidden",
+            Duration::from_millis(150),
+            || env.core.shared.lock().unwrap().conn_calls != calls_page_hidden,
+        )
+        .await;
 
         handle.shutdown().await.unwrap();
     });
@@ -1249,7 +1275,19 @@ fn streams_coalesce_bound_logs_and_account_drops() {
         let t_tx = &t_conns[0];
         for i in 0..80u32 {
             ws_send(t_tx, format!("{{\"up\": {i}, \"down\": {}}}", i * 2)).await;
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            let expected_up = i as f64;
+            wait_for(
+                "traffic pump recorded frame sample",
+                Duration::from_secs(3),
+                || {
+                    handle
+                        .traffic_snapshot()
+                        .samples
+                        .last()
+                        .is_some_and(|sample| sample.0 == expected_up)
+                },
+            )
+            .await;
         }
         wait_for("traffic latest sample 79", Duration::from_secs(3), || {
             handle.traffic_snapshot().up == 79 && handle.traffic_snapshot().samples.len() == 60
@@ -1629,12 +1667,12 @@ fn scheduler_uses_persisted_intervals_and_refreshes_due_profile_serially() {
                 .active_revision
                 .as_deref()
         );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        assert_eq!(
-            sub_server.hits(),
-            hits_after_first,
-            "no repeat refresh while interval not elapsed"
-        );
+        assert_condition_never(
+            "no repeat refresh while interval not elapsed",
+            Duration::from_millis(250),
+            || sub_server.hits() != hits_after_first,
+        )
+        .await;
         assert_eq!(
             sub_server.max_in_flight(),
             1,
@@ -1680,12 +1718,12 @@ fn scheduler_flags_active_revision_commit_failure_and_backoff() {
             })
             .await;
 
-        tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(
-            sub_server.hits(),
-            1,
-            "auto_update=false profile must not auto refresh"
-        );
+        assert_condition_never(
+            "auto_update=false profile must not auto refresh",
+            Duration::from_millis(200),
+            || sub_server.hits() != 1,
+        )
+        .await;
 
         handle
             .update_settings(SettingsPatch {
@@ -1704,12 +1742,12 @@ fn scheduler_flags_active_revision_commit_failure_and_backoff() {
             || !handle.snapshot().auto_update.enabled,
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(180)).await;
-        assert_eq!(
-            sub_server.hits(),
-            1,
-            "global auto_update_subscriptions=false must disable scheduler"
-        );
+        assert_condition_never(
+            "global auto_update_subscriptions=false must disable scheduler",
+            Duration::from_millis(200),
+            || sub_server.hits() != 1,
+        )
+        .await;
         assert!(!handle.snapshot().auto_update.enabled);
 
         env.core.shared.lock().unwrap().apply_fail = true;
@@ -1743,12 +1781,12 @@ fn scheduler_flags_active_revision_commit_failure_and_backoff() {
         assert!(handle.snapshot().busy.refreshing_profiles.is_empty());
         assert!(handle.snapshot().auto_update.last_error.is_some());
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(
-            sub_server.hits(),
-            hits_after_fail,
-            "failure backoff must prevent retry storm across ticks"
-        );
+        assert_condition_never(
+            "failure backoff must prevent retry storm across ticks",
+            Duration::from_millis(120),
+            || sub_server.hits() != hits_after_fail,
+        )
+        .await;
 
         env.core.shared.lock().unwrap().apply_fail = false;
         wait_for(
@@ -1788,7 +1826,12 @@ fn duplicate_queued_profile_refreshes_coalesce_and_never_run_concurrently() {
         env.core.shared.lock().unwrap().close_delay_ms = 300;
         let h_slow = handle.clone();
         let slow_cmd = tokio::spawn(async move { h_slow.close_all_connections().await });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_for(
+            "slow close_all command started on actor",
+            Duration::from_secs(2),
+            || env.core.shared.lock().unwrap().close_all_calls >= 1,
+        )
+        .await;
 
         let h_a = handle.clone();
         let pid_a = pid.clone();
@@ -2059,12 +2102,20 @@ fn delayed_poll_is_cancelled_immediately_on_hide_and_generation_change() {
         let v = handle.set_window_visible(false).await.unwrap();
         assert!(!v.connection_polling);
         assert!(!handle.snapshot().visibility.connection_polling);
+        let calls_at_window_hide = env.core.shared.lock().unwrap().conn_calls;
         window_gate.release();
-        tokio::time::sleep(Duration::from_millis(850)).await;
-        let snap = handle.snapshot();
-        assert_eq!(snap.visibility.polls_completed, 0);
-        assert!(snap.connections.connections.is_empty());
-        assert!(snap.connections.core_generation.is_none());
+        assert_condition_never(
+            "cancelled window poll never publishes after release",
+            Duration::from_millis(250),
+            || {
+                let s = handle.snapshot();
+                env.core.shared.lock().unwrap().conn_calls != calls_at_window_hide
+                    || s.visibility.polls_completed != 0
+                    || !s.connections.connections.is_empty()
+                    || s.connections.core_generation.is_some()
+            },
+        )
+        .await;
 
         let page_gate = ConnGate::new();
         env.core.shared.lock().unwrap().conn_gate = Some(page_gate.clone());
@@ -2073,23 +2124,27 @@ fn delayed_poll_is_cancelled_immediately_on_hide_and_generation_change() {
 
         handle.set_connections_page_visible(false).await.unwrap();
         assert!(!handle.snapshot().visibility.connection_polling);
+        let calls_at_page_hide = env.core.shared.lock().unwrap().conn_calls;
         page_gate.release();
-
-        assert_eq!(handle.snapshot().visibility.polls_completed, 0);
-
-        handle.set_connections_visibility(true, true).await.unwrap();
-        let calls_before_gen = env.core.shared.lock().unwrap().conn_calls;
-        wait_for(
-            "poll started before generation change",
-            Duration::from_secs(1),
-            || env.core.shared.lock().unwrap().conn_calls > calls_before_gen,
+        assert_condition_never(
+            "cancelled page poll never publishes after release",
+            Duration::from_millis(250),
+            || {
+                env.core.shared.lock().unwrap().conn_calls != calls_at_page_hide
+                    || handle.snapshot().visibility.polls_completed != 0
+            },
         )
         .await;
+
+        let gen_gate = ConnGate::new();
+        env.core.shared.lock().unwrap().conn_gate = Some(gen_gate.clone());
+        handle.set_connections_visibility(true, true).await.unwrap();
+        gen_gate.wait_started().await;
         let new_gen = Uuid::new_v4();
         env.core.set_running(new_gen, true);
         wait_for(
             "core event handled promptly while poll delayed",
-            Duration::from_secs(1),
+            Duration::from_secs(2),
             || {
                 handle.snapshot().core.core_generation.as_deref()
                     == Some(new_gen.to_string().as_str())
@@ -2097,8 +2152,18 @@ fn delayed_poll_is_cancelled_immediately_on_hide_and_generation_change() {
         )
         .await;
         handle.set_window_visible(false).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        assert_eq!(handle.snapshot().visibility.polls_completed, 0);
+        let calls_after_gen_hide = env.core.shared.lock().unwrap().conn_calls;
+        gen_gate.release();
+        assert_condition_never(
+            "generation change and hide never publish poll results",
+            Duration::from_millis(250),
+            || {
+                env.core.shared.lock().unwrap().conn_calls != calls_after_gen_hide
+                    || handle.snapshot().visibility.polls_completed != 0
+                    || !handle.snapshot().connections.connections.is_empty()
+            },
+        )
+        .await;
 
         handle.shutdown().await.unwrap();
     });
@@ -2231,22 +2296,18 @@ fn stream_notice_epochs_and_queued_reconnect_notices_never_revive_stopped_stream
             handle.snapshot().streams.traffic.status,
             StreamConnectionStatus::Disabled
         );
-        tokio::time::sleep(Duration::from_millis(1400)).await;
-        let snap = handle.snapshot();
-        assert_eq!(
-            snap.streams.traffic.status,
-            StreamConnectionStatus::Disabled
-        );
-        assert!(!snap.streams.traffic.enabled);
-        assert_eq!(
-            handle.traffic_snapshot().status,
-            StreamConnectionStatus::Disabled
-        );
-        assert_eq!(
-            ws.conns_for("/traffic").len(),
-            conns_before_stop,
-            "stopped stream must not reconnect"
-        );
+        assert_condition_never(
+            "stopped stream must not reconnect",
+            Duration::from_millis(1400),
+            || {
+                let snap = handle.snapshot();
+                ws.conns_for("/traffic").len() > conns_before_stop
+                    || snap.streams.traffic.status != StreamConnectionStatus::Disabled
+                    || snap.streams.traffic.enabled
+                    || handle.traffic_snapshot().status != StreamConnectionStatus::Disabled
+            },
+        )
+        .await;
         handle.shutdown().await.unwrap();
     });
 }
@@ -2405,5 +2466,252 @@ fn scheduler_rearms_after_retryable_failed_shutdown_for_due_profile() {
 
         let forced = handle.force_shutdown().await.unwrap();
         assert!(forced.clean_exit || handle.snapshot().phase == ActorPhase::Stopped);
+    });
+}
+
+#[test]
+fn background_auto_refresh_download_runs_off_actor_loop_and_cancels_on_shutdown() {
+    run_rt(|rt| async move {
+        let sub_server = SubHttpServer::spawn().await;
+        let url = sub_server.url("slow-auto-token");
+        let env = P2Env::new(true);
+
+        let handle1 = env.spawn_with(&rt, |_| {}).await;
+        handle1
+            .add_subscription(url, Some("SlowAuto".to_string()), true)
+            .await
+            .unwrap();
+        assert_eq!(sub_server.hits(), 1);
+        assert!(handle1.shutdown().await.unwrap().clean_exit);
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        backdate_last_updated(
+            &env.paths,
+            &env.profiles_file().profiles[0].id,
+            now_secs - 48 * 3600,
+        );
+        env.core.set_running(Uuid::new_v4(), false);
+        sub_server.set_delay(30_000);
+
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.auto_refresh_initial_delay = Duration::from_millis(40);
+                opts.auto_refresh_tick_interval = Duration::from_millis(60);
+            })
+            .await;
+
+        wait_for(
+            "background auto refresh download started",
+            Duration::from_secs(3),
+            || sub_server.hits() >= 2 && handle.snapshot().auto_update.running_profile_id.is_some(),
+        )
+        .await;
+        assert_eq!(
+            handle.snapshot().busy.refreshing_profiles.len(),
+            1,
+            "background download is tracked as refreshing"
+        );
+
+        let ui_cmd = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.set_connections_visibility(true, true),
+        )
+        .await;
+        assert!(
+            ui_cmd.is_ok() && ui_cmd.unwrap().is_ok(),
+            "UI command must not block behind 30s auto refresh download"
+        );
+
+        let report = tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+            .await
+            .expect("shutdown must not block behind 30s download timeout")
+            .unwrap();
+        assert!(report.clean_exit, "shutdown should be clean: {report:?}");
+        assert_eq!(
+            handle.snapshot().auto_update.running_profile_id,
+            None,
+            "cancelled auto refresh must clear running_profile_id"
+        );
+        assert!(handle.snapshot().busy.refreshing_profiles.is_empty());
+    });
+}
+
+#[test]
+fn auto_refresh_tick_respects_persisted_host_switch_lock() {
+    run_rt(|rt| async move {
+        let sub_server = SubHttpServer::spawn().await;
+        let url = sub_server.url("locked-auto-token");
+        let env = P2Env::new(true);
+
+        let handle1 = env.spawn_with(&rt, |_| {}).await;
+        handle1
+            .add_subscription(url, Some("LockedAuto".to_string()), true)
+            .await
+            .unwrap();
+        assert!(handle1.shutdown().await.unwrap().clean_exit);
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        backdate_last_updated(
+            &env.paths,
+            &env.profiles_file().profiles[0].id,
+            now_secs - 48 * 3600,
+        );
+        let base_hits = sub_server.hits();
+
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.auto_refresh_initial_delay = Duration::from_millis(120);
+                opts.auto_refresh_tick_interval = Duration::from_millis(40);
+            })
+            .await;
+
+        let state_path = env.paths.root().join("ui-state.json");
+        let mut map: serde_json::Map<String, Value> =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        map.insert(
+            "host_switch".to_string(),
+            json!({
+                "operation_id": Uuid::new_v4().to_string(),
+                "from_host": "local",
+                "to_host": "service",
+                "phase": "Prepared",
+                "prev_system_proxy_enabled": false,
+            }),
+        );
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec_pretty(&Value::Object(map)).unwrap(),
+        )
+        .unwrap();
+
+        assert_condition_never(
+            "auto refresh must not run while persisted host_switch exists",
+            Duration::from_millis(400),
+            || {
+                sub_server.hits() > base_hits
+                    || handle.snapshot().auto_update.running_profile_id.is_some()
+            },
+        )
+        .await;
+
+        let mut map2: serde_json::Map<String, Value> =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        map2.insert("host_switch".to_string(), Value::Null);
+        std::fs::write(
+            &state_path,
+            serde_json::to_vec_pretty(&Value::Object(map2)).unwrap(),
+        )
+        .unwrap();
+        assert!(handle.shutdown().await.unwrap().clean_exit);
+    });
+}
+
+#[test]
+fn failed_exit_recovery_restores_enabled_live_streams() {
+    run_rt(|rt| async move {
+        let ws = WsTestServer::spawn(P2_SECRET, false).await;
+        let env = P2Env::new(true);
+        env.core.shared.lock().unwrap().ws_port = Some(ws.port);
+        let handle = env.spawn_with(&rt, |_| {}).await;
+
+        handle
+            .start_stream(StreamKind::Traffic, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.snapshot().streams.traffic.status,
+            StreamConnectionStatus::Connected
+        );
+
+        handle.set_system_proxy(true).await.unwrap();
+        {
+            let mut external = env.sysproxy.current.lock().unwrap().clone();
+            external.proxy_server = Some(RegistryValue::RegSz("10.9.8.7:3128".into()));
+            *env.sysproxy.current.lock().unwrap() = external;
+        }
+        let failed = handle.shutdown().await.unwrap();
+        assert!(!failed.clean_exit);
+        assert_eq!(handle.snapshot().phase, ActorPhase::Ready);
+
+        env.core.set_running(Uuid::new_v4(), true);
+        wait_for(
+            "enabled traffic stream reconnects after failed-exit recovery",
+            Duration::from_secs(5),
+            || {
+                handle.snapshot().streams.traffic.status == StreamConnectionStatus::Connected
+                    && handle.snapshot().streams.traffic.enabled
+            },
+        )
+        .await;
+
+        let _ = handle.force_shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn custom_core_path_change_clears_cached_local_core_backend() {
+    run_rt(|rt| async move {
+        let env = P2Env::new(true);
+        let core_a = env.paths.root().join("custom-a-mihomo.exe");
+        let core_b = env.paths.root().join("custom-b-mihomo.exe");
+        std::fs::write(&core_a, b"exe-a").unwrap();
+        std::fs::write(&core_b, b"exe-b").unwrap();
+        let built_paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let bp = built_paths.clone();
+
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.core_path = Some(core_a.clone());
+                opts.core_factory = Some(Arc::new(move |_paths, _settings, sup_opts| {
+                    bp.lock().unwrap().push(sup_opts.core_path.clone());
+                    let core = P2Core::new(Uuid::new_v4(), false);
+                    core.shared.lock().unwrap().status.version =
+                        Some(sup_opts.core_path.to_string_lossy().to_string());
+                    Ok(Box::new(core) as Box<dyn CoreBackend>)
+                }));
+            })
+            .await;
+
+        handle.start_core().await.unwrap();
+        assert!(
+            handle
+                .snapshot()
+                .core
+                .version
+                .as_deref()
+                .is_some_and(|v| v.contains("custom-a-mihomo.exe")),
+            "initial core should use core_a: {:?}",
+            handle.snapshot().core.version
+        );
+        handle.stop_core().await.unwrap();
+
+        handle
+            .set_custom_core_path(Some(core_b.clone()))
+            .await
+            .unwrap();
+        handle.recover_startup().await.unwrap();
+        handle.start_core().await.unwrap();
+        assert!(
+            handle
+                .snapshot()
+                .core
+                .version
+                .as_deref()
+                .is_some_and(|v| v.contains("custom-b-mihomo.exe")),
+            "after custom_core_path change and recover, core must be rebuilt backend for core_b, not stale local_core: {:?}",
+            handle.snapshot().core.version
+        );
+        assert!(
+            built_paths.lock().unwrap().iter().any(|p| p == &core_b),
+            "new custom path must be used to construct backend"
+        );
+
+        handle.shutdown().await.unwrap();
     });
 }
