@@ -14,6 +14,7 @@ use crate::{
     },
     theme,
     tray::AppTray,
+    tun::{self, ElevatedServiceAction, ElevationLauncher, ElevationUiState},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
@@ -43,7 +44,8 @@ gpui_kit::actions!(
         NavRules,
         NavLogs,
         NavSettings,
-        ToggleTrafficPause
+        ToggleTrafficPause,
+        ToggleTun
     ]
 );
 
@@ -473,8 +475,19 @@ pub struct AppView {
     last_notification_seq: u64,
     last_seen_core_state: CoreLifecycleState,
     pub(crate) actor: AppActorHandle,
-    tray: AppTray,
+    pub(crate) tray: AppTray,
+    pub(crate) tun_action_error: Option<String>,
+    pub(crate) tun_confirm_enable: bool,
+    pub(crate) service_guide_open: bool,
+    pub(crate) elevation_confirm: Option<ElevatedServiceAction>,
+    pub(crate) elevation_state: ElevationUiState,
+    pub(crate) elevation_launcher: Arc<dyn ElevationLauncher>,
+    pub(crate) tun_stack_pending: Option<String>,
+    pub(crate) tun_confirm_btn_focus: FocusHandle,
+    pub(crate) elevation_confirm_btn_focus: FocusHandle,
+    pub(crate) service_guide_install_focus: FocusHandle,
     pub(crate) window_handle: AnyWindowHandle,
+    pub(crate) ui_events: async_channel::Sender<UiEvent>,
     pub(crate) url_input: Entity<InputState>,
     name_input: Entity<InputState>,
     search_input: Entity<InputState>,
@@ -483,7 +496,6 @@ pub struct AppView {
     test_url_input: Entity<InputState>,
     bypass_input: Entity<InputState>,
     nav_focus: FocusHandle,
-    ui_events: async_channel::Sender<UiEvent>,
     close_to_tray_flag: Arc<AtomicBool>,
     exit_done_flag: Arc<AtomicBool>,
     _subscriptions: Vec<Subscription>,
@@ -751,6 +763,16 @@ impl AppView {
             last_seen_core_state: initial_core_state,
             actor,
             tray,
+            tun_action_error: None,
+            tun_confirm_enable: false,
+            service_guide_open: false,
+            elevation_confirm: None,
+            elevation_state: ElevationUiState::Idle,
+            elevation_launcher: Arc::new(tun::WindowsElevationLauncher),
+            tun_stack_pending: None,
+            tun_confirm_btn_focus: cx.focus_handle(),
+            elevation_confirm_btn_focus: cx.focus_handle(),
+            service_guide_install_focus: cx.focus_handle(),
             window_handle,
             url_input,
             name_input,
@@ -1076,6 +1098,7 @@ impl AppView {
                 name_input.update(app, |state, cx| state.focus(window, cx));
             });
         }
+        self.apply_tun_snapshot_extras(&snapshot);
         self.snapshot = snapshot;
         if conns_changed {
             self.rebuild_connection_cache();
@@ -1267,6 +1290,15 @@ impl AppView {
         if self.local_busy.contains("core") || self.snapshot.phase != ActorPhase::Ready {
             return;
         }
+        if self.snapshot.host_switch.is_some() || self.snapshot.tun.switching {
+            self.apply_status(
+                "TUN 宿主切换尚未完成，已暂时锁定普通内核启停；请等待切换结束或点击「重试切换 / 对账」"
+                    .to_owned(),
+                NotificationLevel::Warning,
+                cx,
+            );
+            return;
+        }
         self.local_busy.insert("core".to_owned());
         self.pending_core_action = Some(action);
         self.action_error = None;
@@ -1325,6 +1357,16 @@ impl AppView {
 
     pub(crate) fn set_system_proxy(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.local_busy.contains("sysproxy") || self.snapshot.phase != ActorPhase::Ready {
+            return;
+        }
+        if enabled && tun::sysproxy_blocked_by_tun(&self.snapshot) {
+            let message = if let Some(hint) = tun::system_proxy_mutex_hint(&self.snapshot) {
+                format!("系统代理开启未执行：{hint}")
+            } else {
+                "系统代理开启未执行：TUN 或宿主切换状态互斥".to_owned()
+            };
+            self.tun_action_error = Some(message.clone());
+            self.apply_status(message, NotificationLevel::Warning, cx);
             return;
         }
         self.local_busy.insert("sysproxy".to_owned());
@@ -1945,13 +1987,31 @@ impl AppView {
                                     .checked(self.snapshot.system_proxy.enabled)
                                     .small()
                                     .color(rgb(theme::ACCENT))
-                                    .disabled(sysproxy_busy)
-                                    .accessibility_label("切换系统代理")
+                                    .disabled(tun::sysproxy_switch_disabled(
+                                        &self.snapshot,
+                                        sysproxy_busy,
+                                    ))
+                                    .tooltip(
+                                        tun::system_proxy_mutex_hint(&self.snapshot)
+                                            .unwrap_or_else(|| "切换系统代理".to_owned()),
+                                    )
+                                    .accessibility_label(
+                                        if tun::sysproxy_switch_disabled(
+                                            &self.snapshot,
+                                            sysproxy_busy,
+                                        ) && tun::sysproxy_blocked_by_tun(&self.snapshot)
+                                        {
+                                            "系统代理开关已禁用：与 TUN 模式互斥或切换中"
+                                        } else {
+                                            "切换系统代理"
+                                        },
+                                    )
                                     .on_click(cx.listener(|this, checked, _, cx| {
                                         this.set_system_proxy(*checked, cx);
                                     })),
                             ),
                     )
+                    .child(self.render_header_tun_switch(cx))
                     .child(
                         Button::new("minimize-to-tray")
                             .ghost()
@@ -2080,6 +2140,7 @@ impl AppView {
             .gap_4()
             .child(self.render_overview())
             .child(self.render_core_controls(cx))
+            .child(self.render_tun_service_card(cx))
             .child(self.render_mode_bar(cx))
             .child(self.render_nodes(cx))
             .into_any_element()
@@ -2318,7 +2379,9 @@ impl AppView {
     fn core_action_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
         let core_busy = self.local_busy.contains("core") || self.pending_core_action.is_some();
         let running = self.snapshot.core.is_running();
-        let ready = self.snapshot.phase == ActorPhase::Ready;
+        let ready = self.snapshot.phase == ActorPhase::Ready
+            && self.snapshot.host_switch.is_none()
+            && !self.snapshot.tun.switching;
         [
             (CoreAction::Start, "启动内核", true, !running),
             (CoreAction::Stop, "停止内核", false, running),
@@ -3324,7 +3387,6 @@ impl AppView {
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let settings = &self.snapshot.settings;
         let settings_busy = self.settings_busy();
-        let sysproxy_busy = self.local_busy.contains("sysproxy");
 
         v_flex()
             .w_full()
@@ -3503,21 +3565,7 @@ impl AppView {
                 card()
                     .v_flex()
                     .w_full()
-                    .child(setting_row(
-                        "系统代理",
-                        sysproxy_description(&self.snapshot.system_proxy),
-                        Switch::new("settings-system-proxy")
-                            .checked(self.snapshot.system_proxy.enabled)
-                            .small()
-                            .color(rgb(theme::ACCENT))
-                            .disabled(sysproxy_busy)
-                            .accessibility_label("切换设置页系统代理")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.set_system_proxy(*checked, cx);
-                            }))
-                            .into_any_element(),
-                        true,
-                    ))
+                    .children(self.render_settings_tun_rows(cx))
                     .child(setting_row(
                         "自动更新订阅",
                         "按订阅自身的更新间隔后台检查更新",
@@ -3745,9 +3793,18 @@ impl Render for AppView {
         }
 
         div()
+            .id("app-root")
             .relative()
             .size_full()
             .overflow_hidden()
+            .on_key_down({
+                let weak = self.self_weak.clone();
+                move |event: &KeyDownEvent, _, app| {
+                    if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        let _ = weak.update(app, |this, cx| this.handle_tun_escape(cx));
+                    }
+                }
+            })
             .child(
                 v_flex()
                     .size_full()
@@ -3766,6 +3823,7 @@ impl Render for AppView {
                             .min_w_0()
                             .min_h_0()
                             .child(self.render_header(cx))
+                            .when_some(self.render_tun_overlays(cx), |col, el| col.child(el))
                             .child(self.render_content(window, cx)),
                     ),
             )
@@ -3878,7 +3936,7 @@ fn mode_description(mode: ProxyMode) -> &'static str {
     }
 }
 
-fn sysproxy_description(proxy: &gpui_proxy_app_service::SystemProxySnapshot) -> String {
+pub(crate) fn sysproxy_description(proxy: &gpui_proxy_app_service::SystemProxySnapshot) -> String {
     match proxy.ownership {
         SystemProxyOwnership::ExternalModification => {
             "系统代理已被其他程序修改，本应用不会强行覆盖外部设置".to_owned()
@@ -4187,7 +4245,7 @@ pub(crate) fn labeled_input(
         .into_any_element()
 }
 
-fn setting_row(
+pub(crate) fn setting_row(
     title: &'static str,
     description: impl Into<SharedString>,
     control: AnyElement,

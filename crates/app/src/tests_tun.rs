@@ -1,0 +1,790 @@
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gpui_proxy_app_service::{
+    AppActor, AppActorHandle, AppActorOptions, AppErrorKind, AppPaths, AppRuntime, AppSnapshot,
+    CoreLifecycleState, HostKind, HostSwitchPhase, HostSwitchRecord, RecoverableErrorSnapshot,
+    ServiceConnectionState, ServiceInstallRequirement, SettingsPatch, SystemProxyOwnership,
+};
+use gpui_proxy_platform::privilege::ElevationError;
+
+use crate::p2::{MemoryAutoLaunchBackend, MemoryDeepLinkBackend, MemoryProxyBackend};
+use crate::tun::{
+    self, ElevatedServiceAction, ElevationLauncher, ElevationUiState, ScriptedElevationLauncher,
+    WindowsElevationLauncher,
+};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "gpui-proxy-tun-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn unique_pipe_name(tag: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_nanos();
+    format!(
+        r"\\.\pipe\gpui-proxy-tun-{tag}-{}-{nanos}",
+        std::process::id()
+    )
+}
+
+fn free_ports(count: usize) -> Vec<u16> {
+    let mut held = Vec::new();
+    let mut out = Vec::new();
+    while out.len() < count {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        let port = listener.local_addr().unwrap().port();
+        if !out.contains(&port) {
+            out.push(port);
+            held.push(listener);
+        }
+    }
+    out
+}
+
+fn base_actor_options(paths: &AppPaths) -> AppActorOptions {
+    let mut opts = AppActorOptions::default();
+    opts.paths = Some(paths.clone());
+    opts.service_status_timeout = Duration::from_secs(1);
+    opts.host_switch_timeout = Duration::from_secs(30);
+    opts.host_switch_reconcile_timeout = Duration::from_secs(5);
+    opts.with_sysproxy_backend(MemoryProxyBackend::default())
+        .with_auto_launch_backend(MemoryAutoLaunchBackend::default())
+        .with_deep_link_backend(MemoryDeepLinkBackend::default())
+}
+
+fn spawn_ready_actor(label: &str, installed: bool) -> (AppRuntime, AppActorHandle, TempDirGuard) {
+    let tmp = TempDirGuard::new(label);
+    let runtime = AppRuntime::new(2).expect("create runtime");
+    let rt = runtime.handle();
+    let paths = AppPaths::new(tmp.path().join("ui-home"));
+    let mut opts = base_actor_options(&paths)
+        .with_service_installed(installed)
+        .with_service_pipe_name(unique_pipe_name("absent"));
+    opts.service_status_timeout = Duration::from_millis(800);
+    let actor = AppActor::spawn(&rt, opts).expect("spawn actor");
+    (runtime, actor, tmp)
+}
+
+fn base_snapshot() -> AppSnapshot {
+    let tmp = TempDirGuard::new("snap");
+    let runtime = AppRuntime::new(2).unwrap();
+    let rt = runtime.handle();
+    let paths = AppPaths::new(tmp.path().join("ui-home"));
+    let opts = base_actor_options(&paths)
+        .with_service_installed(false)
+        .with_service_pipe_name(unique_pipe_name("snap"));
+    let actor = AppActor::spawn(&rt, opts).unwrap();
+    let snap = actor.snapshot();
+    let _ = rt.tokio_handle().block_on(actor.shutdown());
+    drop(runtime);
+    snap
+}
+
+fn sample_record(phase: HostSwitchPhase, from: HostKind, to: HostKind) -> HostSwitchRecord {
+    HostSwitchRecord {
+        operation_id: "00000000-1111-2222-3333-444444444444".to_owned(),
+        from_host: from,
+        to_host: to,
+        phase,
+        prev_system_proxy_enabled: true,
+    }
+}
+
+#[test]
+fn tun_switch_never_shows_active_before_commit_and_locks_sysproxy() {
+    let mut snap = base_snapshot();
+    snap.service.installed = true;
+    snap.service.install_required = false;
+    snap.service.install_requirement = ServiceInstallRequirement::NotRequired;
+
+    let ordinary = tun::tun_status_presentation(&snap, false);
+    assert!(!ordinary.switch_checked);
+    assert!(!ordinary.switch_disabled);
+    assert_eq!(ordinary.badge_text, "普通本地模式");
+    assert!(!tun::sysproxy_blocked_by_tun(&snap));
+
+    snap.tun.enabled = true;
+    snap.active_host = HostKind::Service;
+    snap.tun.active = false;
+    let pending_flag = tun::tun_status_presentation(&snap, false);
+    assert!(
+        !pending_flag.switch_checked,
+        "never show TUN on from flag alone"
+    );
+    assert_ne!(pending_flag.headline, "TUN 模式已启用并已提交");
+
+    snap.tun.active = true;
+    snap.host_switch = Some(sample_record(
+        HostSwitchPhase::TargetStarted,
+        HostKind::Local,
+        HostKind::Service,
+    ));
+    let mid_commit = tun::tun_status_presentation(&snap, false);
+    assert!(
+        !mid_commit.switch_checked,
+        "uncommitted host_switch must stay off"
+    );
+    assert!(mid_commit.switch_disabled);
+
+    snap.host_switch = None;
+    let committed = tun::tun_status_presentation(&snap, false);
+    assert!(committed.switch_checked);
+    assert!(committed.headline.contains("已提交"));
+    assert_eq!(committed.tone, tun::BannerTone::Success);
+    assert!(tun::sysproxy_switch_disabled(&snap, false));
+    let hint = tun::system_proxy_mutex_hint(&snap).unwrap();
+    assert!(hint.contains("互斥") && hint.contains("HKCU"));
+
+    snap.system_proxy.enabled = true;
+    assert!(
+        !tun::sysproxy_switch_disabled(&snap, false),
+        "user must still be able to switch OFF an anomalous active sysproxy"
+    );
+    assert!(tun::sysproxy_blocked_by_tun(&snap));
+
+    snap.tun.active = false;
+    snap.active_host = HostKind::Local;
+    snap.tun.enabled = false;
+    snap.service.desired_running = true;
+    assert!(
+        tun::sysproxy_blocked_by_tun(&snap),
+        "service desired_running must also hold sysproxy mutex"
+    );
+    snap.service.desired_running = false;
+    snap.service.state = CoreLifecycleState::Running;
+    assert!(tun::sysproxy_blocked_by_tun(&snap));
+}
+
+#[test]
+fn host_switch_phases_render_monotonic_progress_and_honest_labels() {
+    let phases = HostSwitchPhase::ALL;
+    for (idx, phase) in phases.into_iter().enumerate() {
+        let rec = sample_record(phase, HostKind::Local, HostKind::Service);
+        let view = tun::host_switch_progress_presentation(&rec);
+        assert_eq!(view.fraction_num, (idx + 1) as u32);
+        assert_eq!(view.fraction_den, 4);
+        assert!(view.step_label.contains(&format!("{}/4", idx + 1)));
+        assert!(!view.announcement.is_empty());
+        assert!(view.announcement.contains("普通本地") || view.direction.contains("普通本地"));
+        assert!(view.announcement.contains("不会显示 TUN 已启用"));
+
+        let mut snap = base_snapshot();
+        snap.host_switch = Some(rec);
+        snap.tun.switching = true;
+        assert!(tun::tun_switch_disabled(&snap, false));
+        assert!(tun::sysproxy_switch_disabled(&snap, false));
+        assert!(
+            tun::system_proxy_mutex_hint(&snap)
+                .unwrap()
+                .contains("宿主切换进行中")
+        );
+    }
+    let back = tun::host_switch_progress_presentation(&sample_record(
+        HostSwitchPhase::OldStopped,
+        HostKind::Service,
+        HostKind::Local,
+    ));
+    assert_eq!(back.direction, "TUN 特权服务 → 普通本地");
+}
+
+#[test]
+fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
+    let launcher = ScriptedElevationLauncher::from_script("cancel,ok,fail").unwrap();
+    let req = tun::build_service_elevation_request(
+        ElevatedServiceAction::Install,
+        Some("C:\\Program Files\\gpui-proxy\\gpui-proxy-service-setup.exe".into()),
+        None,
+    );
+    assert_eq!(
+        req.exe,
+        PathBuf::from("C:\\Program Files\\gpui-proxy\\gpui-proxy-service-setup.exe")
+    );
+    assert_eq!(req.args, vec!["--install-service".to_owned()]);
+
+    let r1 = launcher.run(&req);
+    let s1 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r1);
+    let b1 = s1.banner().expect("cancel banner");
+    assert_eq!(
+        s1,
+        ElevationUiState::UacCancelled {
+            action: ElevatedServiceAction::Install
+        }
+    );
+    assert_eq!(b1.tone, tun::BannerTone::Warning);
+    assert!(b1.title.contains("已取消 UAC"));
+    assert!(b1.can_retry_elevation && b1.dismissible);
+    assert!(!b1.can_refresh_service);
+    assert!(b1.next_step.contains("再次尝试") || b1.next_step.contains("你可以"));
+
+    let r2 = launcher.run(&req);
+    let s2 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r2);
+    let b2 = s2.banner().unwrap();
+    assert_eq!(
+        s2,
+        ElevationUiState::LaunchedPendingConfirmation {
+            action: ElevatedServiceAction::Install
+        }
+    );
+    assert_eq!(b2.tone, tun::BannerTone::Info);
+    assert!(b2.title.contains("等待完成确认"));
+    assert!(b2.can_refresh_service);
+
+    let mut svc = gpui_proxy_app_service::ServiceSnapshot {
+        installed: false,
+        install_required: true,
+        install_requirement: ServiceInstallRequirement::NotInstalled,
+        ..Default::default()
+    };
+    assert_eq!(
+        s2.observe_service(&svc),
+        s2,
+        "not installed yet: never claim installed"
+    );
+    svc.installed = true;
+    svc.install_requirement = ServiceInstallRequirement::FilesIncomplete;
+    assert_eq!(
+        s2.observe_service(&svc),
+        s2,
+        "files incomplete: not confirmed"
+    );
+    svc.install_requirement = ServiceInstallRequirement::NotRequired;
+    let s3 = s2.observe_service(&svc);
+    let b3 = s3.banner().unwrap();
+    assert_eq!(
+        s3,
+        ElevationUiState::ConfirmedInstalled {
+            action: ElevatedServiceAction::Install
+        }
+    );
+    assert_eq!(b3.tone, tun::BannerTone::Success);
+    assert!(b3.detail.contains("日常开关") || b3.detail.contains("日常"));
+
+    let r3 = launcher.run(&req);
+    let s4 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r3);
+    let b4 = s4.banner().unwrap();
+    assert!(matches!(s4, ElevationUiState::LaunchFailed { .. }));
+    assert_eq!(b4.tone, tun::BannerTone::Danger);
+    assert!(b4.detail.contains("ShellExecuteW") || b4.detail.contains("runas"));
+    assert!(b4.detail.contains("SE_ERR=2"));
+    assert!(b4.can_retry_elevation);
+    assert!(b4.next_step.contains("排查建议"));
+    assert!(b4.announcement.contains(&b4.title));
+
+    let r4 = launcher.run(&req);
+    assert!(r4.is_err(), "queue exhausted repeats last scripted outcome");
+
+    let cancel_only = ScriptedElevationLauncher::from_script("uac-cancel").unwrap();
+    assert!(is_elevation_user_cancel(
+        &cancel_only.run(&req).unwrap_err()
+    ));
+    assert!(ScriptedElevationLauncher::from_script("nope").is_err());
+    assert!(matches!(
+        WindowsElevationLauncher.run(&tun::build_service_elevation_request(
+            ElevatedServiceAction::Repair,
+            Some("relative-setup.exe".into()),
+            None,
+        )),
+        Err(ElevationError::InvalidTarget(_))
+    ));
+    assert_eq!(launcher.calls().len(), 4);
+    assert_eq!(launcher.calls()[0].exe, req.exe);
+}
+
+fn is_elevation_user_cancel(err: &ElevationError) -> bool {
+    gpui_proxy_platform::privilege::is_elevation_user_cancel(err)
+}
+
+#[test]
+fn installer_resolution_and_validation_boundaries() {
+    let cwd = PathBuf::from("D:\\Tools\\app\\gpui-proxy.exe");
+    assert_eq!(
+        tun::resolve_service_installer_exe(None, Some(&cwd)),
+        PathBuf::from("D:\\Tools\\app\\gpui-proxy-service-setup.exe")
+    );
+    assert_eq!(
+        tun::resolve_service_installer_exe(Some("   ".into()), Some(&cwd)),
+        PathBuf::from("D:\\Tools\\app\\gpui-proxy-service-setup.exe")
+    );
+    assert_eq!(
+        tun::resolve_service_installer_exe(Some("D:\\setup\\svc.exe".into()), Some(&cwd)),
+        PathBuf::from("D:\\setup\\svc.exe")
+    );
+    assert!(tun::validate_service_installer_exe(Path::new("setup.exe")).is_err());
+    assert!(tun::validate_service_installer_exe(Path::new("C:\\tmp\\setup.ps1")).is_err());
+    assert!(tun::validate_service_installer_exe(Path::new("C:\\tmp\\setup.EXE")).is_ok());
+    assert_eq!(ElevatedServiceAction::Repair.verb_arg(), "--repair-service");
+    assert_eq!(
+        ElevatedServiceAction::Upgrade.verb_arg(),
+        "--upgrade-service"
+    );
+}
+
+#[test]
+fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
+    let mut snap = base_snapshot();
+    snap.service.installed = true;
+    snap.recoverable_error = Some(RecoverableErrorSnapshot {
+        kind: AppErrorKind::ServiceNotInstalled,
+        message: "TUN service is not installed".to_owned(),
+        recoverable: true,
+        target_host: Some(HostKind::Service),
+    });
+    let issue = tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+    assert_eq!(issue.kind_code, "ServiceNotInstalled");
+    assert!(issue.open_install_guide && issue.retry_switch);
+    assert!(!issue.return_ordinary, "already on ordinary local host");
+    assert!(issue.has_recoverable && !issue.has_local_error);
+    assert!(issue.safety_text.contains("当前宿主：普通本地"));
+    assert!(issue.announcement.contains("ServiceNotInstalled"));
+
+    let busy_issue = tun::tun_issue_presentation(
+        &snap,
+        None,
+        tun::IssueBusyState {
+            retry_switch: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !busy_issue.retry_switch,
+        "in-flight retry disabled to avoid duplicates"
+    );
+
+    snap.recoverable_error = None;
+    assert!(tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).is_none());
+
+    snap.host_switch = Some(sample_record(
+        HostSwitchPhase::Prepared,
+        HostKind::Local,
+        HostKind::Service,
+    ));
+    snap.tun.switching = true;
+    snap.recoverable_error = Some(RecoverableErrorSnapshot {
+        kind: AppErrorKind::ServiceUnavailable,
+        message: "service unreachable during switch".to_owned(),
+        recoverable: true,
+        target_host: Some(HostKind::Service),
+    });
+    let unresolved =
+        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+    assert!(unresolved.retry_switch && unresolved.reconnect_service);
+    assert!(
+        !unresolved.return_ordinary,
+        "set_tun_enabled is blocked until host_switch reconciles"
+    );
+    assert_eq!(unresolved.tone, tun::BannerTone::Warning);
+    assert!(
+        tun::tun_status_presentation(&snap, false)
+            .badge_text
+            .contains("待对账")
+    );
+    assert!(unresolved.safety_text.contains("重试切换"));
+    snap.recoverable_error = None;
+    snap.host_switch = None;
+    snap.tun.switching = false;
+
+    snap.active_host = HostKind::Service;
+    snap.tun.enabled = true;
+    snap.tun.active = false;
+    snap.service.connected = false;
+    snap.service.reconnecting = true;
+    snap.service.connection = ServiceConnectionState::Reconnecting;
+    let disconnected =
+        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+    assert_eq!(disconnected.tone, tun::BannerTone::Warning);
+    assert!(disconnected.reconnect_service && disconnected.return_ordinary);
+    assert!(!disconnected.has_recoverable);
+
+    let mut local_snap = base_snapshot();
+    let local_issue = tun::tun_issue_presentation(
+        &local_snap,
+        Some("系统代理开启未执行：TUN 互斥"),
+        tun::IssueBusyState::default(),
+    )
+    .unwrap();
+    assert!(local_issue.has_local_error && !local_issue.has_recoverable);
+    assert!(
+        !local_issue.return_ordinary,
+        "already on ordinary local host"
+    );
+    assert!(local_issue.message.contains("互斥"));
+
+    local_snap.active_host = HostKind::Service;
+    assert!(tun::sysproxy_blocked_by_tun(&local_snap));
+}
+
+#[test]
+fn service_summary_never_claims_tun_confirmed_without_connection() {
+    let uninstalled = gpui_proxy_app_service::ServiceSnapshot::default();
+    assert!(tun::service_status_summary(&uninstalled).starts_with("未安装"));
+    let mut svc = gpui_proxy_app_service::ServiceSnapshot {
+        installed: true,
+        install_required: false,
+        install_requirement: ServiceInstallRequirement::NotRequired,
+        ..Default::default()
+    };
+    svc.tun_active = true;
+    svc.state = CoreLifecycleState::Running;
+    svc.connection = ServiceConnectionState::Disconnected;
+    let text = tun::service_status_summary(&svc);
+    assert!(!text.contains("服务 TUN 实例已确认运行"));
+    svc.connected = true;
+    svc.connection = ServiceConnectionState::Connected;
+    svc.pid = Some(4242);
+    let text2 = tun::service_status_summary(&svc);
+    assert!(text2.contains("服务 TUN 实例已确认运行") && text2.contains("PID 4242"));
+}
+
+#[test]
+fn actor_not_installed_tun_flow_records_and_clears_recoverable_error() {
+    let (runtime, actor, _tmp) = spawn_ready_actor("not-installed", false);
+    let rt = runtime.handle();
+    rt.tokio_handle().block_on(async {
+        let initial = actor.recover_startup().await.expect("recover startup");
+        assert_eq!(actor.snapshot().active_host, HostKind::Local);
+        assert!(actor.snapshot().service.install_required);
+        assert_eq!(
+            actor.snapshot().service.install_requirement,
+            ServiceInstallRequirement::NotInstalled
+        );
+        let _ = initial;
+
+        let err = actor.set_tun_enabled(true).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::ServiceNotInstalled);
+        let snap = actor.snapshot();
+        assert_eq!(
+            snap.recoverable_error.as_ref().map(|e| e.kind),
+            Some(AppErrorKind::ServiceNotInstalled)
+        );
+        assert!(!snap.tun.enabled && !snap.tun.active);
+        assert!(snap.host_switch.is_none());
+        let issue =
+            tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+        assert!(issue.open_install_guide && !issue.return_ordinary);
+
+        actor.clear_recoverable_error().await.expect("clear error");
+        assert!(actor.snapshot().recoverable_error.is_none());
+        assert!(
+            tun::tun_issue_presentation(&actor.snapshot(), None, tun::IssueBusyState::default())
+                .is_none()
+        );
+
+        actor.set_tun_stack("system").await.expect("set stack");
+        assert_eq!(actor.snapshot().tun.stack, "system");
+        assert_eq!(
+            actor.set_tun_stack("not-a-stack").await.unwrap_err().kind,
+            AppErrorKind::SettingsInvalid
+        );
+        assert_eq!(actor.snapshot().tun.stack, "system");
+
+        actor
+            .set_tun_enabled(false)
+            .await
+            .expect("idempotent local off");
+        assert_eq!(actor.snapshot().active_host, HostKind::Local);
+        let report = actor.shutdown().await.expect("shutdown");
+        assert!(
+            report.clean_exit,
+            "clean shutdown expected: {:?}",
+            report.errors
+        );
+    });
+}
+
+#[test]
+fn unreachable_service_switch_failure_stays_persistent_until_safe_return_or_dismiss() {
+    let tmp = TempDirGuard::new("unreachable-svc");
+    let runtime = AppRuntime::new(2).unwrap();
+    let rt = runtime.handle();
+    let paths = AppPaths::new(tmp.path().join("ui-home"));
+    let mut opts = base_actor_options(&paths)
+        .with_service_installed(true)
+        .with_service_pipe_name(unique_pipe_name("never-listening"));
+    opts.service_status_timeout = Duration::from_millis(600);
+    opts.host_switch_reconcile_timeout = Duration::from_secs(1);
+    let actor = AppActor::spawn(&rt, opts).expect("spawn actor");
+    rt.tokio_handle().block_on(async {
+        let _ = actor.recover_startup().await;
+        assert_eq!(actor.snapshot().active_host, HostKind::Local);
+        let err = actor
+            .set_tun_enabled(true)
+            .await
+            .expect_err("unreachable service cannot enable TUN");
+        assert!(
+            matches!(
+                err.kind,
+                AppErrorKind::ServiceUnavailable
+                    | AppErrorKind::HostSwitchFailed
+                    | AppErrorKind::ServiceReconnectFailed
+            ),
+            "unexpected kind: {:?}",
+            err.kind
+        );
+        let snap = actor.snapshot();
+        assert!(!snap.tun.active);
+        assert!(
+            snap.recoverable_error.is_some(),
+            "failure must persist in snapshot"
+        );
+        let issue =
+            tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default()).unwrap();
+        assert!(issue.has_recoverable && !issue.message.is_empty());
+        assert!(!issue.announcement.is_empty());
+
+        let report = actor.shutdown().await.expect("shutdown after failure");
+        let _ = report;
+    });
+}
+
+fn find_console_service_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_SERVICE").map(PathBuf::from) {
+        candidates.push(p);
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/gpui-proxy-service.exe"),
+    );
+    candidates.push(PathBuf::from(
+        r"D:\Work\g-proxy\target\debug\gpui-proxy-service.exe",
+    ));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn find_mihomo_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
+        if let Some(p) = std::env::var_os(var).map(PathBuf::from) {
+            candidates.push(p);
+        }
+    }
+    candidates
+        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe"));
+    candidates.push(PathBuf::from(r"D:\Work\g-proxy\resources\core\mihomo.exe"));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+#[test]
+fn real_console_service_switch_ui_restart_reconnect_and_ordinary_return() {
+    let Some(service_exe) = find_console_service_exe() else {
+        eprintln!("skipping real console service test: gpui-proxy-service.exe not found");
+        return;
+    };
+    let Some(core_exe) = find_mihomo_exe() else {
+        eprintln!("skipping real console service test: mihomo.exe not found");
+        return;
+    };
+    let tmp = TempDirGuard::new("real-switch");
+    let service_data = tmp.path().join("service-data");
+    std::fs::create_dir_all(&service_data).unwrap();
+    let stderr_path = tmp.path().join("service-stderr.log");
+    let stdout_path = tmp.path().join("service-stdout.log");
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+    let pipe_name = unique_pipe_name("live-svc");
+
+    let child = Command::new(&service_exe)
+        .arg("--console")
+        .arg("--data-dir")
+        .arg(&service_data)
+        .arg("--core-exe")
+        .arg(&core_exe)
+        .arg("--pipe-name")
+        .arg(&pipe_name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn console service child (no --force-tun, no SCM, no UAC)");
+    let mut child_guard = ChildGuard(child);
+
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        if log.contains("listening on") {
+            break;
+        }
+        if let Some(status) = child_guard.0.try_wait().expect("try_wait service") {
+            panic!("console service exited early ({status}): {log}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for service pipe: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let runtime = AppRuntime::new(4).unwrap();
+    let rt = runtime.handle();
+    let ui_home = tmp.path().join("ui-home");
+    let app_paths = AppPaths::new(&ui_home);
+    let ports = free_ports(4);
+
+    rt.tokio_handle().block_on(async {
+        tokio::time::timeout(Duration::from_secs(180), async {
+            let make_opts = || {
+                let mut opts = base_actor_options(&app_paths)
+                    .with_service_pipe_name(&pipe_name)
+                    .with_service_installed(true)
+                    .with_core_path(&core_exe);
+                opts.service_status_timeout = Duration::from_secs(5);
+                opts.service_poll_interval = Duration::from_millis(500);
+                opts
+            };
+
+            let actor1 = AppActor::spawn(&rt, make_opts()).expect("spawn actor1");
+            actor1
+                .recover_startup()
+                .await
+                .expect("actor1 recover startup");
+            actor1
+                .update_settings(SettingsPatch {
+                    mixed_port: Some(ports[0]),
+                    controller_port: Some(ports[1]),
+                    ..Default::default()
+                })
+                .await
+                .expect("set isolated ports");
+
+            let local_status = actor1.start_core().await.expect("start local core");
+            assert_eq!(local_status.state, CoreLifecycleState::Running);
+            let local_pid = local_status.pid.expect("local pid");
+            actor1
+                .set_system_proxy(true)
+                .await
+                .expect("apply memory sysproxy");
+            let before = actor1.snapshot();
+            assert_eq!(before.system_proxy.ownership, SystemProxyOwnership::Applied);
+            assert!(!tun::sysproxy_blocked_by_tun(&before));
+            assert!(!tun::sysproxy_switch_disabled(&before, false));
+
+            actor1
+                .set_tun_enabled(true)
+                .await
+                .expect("switch ordinary -> TUN service");
+            let on_snap = actor1.snapshot();
+            assert_eq!(on_snap.active_host, HostKind::Service);
+            assert!(
+                on_snap.tun.enabled && on_snap.tun.active,
+                "tun.active must be true after commit"
+            );
+            assert!(on_snap.host_switch.is_none());
+            assert!(!on_snap.system_proxy.enabled);
+            assert_eq!(
+                on_snap.system_proxy.ownership,
+                SystemProxyOwnership::Unowned
+            );
+            assert!(tun::sysproxy_blocked_by_tun(&on_snap));
+            assert!(tun::sysproxy_switch_disabled(&on_snap, false));
+            assert!(tun::tun_status_presentation(&on_snap, false).switch_checked);
+            let service_pid = on_snap.service.pid.expect("service mihomo pid");
+            assert_ne!(service_pid, local_pid);
+
+            let mutex_err = actor1.set_system_proxy(true).await.unwrap_err();
+            assert_eq!(mutex_err.kind, AppErrorKind::TunSystemProxyConflict);
+
+            actor1
+                .set_tun_enabled(true)
+                .await
+                .expect("idempotent tun on");
+            assert_eq!(actor1.snapshot().service.pid, Some(service_pid));
+            actor1.reconnect_service().await.expect("reconnect service");
+            assert_eq!(actor1.snapshot().service.pid, Some(service_pid));
+
+            let report1 = actor1
+                .shutdown()
+                .await
+                .expect("shutdown ui1 keep service running");
+            assert!(
+                report1.clean_exit,
+                "ui1 clean exit expected: {:?}",
+                report1.errors
+            );
+
+            let actor2 =
+                AppActor::spawn(&rt, make_opts()).expect("spawn actor2 (simulated UI restart)");
+            assert_eq!(
+                actor2.snapshot().active_host,
+                HostKind::Service,
+                "startup must adopt running service host before returning handle"
+            );
+            actor2
+                .recover_startup()
+                .await
+                .expect("actor2 recover startup");
+            let re_snap = actor2.snapshot();
+            assert!(
+                re_snap.tun.active,
+                "TUN active preserved after UI restart/reconnect"
+            );
+            assert_eq!(
+                re_snap.service.pid,
+                Some(service_pid),
+                "reconnects original service core, no duplicate mihomo"
+            );
+            assert!(tun::sysproxy_blocked_by_tun(&re_snap));
+
+            actor2
+                .set_tun_enabled(false)
+                .await
+                .expect("safe return to ordinary");
+            let off_snap = actor2.snapshot();
+            assert_eq!(off_snap.active_host, HostKind::Local);
+            assert!(!off_snap.tun.enabled && !off_snap.tun.active);
+            assert!(off_snap.core.is_running());
+            assert!(off_snap.host_switch.is_none());
+            assert!(!off_snap.system_proxy.enabled);
+            assert!(!off_snap.service.desired_running);
+            assert!(
+                tun::tun_issue_presentation(&off_snap, None, tun::IssueBusyState::default())
+                    .is_none()
+            );
+
+            let report2 = actor2.shutdown().await.expect("shutdown ui2");
+            assert!(
+                report2.clean_exit,
+                "ui2 clean exit expected: {:?}",
+                report2.errors
+            );
+        })
+        .await
+        .expect("scenario timed out");
+    });
+
+    drop(child_guard);
+}

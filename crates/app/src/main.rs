@@ -2,11 +2,15 @@ mod p2;
 mod p2_views;
 mod theme;
 mod tray;
+mod tun;
+mod tun_views;
 mod ui;
 mod window;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_tun;
 
 use std::{
     path::PathBuf,
@@ -121,6 +125,20 @@ fn main() -> Result<()> {
             .with_auto_launch_backend(p2::MemoryAutoLaunchBackend::default())
             .with_deep_link_backend(p2::MemoryDeepLinkBackend::default())
             .with_sysproxy_backend(p2::MemoryProxyBackend::default());
+        if let Ok(pipe) = std::env::var("GPUI_PROXY_SERVICE_PIPE") {
+            let pipe = pipe.trim().to_owned();
+            if !pipe.is_empty() {
+                actor_options = actor_options.with_service_pipe_name(pipe);
+            }
+        }
+        match std::env::var("GPUI_PROXY_SERVICE_INSTALLED")
+            .ok()
+            .as_deref()
+        {
+            Some("1") => actor_options = actor_options.with_service_installed(true),
+            Some("0") => actor_options = actor_options.with_service_installed(false),
+            _ => {}
+        }
         if let Ok(exe) = std::env::current_exe() {
             actor_options = actor_options.with_platform_exe_path(exe);
         }
@@ -181,6 +199,7 @@ fn main() -> Result<()> {
                 KeyBinding::new("ctrl-5", ui::NavLogs, None),
                 KeyBinding::new("ctrl-6", ui::NavSettings, None),
                 KeyBinding::new("ctrl-shift-p", ui::ToggleTrafficPause, None),
+                KeyBinding::new("ctrl-shift-t", ui::ToggleTun, None),
             ]);
 
             let options = WindowOptions {
@@ -216,6 +235,14 @@ fn main() -> Result<()> {
                         cx,
                     )
                 });
+                if isolated_home && let Ok(script) = std::env::var("GPUI_PROXY_ELEVATION_MOCK") {
+                    match tun::ScriptedElevationLauncher::from_script(&script) {
+                        Ok(launcher) => view.update(cx, |view, _| {
+                            view.set_elevation_launcher(Arc::new(launcher));
+                        }),
+                        Err(err) => eprintln!("ELEVATION_MOCK_SCRIPT_INVALID: {err}"),
+                    }
+                }
                 let view_weak = view.downgrade();
 
                 cx.on_action({
@@ -265,6 +292,12 @@ fn main() -> Result<()> {
                     let weak = view.downgrade();
                     move |_: &ui::ToggleTrafficPause, app| {
                         let _ = weak.update(app, |view, cx| view.toggle_traffic_paused(cx));
+                    }
+                });
+                cx.on_action({
+                    let weak = view.downgrade();
+                    move |_: &ui::ToggleTun, app| {
+                        let _ = weak.update(app, |view, cx| view.toggle_tun_from_tray(cx));
                     }
                 });
 
@@ -329,11 +362,14 @@ fn main() -> Result<()> {
                 cx.spawn(async move |cx| {
                     while let Ok(action) = tray_actions_rx.recv().await {
                         let result = match action {
-                            TrayAction::ToggleCore => {
+                            TrayAction::Core => {
                                 view_weak_tray.update(cx, |view, cx| view.toggle_core(cx))
                             }
-                            TrayAction::ToggleSystemProxy => view_weak_tray
+                            TrayAction::SystemProxy => view_weak_tray
                                 .update(cx, |view, cx| view.toggle_system_proxy_from_tray(cx)),
+                            TrayAction::Tun => {
+                                view_weak_tray.update(cx, |view, cx| view.toggle_tun_from_tray(cx))
+                            }
                         };
                         if result.is_err() {
                             break;
