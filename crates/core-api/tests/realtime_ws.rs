@@ -707,3 +707,48 @@ async fn websocket_ignores_environment_proxy_settings() {
     assert_eq!((sample.up, sample.down), (42, 24));
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn ws_log_payloads_redact_complete_quoted_credentials() {
+    let payloads = [
+        "password=\"wslogalpha wslogbeta wsloggamma\" token='tokalpha tokbeta'",
+        "Authorization: \"Bearer wsfirstbearer wssecondbearer\" secret=\"escaped \\\"innerword\\\" tailsecret\"",
+        "password=\"multia\nmultib\"",
+    ];
+    let server = spawn_ws_server(FAKE_SECRET, move |_id, _uri, mut ws| {
+        Box::pin(async move {
+            for payload in payloads {
+                send_json(
+                    &mut ws,
+                    serde_json::json!({"type": "info", "payload": payload}).to_string(),
+                )
+                .await;
+            }
+            drain_until_closed(ws).await;
+        })
+    })
+    .await;
+    let transport = LocalTransport::with_base_url(server.url.clone(), FAKE_SECRET).unwrap();
+    let stream = transport.logs_stream(LogLevel::Info).await.unwrap();
+    for _ in 0..payloads.len() {
+        let entry = recv_timeout(&stream, Duration::from_secs(2)).await.payload;
+        for rendered in [entry.payload.clone(), format!("{entry:?}")] {
+            for leaked in [
+                "wslogalpha",
+                "wslogbeta",
+                "wsloggamma",
+                "tokalpha",
+                "tokbeta",
+                "wsfirstbearer",
+                "wssecondbearer",
+                "innerword",
+                "tailsecret",
+                "multia",
+                "multib",
+                FAKE_SECRET,
+            ] {
+                assert!(!rendered.contains(leaked), "{leaked} leaked in {rendered}");
+            }
+        }
+    }
+}

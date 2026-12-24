@@ -399,3 +399,56 @@ async fn responses_over_5_mib_are_rejected() {
         ApiErrorKind::ResponseTooLarge { limit } if limit == 5 * 1024 * 1024
     ));
 }
+
+#[tokio::test]
+async fn rest_errors_redact_complete_quoted_secrets_with_whitespace() {
+    let server = spawn_mock(|rec| {
+        if rec.target == "/providers/proxies" {
+            let message =
+                "prefix password=\"restsecretalpha restsecretbeta\" token='singlealpha singlebeta' suffix"
+                    .to_string();
+            MockResponse::json(502, serde_json::json!({ "message": message }).to_string())
+        } else {
+            MockResponse::json(
+                500,
+                format!(
+                    "failure Authorization: \"Bearer plainbearerone plainbearertwo\" password=\"linealpha\nlinebeta\" {FAKE_SECRET}"
+                ),
+            )
+        }
+    })
+    .await;
+    let transport = LocalTransport::with_base_url(server.url.clone(), FAKE_SECRET).unwrap();
+
+    let provider_err = transport.proxy_providers().await.unwrap_err();
+    assert_eq!(provider_err.status(), Some(502));
+    for rendered in [provider_err.to_string(), format!("{provider_err:?}")] {
+        for leaked in [
+            "restsecretalpha restsecretbeta",
+            "restsecretalpha",
+            "restsecretbeta",
+            "singlealpha singlebeta",
+            "singlealpha",
+            "singlebeta",
+            FAKE_SECRET,
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked} leaked in {rendered}");
+        }
+        assert!(rendered.contains("suffix"));
+    }
+
+    let rules_err = transport.rules().await.unwrap_err();
+    assert_eq!(rules_err.status(), Some(500));
+    for rendered in [rules_err.to_string(), format!("{rules_err:?}")] {
+        for leaked in [
+            "plainbearerone plainbearertwo",
+            "plainbearerone",
+            "plainbearertwo",
+            "linealpha",
+            "linebeta",
+            FAKE_SECRET,
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked} leaked in {rendered}");
+        }
+    }
+}

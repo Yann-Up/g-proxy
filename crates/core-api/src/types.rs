@@ -33,7 +33,7 @@ fn char_prefix(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
     #[serde(default)]
     pub version: String,
@@ -41,7 +41,16 @@ pub struct VersionInfo {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl fmt::Debug for VersionInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VersionInfo")
+            .field("version", &redact_text(&self.version, &[], 64))
+            .field("extra_field_count", &self.extra.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TunRuntimeConfig {
     pub enable: bool,
@@ -50,7 +59,20 @@ pub struct TunRuntimeConfig {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl fmt::Debug for TunRuntimeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunRuntimeConfig")
+            .field("enable", &self.enable)
+            .field(
+                "stack",
+                &self.stack.as_deref().map(|s| redact_text(s, &[], 64)),
+            )
+            .field("extra_field_count", &self.extra.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeConfigs {
     #[serde(rename = "mixed-port")]
@@ -66,6 +88,21 @@ pub struct RuntimeConfigs {
     pub tun: TunRuntimeConfig,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl fmt::Debug for RuntimeConfigs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeConfigs")
+            .field("mixed_port", &self.mixed_port)
+            .field("port", &self.port)
+            .field("socks_port", &self.socks_port)
+            .field("mode", &redact_text(&self.mode, &[], 64))
+            .field("allow_lan", &self.allow_lan)
+            .field("bind_address", &self.bind_address)
+            .field("tun", &self.tun)
+            .field("extra_field_count", &self.extra.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,7 +183,7 @@ pub struct SelectProxyRequest {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleInfo {
     #[serde(rename = "type")]
@@ -168,7 +205,20 @@ impl RuleInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl fmt::Debug for RuleInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuleInfo")
+            .field("rule_type", &redact_text(&self.rule_type, &[], 64))
+            .field("payload", &redact_text(&self.payload, &[], 128))
+            .field("proxy", &redact_text(&self.proxy, &[], 128))
+            .field("index", &self.index)
+            .field("size", &self.size)
+            .field("extra_field_count", &self.extra.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleStats {
     pub disabled: bool,
@@ -182,6 +232,19 @@ pub struct RuleStats {
     pub miss_at: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl fmt::Debug for RuleStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuleStats")
+            .field("disabled", &self.disabled)
+            .field("hit_count", &self.hit_count)
+            .field("hit_at", &redact_text(&self.hit_at, &[], 64))
+            .field("miss_count", &self.miss_count)
+            .field("miss_at", &redact_text(&self.miss_at, &[], 64))
+            .field("extra_field_count", &self.extra.len())
+            .finish()
+    }
 }
 
 impl Default for RuleInfo {
@@ -250,7 +313,7 @@ impl GenerationFilter {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionsResponse {
     #[serde(rename = "downloadTotal")]
@@ -261,6 +324,17 @@ pub struct ConnectionsResponse {
     pub connections: Vec<ConnectionInfo>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl fmt::Debug for ConnectionsResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionsResponse")
+            .field("download_total", &self.download_total)
+            .field("upload_total", &self.upload_total)
+            .field("connections", &self.connections)
+            .field("extra_field_count", &self.extra.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -490,5 +564,124 @@ impl LogLevel {
 impl fmt::Display for LogLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_absent(rendered: &str, secrets: &[&str]) {
+        for secret in secrets {
+            assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+        }
+    }
+
+    #[test]
+    fn connection_extra_fields_never_appear_in_debug() {
+        let snapshot: ConnectionsResponse = serde_json::from_value(serde_json::json!({
+            "downloadTotal": 10,
+            "uploadTotal": 20,
+            "password": "top-connection-password-secret",
+            "nestedCredential": {"password": "top-nested-json-secret", "list": [{"token": "top-array-token-secret"}]},
+            "connections": [{
+                "id": "c1",
+                "metadata": {"password": "metadata-password-secret", "host": "example.invalid"},
+                "token": "connection-item-token-secret"
+            }]
+        }))
+        .unwrap();
+        for rendered in [
+            format!("{snapshot:?}"),
+            format!("{:?}", snapshot.connections[0]),
+            format!("{:?}", snapshot.connections[0].metadata),
+        ] {
+            assert_absent(
+                &rendered,
+                &[
+                    "top-connection-password-secret",
+                    "top-nested-json-secret",
+                    "top-array-token-secret",
+                    "metadata-password-secret",
+                    "connection-item-token-secret",
+                ],
+            );
+        }
+        assert_eq!(snapshot.connections[0].metadata.host, "example.invalid");
+    }
+
+    #[test]
+    fn rule_and_rule_stats_extra_fields_never_appear_in_debug() {
+        let rules: RulesResponse = serde_json::from_value(serde_json::json!({
+            "rules": [{
+                "type": "DomainSuffix",
+                "payload": "example.invalid",
+                "proxy": "DIRECT",
+                "index": 0,
+                "size": -1,
+                "password": "top-rule-password-secret",
+                "extra": {
+                    "disabled": false,
+                    "hitCount": 5,
+                    "missCount": 2,
+                    "token": "nested-rule-token-secret",
+                    "deeper": {"secret": "deep-nested-rule-secret"}
+                }
+            }]
+        }))
+        .unwrap();
+        let rule = &rules.rules[0];
+        let stats = rule.stats().unwrap();
+        for rendered in [
+            format!("{rules:?}"),
+            format!("{rule:?}"),
+            format!("{stats:?}"),
+        ] {
+            assert_absent(
+                &rendered,
+                &[
+                    "top-rule-password-secret",
+                    "nested-rule-token-secret",
+                    "deep-nested-rule-secret",
+                ],
+            );
+        }
+        assert_eq!(stats.hit_count, 5);
+    }
+
+    #[test]
+    fn all_other_extra_maps_are_omitted_from_debug() {
+        let version: VersionInfo = serde_json::from_value(
+            serde_json::json!({"version": "v1", "password": "version-extra-secret"}),
+        )
+        .unwrap();
+        let tun: TunRuntimeConfig = serde_json::from_value(
+            serde_json::json!({"enable": false, "token": "tun-extra-secret"}),
+        )
+        .unwrap();
+        let configs: RuntimeConfigs = serde_json::from_value(serde_json::json!({
+            "mode": "rule", "mixed-port": 7890,
+            "extraNested": {"secret": "config-extra-secret"}
+        }))
+        .unwrap();
+        let proxy: ProxyInfo = serde_json::from_value(serde_json::json!({
+            "name": "n", "type": "direct", "password": "proxy-extra-secret"
+        }))
+        .unwrap();
+        let provider: ProxyProviderInfo = serde_json::from_value(serde_json::json!({
+            "name": "p", "nested": {"token": "provider-extra-secret"}
+        }))
+        .unwrap();
+        let rendered = format!("{version:?} {tun:?} {configs:?} {proxy:?} {provider:?}");
+        assert_absent(
+            &rendered,
+            &[
+                "version-extra-secret",
+                "tun-extra-secret",
+                "config-extra-secret",
+                "proxy-extra-secret",
+                "provider-extra-secret",
+            ],
+        );
     }
 }

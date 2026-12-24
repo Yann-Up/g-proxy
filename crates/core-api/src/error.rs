@@ -181,37 +181,67 @@ fn find_scheme(token: &str) -> Option<usize> {
 
 fn redact_bearer_tokens(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while let Some(rel) = lower[cursor..].find("bearer ") {
-        let start = cursor + rel + 7;
+    while let Some(rel) = lower[cursor..].find("bearer") {
+        let bearer_pos = cursor + rel;
+        let mut start = bearer_pos + 6;
+        if start >= bytes.len() || !bytes[start].is_ascii_whitespace() {
+            cursor = bearer_pos + 6;
+            continue;
+        }
+        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
         out.push_str(&text[cursor..start]);
-        let end = text[start..]
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}' | ';')
-            })
-            .map(|i| start + i)
-            .unwrap_or(text.len());
-        out.push_str("<redacted>");
-        cursor = end;
+
+        if bytes.get(start).is_some_and(|b| *b == b'"' || *b == b'\'') {
+            let quote = bytes[start];
+            out.push(quote as char);
+            let close = quoted_close(bytes, start + 1, quote);
+            out.push_str("<redacted>");
+            if close < bytes.len() {
+                out.push(quote as char);
+                cursor = close + 1;
+            } else {
+                cursor = close;
+            }
+        } else {
+            let mut end = start;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b',' | b')' | b']' | b'}' | b';' | b'"' | b'\'')
+            {
+                end += 1;
+            }
+            out.push_str("<redacted>");
+            cursor = end;
+        }
     }
     out.push_str(&text[cursor..]);
     out
 }
 
 fn redact_assignments(text: &str) -> String {
-    const KEYS: [&str; 9] = [
+    const KEYS: [&str; 14] = [
         "password",
         "passwd",
         "secret",
         "token",
+        "access_token",
         "authorization",
         "private-key",
         "private_key",
         "api-key",
+        "api_key",
         "apikey",
+        "cookie",
+        "auth",
+        "pwd",
     ];
     let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < text.len() {
@@ -220,58 +250,87 @@ fn redact_assignments(text: &str) -> String {
             let mut search = cursor;
             while let Some(rel) = lower[search..].find(key) {
                 let pos = search + rel;
-                let boundary_ok = pos == 0
-                    || (!lower.as_bytes()[pos - 1].is_ascii_alphanumeric()
-                        && lower.as_bytes()[pos - 1] != b'_');
-                let mut p = pos + key.len();
-                let bytes = text.as_bytes();
-                while p < bytes.len()
-                    && (bytes[p].is_ascii_whitespace() || bytes[p] == b'"' || bytes[p] == b'\'')
-                {
-                    p += 1;
+                let boundary_ok =
+                    pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
+                let mut q = pos + key.len();
+                if q < bytes.len() && (bytes[q] == b'"' || bytes[q] == b'\'') {
+                    q += 1;
                 }
-                let matched_delim = p < bytes.len() && (bytes[p] == b'=' || bytes[p] == b':');
-                if boundary_ok && matched_delim {
+                while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if boundary_ok && q < bytes.len() && (bytes[q] == b'=' || bytes[q] == b':') {
+                    q += 1;
+                    while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                        q += 1;
+                    }
                     if best.is_none_or(|(b, _)| pos < b) {
-                        best = Some((pos, key.len()));
+                        best = Some((pos, q));
                     }
                     break;
                 }
                 search = pos + key.len();
             }
         }
-        let Some((pos, key_len)) = best else {
+        let Some((_, mut p)) = best else {
             break;
         };
-        out.push_str(&text[cursor..pos + key_len]);
-        let bytes = text.as_bytes();
-        let mut p = pos + key_len;
-        while p < bytes.len()
-            && (bytes[p].is_ascii_whitespace() || bytes[p] == b'"' || bytes[p] == b'\'')
-        {
+        out.push_str(&text[cursor..p]);
+
+        if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
+            let quote = bytes[p];
+            out.push(quote as char);
             p += 1;
+            let close = quoted_close(bytes, p, quote);
+            if close > p {
+                out.push_str("<redacted>");
+            }
+            if close < bytes.len() {
+                out.push(quote as char);
+                p = close + 1;
+            } else {
+                p = close;
+            }
+            cursor = p;
+        } else {
+            let start_val = p;
+            while p < bytes.len()
+                && !bytes[p].is_ascii_whitespace()
+                && !matches!(
+                    bytes[p],
+                    b'&' | b',' | b'}' | b'"' | b'\'' | b';' | b']' | b')'
+                )
+            {
+                p += 1;
+            }
+            if p > start_val {
+                out.push_str("<redacted>");
+            }
+            cursor = p;
         }
-        p += 1;
-        while p < bytes.len()
-            && (bytes[p].is_ascii_whitespace() || bytes[p] == b'"' || bytes[p] == b'\'')
-        {
-            p += 1;
-        }
-        out.push_str(&text[pos + key_len..p]);
-        let start_val = p;
-        while p < bytes.len()
-            && !bytes[p].is_ascii_whitespace()
-            && !matches!(bytes[p], b',' | b'}' | b'"' | b'\'' | b';' | b']' | b')')
-        {
-            p += 1;
-        }
-        if p > start_val {
-            out.push_str("<redacted>");
-        }
-        cursor = p;
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+fn quoted_close(bytes: &[u8], mut pos: usize, quote: u8) -> usize {
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' {
+            pos += 1;
+            if pos < bytes.len() {
+                pos += 1;
+                while pos < bytes.len() && (bytes[pos] & 0xc0) == 0x80 {
+                    pos += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[pos] == quote {
+            break;
+        }
+        pos += 1;
+    }
+    pos
 }
 
 #[cfg(test)]
@@ -294,9 +353,56 @@ mod tests {
             "user:pass",
             "private-path",
             "query-token",
-            "quoted",
+            "quoted pass",
         ] {
             assert!(!redacted.contains(leaked), "{leaked} leaked in {redacted}");
+        }
+    }
+
+    #[test]
+    fn quoted_assignments_redact_through_matching_closing_quote() {
+        let cases = [
+            (
+                r#"password="quoted pass phrase" tailmarker"#,
+                &["quoted", "phrase", "quoted pass phrase"][..],
+            ),
+            (
+                "token='single quote secret words' tailmarker",
+                &["single", "words", "single quote secret words"][..],
+            ),
+            (
+                r#"{"password" : "json secret phrase", "token":"another json secret"}"#,
+                &["json secret phrase", "another json secret"][..],
+            ),
+            (
+                r#"password="outer \"inner secret words\" trailingsecret" tailmarker"#,
+                &["outer", "inner", "trailingsecret"][..],
+            ),
+            (
+                "password='multi\nline password-phrase' tailmarker",
+                &["multi", "password-phrase"][..],
+            ),
+            (
+                "Authorization: \"Bearer bearerpart secondbearerpart\"",
+                &[
+                    "bearerpart",
+                    "secondbearerpart",
+                    "bearerpart secondbearerpart",
+                ][..],
+            ),
+            (
+                r#"password="unterminated secret words tailmarker"#,
+                &["unterminated", "secret", "tailmarker"][..],
+            ),
+        ];
+        for (input, forbidden) in cases {
+            let redacted = redact_text(input, &[], 500);
+            for word in forbidden {
+                assert!(!redacted.contains(word), "{word:?} leaked in {redacted}");
+            }
+            if input.contains("tailmarker") && !input.starts_with("password=\"unterminated") {
+                assert!(redacted.contains("tailmarker"), "tail lost in {redacted}");
+            }
         }
     }
 }
