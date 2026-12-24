@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use core_api::{LocalTransport, ProxiesResponse};
+use core_api::{ConnectionsResponse, LocalTransport, ProxiesResponse, RulesResponse};
 use core_manager::CoreStatus;
 use core_manager::SupervisorError;
 use core_manager::supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreState, CoreSupervisor, DelayOutcome, SelectionOutcome,
     SupervisorOptions,
 };
+use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry};
+use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
 use uuid::Uuid;
 
@@ -50,6 +52,44 @@ pub(crate) trait CoreBackend: Send + Sync {
         timeout_ms: u32,
     ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>>;
     fn proxies<'a>(&'a self) -> BoxFut<'a, Result<ProxiesResponse, AppError>>;
+    fn connections<'a>(&'a self) -> BoxFut<'a, Result<ConnectionsResponse, AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "connections query is unavailable for this core backend",
+            ))
+        })
+    }
+    fn rules<'a>(&'a self) -> BoxFut<'a, Result<RulesResponse, AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "rules query is unavailable for this core backend",
+            ))
+        })
+    }
+    fn close_connection<'a>(&'a self, _id: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::ConnectionCloseFailed,
+                "close connection is unavailable for this core backend",
+            ))
+        })
+    }
+    fn close_all_connections<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::ConnectionCloseFailed,
+                "close all connections is unavailable for this core backend",
+            ))
+        })
+    }
+    fn realtime_transport(&self) -> Result<LocalTransport, AppError> {
+        Err(AppError::new(
+            AppErrorKind::CoreNotRunning,
+            "realtime streams are unavailable for this core backend",
+        ))
+    }
 }
 
 struct CachedTransport {
@@ -198,6 +238,68 @@ impl CoreBackend for SupervisorCoreBackend {
             })
         })
     }
+
+    fn connections<'a>(&'a self) -> BoxFut<'a, Result<ConnectionsResponse, AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport.connections().await.map_err(|e| {
+                AppError::from_api(AppErrorKind::CoreQueryFailed, &e, &self.controller_secret)
+            })
+        })
+    }
+
+    fn rules<'a>(&'a self) -> BoxFut<'a, Result<RulesResponse, AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport.rules().await.map_err(|e| {
+                AppError::from_api(AppErrorKind::CoreQueryFailed, &e, &self.controller_secret)
+            })
+        })
+    }
+
+    fn close_connection<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport.close_connection(id).await.map_err(|e| {
+                AppError::from_api(
+                    AppErrorKind::ConnectionCloseFailed,
+                    &e,
+                    &self.controller_secret,
+                )
+            })
+        })
+    }
+
+    fn close_all_connections<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport.close_all_connections().await.map_err(|e| {
+                AppError::from_api(
+                    AppErrorKind::ConnectionCloseFailed,
+                    &e,
+                    &self.controller_secret,
+                )
+            })
+        })
+    }
+
+    fn realtime_transport(&self) -> Result<LocalTransport, AppError> {
+        let status = self.supervisor.status();
+        let CoreState::Running { core_generation } = &status.state else {
+            return Err(AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "realtime streams require a running mihomo core",
+            ));
+        };
+        let gen_uuid = Uuid::parse_str(core_generation).map_err(|_| {
+            AppError::new(
+                AppErrorKind::CoreLifecycle,
+                "running core generation is not a valid uuid",
+            )
+        })?;
+        let transport = self.transport()?;
+        Ok(transport.with_core_generation(gen_uuid))
+    }
 }
 
 pub(crate) struct DynProxyBackend(pub Box<dyn ProxyBackend + Send>);
@@ -213,6 +315,69 @@ impl ProxyBackend for DynProxyBackend {
 
     fn refresh(&mut self) -> anyhow::Result<()> {
         self.0.refresh()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedAutoLaunchBackend(pub Arc<Mutex<Box<dyn AutoLaunchBackend + Send>>>);
+
+impl AutoLaunchBackend for SharedAutoLaunchBackend {
+    fn read_entry(&mut self, value_name: &str) -> anyhow::Result<Option<RunValueEntry>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read_entry(value_name)
+    }
+
+    fn write_sz_entry(&mut self, value_name: &str, data: &str) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write_sz_entry(value_name, data)
+    }
+
+    fn delete_entry(&mut self, value_name: &str) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .delete_entry(value_name)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedDeepLinkBackend(pub Arc<Mutex<Box<dyn DeepLinkBackend + Send>>>);
+
+impl DeepLinkBackend for SharedDeepLinkBackend {
+    fn read_value(
+        &mut self,
+        subkey: &str,
+        value_name: &str,
+    ) -> anyhow::Result<Option<DeepLinkValue>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read_value(subkey, value_name)
+    }
+
+    fn write_sz_value(&mut self, subkey: &str, value_name: &str, data: &str) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write_sz_value(subkey, value_name, data)
+    }
+
+    fn delete_value(&mut self, subkey: &str, value_name: &str) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .delete_value(subkey, value_name)
+    }
+
+    fn delete_key_if_empty(&mut self, subkey: &str) -> anyhow::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .delete_key_if_empty(subkey)
     }
 }
 

@@ -7,7 +7,11 @@ use tokio::sync::oneshot;
 
 use crate::command::ProxyMode;
 use crate::error::{AppError, AppErrorKind};
-use crate::snapshot::CoreStatusSnapshot;
+use crate::snapshot::{
+    AutoLaunchSnapshot, ConnectionsSnapshot, CoreStatusSnapshot, DeepLinkImportPrompt,
+    DeepLinkRegistrationStatus, ProfileSummary, RulesSnapshot, StreamKind, StreamStateSummary,
+    VisibilitySnapshot,
+};
 use core_manager::UserInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +125,13 @@ pub struct GroupDelayResult {
 /// was superseded before starting. Typed helpers (`set_mode`, `select_node`) instead resolve with
 /// the winning operation's outcome (`ModeChanged` / `NodeSelected` or the winner's `Err`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionCloseResult {
+    pub id: Option<String>,
+    pub core_generation: String,
+    pub applied_to_current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandOutcome {
     StartupRecovered(RecoveryReport),
     SubscriptionAdded(SubscriptionResult),
@@ -142,6 +153,23 @@ pub enum CommandOutcome {
     SystemProxyChanged {
         enabled: bool,
     },
+    ConnectionsSnapshot(ConnectionsSnapshot),
+    RulesSnapshot(RulesSnapshot),
+    ConnectionsClosed(ConnectionCloseResult),
+    VisibilityChanged(VisibilitySnapshot),
+    StreamStateChanged {
+        kind: StreamKind,
+        summary: StreamStateSummary,
+    },
+    LogsCleared,
+    ProfileUpdated(ProfileSummary),
+    AutoLaunchChanged(AutoLaunchSnapshot),
+    DeepLinkRegistrationChanged(DeepLinkRegistrationStatus),
+    DeepLinkImportRequested(DeepLinkImportPrompt),
+    DeepLinkImportDismissed {
+        request_id: String,
+    },
+    CustomCorePathChanged,
     Coalesced {
         superseded_by_operation_id: String,
     },
@@ -164,6 +192,7 @@ pub struct CommandCompletion {
 pub enum AppEvent {
     Notification(AppNotification),
     CoreStatus(CoreStatusSnapshot),
+    DeepLinkImportRequested(DeepLinkImportPrompt),
 }
 
 /// Handle returned by [`crate::AppActorHandle::submit`] / [`crate::AppActorHandle::try_submit`].

@@ -4,12 +4,12 @@ use std::future::{Future, pending};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use core_api::{ApiErrorKind, ProxiesResponse};
+use core_api::{ApiErrorKind, LogLevel, ProxiesResponse, StreamOptions};
 use core_manager::atomic_write::{atomic_write_bytes_with_backup, backup_path};
 use core_manager::download::{DownloadOptions, SubscriptionDownloader};
-use core_manager::profile::ProfileStore;
+use core_manager::profile::{ProfileKind, ProfileStore};
 use core_manager::service::{ProfileFetchOutcome, ProfileService, RemoteFetchRequest};
 use core_manager::settings::{AppSettings, CoreSettingsSnapshot, SettingsStore};
 use core_manager::supervisor::{
@@ -18,34 +18,55 @@ use core_manager::supervisor::{
 };
 use core_manager::transaction::{RuntimeStore, reconcile_committed_metadata};
 use core_manager::{AppPaths, StoreError, SupervisorError};
+use gpui_proxy_platform::autolaunch::{
+    AutoLaunchBackend, AutoLaunchManager, DEFAULT_AUTOLAUNCH_VALUE_NAME, WindowsAutoLaunchBackend,
+};
+use gpui_proxy_platform::deeplink::{
+    CLASH_SCHEME, DeepLinkBackend, DeepLinkRegistrar, WindowsDeepLinkBackend,
+    parse_clash_deep_link, validate_subscription_url,
+};
 use gpui_proxy_platform::sysproxy::{
     ApplyOutcome, ProxyBackend, ProxySnapshot, RecoveryOutcome, RestoreOutcome, SysproxyManager,
     SysproxyOwnership, WindowsSystemProxy,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{oneshot, watch};
+use tokio::time::{Instant as TokioInstant, sleep_until};
 use uuid::Uuid;
 
 use crate::RuntimeHandle;
-use crate::backend::{CoreBackend, DynProxyBackend, SupervisorCoreBackend, status_core_generation};
+use crate::backend::{
+    CoreBackend, DynProxyBackend, SharedAutoLaunchBackend, SharedDeepLinkBackend,
+    SupervisorCoreBackend, status_core_generation,
+};
 use crate::command::{AppCommand, ProxyMode, SettingsPatch};
 use crate::error::{AppError, AppErrorKind};
 use crate::event::{
-    AppEvent, AppNotification, CommandCompletion, CommandOutcome, CoreRecoveryStatus,
-    GroupDelayResult, NodeDelayResult, NotificationLevel, RecoveryReport, SelectionResult,
-    ShutdownReport, SkippedNodeSummary, Submission, SubscriptionResult, SysproxyRecoveryStatus,
+    AppEvent, AppNotification, CommandCompletion, CommandOutcome, ConnectionCloseResult,
+    CoreRecoveryStatus, GroupDelayResult, NodeDelayResult, NotificationLevel, RecoveryReport,
+    SelectionResult, ShutdownReport, SkippedNodeSummary, Submission, SubscriptionResult,
+    SysproxyRecoveryStatus,
 };
-use crate::redact::{redact_text, url_host_hint};
+use crate::redact::{redact_text, url_display, url_host_hint};
 use crate::snapshot::{
-    ActorPhase, AppSnapshot, BusyOperation, BusySnapshot, CoreLifecycleState, CoreStatusSnapshot,
-    ProfileSummary, ProfilesSnapshot, ProxiesSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot,
-    SettingsSnapshot, SystemProxyOwnership, SystemProxySnapshot,
+    ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
+    ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
+    DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_RULES, DeepLinkImportPrompt,
+    DeepLinkRegistrationStatus, DeepLinkSnapshot, LogSnapshot, MemorySnapshot, ProfileSummary,
+    ProfilesSnapshot, ProxiesSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot, RuleEntry,
+    RulesSnapshot, SettingsSnapshot, StreamKind, StreamStateSummary, StreamsSnapshot,
+    SystemProxyOwnership, SystemProxySnapshot, TrafficSnapshot, VisibilitySnapshot,
 };
+use crate::streams::{StreamNotice, StreamsRuntime};
 
 const DEFAULT_COMMAND_CAPACITY: usize = 64;
 const DEFAULT_EVENT_CAPACITY: usize = 256;
 const INIT_TIMEOUT_SECS: u64 = 30;
 const MAX_BUFFERED_CORE_EVENTS: usize = 256;
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_AUTO_REFRESH_TICK: Duration = Duration::from_secs(30);
+const DEFAULT_AUTO_REFRESH_INITIAL_DELAY: Duration = Duration::from_secs(10);
+const DEFAULT_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 
 type CoreFactory = Arc<
     dyn Fn(&AppPaths, AppSettings, &SupervisorOptions) -> Result<Box<dyn CoreBackend>, AppError>
@@ -61,8 +82,18 @@ pub struct AppActorOptions {
     pub command_capacity: usize,
     pub event_capacity: usize,
     pub auto_recover_on_start: bool,
+    pub max_connections_snapshot: usize,
+    pub max_rules_snapshot: usize,
+    pub connection_poll_interval: Duration,
+    pub log_flush_interval: Duration,
+    pub auto_refresh_tick_interval: Duration,
+    pub auto_refresh_initial_delay: Duration,
+    pub stream_options: StreamOptions,
+    pub platform_exe_path: Option<PathBuf>,
     pub(crate) core_factory: Option<CoreFactory>,
     pub(crate) sysproxy_backend: Option<Box<dyn ProxyBackend + Send>>,
+    pub(crate) auto_launch_backend: Option<Box<dyn AutoLaunchBackend + Send>>,
+    pub(crate) deep_link_backend: Option<Box<dyn DeepLinkBackend + Send>>,
     #[cfg(test)]
     pub(crate) fail_last_exit_clean_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -77,8 +108,18 @@ impl Default for AppActorOptions {
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             auto_recover_on_start: false,
+            max_connections_snapshot: DEFAULT_MAX_CONNECTIONS,
+            max_rules_snapshot: DEFAULT_MAX_RULES,
+            connection_poll_interval: DEFAULT_POLL_INTERVAL,
+            log_flush_interval: DEFAULT_LOG_FLUSH_INTERVAL,
+            auto_refresh_tick_interval: DEFAULT_AUTO_REFRESH_TICK,
+            auto_refresh_initial_delay: DEFAULT_AUTO_REFRESH_INITIAL_DELAY,
+            stream_options: StreamOptions::default(),
+            platform_exe_path: None,
             core_factory: None,
             sysproxy_backend: None,
+            auto_launch_backend: None,
+            deep_link_backend: None,
             #[cfg(test)]
             fail_last_exit_clean_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -116,6 +157,32 @@ impl AppActorOptions {
 
     pub fn with_sysproxy_backend<B: ProxyBackend + Send + 'static>(mut self, backend: B) -> Self {
         self.sysproxy_backend = Some(Box::new(backend));
+        self
+    }
+
+    pub fn with_auto_launch_backend<B: AutoLaunchBackend + Send + 'static>(
+        mut self,
+        backend: B,
+    ) -> Self {
+        self.auto_launch_backend = Some(Box::new(backend));
+        self
+    }
+
+    pub fn with_deep_link_backend<B: DeepLinkBackend + Send + 'static>(
+        mut self,
+        backend: B,
+    ) -> Self {
+        self.deep_link_backend = Some(Box::new(backend));
+        self
+    }
+
+    pub fn with_platform_exe_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.platform_exe_path = Some(path.into());
+        self
+    }
+
+    pub fn with_stream_options(mut self, options: StreamOptions) -> Self {
+        self.stream_options = options;
         self
     }
 }
@@ -175,12 +242,16 @@ fn launch_actor(
     let (cmd_tx, cmd_rx) = async_channel::bounded::<Envelope>(command_capacity);
     let (event_tx, event_rx) = async_channel::bounded::<AppEvent>(event_capacity);
     let (snapshot_tx, snapshot_rx) = watch::channel(initial_placeholder_snapshot());
+    let (streams_rt, stream_bus) = StreamsRuntime::new(options.log_flush_interval);
 
     let handle = AppActorHandle {
         inner: Arc::new(HandleInner {
             cmd_tx,
             event_rx,
             snap_rx: snapshot_rx,
+            traffic_rx: stream_bus.traffic,
+            memory_rx: stream_bus.memory,
+            logs_rx: stream_bus.logs,
             selection_counters: Mutex::new(HashMap::new()),
             shut_down: AtomicBool::new(false),
             shutdown_lock: tokio::sync::Mutex::new(()),
@@ -189,7 +260,15 @@ fn launch_actor(
     };
 
     tokio_handle.spawn(async move {
-        match ActorState::init(options, event_tx, snapshot_tx).await {
+        match ActorState::init(
+            options,
+            event_tx,
+            snapshot_tx,
+            streams_rt,
+            stream_bus.notices,
+        )
+        .await
+        {
             Ok(mut state) => {
                 let auto_recover = state.options.auto_recover_on_start;
                 if let Err(err) = state.finalize_startup().await {
@@ -230,6 +309,8 @@ fn initial_placeholder_snapshot() -> AppSnapshot {
             test_timeout_ms: 5000,
             auto_update_subscriptions: true,
             close_to_tray: true,
+            auto_launch: false,
+            custom_core_path: None,
         },
         system_proxy: SystemProxySnapshot {
             enabled: false,
@@ -238,6 +319,16 @@ fn initial_placeholder_snapshot() -> AppSnapshot {
         },
         busy: BusySnapshot::default(),
         last_notification: None,
+        connections: ConnectionsSnapshot::default(),
+        rules: RulesSnapshot::default(),
+        visibility: VisibilitySnapshot::default(),
+        streams: StreamsSnapshot::default(),
+        auto_update: AutoUpdateSnapshot {
+            enabled: true,
+            ..AutoUpdateSnapshot::default()
+        },
+        auto_launch: AutoLaunchSnapshot::default(),
+        deep_link: DeepLinkSnapshot::default(),
     }
 }
 
@@ -247,6 +338,9 @@ struct HandleInner {
     cmd_tx: async_channel::Sender<Envelope>,
     event_rx: async_channel::Receiver<AppEvent>,
     snap_rx: watch::Receiver<AppSnapshot>,
+    traffic_rx: watch::Receiver<TrafficSnapshot>,
+    memory_rx: watch::Receiver<MemorySnapshot>,
+    logs_rx: watch::Receiver<LogSnapshot>,
     selection_counters: Mutex<HashMap<String, u64>>,
     shut_down: AtomicBool,
     shutdown_lock: tokio::sync::Mutex<()>,
@@ -298,6 +392,30 @@ impl AppActorHandle {
     /// notification is also stored in `AppSnapshot::last_notification`.
     pub fn events(&self) -> async_channel::Receiver<AppEvent> {
         self.inner.event_rx.clone()
+    }
+
+    pub fn subscribe_traffic(&self) -> watch::Receiver<TrafficSnapshot> {
+        self.inner.traffic_rx.clone()
+    }
+
+    pub fn traffic_snapshot(&self) -> TrafficSnapshot {
+        self.inner.traffic_rx.borrow().clone()
+    }
+
+    pub fn subscribe_memory(&self) -> watch::Receiver<MemorySnapshot> {
+        self.inner.memory_rx.clone()
+    }
+
+    pub fn memory_snapshot(&self) -> MemorySnapshot {
+        self.inner.memory_rx.borrow().clone()
+    }
+
+    pub fn subscribe_logs(&self) -> watch::Receiver<LogSnapshot> {
+        self.inner.logs_rx.clone()
+    }
+
+    pub fn logs_snapshot(&self) -> LogSnapshot {
+        self.inner.logs_rx.borrow().clone()
     }
 
     /// Synchronous non-blocking submission for optimistic node clicks. Returns `Submission`
@@ -628,6 +746,232 @@ impl AppActorHandle {
         .await
     }
 
+    pub async fn refresh_connections(&self) -> Result<ConnectionsSnapshot, AppError> {
+        self.execute_typed(AppCommand::FetchConnections, |out| match out {
+            CommandOutcome::ConnectionsSnapshot(snap) => Some(snap),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn refresh_rules(&self) -> Result<RulesSnapshot, AppError> {
+        self.execute_typed(AppCommand::FetchRules, |out| match out {
+            CommandOutcome::RulesSnapshot(snap) => Some(snap),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn close_connection(&self, id: &str) -> Result<ConnectionCloseResult, AppError> {
+        self.execute_typed(
+            AppCommand::CloseConnection { id: id.to_string() },
+            |out| match out {
+                CommandOutcome::ConnectionsClosed(res) => Some(res),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn close_all_connections(&self) -> Result<ConnectionCloseResult, AppError> {
+        self.execute_typed(AppCommand::CloseAllConnections, |out| match out {
+            CommandOutcome::ConnectionsClosed(res) => Some(res),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn set_connections_page_visible(
+        &self,
+        visible: bool,
+    ) -> Result<VisibilitySnapshot, AppError> {
+        self.execute_typed(
+            AppCommand::SetConnectionsPageVisible { visible },
+            |out| match out {
+                CommandOutcome::VisibilityChanged(snap) => Some(snap),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn set_window_visible(&self, visible: bool) -> Result<VisibilitySnapshot, AppError> {
+        self.execute_typed(AppCommand::SetWindowVisible { visible }, |out| match out {
+            CommandOutcome::VisibilityChanged(snap) => Some(snap),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn set_connections_visibility(
+        &self,
+        page_visible: bool,
+        window_visible: bool,
+    ) -> Result<VisibilitySnapshot, AppError> {
+        self.execute_typed(
+            AppCommand::SetConnectionsVisibility {
+                page_visible,
+                window_visible,
+            },
+            |out| match out {
+                CommandOutcome::VisibilityChanged(snap) => Some(snap),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn start_stream(
+        &self,
+        kind: StreamKind,
+        log_level: Option<LogLevel>,
+    ) -> Result<StreamStateSummary, AppError> {
+        self.execute_typed(
+            AppCommand::StartStream { kind, log_level },
+            |out| match out {
+                CommandOutcome::StreamStateChanged { summary, .. } => Some(summary),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn stop_stream(&self, kind: StreamKind) -> Result<(), AppError> {
+        self.execute_for_typed(AppCommand::StopStream { kind })
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn clear_logs(&self) -> Result<(), AppError> {
+        self.execute_for_typed(AppCommand::ClearLogs)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn set_subscription_auto_update(
+        &self,
+        profile_id: &str,
+        auto_update: bool,
+    ) -> Result<ProfileSummary, AppError> {
+        self.execute_typed(
+            AppCommand::SetSubscriptionAutoUpdate {
+                profile_id: profile_id.to_string(),
+                auto_update,
+            },
+            |out| match out {
+                CommandOutcome::ProfileUpdated(summary) => Some(summary),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn set_subscription_interval(
+        &self,
+        profile_id: &str,
+        interval_hours: Option<u64>,
+    ) -> Result<ProfileSummary, AppError> {
+        self.execute_typed(
+            AppCommand::SetSubscriptionInterval {
+                profile_id: profile_id.to_string(),
+                interval_hours,
+            },
+            |out| match out {
+                CommandOutcome::ProfileUpdated(summary) => Some(summary),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn set_auto_launch(&self, enabled: bool) -> Result<AutoLaunchSnapshot, AppError> {
+        self.execute_typed(AppCommand::SetAutoLaunch { enabled }, |out| match out {
+            CommandOutcome::AutoLaunchChanged(snap) => Some(snap),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn set_deep_link_registration(
+        &self,
+        enabled: bool,
+    ) -> Result<DeepLinkRegistrationStatus, AppError> {
+        self.execute_typed(
+            AppCommand::SetDeepLinkRegistration { enabled },
+            |out| match out {
+                CommandOutcome::DeepLinkRegistrationChanged(snap) => Some(snap),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn request_deep_link_import(
+        &self,
+        deep_link: &str,
+    ) -> Result<DeepLinkImportPrompt, AppError> {
+        self.execute_typed(
+            AppCommand::RequestDeepLinkImport {
+                deep_link: deep_link.to_string(),
+            },
+            |out| match out {
+                CommandOutcome::DeepLinkImportRequested(prompt) => Some(prompt),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn request_import_url(&self, url: &str) -> Result<DeepLinkImportPrompt, AppError> {
+        self.execute_typed(
+            AppCommand::RequestImportUrl {
+                url: url.to_string(),
+            },
+            |out| match out {
+                CommandOutcome::DeepLinkImportRequested(prompt) => Some(prompt),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn confirm_deep_link_import(
+        &self,
+        request_id: &str,
+        name: Option<String>,
+        activate: bool,
+    ) -> Result<SubscriptionResult, AppError> {
+        self.execute_typed(
+            AppCommand::ConfirmDeepLinkImport {
+                request_id: request_id.to_string(),
+                name,
+                activate,
+            },
+            |out| match out {
+                CommandOutcome::SubscriptionAdded(res) => Some(res),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn dismiss_deep_link_import(&self, request_id: &str) -> Result<(), AppError> {
+        self.execute_for_typed(AppCommand::DismissDeepLinkImport {
+            request_id: request_id.to_string(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn set_custom_core_path(
+        &self,
+        path: Option<PathBuf>,
+    ) -> Result<SettingsSnapshot, AppError> {
+        self.execute_for_typed(AppCommand::SetCustomCorePath { path })
+            .await?;
+        Ok(self.snapshot().settings)
+    }
+
     /// Graceful serialized shutdown: stops the ordinary core and runs platform compare-and-restore
     /// of application-owned system proxy settings (external modifications are preserved).
     /// When `report.clean_exit == true`, also joins the core supervisor, persists
@@ -734,6 +1078,15 @@ struct ActorState {
     group_selection_seq: HashMap<String, u64>,
     group_last_applied_seq: HashMap<String, u64>,
     tested_nodes: BTreeSet<String>,
+    next_poll_at: Option<TokioInstant>,
+    next_auto_refresh_at: Option<TokioInstant>,
+    auto_refresh_backoff: HashMap<String, TokioInstant>,
+    streams_rt: StreamsRuntime,
+    stream_notices_rx: async_channel::Receiver<StreamNotice>,
+    auto_launch_backend: Arc<Mutex<Box<dyn AutoLaunchBackend + Send>>>,
+    deep_link_backend: Arc<Mutex<Box<dyn DeepLinkBackend + Send>>>,
+    platform_exe_path: PathBuf,
+    pending_deep_link: Option<(DeepLinkImportPrompt, String)>,
 }
 
 impl ActorState {
@@ -741,6 +1094,8 @@ impl ActorState {
         mut options: AppActorOptions,
         event_tx: async_channel::Sender<AppEvent>,
         snapshot_tx: watch::Sender<AppSnapshot>,
+        streams_rt: StreamsRuntime,
+        stream_notices_rx: async_channel::Receiver<StreamNotice>,
     ) -> Result<Self, AppError> {
         let paths = options.paths.clone().unwrap_or_else(default_app_paths);
         let settings_store = SettingsStore::from_paths(paths.clone());
@@ -805,6 +1160,31 @@ impl ActorState {
         };
         snapshot.settings = SettingsSnapshot::from_settings(&settings, &CoreStatus::default());
         snapshot.system_proxy = sysproxy_snapshot;
+        snapshot.auto_update.enabled = settings
+            .extra
+            .get("auto_update_subscriptions")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let auto_launch_backend: Box<dyn AutoLaunchBackend + Send> = options
+            .auto_launch_backend
+            .take()
+            .unwrap_or_else(|| Box::new(WindowsAutoLaunchBackend));
+        let deep_link_backend: Box<dyn DeepLinkBackend + Send> = options
+            .deep_link_backend
+            .take()
+            .unwrap_or_else(|| Box::new(WindowsDeepLinkBackend));
+        let platform_exe_path = options
+            .platform_exe_path
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("gpui-proxy.exe"));
+        let next_auto_refresh_at = Some(
+            TokioInstant::now()
+                + options
+                    .auto_refresh_initial_delay
+                    .min(Duration::from_secs(300)),
+        );
 
         let mut state = Self {
             options,
@@ -828,7 +1208,18 @@ impl ActorState {
             group_selection_seq: HashMap::new(),
             group_last_applied_seq: HashMap::new(),
             tested_nodes: BTreeSet::new(),
+            next_poll_at: None,
+            next_auto_refresh_at,
+            auto_refresh_backoff: HashMap::new(),
+            streams_rt,
+            stream_notices_rx,
+            auto_launch_backend: Arc::new(Mutex::new(auto_launch_backend)),
+            deep_link_backend: Arc::new(Mutex::new(deep_link_backend)),
+            platform_exe_path,
+            pending_deep_link: None,
         };
+        state.refresh_auto_launch_snapshot();
+        state.refresh_deep_link_registration_snapshot();
         if let Err(err) = state.ensure_core_backend() {
             state.snapshot.core.last_error = Some(err.message.clone());
             state.core_init_error = Some(err);
@@ -1003,6 +1394,14 @@ impl ActorState {
             drain_bounded(&cmd_rx, &mut pending, max_backlog);
 
             if pending.is_empty() {
+                let next_poll_at = self.next_poll_at;
+                let next_auto_refresh_at = self.next_auto_refresh_at;
+                let polling = self.should_poll_connections();
+                let auto_timer = !matches!(
+                    self.snapshot.phase,
+                    ActorPhase::ShuttingDown | ActorPhase::Stopped
+                );
+                let streams_running = self.streams_rt.active_count() > 0;
                 tokio::select! {
                     recv = cmd_rx.recv() => {
                         match recv {
@@ -1020,6 +1419,22 @@ impl ActorState {
                         }
                         continue;
                     }
+                    _ = sleep_until_opt(next_poll_at), if polling => {
+                        self.poll_connections_tick().await;
+                        continue;
+                    }
+                    _ = sleep_until_opt(next_auto_refresh_at), if auto_timer => {
+                        self.run_auto_refresh_tick().await;
+                        continue;
+                    }
+                    notice = self.stream_notices_rx.recv(), if streams_running => {
+                        if let Ok(notice) = notice
+                            && self.apply_stream_notice(notice)
+                        {
+                            self.publish();
+                        }
+                        continue;
+                    }
                 }
             }
 
@@ -1030,6 +1445,18 @@ impl ActorState {
                         Err(_) => break,
                     }
                 }
+            }
+            let mut notice_changed = false;
+            for _ in 0..64 {
+                match self.stream_notices_rx.try_recv() {
+                    Ok(notice) => {
+                        notice_changed |= self.apply_stream_notice(notice);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if notice_changed {
+                self.publish();
             }
             drain_bounded(&cmd_rx, &mut pending, max_backlog);
 
@@ -1088,6 +1515,9 @@ impl ActorState {
                 self.snapshot.phase = ActorPhase::ShuttingDown;
                 self.snapshot.busy.active = None;
                 self.snapshot.busy.queued = 0;
+                self.next_poll_at = None;
+                self.next_auto_refresh_at = None;
+                self.snapshot.visibility.connection_polling = false;
                 self.publish();
 
                 let mut report = self.run_shutdown_cleanup(is_force).await;
@@ -1171,6 +1601,7 @@ impl ActorState {
                 self.snapshot.phase = ActorPhase::Ready;
                 self.snapshot.busy.active = None;
                 self.snapshot.busy.queued = pending.len().min(u32::MAX as usize) as u32;
+                self.sync_connection_polling();
                 self.publish();
                 send_envelope_completion(env, op_seq, Ok(CommandOutcome::Shutdown(report)));
                 continue;
@@ -1285,6 +1716,10 @@ impl ActorState {
                         .to_string(),
                     ),
                     CommandOutcome::StartupRecovered(_) => Some("启动恢复检查完成".to_string()),
+                    CommandOutcome::AutoLaunchChanged(_) => Some("开机自启设置已更新".to_string()),
+                    CommandOutcome::CustomCorePathChanged => {
+                        Some("自定义内核路径已保存".to_string())
+                    }
                     _ => None,
                 };
                 if let Some(text) = text {
@@ -1363,6 +1798,8 @@ impl ActorState {
                     CoreLifecycleState::Stopped | CoreLifecycleState::Crashed
                 ) {
                     self.snapshot.proxies = ProxiesSnapshot::default();
+                    self.snapshot.connections = ConnectionsSnapshot::default();
+                    self.snapshot.rules = RulesSnapshot::default();
                 }
             }
             CoreRuntimeEventKind::Started { .. }
@@ -1390,6 +1827,7 @@ impl ActorState {
                 }
             }
         }
+        self.reconcile_streams_and_polling().await;
         self.push_core_status_event();
         self.publish();
     }
@@ -1536,6 +1974,14 @@ impl ActorState {
     async fn run_shutdown_cleanup(&mut self, finalize_core: bool) -> ShutdownReport {
         let mut errors = Vec::new();
         self.snapshot.phase = ActorPhase::ShuttingDown;
+        self.next_poll_at = None;
+        self.next_auto_refresh_at = None;
+        self.snapshot.visibility.connection_polling = false;
+        self.streams_rt
+            .stop_all(crate::snapshot::StreamConnectionStatus::Cancelled);
+        for kind in StreamKind::ALL {
+            *self.snapshot.streams.get_mut(kind) = self.streams_rt.summary(kind);
+        }
         self.publish();
 
         let mut core_stopped = true;
@@ -2008,6 +2454,124 @@ impl ActorState {
                 self.set_system_proxy_inner(*enabled).await?;
                 Ok(CommandOutcome::SystemProxyChanged { enabled: *enabled })
             }
+            AppCommand::FetchConnections => self
+                .fetch_connections_inner(op_seq, false)
+                .await
+                .map(CommandOutcome::ConnectionsSnapshot),
+            AppCommand::FetchRules => self
+                .fetch_rules_inner(op_seq)
+                .await
+                .map(CommandOutcome::RulesSnapshot),
+            AppCommand::CloseConnection { id } => {
+                self.close_connection_inner(Some(id.as_str()), op_seq).await
+            }
+            AppCommand::CloseAllConnections => self.close_connection_inner(None, op_seq).await,
+            AppCommand::SetConnectionsPageVisible { visible } => {
+                self.snapshot.visibility.connections_page_visible = *visible;
+                self.sync_connection_polling();
+                Ok(CommandOutcome::VisibilityChanged(
+                    self.snapshot.visibility.clone(),
+                ))
+            }
+            AppCommand::SetWindowVisible { visible } => {
+                self.snapshot.visibility.window_visible = *visible;
+                self.sync_connection_polling();
+                Ok(CommandOutcome::VisibilityChanged(
+                    self.snapshot.visibility.clone(),
+                ))
+            }
+            AppCommand::SetConnectionsVisibility {
+                page_visible,
+                window_visible,
+            } => {
+                self.snapshot.visibility.connections_page_visible = *page_visible;
+                self.snapshot.visibility.window_visible = *window_visible;
+                self.sync_connection_polling();
+                Ok(CommandOutcome::VisibilityChanged(
+                    self.snapshot.visibility.clone(),
+                ))
+            }
+            AppCommand::StartStream { kind, log_level } => {
+                let summary = self.start_stream_inner(*kind, *log_level).await?;
+                Ok(CommandOutcome::StreamStateChanged {
+                    kind: *kind,
+                    summary,
+                })
+            }
+            AppCommand::StopStream { kind } => {
+                self.streams_rt.set_enabled_off(*kind);
+                *self.snapshot.streams.get_mut(*kind) = self.streams_rt.summary(*kind);
+                Ok(CommandOutcome::StreamStateChanged {
+                    kind: *kind,
+                    summary: self.streams_rt.summary(*kind),
+                })
+            }
+            AppCommand::ClearLogs => {
+                self.streams_rt.clear_logs();
+                Ok(CommandOutcome::LogsCleared)
+            }
+            AppCommand::SetSubscriptionAutoUpdate {
+                profile_id,
+                auto_update,
+            } => self
+                .set_subscription_auto_update_inner(profile_id, *auto_update)
+                .await
+                .map(CommandOutcome::ProfileUpdated),
+            AppCommand::SetSubscriptionInterval {
+                profile_id,
+                interval_hours,
+            } => self
+                .set_subscription_interval_inner(profile_id, *interval_hours)
+                .await
+                .map(CommandOutcome::ProfileUpdated),
+            AppCommand::SetAutoLaunch { enabled } => self
+                .set_auto_launch_inner(*enabled)
+                .await
+                .map(CommandOutcome::AutoLaunchChanged),
+            AppCommand::SetDeepLinkRegistration { enabled } => self
+                .set_deep_link_registration_inner(*enabled)
+                .await
+                .map(CommandOutcome::DeepLinkRegistrationChanged),
+            AppCommand::RequestDeepLinkImport { deep_link } => {
+                let url = parse_clash_deep_link(deep_link).map_err(|e| {
+                    AppError::with_secrets(
+                        AppErrorKind::DeepLinkInvalid,
+                        format!("invalid subscription deep link: {e}"),
+                        &[&self.settings.controller_secret, deep_link],
+                    )
+                })?;
+                self.stage_import_url_inner(url)
+                    .map(CommandOutcome::DeepLinkImportRequested)
+            }
+            AppCommand::RequestImportUrl { url } => {
+                validate_subscription_url(url).map_err(|e| {
+                    AppError::with_secrets(
+                        AppErrorKind::DeepLinkInvalid,
+                        format!("invalid import URL: {e}"),
+                        &[&self.settings.controller_secret, url],
+                    )
+                })?;
+                self.stage_import_url_inner(url.clone())
+                    .map(CommandOutcome::DeepLinkImportRequested)
+            }
+            AppCommand::ConfirmDeepLinkImport {
+                request_id,
+                name,
+                activate,
+            } => self
+                .confirm_deep_link_import_inner(request_id, name.clone(), *activate, op_seq)
+                .await
+                .map(CommandOutcome::SubscriptionAdded),
+            AppCommand::DismissDeepLinkImport { request_id } => {
+                self.dismiss_deep_link_import_inner(request_id)?;
+                Ok(CommandOutcome::DeepLinkImportDismissed {
+                    request_id: request_id.clone(),
+                })
+            }
+            AppCommand::SetCustomCorePath { path } => {
+                self.set_custom_core_path_inner(path.clone()).await?;
+                Ok(CommandOutcome::CustomCorePathChanged)
+            }
             AppCommand::ToggleSystemProxy => {
                 let current = self
                     .settings_store
@@ -2033,6 +2597,7 @@ impl ActorState {
         } else {
             self.snapshot.proxies = ProxiesSnapshot::default();
         }
+        self.reconcile_streams_and_polling().await;
         self.sync_sysproxy_after_core_change().await;
         self.refresh_profiles_snapshot().ok();
     }
@@ -2236,6 +2801,9 @@ impl ActorState {
                 self.refresh_core_snapshot();
                 self.refresh_settings_snapshot();
                 self.snapshot.proxies = ProxiesSnapshot::default();
+                self.snapshot.connections = ConnectionsSnapshot::default();
+                self.snapshot.rules = RulesSnapshot::default();
+                self.reconcile_streams_and_polling().await;
                 self.refresh_sysproxy_snapshot();
                 Ok(self.snapshot.core.clone())
             }
@@ -2408,6 +2976,7 @@ impl ActorState {
         let fetch = match fetched {
             Ok(f) => f,
             Err(e) => {
+                self.snapshot.busy.refreshing_profiles.remove(profile_id);
                 return Err(AppError::from_subscription(&e, &[&secret]));
             }
         };
@@ -2422,9 +2991,13 @@ impl ActorState {
                 .apply_profile_revision_inner(profile_id, &fetch.source_revision, op_seq)
                 .await
         {
+            self.snapshot.busy.refreshing_profiles.remove(profile_id);
             self.refresh_profiles_snapshot().ok();
+            self.publish();
             return Err(err);
         }
+        self.snapshot.busy.refreshing_profiles.remove(profile_id);
+        self.auto_refresh_backoff.remove(profile_id);
         self.build_subscription_result(profile_id, Some(fetch), is_active)
     }
 
@@ -3182,6 +3755,849 @@ impl ActorState {
             }
         }
     }
+}
+
+impl ActorState {
+    fn poll_interval_duration(&self) -> Duration {
+        self.options
+            .connection_poll_interval
+            .clamp(Duration::from_millis(25), Duration::from_secs(60))
+    }
+
+    fn should_poll_connections(&self) -> bool {
+        self.snapshot.visibility.connections_page_visible
+            && self.snapshot.visibility.window_visible
+            && self.snapshot.phase == ActorPhase::Ready
+            && self
+                .core
+                .as_ref()
+                .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }))
+    }
+
+    fn sync_connection_polling(&mut self) {
+        let should = self.should_poll_connections();
+        self.snapshot.visibility.connection_polling = should;
+        if should {
+            if self.next_poll_at.is_none() {
+                self.next_poll_at = Some(TokioInstant::now());
+            }
+        } else {
+            self.next_poll_at = None;
+        }
+    }
+
+    async fn poll_connections_tick(&mut self) {
+        if !self.should_poll_connections() {
+            self.sync_connection_polling();
+            return;
+        }
+        if self.fetch_connections_inner(0, true).await.is_ok() {
+            self.snapshot.visibility.polls_completed =
+                self.snapshot.visibility.polls_completed.saturating_add(1);
+        }
+        self.next_poll_at = if self.should_poll_connections() {
+            Some(TokioInstant::now() + self.poll_interval_duration())
+        } else {
+            None
+        };
+        self.publish();
+    }
+
+    async fn fetch_connections_inner(
+        &mut self,
+        op_seq: u64,
+        only_if_visible: bool,
+    ) -> Result<ConnectionsSnapshot, AppError> {
+        self.ensure_core_backend()?;
+        let (gen_before, running_before) = {
+            let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+            (
+                status_core_generation(&status),
+                matches!(status.state, CoreState::Running { .. }),
+            )
+        };
+        if !running_before {
+            return Err(AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "cannot fetch connections while the core is not running",
+            ));
+        }
+        let res = {
+            let core = self.core.as_ref().unwrap().as_ref();
+            core.connections().await
+        };
+        let gen_after = self
+            .core
+            .as_ref()
+            .and_then(|c| status_core_generation(&c.status()));
+        match res {
+            Ok(response) => {
+                let limit = self.options.max_connections_snapshot;
+                let total_count = response.connections.len();
+                let truncated = total_count > limit;
+                let entries: Vec<ConnectionEntry> = response
+                    .connections
+                    .iter()
+                    .take(limit)
+                    .map(ConnectionEntry::from_info)
+                    .collect();
+                let snap = ConnectionsSnapshot {
+                    core_generation: gen_before.clone(),
+                    op_seq,
+                    download_total: response.download_total,
+                    upload_total: response.upload_total,
+                    connections: entries,
+                    total_count,
+                    truncated,
+                    last_error: None,
+                };
+                let still_current = gen_before.is_some() && gen_before == gen_after;
+                if still_current && (!only_if_visible || self.should_poll_connections()) {
+                    self.snapshot.connections = snap.clone();
+                    self.publish();
+                }
+                Ok(snap)
+            }
+            Err(err) => {
+                if gen_before == gen_after && (!only_if_visible || self.should_poll_connections()) {
+                    self.snapshot.connections.last_error = Some(err.message.clone());
+                    self.publish();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn fetch_rules_inner(&mut self, op_seq: u64) -> Result<RulesSnapshot, AppError> {
+        self.ensure_core_backend()?;
+        let (gen_before, running_before) = {
+            let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+            (
+                status_core_generation(&status),
+                matches!(status.state, CoreState::Running { .. }),
+            )
+        };
+        if !running_before {
+            return Err(AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "cannot fetch rules while the core is not running",
+            ));
+        }
+        let res = {
+            let core = self.core.as_ref().unwrap().as_ref();
+            core.rules().await
+        };
+        let gen_after = self
+            .core
+            .as_ref()
+            .and_then(|c| status_core_generation(&c.status()));
+        match res {
+            Ok(response) => {
+                let limit = self.options.max_rules_snapshot;
+                let total_count = response.rules.len();
+                let truncated = total_count > limit;
+                let rules: Vec<RuleEntry> = response
+                    .rules
+                    .iter()
+                    .take(limit)
+                    .enumerate()
+                    .map(|(pos, info)| RuleEntry::from_info(pos, info))
+                    .collect();
+                let snap = RulesSnapshot {
+                    core_generation: gen_before.clone(),
+                    op_seq,
+                    rules,
+                    total_count,
+                    truncated,
+                    last_error: None,
+                };
+                if gen_before.is_some() && gen_before == gen_after {
+                    self.snapshot.rules = snap.clone();
+                    self.publish();
+                }
+                Ok(snap)
+            }
+            Err(err) => {
+                if gen_before == gen_after {
+                    self.snapshot.rules.last_error = Some(err.message.clone());
+                    self.publish();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn close_connection_inner(
+        &mut self,
+        id: Option<&str>,
+        op_seq: u64,
+    ) -> Result<CommandOutcome, AppError> {
+        let secret = self.settings.controller_secret.clone();
+        if let Some(id) = id {
+            core_api::rest::connection_path(id).map_err(|e| {
+                AppError::from_api(AppErrorKind::ConnectionCloseFailed, &e, &secret)
+            })?;
+        }
+        self.ensure_core_backend()?;
+        let (gen_before, running_before) = {
+            let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+            (
+                status_core_generation(&status),
+                matches!(status.state, CoreState::Running { .. }),
+            )
+        };
+        if !running_before {
+            return Err(AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "cannot close connections while the core is not running",
+            ));
+        }
+        let gen_before = gen_before.unwrap_or_default();
+        {
+            let core = self.core.as_ref().unwrap().as_ref();
+            match id {
+                Some(id) => core.close_connection(id).await?,
+                None => core.close_all_connections().await?,
+            }
+        }
+        let gen_after = self
+            .core
+            .as_ref()
+            .and_then(|c| status_core_generation(&c.status()));
+        let applied_to_current = gen_after.as_deref() == Some(gen_before.as_str());
+        if applied_to_current {
+            let _ = self.fetch_connections_inner(op_seq, false).await;
+        } else {
+            self.reconcile_streams_and_polling().await;
+        }
+        self.publish();
+        Ok(CommandOutcome::ConnectionsClosed(ConnectionCloseResult {
+            id: id.map(str::to_string),
+            core_generation: gen_before,
+            applied_to_current,
+        }))
+    }
+
+    fn apply_stream_notice(&mut self, notice: StreamNotice) -> bool {
+        let changed = self.streams_rt.apply_notice(notice.clone());
+        if changed {
+            *self.snapshot.streams.get_mut(notice.kind) = notice.summary;
+        }
+        changed
+    }
+
+    async fn reconcile_streams_and_polling(&mut self) {
+        if matches!(
+            self.snapshot.phase,
+            ActorPhase::ShuttingDown | ActorPhase::Stopped
+        ) {
+            self.next_poll_at = None;
+            self.snapshot.visibility.connection_polling = false;
+            return;
+        }
+        let running = self.core.as_ref().and_then(|c| {
+            let st = c.status();
+            if matches!(st.state, CoreState::Running { .. }) {
+                status_core_generation(&st).and_then(|s| Uuid::parse_str(&s).ok().map(|u| (u, s)))
+            } else {
+                None
+            }
+        });
+        let current_gen_str = running.as_ref().map(|(_, s)| s.as_str());
+        if self
+            .snapshot
+            .connections
+            .core_generation
+            .as_deref()
+            .is_some_and(|g| Some(g) != current_gen_str)
+        {
+            self.snapshot.connections = ConnectionsSnapshot::default();
+        }
+        if self
+            .snapshot
+            .rules
+            .core_generation
+            .as_deref()
+            .is_some_and(|g| Some(g) != current_gen_str)
+        {
+            self.snapshot.rules = RulesSnapshot::default();
+        }
+
+        let transport = running
+            .as_ref()
+            .and_then(|_| self.core.as_ref().and_then(|c| c.realtime_transport().ok()));
+        self.streams_rt
+            .reconcile_with_core(
+                running,
+                transport,
+                self.options.stream_options.clone(),
+                &self.settings.controller_secret,
+            )
+            .await;
+        for kind in StreamKind::ALL {
+            *self.snapshot.streams.get_mut(kind) = self.streams_rt.summary(kind);
+        }
+        self.sync_connection_polling();
+    }
+
+    async fn start_stream_inner(
+        &mut self,
+        kind: StreamKind,
+        log_level: Option<LogLevel>,
+    ) -> Result<StreamStateSummary, AppError> {
+        self.ensure_core_backend()?;
+        let running = self
+            .core
+            .as_ref()
+            .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }));
+        if !running {
+            self.streams_rt.enable_waiting(kind, log_level);
+            let summary = self.streams_rt.summary(kind);
+            *self.snapshot.streams.get_mut(kind) = summary.clone();
+            self.publish();
+            return Ok(summary);
+        }
+        let transport = self.core.as_ref().unwrap().realtime_transport()?;
+        let res = self
+            .streams_rt
+            .start_kind(
+                kind,
+                transport,
+                self.options.stream_options.clone(),
+                &self.settings.controller_secret,
+                log_level,
+                true,
+            )
+            .await;
+        let summary = self.streams_rt.summary(kind);
+        *self.snapshot.streams.get_mut(kind) = summary;
+        self.publish();
+        res.map(|_| self.streams_rt.summary(kind))
+    }
+
+    fn auto_launch_mgr(&self) -> Result<AutoLaunchManager<SharedAutoLaunchBackend>, AppError> {
+        let secret = &self.settings.controller_secret;
+        AutoLaunchManager::with_backend(
+            SharedAutoLaunchBackend(self.auto_launch_backend.clone()),
+            self.platform_exe_path.clone(),
+            DEFAULT_AUTOLAUNCH_VALUE_NAME,
+        )
+        .map_err(|e| AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[secret]))
+    }
+
+    fn auto_launch_snapshot_from(
+        status: &gpui_proxy_platform::autolaunch::AutoLaunchStatus,
+        desired: bool,
+    ) -> AutoLaunchSnapshot {
+        AutoLaunchSnapshot {
+            enabled: status.enabled,
+            entry_present: status.entry_present,
+            matches_current_exe: status.matches_current_exe,
+            desired,
+            expected_command: status.expected_command.clone(),
+        }
+    }
+
+    fn refresh_auto_launch_snapshot(&mut self) {
+        let desired = self
+            .settings
+            .extra
+            .get("auto_launch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Ok(mut mgr) = self.auto_launch_mgr()
+            && let Ok(status) = mgr.status()
+        {
+            self.snapshot.auto_launch = Self::auto_launch_snapshot_from(&status, desired);
+        } else {
+            self.snapshot.auto_launch.desired = desired;
+        }
+    }
+
+    async fn set_auto_launch_inner(
+        &mut self,
+        enabled: bool,
+    ) -> Result<AutoLaunchSnapshot, AppError> {
+        let secret = self.settings.controller_secret.clone();
+        let mut mgr = self.auto_launch_mgr()?;
+        let prev_enabled = mgr.status().map(|s| s.enabled).unwrap_or(false);
+        let apply_res = if enabled { mgr.enable() } else { mgr.disable() };
+        if let Err(err) = apply_res {
+            self.refresh_auto_launch_snapshot();
+            self.publish();
+            return Err(AppError::from_anyhow(
+                AppErrorKind::AutoLaunchFailed,
+                &err,
+                &[&secret],
+            ));
+        }
+        let status = mgr
+            .status()
+            .map_err(|e| AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret]))?;
+
+        let mut settings = self
+            .settings_store
+            .load()
+            .map_err(|e| AppError::from_store(&e, &secret))?;
+        settings
+            .extra
+            .insert("auto_launch".to_string(), Value::Bool(enabled));
+        if let Err(e) = self.settings_store.save(&settings) {
+            let rollback_res = if prev_enabled {
+                mgr.enable()
+            } else {
+                mgr.disable()
+            };
+            let mut err = AppError::from_store(&e, &secret);
+            if let Err(rb) = rollback_res {
+                err.message = format!("{} (registry rollback also failed: {rb})", err.message);
+            }
+            self.refresh_auto_launch_snapshot();
+            self.publish();
+            return Err(err);
+        }
+
+        self.settings = settings;
+        self.refresh_settings_snapshot();
+        self.snapshot.auto_launch = Self::auto_launch_snapshot_from(&status, enabled);
+        let snap = self.snapshot.auto_launch.clone();
+        self.publish();
+        Ok(snap)
+    }
+
+    fn deep_link_registrar(&self) -> Result<DeepLinkRegistrar<SharedDeepLinkBackend>, AppError> {
+        let secret = &self.settings.controller_secret;
+        DeepLinkRegistrar::for_scheme(
+            SharedDeepLinkBackend(self.deep_link_backend.clone()),
+            CLASH_SCHEME,
+            self.platform_exe_path.clone(),
+        )
+        .map_err(|e| AppError::from_anyhow(AppErrorKind::DeepLinkRegistrationFailed, &e, &[secret]))
+    }
+
+    fn refresh_deep_link_registration_snapshot(&mut self) {
+        if let Ok(mut reg) = self.deep_link_registrar()
+            && let Ok(status) = reg.status()
+        {
+            self.snapshot.deep_link.registered = status.registered;
+            self.snapshot.deep_link.matches_current_exe = status.matches_current_exe;
+        }
+    }
+
+    async fn set_deep_link_registration_inner(
+        &mut self,
+        enabled: bool,
+    ) -> Result<DeepLinkRegistrationStatus, AppError> {
+        let secret = self.settings.controller_secret.clone();
+        let mut reg = self.deep_link_registrar()?;
+        let res = if enabled {
+            reg.register()
+        } else {
+            reg.unregister()
+        };
+        if let Err(err) = res {
+            self.refresh_deep_link_registration_snapshot();
+            self.publish();
+            return Err(AppError::from_anyhow(
+                AppErrorKind::DeepLinkRegistrationFailed,
+                &err,
+                &[&secret],
+            ));
+        }
+        let status = reg.status().map_err(|e| {
+            AppError::from_anyhow(AppErrorKind::DeepLinkRegistrationFailed, &e, &[&secret])
+        })?;
+        self.snapshot.deep_link.registered = status.registered;
+        self.snapshot.deep_link.matches_current_exe = status.matches_current_exe;
+        let out = DeepLinkRegistrationStatus {
+            registered: status.registered,
+            matches_current_exe: status.matches_current_exe,
+        };
+        self.publish();
+        Ok(out)
+    }
+
+    fn stage_import_url_inner(&mut self, url: String) -> Result<DeepLinkImportPrompt, AppError> {
+        let prompt = DeepLinkImportPrompt {
+            request_id: Uuid::new_v4().to_string(),
+            url_display: url_display(&url),
+            created_at_unix: now_unix_seconds(),
+        };
+        self.pending_deep_link = Some((prompt.clone(), url));
+        self.snapshot.deep_link.pending_import = Some(prompt.clone());
+        if self
+            .event_tx
+            .try_send(AppEvent::DeepLinkImportRequested(prompt.clone()))
+            .is_err()
+        {
+            self.snapshot.busy.dropped_events += 1;
+        }
+        self.push_notification(
+            NotificationLevel::Info,
+            format!(
+                "收到订阅导入请求（{}），请在确认对话框中确认后导入",
+                prompt.url_display
+            ),
+            None,
+            None,
+            None,
+            None,
+        );
+        Ok(prompt)
+    }
+
+    async fn confirm_deep_link_import_inner(
+        &mut self,
+        request_id: &str,
+        name: Option<String>,
+        activate: bool,
+        op_seq: u64,
+    ) -> Result<SubscriptionResult, AppError> {
+        let matches = self
+            .pending_deep_link
+            .as_ref()
+            .is_some_and(|(prompt, _)| prompt.request_id == request_id);
+        if !matches {
+            return Err(AppError::new(
+                AppErrorKind::DeepLinkConfirmationMismatch,
+                "subscription import confirmation is no longer pending or request_id does not match",
+            ));
+        }
+        let (_, url) = self.pending_deep_link.take().unwrap();
+        self.snapshot.deep_link.pending_import = None;
+        self.publish();
+        self.add_subscription_inner(&url, name, activate, op_seq)
+            .await
+    }
+
+    fn dismiss_deep_link_import_inner(&mut self, request_id: &str) -> Result<(), AppError> {
+        let matches = self
+            .pending_deep_link
+            .as_ref()
+            .is_some_and(|(prompt, _)| prompt.request_id == request_id);
+        if !matches {
+            return Err(AppError::new(
+                AppErrorKind::DeepLinkConfirmationMismatch,
+                "subscription import confirmation is no longer pending or request_id does not match",
+            ));
+        }
+        self.pending_deep_link = None;
+        self.snapshot.deep_link.pending_import = None;
+        self.publish();
+        Ok(())
+    }
+
+    async fn set_custom_core_path_inner(&mut self, path: Option<PathBuf>) -> Result<(), AppError> {
+        let secret = self.settings.controller_secret.clone();
+        let normalized = match path {
+            Some(raw) => {
+                if raw.as_os_str().is_empty() {
+                    return Err(AppError::new(
+                        AppErrorKind::SettingsInvalid,
+                        "custom_core_path must not be empty",
+                    ));
+                }
+                let abs = make_absolute(&raw);
+                if !abs.is_file() {
+                    return Err(AppError::with_secrets(
+                        AppErrorKind::CoreNotFound,
+                        format!("custom core executable does not exist: {}", abs.display()),
+                        &[&secret],
+                    ));
+                }
+                Some(abs)
+            }
+            None => None,
+        };
+
+        if self.core.as_ref().is_some_and(|c| {
+            matches!(
+                c.status().state,
+                CoreState::Running { .. }
+                    | CoreState::Starting { .. }
+                    | CoreState::Restarting { .. }
+            )
+        }) {
+            return Err(AppError::new(
+                AppErrorKind::CoreLifecycle,
+                "stop the core before changing custom_core_path",
+            ));
+        }
+
+        let mut settings = self
+            .settings_store
+            .load()
+            .map_err(|e| AppError::from_store(&e, &secret))?;
+        settings.custom_core_path = normalized;
+        self.settings_store
+            .save(&settings)
+            .map_err(|e| AppError::from_store(&e, &secret))?;
+        self.settings = settings;
+
+        if let Some(core) = self.core.as_ref() {
+            let events_rx = self.core_events_rx.clone();
+            let (_, events) = run_with_core_events(events_rx, core.shutdown()).await;
+            for ev in events {
+                self.handle_core_event(ev).await;
+            }
+        }
+        self.core = None;
+        self.core_events_rx = None;
+        self.ensure_core_backend()?;
+        self.refresh_core_snapshot();
+        self.refresh_settings_snapshot();
+        self.reconcile_streams_and_polling().await;
+        self.publish();
+        Ok(())
+    }
+
+    fn write_profiles_file_atomic(
+        &self,
+        updated: &core_manager::profile::ProfilesFile,
+        previous_bytes: Option<&[u8]>,
+    ) -> Result<(), AppError> {
+        let secret = &self.settings.controller_secret;
+        let mut bytes = serde_json::to_vec_pretty(updated).map_err(|e| {
+            AppError::with_secrets(AppErrorKind::StorageFailed, e.to_string(), &[secret])
+        })?;
+        bytes.push(b'\n');
+        atomic_write_bytes_with_backup(&self.paths.profiles_json(), &bytes, previous_bytes).map_err(
+            |e| {
+                AppError::with_secrets(
+                    AppErrorKind::StorageFailed,
+                    format!("failed to write profiles.json: {e}"),
+                    &[secret],
+                )
+            },
+        )
+    }
+
+    async fn set_subscription_auto_update_inner(
+        &mut self,
+        profile_id: &str,
+        auto_update: bool,
+    ) -> Result<ProfileSummary, AppError> {
+        let secret = self.settings.controller_secret.clone();
+        let target_path = self.paths.profiles_json();
+        let previous_bytes = std::fs::read(&target_path).ok();
+        let mut file = self
+            .profile_store
+            .load_profiles()
+            .map_err(|e| AppError::from_store(&e, &secret))?;
+        let entry = file
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| {
+                AppError::from_store(
+                    &StoreError::ProfileNotFound {
+                        profile_id: profile_id.to_string(),
+                    },
+                    &secret,
+                )
+            })?;
+        entry.auto_update = auto_update;
+        self.write_profiles_file_atomic(&file, previous_bytes.as_deref())?;
+        if !auto_update {
+            self.auto_refresh_backoff.remove(profile_id);
+        }
+        self.refresh_profiles_snapshot()?;
+        self.publish();
+        self.snapshot
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::from_store(
+                    &StoreError::ProfileNotFound {
+                        profile_id: profile_id.to_string(),
+                    },
+                    &secret,
+                )
+            })
+    }
+
+    async fn set_subscription_interval_inner(
+        &mut self,
+        profile_id: &str,
+        interval_hours: Option<u64>,
+    ) -> Result<ProfileSummary, AppError> {
+        let secret = self.settings.controller_secret.clone();
+        if let Some(hours) = interval_hours
+            && !(1..=8760).contains(&hours)
+        {
+            return Err(AppError::new(
+                AppErrorKind::SettingsInvalid,
+                "interval_hours must be between 1 and 8760",
+            ));
+        }
+        self.profile_store
+            .set_user_interval(profile_id, interval_hours)
+            .map_err(|e| AppError::from_store(&e, &secret))?;
+        self.auto_refresh_backoff.remove(profile_id);
+        self.refresh_profiles_snapshot()?;
+        self.publish();
+        self.snapshot
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::from_store(
+                    &StoreError::ProfileNotFound {
+                        profile_id: profile_id.to_string(),
+                    },
+                    &secret,
+                )
+            })
+    }
+
+    fn allocate_persisted_op_seq(&mut self) -> Result<u64, AppError> {
+        let seq = self.next_op_seq;
+        let next = seq.saturating_add(1);
+        write_ui_state_fields(
+            self.sysproxy_mgr.store().path(),
+            &[("next_op_seq", json!(next))],
+        )?;
+        self.next_op_seq = next;
+        Ok(seq)
+    }
+
+    async fn run_auto_refresh_tick(&mut self) {
+        let tick = self
+            .options
+            .auto_refresh_tick_interval
+            .clamp(Duration::from_millis(30), Duration::from_secs(3600));
+        self.next_auto_refresh_at = Some(TokioInstant::now() + tick);
+
+        if self.snapshot.phase != ActorPhase::Ready {
+            return;
+        }
+        let global_enabled = self
+            .settings
+            .extra
+            .get("auto_update_subscriptions")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        self.snapshot.auto_update.enabled = global_enabled;
+        if !global_enabled {
+            self.publish();
+            return;
+        }
+
+        let Ok(file) = self.profile_store.load_profiles() else {
+            return;
+        };
+        self.auto_refresh_backoff
+            .retain(|pid, _| file.profiles.iter().any(|p| &p.id == pid));
+        let now_unix = now_unix_seconds();
+        let now_instant = TokioInstant::now();
+        let mut candidates: Vec<(i64, String)> = Vec::new();
+        for entry in &file.profiles {
+            if entry.kind != ProfileKind::Remote
+                || !entry.auto_update
+                || !entry.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+            {
+                continue;
+            }
+            if self.snapshot.busy.refreshing_profiles.contains(&entry.id)
+                || self.snapshot.auto_update.running_profile_id.as_deref()
+                    == Some(entry.id.as_str())
+            {
+                continue;
+            }
+            if let Some(until) = self.auto_refresh_backoff.get(&entry.id).copied() {
+                if until > now_instant {
+                    continue;
+                }
+                candidates.push((i64::MAX / 8, entry.id.clone()));
+                continue;
+            }
+            let hours = entry
+                .interval_hours
+                .unwrap_or(DEFAULT_AUTO_INTERVAL_HOURS)
+                .clamp(1, 8760);
+            let interval_secs = (hours.saturating_mul(3600)) as i64;
+            let overdue = match entry.last_updated_at {
+                Some(ts) if ts <= now_unix => {
+                    now_unix.saturating_sub(ts).saturating_sub(interval_secs)
+                }
+                Some(_) => continue,
+                None => i64::MAX / 4,
+            };
+            if overdue >= 0 {
+                candidates.push((overdue, entry.id.clone()));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let Some((_, profile_id)) = candidates.into_iter().next() else {
+            return;
+        };
+
+        let Ok(op_seq) = self.allocate_persisted_op_seq() else {
+            self.push_notification(
+                NotificationLevel::Warning,
+                "无法持久化操作序号，跳过本轮订阅自动更新",
+                Some(AppErrorKind::StorageFailed),
+                None,
+                None,
+                Some(profile_id.clone()),
+            );
+            self.publish();
+            return;
+        };
+
+        self.snapshot.auto_update.running_profile_id = Some(profile_id.clone());
+        self.publish();
+        let result = self.refresh_subscription_inner(&profile_id, op_seq).await;
+        self.snapshot.busy.refreshing_profiles.remove(&profile_id);
+        self.snapshot.auto_update.running_profile_id = None;
+        match result {
+            Ok(_) => {
+                self.snapshot.auto_update.completed_refreshes = self
+                    .snapshot
+                    .auto_update
+                    .completed_refreshes
+                    .saturating_add(1);
+                self.snapshot.auto_update.last_error = None;
+                self.auto_refresh_backoff.remove(&profile_id);
+            }
+            Err(err) => {
+                self.snapshot.auto_update.failed_refreshes =
+                    self.snapshot.auto_update.failed_refreshes.saturating_add(1);
+                self.snapshot.auto_update.last_error = Some(err.message.clone());
+                let retry_after = tick.saturating_mul(5).max(Duration::from_millis(150));
+                self.auto_refresh_backoff
+                    .insert(profile_id.clone(), TokioInstant::now() + retry_after);
+                self.push_notification(
+                    NotificationLevel::Error,
+                    format!("订阅自动更新失败：{}", err.message),
+                    Some(err.kind),
+                    None,
+                    Some(op_seq),
+                    Some(profile_id.clone()),
+                );
+            }
+        }
+        self.publish();
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<TokioInstant>) {
+    match deadline {
+        Some(t) => sleep_until(t).await,
+        None => pending::<()>().await,
+    }
+}
+
+fn now_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 async fn run_with_core_events<F, T>(

@@ -46,10 +46,13 @@ fn find_mihomo_exe() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let candidates = [
+    let mut candidates = vec![
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe"),
         PathBuf::from("resources/core/mihomo.exe"),
     ];
+    for ancestor in std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors() {
+        candidates.push(ancestor.join("resources/core/mihomo.exe"));
+    }
     candidates.into_iter().find(|p| p.exists())
 }
 
@@ -355,6 +358,239 @@ fn real_core_delete_active_while_stopped_restart_opt_in() {
             *sysproxy.current.lock().unwrap(),
             initial_sysproxy
         );
+    });
+    drop(runtime);
+}
+
+#[test]
+#[ignore = "opt-in real mihomo.exe test: run with --ignored and GPUI_PROXY_APP_ACTOR_REAL_CORE_TEST=1"]
+fn real_core_p2_live_views_streams_and_restart_rebind_opt_in() {
+    if std::env::var(REAL_CORE_OPT_IN_ENV).ok().as_deref() != Some("1") {
+        eprintln!("skipping: set {REAL_CORE_OPT_IN_ENV}=1 to opt into the real mihomo test");
+        return;
+    }
+    let Some(core_exe) = find_mihomo_exe() else {
+        panic!("mihomo.exe not found; pass GPUI_PROXY_TEST_CORE_PATH");
+    };
+    let core_exe = std::fs::canonicalize(&core_exe).unwrap_or(core_exe);
+
+    let runtime = AppRuntime::new(4).unwrap();
+    let rt_handle = runtime.handle();
+    let rt_handle_inner = rt_handle.clone();
+    rt_handle.tokio_handle().block_on(async move {
+        use gpui_proxy_app_service::{
+            LogLevel, StreamConnectionStatus, StreamKind, TRAFFIC_SAMPLE_CAPACITY,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("home"));
+        let (mixed_port, ctrl_port) = distinct_free_ports();
+
+        let sub_yaml = "proxies:\n  - {name: LocalDirect, type: direct}\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [LocalDirect, DIRECT]\nrules:\n  - DOMAIN-SUFFIX,example.test,Proxy\n  - MATCH,Proxy\n".to_string();
+        let (sub_port, sub_task) = spawn_loopback_http(move |_| {
+            (200, "application/yaml".to_string(), sub_yaml.clone())
+        })
+        .await;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = target_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    let body = b"real-core-p2-payload";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let settings_store = core_manager::settings::SettingsStore::from_paths(paths.clone());
+        let mut settings = settings_store.load().unwrap();
+        settings.mixed_port = mixed_port;
+        settings.controller_port = ctrl_port;
+        settings_store.save(&settings).unwrap();
+
+        let sysproxy = InMemorySysproxy {
+            current: Arc::new(Mutex::new(ProxySnapshot {
+                proxy_enable: Some(RegistryValue::Dword(0)),
+                proxy_server: None,
+                proxy_override: None,
+            })),
+            writes: Arc::new(Mutex::new(0)),
+        };
+
+        let mut options = AppActorOptions::default()
+            .with_paths(paths.clone())
+            .with_core_path(&core_exe)
+            .with_sysproxy_backend(sysproxy.clone());
+        options.connection_poll_interval = std::time::Duration::from_millis(60);
+        options.log_flush_interval = std::time::Duration::from_millis(50);
+        options.supervisor_options = Some({
+            let mut s = core_manager::supervisor::SupervisorOptions::new(
+                core_exe.clone(),
+                settings.clone(),
+            );
+            s.startup_timeout = std::time::Duration::from_secs(15);
+            s
+        });
+
+        let handle = AppActor::spawn(&rt_handle_inner, options).unwrap();
+        let sub_url = format!("http://127.0.0.1:{sub_port}/sub?token=local-p2-token");
+        handle
+            .add_subscription(sub_url, Some("P2RealSub".to_string()), true)
+            .await
+            .expect("activate local subscription on real core");
+        assert!(handle.snapshot().core.is_running());
+        let gen1 = handle.snapshot().core.core_generation.clone().unwrap();
+
+        let rules = handle.refresh_rules().await.expect("GET /rules on real core");
+        assert_eq!(rules.core_generation.as_deref(), Some(gen1.as_str()));
+        assert!(rules.rules.len() >= 2, "expected at least 2 real rules: {rules:?}");
+        assert!(rules.rules.iter().any(|r| r.proxy == "Proxy"));
+        assert_eq!(
+            handle.snapshot().rules.rules.len(),
+            rules.rules.len(),
+            "shared rules snapshot updated"
+        );
+
+        assert!(!handle.snapshot().visibility.connection_polling);
+        assert_eq!(
+            handle
+                .refresh_connections()
+                .await
+                .unwrap()
+                .core_generation
+                .as_deref(),
+            Some(gen1.as_str())
+        );
+
+        handle
+            .set_connections_visibility(true, true)
+            .await
+            .unwrap();
+        assert!(handle.snapshot().visibility.connection_polling);
+
+        handle.start_stream(StreamKind::Traffic, None).await.unwrap();
+        handle.start_stream(StreamKind::Memory, None).await.unwrap();
+        handle
+            .start_stream(StreamKind::Logs, Some(LogLevel::Info))
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.traffic_snapshot().status,
+            StreamConnectionStatus::Connected
+        );
+        assert_eq!(handle.logs_snapshot().capacity, 2000);
+
+        let actual_mixed = handle.snapshot().core.mixed_port.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut saw_connections = false;
+        while std::time::Instant::now() < deadline {
+            let mut handles = Vec::new();
+            for _ in 0..12 {
+                let req = format!(
+                    "GET http://127.0.0.1:{target_port}/slow HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"
+                );
+                handles.push(tokio::spawn(async move {
+                    if let Ok(mut s) = tokio::net::TcpStream::connect(("127.0.0.1", actual_mixed)).await
+                    {
+                        let _ = s.write_all(req.as_bytes()).await;
+                        let mut b = [0u8; 256];
+                        let _ = s.read(&mut b).await;
+                    }
+                }));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let snap = handle.snapshot();
+            if !snap.connections.connections.is_empty()
+                && snap.connections.core_generation.as_deref() == Some(gen1.as_str())
+            {
+                saw_connections = true;
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+            let traffic = handle.traffic_snapshot();
+            let logs = handle.logs_snapshot();
+            let mem = handle.memory_snapshot();
+            if saw_connections
+                && traffic.total_samples >= 2
+                && mem.in_use > 0
+                && !logs.entries.is_empty()
+                && handle.snapshot().visibility.polls_completed >= 3
+            {
+                break;
+            }
+        }
+        assert!(saw_connections, "expected real active connections in bounded snapshot");
+        let traffic = handle.traffic_snapshot();
+        assert!(traffic.samples.len() <= TRAFFIC_SAMPLE_CAPACITY);
+        assert!(!traffic.samples.is_empty());
+        assert_eq!(traffic.status, StreamConnectionStatus::Connected);
+        assert!(handle.memory_snapshot().in_use > 0);
+        assert!(handle.logs_snapshot().entries.len() <= 2000);
+
+        let closed_all = handle.close_all_connections().await.unwrap();
+        assert!(closed_all.applied_to_current);
+        assert_eq!(closed_all.core_generation, gen1);
+
+        handle
+            .set_connections_visibility(true, false)
+            .await
+            .unwrap();
+        assert!(!handle.snapshot().visibility.connection_polling);
+        let polls_hidden = handle.snapshot().visibility.polls_completed;
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        assert_eq!(
+            handle.snapshot().visibility.polls_completed,
+            polls_hidden,
+            "window hide stops real-core connection polling"
+        );
+
+        handle
+            .restart_core()
+            .await
+            .expect("restart real core while streams enabled");
+        let gen2 = handle.snapshot().core.core_generation.clone().unwrap();
+        assert_ne!(gen2, gen1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            let t = handle.traffic_snapshot();
+            if t.core_generation.as_deref() == Some(gen2.as_str())
+                && t.status == StreamConnectionStatus::Connected
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            handle.traffic_snapshot().core_generation.as_deref(),
+            Some(gen2.as_str()),
+            "traffic stream rebinds to new real core generation"
+        );
+        assert_eq!(handle.traffic_snapshot().status, StreamConnectionStatus::Connected);
+
+        handle.stop_stream(StreamKind::Traffic).await.unwrap();
+        handle.stop_stream(StreamKind::Memory).await.unwrap();
+        handle.stop_stream(StreamKind::Logs).await.unwrap();
+        assert_eq!(handle.traffic_snapshot().status, StreamConnectionStatus::Disabled);
+
+        let report = handle.shutdown().await.expect("graceful real-core shutdown");
+        assert!(report.clean_exit, "real core shutdown not clean: {report:?}");
+
+        sub_task.abort();
+        target_task.abort();
     });
     drop(runtime);
 }

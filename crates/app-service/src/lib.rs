@@ -54,6 +54,63 @@
 //!    completions/snapshots (`selection_seq` older than local click, or mismatched
 //!    `core_generation`) must be ignored by UI.
 //!
+//! # Additive P2 integration contract (for M12 / UI pages)
+//!
+//! - Connections & rules: [`AppSnapshot::connections`] (`ConnectionsSnapshot`) and
+//!   [`AppSnapshot::rules`] (`RulesSnapshot`) carry `core_generation` and `op_seq` (or `0` for
+//!   background polls), bounded `connections`/`rules` vectors (`max_connections_snapshot`,
+//!   `max_rules_snapshot` in `AppActorOptions`), `total_count`, `truncated`, and `last_error`.
+//!   Explicit commands `fetch_connections` / `fetch_rules` (or `AppCommand::FetchConnections` /
+//!   `FetchRules`) only write into the shared snapshot when the core generation is unchanged, and
+//!   their typed return values always carry the generation they were read from so UI must ignore
+//!   mismatched generations. `close_connection(id)` / `close_all_connections()` return
+//!   `ConnectionCloseResult` (`applied_to_current` false when the core restarted mid-close) and
+//!   surface transport failures as `Err` (`AppErrorKind::ConnectionCloseFailed`).
+//! - Connection polling visibility: call `set_connections_page_visible` and `set_window_visible`
+//!   (or combined `set_connections_visibility`) from page mount/unmount and window show/hide or
+//!   minimize/restore events. Polling runs on the actor's single loop timer ONLY while BOTH flags
+//!   are true AND the core is `Running`; hiding either flag or stopping/restarting the core clears
+//!   `visibility.connection_polling` and stops future polls immediately (no detached poll tasks).
+//!   Check `visibility.polls_completed` or snapshot `revision` to observe completed polls.
+//! - Streams: enable/disable with `start_stream(StreamKind::{Traffic, Memory, Logs}, log_level)`
+//!   and `stop_stream(kind)`; `clear_logs()` empties the log view without restarting the socket.
+//!   Streams bind to a running `core_generation`, reconnect via `core-api` (`StreamOptions` in
+//!   `AppActorOptions`), cancel immediately on generation change, and auto-restart on a new running
+//!   generation while still enabled (once per generation; explicit `start_stream` retries after a
+//!   `Closed` status). Consume latest-only `watch` streams via `subscribe_traffic` /
+//!   `subscribe_memory` / `subscribe_logs` (or synchronous `traffic_snapshot` / `memory_snapshot` /
+//!   `logs_snapshot`). `TrafficSnapshot.samples` holds at most `TRAFFIC_SAMPLE_CAPACITY` (60)
+//!   `(up, down)` samples; `LogSnapshot.entries` holds at most `MAX_LOG_ENTRIES` (2000) items and
+//!   batches on `log_flush_interval` (default 150ms). `LogSnapshot.evicted_oldest`,
+//!   `LogSnapshot.dropped_frames`, `invalid_frames` and `total_dropped()` expose drop accounting.
+//!   Statuses (`StreamConnectionStatus::{Connecting, Connected, Reconnecting, Closed, WaitingForCore}`)
+//!   are never faked: initial connect failure returns `Err(AppErrorKind::StreamFailed)` and records
+//!   `Closed { error }`. `AppSnapshot.streams` mirrors lightweight per-kind summaries.
+//! - Subscription scheduling: `SetSubscriptionAutoUpdate` / `set_subscription_auto_update` and
+//!   `SetSubscriptionInterval` / `set_subscription_interval` (persisted user override via
+//!   `ProfileStore::set_user_interval`, 1..=8760 hours) update per-profile fields. The scheduler
+//!   runs inside the actor loop and submits at most one due remote profile refresh per tick
+//!   (`auto_refresh_tick_interval`), never concurrently with any other refresh on the actor, with
+//!   in-memory failure backoff and respecting global `auto_update_subscriptions` and per-profile
+//!   `auto_update`. Active profile `active_revision` advances only after candidate commit.
+//! - Auto-launch & deep link: `set_auto_launch(bool)` writes via `platform` `AutoLaunchManager`
+//!   (with readback verification) and persists `settings.auto_launch` only after success;
+//!   `SettingsPatch` intentionally does not carry `auto_launch` or `custom_core_path` so generic
+//!   settings saves cannot fake registry effects. `set_custom_core_path(Option<PathBuf>)` persists
+//!   an existing executable file path (or clears it) and rebuilds the core backend while stopped
+//!   (rejected with `CoreLifecycle` while running). For `clash://install-config?url=...` or IPC
+//!   `InstanceCommand::ImportUrl`, submit `request_deep_link_import` / `request_import_url`:
+//!   both validate strictly and ONLY stage a redacted `DeepLinkImportPrompt` in
+//!   `AppSnapshot::deep_link.pending_import` (plus a best-effort
+//!   `AppEvent::DeepLinkImportRequested`) — they never download by themselves. Show the prompt in
+//!   a confirmation dialog, then call `confirm_deep_link_import(request_id, name, activate)` to
+//!   perform `add_subscription`, or `dismiss_deep_link_import(request_id)` to discard it. Stale or
+//!   replayed `request_id`s fail with `AppErrorKind::DeepLinkConfirmationMismatch`. URL strings and
+//!   deep links never appear in `Debug`, snapshots, or notifications (only redacted host display).
+//!   `set_deep_link_registration(bool)` optionally registers/unregisters `clash://` via
+//!   `DeepLinkRegistrar`. Inject `with_auto_launch_backend` / `with_deep_link_backend` (and
+//!   `with_platform_exe_path`) with mock backends in tests so HKCU is never touched.
+//!
 //! Failed subscription input: on `add_subscription` failure (bad URL, HTTP error, or candidate
 //! commit rejection), the returned `AppError` is redacted and the URL is not written to `profiles`
 //! or snapshots (an already-downloaded source revision may exist with `active_revision == None`).
@@ -77,26 +134,36 @@ mod error;
 mod event;
 mod redact;
 mod snapshot;
+mod streams;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_p2;
 
 pub use actor::{AppActor, AppActorHandle, AppActorOptions};
 pub use command::{AppCommand, CommandKind, ProxyMode, SettingsPatch};
+pub use core_api::LogLevel;
 pub use core_manager::AppPaths;
 pub use core_manager::metadata::UserInfo;
 pub use core_manager::paths::GPUI_PROXY_HOME_ENV;
 pub use core_manager::profile::ProfileKind;
 pub use error::{AppError, AppErrorKind};
 pub use event::{
-    AppEvent, AppNotification, CommandCompletion, CommandOutcome, CoreRecoveryStatus,
-    GroupDelayResult, NodeDelayResult, NotificationLevel, RecoveryReport, SelectionResult,
-    ShutdownReport, SkippedNodeSummary, Submission, SubscriptionResult, SysproxyRecoveryStatus,
+    AppEvent, AppNotification, CommandCompletion, CommandOutcome, ConnectionCloseResult,
+    CoreRecoveryStatus, GroupDelayResult, NodeDelayResult, NotificationLevel, RecoveryReport,
+    SelectionResult, ShutdownReport, SkippedNodeSummary, Submission, SubscriptionResult,
+    SysproxyRecoveryStatus,
 };
 pub use snapshot::{
-    ActorPhase, AppSnapshot, BusyOperation, BusySnapshot, CoreLifecycleState, CoreStatusSnapshot,
-    ProfileSummary, ProfilesSnapshot, ProxiesSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot,
-    SettingsSnapshot, SystemProxyOwnership, SystemProxySnapshot,
+    ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
+    ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
+    DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_RULES, DeepLinkImportPrompt,
+    DeepLinkRegistrationStatus, DeepLinkSnapshot, LogLine, LogSnapshot, MAX_LOG_ENTRIES,
+    MemorySnapshot, ProfileSummary, ProfilesSnapshot, ProxiesSnapshot, ProxyGroupSnapshot,
+    ProxyNodeSnapshot, RuleEntry, RulesSnapshot, SettingsSnapshot, StreamConnectionStatus,
+    StreamKind, StreamStateSummary, StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot,
+    TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot, VisibilitySnapshot,
 };
 
 #[derive(Debug)]
