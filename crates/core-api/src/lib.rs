@@ -3,6 +3,9 @@
 //! `LocalTransport` builds its reqwest client with `.no_proxy()` and restricts its base URL to
 //! loopback. WebSocket streams connect directly to loopback without environment proxies, require a
 //! Bearer header, bound frame decoding, and cancel via their handle or generation cancellation token.
+//! `ServiceTransport` talks to the privileged P3 service over the service-ipc named pipe without a
+//! UI-held mihomo secret; config persistence goes through `apply_config` and `reload_configs`/`patch_configs`
+//! are refused locally with `MethodDenied`.
 
 pub mod error;
 pub mod realtime;
@@ -14,7 +17,9 @@ pub use error::{ApiError, ApiErrorKind};
 pub use realtime::{
     CancellationToken, RealtimeStream, ReconnectPolicy, StreamOptions, StreamStatus,
 };
-pub use transport::{Transport, local::LocalTransport};
+pub use transport::{
+    Transport, local::LocalTransport, service::ServiceTransport, service::ServiceTransportOptions,
+};
 pub use types::{
     ConnectionInfo, ConnectionMetadata, ConnectionsResponse, DelayResponse, GenerationEvent,
     GenerationFilter, LogEntry, LogLevel, MemorySample, ProxiesResponse, ProxyHistory, ProxyInfo,

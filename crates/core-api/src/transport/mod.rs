@@ -9,10 +9,12 @@ use crate::types::{
 };
 
 pub mod local;
+pub mod service;
 
 pub use local::LocalTransport;
+pub use service::{ServiceTransport, ServiceTransportOptions};
 
-/// Shared mihomo business control interface (design §7). `ServiceTransport` (P3) can implement the
+/// Shared mihomo business control interface (design §7). `ServiceTransport` (P3) implements the
 /// same trait over IPC without giving the UI the service-mode secret.
 pub trait Transport: Clone + Send + Sync + 'static {
     fn version(&self) -> impl Future<Output = Result<VersionInfo, ApiError>> + Send;

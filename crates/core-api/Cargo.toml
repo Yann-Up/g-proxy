@@ -14,12 +14,16 @@ percent-encoding.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+service-ipc = { package = "gpui-proxy-service-ipc", path = "../service-ipc" }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "macros"] }
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+gpui-proxy-platform = { path = "../platform" }
+gpui-proxy-service = { path = "../service" }
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "net", "io-util"] }

@@ -27,7 +27,7 @@ pub const DEFAULT_LOG_CHANNEL_CAPACITY: usize = 256;
 pub const MAX_CHANNEL_CAPACITY: usize = 4096;
 pub const MAX_LOG_PAYLOAD_CHARS: usize = 16 * 1024;
 const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-const RECONNECT_RESET_AFTER: Duration = Duration::from_secs(30);
+pub(crate) const RECONNECT_RESET_AFTER: Duration = Duration::from_secs(30);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 
@@ -142,7 +142,7 @@ impl StreamOptions {
         self
     }
 
-    fn normalized(self) -> Self {
+    pub(crate) fn normalized(self) -> Self {
         let handshake_timeout = if self.handshake_timeout.is_zero() {
             Duration::from_millis(1)
         } else {
@@ -175,12 +175,12 @@ pub enum StreamStatus {
 }
 
 pub struct RealtimeStream<T> {
-    core_generation: Uuid,
-    receiver: async_channel::Receiver<GenerationEvent<T>>,
-    status: watch::Receiver<StreamStatus>,
-    cancel: CancellationToken,
-    dropped: Arc<AtomicU64>,
-    invalid_frames: Arc<AtomicU64>,
+    pub(crate) core_generation: Uuid,
+    pub(crate) receiver: async_channel::Receiver<GenerationEvent<T>>,
+    pub(crate) status: watch::Receiver<StreamStatus>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) dropped: Arc<AtomicU64>,
+    pub(crate) invalid_frames: Arc<AtomicU64>,
 }
 
 impl<T> fmt::Debug for RealtimeStream<T> {
@@ -576,7 +576,7 @@ fn dispatch_bytes<T>(task: &StreamTask<T>, bytes: &[u8]) -> bool {
     }
 }
 
-fn send_bounded<T>(
+pub(crate) fn send_bounded<T>(
     tx: &async_channel::Sender<GenerationEvent<T>>,
     rx: &async_channel::Receiver<GenerationEvent<T>>,
     mut item: GenerationEvent<T>,
@@ -611,7 +611,7 @@ fn send_bounded<T>(
     }
 }
 
-fn bump(counter: &AtomicU64, amount: u64) {
+pub(crate) fn bump(counter: &AtomicU64, amount: u64) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_add(amount))
     });
