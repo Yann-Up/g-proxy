@@ -542,6 +542,7 @@ impl StreamsSnapshot {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrafficSnapshot {
+    pub epoch: u64,
     pub core_generation: Option<String>,
     pub status: StreamConnectionStatus,
     pub samples: Vec<(f64, f64)>,
@@ -555,6 +556,7 @@ pub struct TrafficSnapshot {
 impl Default for TrafficSnapshot {
     fn default() -> Self {
         Self {
+            epoch: 0,
             core_generation: None,
             status: StreamConnectionStatus::Disabled,
             samples: Vec::new(),
@@ -569,6 +571,7 @@ impl Default for TrafficSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemorySnapshot {
+    pub epoch: u64,
     pub core_generation: Option<String>,
     pub status: StreamConnectionStatus,
     pub in_use: u64,
@@ -587,6 +590,7 @@ pub struct LogLine {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogSnapshot {
+    pub epoch: u64,
     pub core_generation: Option<String>,
     pub status: StreamConnectionStatus,
     pub entries: Vec<LogLine>,
@@ -600,6 +604,7 @@ pub struct LogSnapshot {
 impl Default for LogSnapshot {
     fn default() -> Self {
         Self {
+            epoch: 0,
             core_generation: None,
             status: StreamConnectionStatus::Disabled,
             entries: Vec::new(),

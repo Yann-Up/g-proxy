@@ -69,13 +69,17 @@
 //! - Connection polling visibility: call `set_connections_page_visible` and `set_window_visible`
 //!   (or combined `set_connections_visibility`) from page mount/unmount and window show/hide or
 //!   minimize/restore events. Polling runs on the actor's single loop timer ONLY while BOTH flags
-//!   are true AND the core is `Running`; hiding either flag or stopping/restarting the core clears
-//!   `visibility.connection_polling` and stops future polls immediately (no detached poll tasks).
-//!   Check `visibility.polls_completed` or snapshot `revision` to observe completed polls.
+//!   are true AND the core is `Running`; at most one background GET /connections request runs at a
+//!   time in a cancellable task, so hiding either flag or stopping/restarting the core cancels the
+//!   in-flight request immediately without blocking the actor and discards late results (no
+//!   hidden-page polls publish). Check `visibility.polls_completed` or snapshot `revision` to
+//!   observe completed polls.
 //! - Streams: enable/disable with `start_stream(StreamKind::{Traffic, Memory, Logs}, log_level)`
 //!   and `stop_stream(kind)`; `clear_logs()` empties the log view without restarting the socket.
 //!   Streams bind to a running `core_generation`, reconnect via `core-api` (`StreamOptions` in
-//!   `AppActorOptions`), cancel immediately on generation change, and auto-restart on a new running
+//!   `AppActorOptions`), cancel immediately on generation change (per-start `epoch` tags every
+//!   stream notice and watch snapshot and stale-session notices/publications are rejected), and
+//!   auto-restart on a new running
 //!   generation while still enabled (once per generation; explicit `start_stream` retries after a
 //!   `Closed` status). Consume latest-only `watch` streams via `subscribe_traffic` /
 //!   `subscribe_memory` / `subscribe_logs` (or synchronous `traffic_snapshot` / `memory_snapshot` /
@@ -94,7 +98,10 @@
 //!   in-memory failure backoff and respecting global `auto_update_subscriptions` and per-profile
 //!   `auto_update`. Active profile `active_revision` advances only after candidate commit.
 //! - Auto-launch & deep link: `set_auto_launch(bool)` writes via `platform` `AutoLaunchManager`
-//!   (with readback verification) and persists `settings.auto_launch` only after success;
+//!   (with readback verification) and persists `settings.auto_launch` only after success (on any
+//!   post-mutation failure the exact prior `RunValueEntry` — absence/type/data — is restored and
+//!   verified via readback; custom exact backends can be injected with
+//!   `with_exact_auto_launch_backend` / `AutoLaunchRestoreBackend`);
 //!   `SettingsPatch` intentionally does not carry `auto_launch` or `custom_core_path` so generic
 //!   settings saves cannot fake registry effects. `set_custom_core_path(Option<PathBuf>)` persists
 //!   an existing executable file path (or clears it) and rebuilds the core backend while stopped
@@ -142,6 +149,7 @@ mod tests;
 mod tests_p2;
 
 pub use actor::{AppActor, AppActorHandle, AppActorOptions};
+pub use backend::AutoLaunchRestoreBackend;
 pub use command::{AppCommand, CommandKind, ProxyMode, SettingsPatch};
 pub use core_api::LogLevel;
 pub use core_manager::AppPaths;
@@ -155,6 +163,7 @@ pub use event::{
     SelectionResult, ShutdownReport, SkippedNodeSummary, Submission, SubscriptionResult,
     SysproxyRecoveryStatus,
 };
+pub use gpui_proxy_platform::autolaunch::RunValueEntry;
 pub use snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
     ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,

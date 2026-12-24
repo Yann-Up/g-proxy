@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -345,6 +346,17 @@ struct MockAutoLaunchState {
     entries: HashMap<String, RunValueEntry>,
     fail_writes: bool,
     writes: usize,
+}
+
+impl AutoLaunchRestoreBackend for MockAutoLaunch {
+    fn restore_run_value(&mut self, value_name: &str, entry: &RunValueEntry) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        if g.fail_writes {
+            anyhow::bail!("injected auto-launch restore failure");
+        }
+        g.entries.insert(value_name.to_string(), entry.clone());
+        Ok(())
+    }
 }
 
 impl AutoLaunchBackend for MockAutoLaunch {
@@ -910,6 +922,7 @@ struct P2Env {
     auto_launch: MockAutoLaunch,
     deep_link: MockDeepLink,
     factory_paths: Arc<Mutex<Vec<PathBuf>>>,
+    fail_settings_save: Arc<AtomicBool>,
 }
 
 fn run_rt<F, Fut>(f: F)
@@ -961,6 +974,7 @@ impl P2Env {
             auto_launch: MockAutoLaunch::default(),
             deep_link: MockDeepLink::default(),
             factory_paths: Arc::new(Mutex::new(Vec::new())),
+            fail_settings_save: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -971,12 +985,13 @@ impl P2Env {
             .with_paths(self.paths.clone())
             .with_core_path(self.paths.root().join("core-bin").join("mihomo.exe"))
             .with_sysproxy_backend(self.sysproxy.clone())
-            .with_auto_launch_backend(self.auto_launch.clone())
+            .with_exact_auto_launch_backend(self.auto_launch.clone())
             .with_deep_link_backend(self.deep_link.clone())
             .with_platform_exe_path(r"C:\Program Files\gpui proxy\gpui-proxy.exe");
         opts.connection_poll_interval = Duration::from_millis(40);
         opts.log_flush_interval = Duration::from_millis(40);
         opts.auto_refresh_initial_delay = Duration::from_secs(30);
+        opts.fail_next_settings_save = self.fail_settings_save.clone();
         opts.core_factory = Some(Arc::new(move |_paths, _settings, sup_opts| {
             paths_record
                 .lock()
@@ -1985,5 +2000,384 @@ fn deep_link_import_requires_confirmation_never_auto_downloads_and_redacts() {
         assert_eq!(sub_server.hits(), 1);
 
         handle.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn delayed_poll_is_cancelled_immediately_on_hide_and_generation_change() {
+    run_rt(|rt| async move {
+        let env = P2Env::new(true);
+        env.core.shared.lock().unwrap().conn_delay_ms = 700;
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.connection_poll_interval = Duration::from_millis(30);
+            })
+            .await;
+
+        handle.set_connections_visibility(true, true).await.unwrap();
+        wait_for("first delayed poll started", Duration::from_secs(1), || {
+            env.core.shared.lock().unwrap().conn_calls >= 1
+        })
+        .await;
+
+        let v = tokio::time::timeout(Duration::from_millis(200), handle.set_window_visible(false))
+            .await
+            .expect("window hide must not wait behind a delayed poll")
+            .unwrap();
+        assert!(!v.connection_polling);
+        assert!(!handle.snapshot().visibility.connection_polling);
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        let snap = handle.snapshot();
+        assert_eq!(snap.visibility.polls_completed, 0);
+        assert!(snap.connections.connections.is_empty());
+        assert!(snap.connections.core_generation.is_none());
+
+        let calls_before_page = env.core.shared.lock().unwrap().conn_calls;
+        handle.set_connections_visibility(true, true).await.unwrap();
+        wait_for(
+            "poll started for page-hide case",
+            Duration::from_secs(1),
+            || env.core.shared.lock().unwrap().conn_calls > calls_before_page,
+        )
+        .await;
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            handle.set_connections_page_visible(false),
+        )
+        .await
+        .expect("page hide must not wait behind a delayed poll")
+        .unwrap();
+        assert!(!handle.snapshot().visibility.connection_polling);
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        assert_eq!(handle.snapshot().visibility.polls_completed, 0);
+
+        handle.set_connections_visibility(true, true).await.unwrap();
+        let calls_before_gen = env.core.shared.lock().unwrap().conn_calls;
+        wait_for(
+            "poll started before generation change",
+            Duration::from_secs(1),
+            || env.core.shared.lock().unwrap().conn_calls > calls_before_gen,
+        )
+        .await;
+        let new_gen = Uuid::new_v4();
+        env.core.set_running(new_gen, true);
+        wait_for(
+            "core event handled promptly while poll delayed",
+            Duration::from_secs(1),
+            || {
+                handle.snapshot().core.core_generation.as_deref()
+                    == Some(new_gen.to_string().as_str())
+            },
+        )
+        .await;
+        handle.set_window_visible(false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(handle.snapshot().visibility.polls_completed, 0);
+
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn stream_notice_epochs_and_queued_reconnect_notices_never_revive_stopped_stream() {
+    run_rt(|rt| async move {
+        use crate::streams::{StreamNotice, StreamsRuntime};
+
+        let ws = WsTestServer::spawn(P2_SECRET, false).await;
+        let gen_u = Uuid::new_v4();
+        let transport = LocalTransport::new(ws.port, P2_SECRET)
+            .unwrap()
+            .with_core_generation(gen_u);
+
+        let (mut rt_stream, _bus) = StreamsRuntime::new(Duration::from_millis(40));
+        rt_stream
+            .start_kind(
+                StreamKind::Traffic,
+                transport.clone(),
+                StreamOptions::default(),
+                P2_SECRET,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let e1 = rt_stream.current_epoch_for_test(StreamKind::Traffic);
+        assert!(e1 > 0);
+
+        let stale_notice = StreamNotice {
+            kind: StreamKind::Traffic,
+            epoch: e1,
+            summary: StreamStateSummary {
+                enabled: true,
+                status: StreamConnectionStatus::Reconnecting {
+                    attempt: 999,
+                    error: Some("stale-session".to_string()),
+                },
+                core_generation: Some(gen_u.to_string()),
+                dropped_frames: 0,
+                invalid_frames: 0,
+            },
+        };
+        rt_stream.set_enabled_off(StreamKind::Traffic);
+        assert_eq!(rt_stream.pending_notice_count_for_test(), 0);
+        assert_eq!(
+            rt_stream.summary(StreamKind::Traffic).status,
+            StreamConnectionStatus::Disabled
+        );
+        assert!(!rt_stream.apply_notice(stale_notice.clone()));
+        assert_eq!(
+            rt_stream.summary(StreamKind::Traffic).status,
+            StreamConnectionStatus::Disabled
+        );
+
+        rt_stream
+            .start_kind(
+                StreamKind::Traffic,
+                transport.clone(),
+                StreamOptions::default(),
+                P2_SECRET,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let e2 = rt_stream.current_epoch_for_test(StreamKind::Traffic);
+        assert_ne!(e1, e2);
+        rt_stream.push_test_notice(stale_notice);
+        while let Some(notice) = rt_stream.take_next_notice_for_test() {
+            rt_stream.apply_notice(notice);
+        }
+        assert!(!matches!(
+            rt_stream.summary(StreamKind::Traffic).status,
+            StreamConnectionStatus::Reconnecting { attempt: 999, .. }
+                | StreamConnectionStatus::Disabled
+        ));
+        assert_eq!(rt_stream.traffic_snapshot_for_test().epoch, e2);
+
+        let current_notice = StreamNotice {
+            kind: StreamKind::Traffic,
+            epoch: e2,
+            summary: StreamStateSummary {
+                enabled: true,
+                status: StreamConnectionStatus::Reconnecting {
+                    attempt: 1,
+                    error: Some("current-session".to_string()),
+                },
+                core_generation: Some(gen_u.to_string()),
+                dropped_frames: 0,
+                invalid_frames: 0,
+            },
+        };
+        assert!(rt_stream.apply_notice(current_notice));
+        assert!(matches!(
+            rt_stream.summary(StreamKind::Traffic).status,
+            StreamConnectionStatus::Reconnecting { attempt: 1, .. }
+        ));
+
+        rt_stream.stop_all(StreamConnectionStatus::Disabled);
+        assert_eq!(rt_stream.pending_notice_count_for_test(), 0);
+
+        let env = P2Env::new(true);
+        env.core.shared.lock().unwrap().ws_port = Some(ws.port);
+        let handle = env.spawn_with(&rt, |_| {}).await;
+        handle
+            .start_stream(StreamKind::Traffic, None)
+            .await
+            .unwrap();
+        let conns_before_stop = ws.conns_for("/traffic").len();
+        let conns = ws.conns_for("/traffic");
+        let tx = conns.last().unwrap().clone();
+        tx.send(WsControl::CloseNow).unwrap();
+        drop(tx);
+        wait_for(
+            "traffic stream reports reconnecting",
+            Duration::from_secs(2),
+            || {
+                matches!(
+                    handle.traffic_snapshot().status,
+                    StreamConnectionStatus::Reconnecting { .. }
+                )
+            },
+        )
+        .await;
+        handle.stop_stream(StreamKind::Traffic).await.unwrap();
+        assert_eq!(
+            handle.snapshot().streams.traffic.status,
+            StreamConnectionStatus::Disabled
+        );
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let snap = handle.snapshot();
+        assert_eq!(
+            snap.streams.traffic.status,
+            StreamConnectionStatus::Disabled
+        );
+        assert!(!snap.streams.traffic.enabled);
+        assert_eq!(
+            handle.traffic_snapshot().status,
+            StreamConnectionStatus::Disabled
+        );
+        assert_eq!(
+            ws.conns_for("/traffic").len(),
+            conns_before_stop,
+            "stopped stream must not reconnect"
+        );
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn auto_launch_settings_failure_restores_exact_prior_entry_type_and_data() {
+    run_rt(|rt| async move {
+        let env = P2Env::new(false);
+        let handle = env.spawn_with(&rt, |_| {}).await;
+        let key_name = "gpui-proxy".to_string();
+
+        env.fail_settings_save.store(true, Ordering::SeqCst);
+        let err = handle.set_auto_launch(true).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::StorageFailed);
+        assert!(
+            !env.auto_launch
+                .inner
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&key_name)
+        );
+        assert!(!handle.snapshot().auto_launch.entry_present);
+        assert!(!handle.snapshot().settings.auto_launch);
+
+        let stale_sz = RunValueEntry {
+            reg_type: 1,
+            data: r#""C:\Old App\gpui-proxy-old.exe""#.to_string(),
+        };
+        env.auto_launch
+            .inner
+            .lock()
+            .unwrap()
+            .entries
+            .insert(key_name.clone(), stale_sz.clone());
+        env.fail_settings_save.store(true, Ordering::SeqCst);
+        let err = handle.set_auto_launch(true).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::StorageFailed);
+        assert_eq!(
+            env.auto_launch.inner.lock().unwrap().entries.get(&key_name),
+            Some(&stale_sz)
+        );
+        assert!(!handle.snapshot().auto_launch.matches_current_exe);
+        assert!(!handle.snapshot().settings.auto_launch);
+
+        let non_sz = RunValueEntry {
+            reg_type: 2,
+            data: r"%LOCALAPPDATA%\old-proxy.exe".to_string(),
+        };
+        env.auto_launch
+            .inner
+            .lock()
+            .unwrap()
+            .entries
+            .insert(key_name.clone(), non_sz.clone());
+        env.fail_settings_save.store(true, Ordering::SeqCst);
+        let err = handle.set_auto_launch(true).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::StorageFailed);
+        assert_eq!(
+            env.auto_launch.inner.lock().unwrap().entries.get(&key_name),
+            Some(&non_sz)
+        );
+
+        env.fail_settings_save.store(true, Ordering::SeqCst);
+        let err = handle.set_auto_launch(false).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::StorageFailed);
+        assert_eq!(
+            env.auto_launch.inner.lock().unwrap().entries.get(&key_name),
+            Some(&non_sz)
+        );
+
+        let ok = handle.set_auto_launch(false).await.unwrap();
+        assert!(!ok.enabled && !ok.entry_present);
+        assert!(
+            !env.auto_launch
+                .inner
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&key_name)
+        );
+        handle.shutdown().await.unwrap();
+
+        let env_plain = P2Env::new(false);
+        let handle_plain = env_plain
+            .spawn_with(&rt, |opts| {
+                opts.auto_launch_backend = Some(Box::new(crate::backend::PlainAutoLaunchRestore(
+                    Box::new(MockAutoLaunch::default()),
+                )));
+            })
+            .await;
+        let _ = handle_plain.set_auto_launch(true).await.unwrap();
+        env_plain.fail_settings_save.store(true, Ordering::SeqCst);
+        let err = handle_plain.set_auto_launch(false).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::StorageFailed);
+        assert!(handle_plain.snapshot().auto_launch.enabled);
+        assert!(handle_plain.snapshot().auto_launch.matches_current_exe);
+        handle_plain.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn scheduler_rearms_after_retryable_failed_shutdown_for_due_profile() {
+    run_rt(|rt| async move {
+        let sub_server = SubHttpServer::spawn().await;
+        let url = sub_server.url("local-rearm-token");
+        let env = P2Env::new(true);
+
+        let handle1 = env.spawn_with(&rt, |_| {}).await;
+        let added = handle1
+            .add_subscription(url, Some("RearmSub".to_string()), false)
+            .await
+            .unwrap();
+        assert_eq!(sub_server.hits(), 1);
+        let report1 = handle1.shutdown().await.unwrap();
+        assert!(report1.clean_exit);
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        backdate_last_updated(&env.paths, &added.profile_id, now_secs - 48 * 3600);
+        env.core.set_running(Uuid::new_v4(), false);
+
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.auto_refresh_initial_delay = Duration::from_secs(30);
+                opts.auto_refresh_tick_interval = Duration::from_millis(60);
+            })
+            .await;
+        handle.set_system_proxy(true).await.unwrap();
+        {
+            let mut external = env.sysproxy.current.lock().unwrap().clone();
+            external.proxy_server = Some(RegistryValue::RegSz("10.9.8.7:3128".into()));
+            *env.sysproxy.current.lock().unwrap() = external;
+        }
+
+        let failed_report = handle.shutdown().await.unwrap();
+        assert!(!failed_report.clean_exit && !failed_report.sysproxy_restored);
+        assert_eq!(handle.snapshot().phase, ActorPhase::Ready);
+        assert_eq!(
+            sub_server.hits(),
+            1,
+            "initial delay had not fired before shutdown"
+        );
+
+        wait_for(
+            "scheduler rearmed after failed shutdown",
+            Duration::from_secs(3),
+            || sub_server.hits() >= 2 && handle.snapshot().auto_update.completed_refreshes >= 1,
+        )
+        .await;
+        assert_eq!(handle.snapshot().phase, ActorPhase::Ready);
+        assert_eq!(sub_server.max_in_flight(), 1);
+        assert!(handle.snapshot().auto_update.running_profile_id.is_none());
+
+        let forced = handle.force_shutdown().await.unwrap();
+        assert!(forced.clean_exit || handle.snapshot().phase == ActorPhase::Stopped);
     });
 }

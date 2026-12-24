@@ -10,7 +10,7 @@ use core_manager::supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreState, CoreSupervisor, DelayOutcome, SelectionOutcome,
     SupervisorOptions,
 };
-use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry};
+use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry, WindowsAutoLaunchBackend};
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
 use uuid::Uuid;
@@ -318,8 +318,158 @@ impl ProxyBackend for DynProxyBackend {
     }
 }
 
+const REG_SZ_TYPE: u32 = 1;
+const RUN_SUBKEY: &str = gpui_proxy_platform::autolaunch::RUN_KEY_PATH;
+
+/// Extension of [`AutoLaunchBackend`] that can restore an exact prior `RunValueEntry` (including
+/// its registry value type, not only REG_SZ) so post-mutation failures can roll back losslessly.
+/// Plain `AutoLaunchBackend` backends passed to `with_auto_launch_backend` are adapted through
+/// `write_sz_entry` (exact for REG_SZ and absence); implement and inject this trait via
+/// `with_exact_auto_launch_backend` when non-REG_SZ mock restoration is needed.
+pub trait AutoLaunchRestoreBackend: AutoLaunchBackend {
+    fn restore_run_value(&mut self, value_name: &str, entry: &RunValueEntry) -> anyhow::Result<()>;
+}
+
+pub(crate) struct PlainAutoLaunchRestore(pub Box<dyn AutoLaunchBackend + Send>);
+
+impl AutoLaunchBackend for PlainAutoLaunchRestore {
+    fn read_entry(&mut self, value_name: &str) -> anyhow::Result<Option<RunValueEntry>> {
+        self.0.read_entry(value_name)
+    }
+
+    fn write_sz_entry(&mut self, value_name: &str, data: &str) -> anyhow::Result<()> {
+        self.0.write_sz_entry(value_name, data)
+    }
+
+    fn delete_entry(&mut self, value_name: &str) -> anyhow::Result<()> {
+        self.0.delete_entry(value_name)
+    }
+}
+
+impl AutoLaunchRestoreBackend for PlainAutoLaunchRestore {
+    fn restore_run_value(&mut self, value_name: &str, entry: &RunValueEntry) -> anyhow::Result<()> {
+        self.0.write_sz_entry(value_name, &entry.data)
+    }
+}
+
+pub(crate) struct WindowsAutoLaunchRestoreBackend(pub WindowsAutoLaunchBackend);
+
+impl AutoLaunchBackend for WindowsAutoLaunchRestoreBackend {
+    fn read_entry(&mut self, value_name: &str) -> anyhow::Result<Option<RunValueEntry>> {
+        self.0.read_entry(value_name)
+    }
+
+    fn write_sz_entry(&mut self, value_name: &str, data: &str) -> anyhow::Result<()> {
+        self.0.write_sz_entry(value_name, data)
+    }
+
+    fn delete_entry(&mut self, value_name: &str) -> anyhow::Result<()> {
+        self.0.delete_entry(value_name)
+    }
+}
+
+impl AutoLaunchRestoreBackend for WindowsAutoLaunchRestoreBackend {
+    fn restore_run_value(&mut self, value_name: &str, entry: &RunValueEntry) -> anyhow::Result<()> {
+        if entry.reg_type == REG_SZ_TYPE {
+            return self.0.write_sz_entry(value_name, &entry.data);
+        }
+        write_windows_typed_value(RUN_SUBKEY, value_name, entry)
+    }
+}
+
+#[cfg(windows)]
+fn write_windows_typed_value(
+    subkey: &str,
+    value_name: &str,
+    entry: &RunValueEntry,
+) -> anyhow::Result<()> {
+    use std::ffi::c_void;
+    use std::io;
+
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            sub_key: *const u16,
+            options: u32,
+            access: u32,
+            result: *mut *mut c_void,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut units: Vec<u16> = entry.data.encode_utf16().collect();
+    if units.last().copied() != Some(0) {
+        units.push(0);
+    }
+    let mut bytes: Vec<u8> = Vec::with_capacity(units.len() * 2);
+    for unit in &units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let data_len = u32::try_from(bytes.len())?;
+
+    unsafe {
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        let open_rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut handle,
+        );
+        if open_rc == ERROR_FILE_NOT_FOUND {
+            return Err(anyhow::anyhow!(
+                "HKCU auto-launch Run key does not exist for exact rollback"
+            ));
+        }
+        if open_rc != ERROR_SUCCESS || handle.is_null() {
+            return Err(io::Error::from_raw_os_error(open_rc).into());
+        }
+        let rc = RegSetValueExW(
+            handle,
+            name_w.as_ptr(),
+            0,
+            entry.reg_type,
+            bytes.as_ptr(),
+            data_len,
+        );
+        let _ = RegCloseKey(handle);
+        if rc != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(rc).into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn write_windows_typed_value(
+    _subkey: &str,
+    _value_name: &str,
+    _entry: &RunValueEntry,
+) -> anyhow::Result<()> {
+    anyhow::bail!("typed registry rollback is only supported on Windows")
+}
+
 #[derive(Clone)]
-pub(crate) struct SharedAutoLaunchBackend(pub Arc<Mutex<Box<dyn AutoLaunchBackend + Send>>>);
+pub(crate) struct SharedAutoLaunchBackend(pub Arc<Mutex<Box<dyn AutoLaunchRestoreBackend + Send>>>);
 
 impl AutoLaunchBackend for SharedAutoLaunchBackend {
     fn read_entry(&mut self, value_name: &str) -> anyhow::Result<Option<RunValueEntry>> {

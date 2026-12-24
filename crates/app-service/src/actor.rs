@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use core_api::{ApiErrorKind, LogLevel, ProxiesResponse, StreamOptions};
+use core_api::{ApiErrorKind, CancellationToken, LogLevel, ProxiesResponse, StreamOptions};
 use core_manager::atomic_write::{atomic_write_bytes_with_backup, backup_path};
 use core_manager::download::{DownloadOptions, SubscriptionDownloader};
 use core_manager::profile::{ProfileKind, ProfileStore};
@@ -19,7 +19,8 @@ use core_manager::supervisor::{
 use core_manager::transaction::{RuntimeStore, reconcile_committed_metadata};
 use core_manager::{AppPaths, StoreError, SupervisorError};
 use gpui_proxy_platform::autolaunch::{
-    AutoLaunchBackend, AutoLaunchManager, DEFAULT_AUTOLAUNCH_VALUE_NAME, WindowsAutoLaunchBackend,
+    AutoLaunchBackend, AutoLaunchManager, DEFAULT_AUTOLAUNCH_VALUE_NAME, RunValueEntry,
+    WindowsAutoLaunchBackend,
 };
 use gpui_proxy_platform::deeplink::{
     CLASH_SCHEME, DeepLinkBackend, DeepLinkRegistrar, WindowsDeepLinkBackend,
@@ -31,13 +32,15 @@ use gpui_proxy_platform::sysproxy::{
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 use uuid::Uuid;
 
 use crate::RuntimeHandle;
 use crate::backend::{
-    CoreBackend, DynProxyBackend, SharedAutoLaunchBackend, SharedDeepLinkBackend,
-    SupervisorCoreBackend, status_core_generation,
+    AutoLaunchRestoreBackend, CoreBackend, DynProxyBackend, PlainAutoLaunchRestore,
+    SharedAutoLaunchBackend, SharedDeepLinkBackend, SupervisorCoreBackend,
+    WindowsAutoLaunchRestoreBackend, status_core_generation,
 };
 use crate::command::{AppCommand, ProxyMode, SettingsPatch};
 use crate::error::{AppError, AppErrorKind};
@@ -92,8 +95,9 @@ pub struct AppActorOptions {
     pub platform_exe_path: Option<PathBuf>,
     pub(crate) core_factory: Option<CoreFactory>,
     pub(crate) sysproxy_backend: Option<Box<dyn ProxyBackend + Send>>,
-    pub(crate) auto_launch_backend: Option<Box<dyn AutoLaunchBackend + Send>>,
+    pub(crate) auto_launch_backend: Option<Box<dyn AutoLaunchRestoreBackend + Send>>,
     pub(crate) deep_link_backend: Option<Box<dyn DeepLinkBackend + Send>>,
+    pub(crate) fail_next_settings_save: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     pub(crate) fail_last_exit_clean_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -120,6 +124,7 @@ impl Default for AppActorOptions {
             sysproxy_backend: None,
             auto_launch_backend: None,
             deep_link_backend: None,
+            fail_next_settings_save: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_last_exit_clean_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -161,6 +166,14 @@ impl AppActorOptions {
     }
 
     pub fn with_auto_launch_backend<B: AutoLaunchBackend + Send + 'static>(
+        mut self,
+        backend: B,
+    ) -> Self {
+        self.auto_launch_backend = Some(Box::new(PlainAutoLaunchRestore(Box::new(backend))));
+        self
+    }
+
+    pub fn with_exact_auto_launch_backend<B: AutoLaunchRestoreBackend + Send + 'static>(
         mut self,
         backend: B,
     ) -> Self {
@@ -1064,7 +1077,7 @@ struct ActorState {
     runtime_store: RuntimeStore,
     sysproxy_mgr: SysproxyManager,
     sysproxy_backend: DynProxyBackend,
-    core: Option<Box<dyn CoreBackend>>,
+    core: Option<Arc<dyn CoreBackend>>,
     core_events_rx: Option<async_channel::Receiver<CoreRuntimeEvent>>,
     core_init_error: Option<AppError>,
     settings: AppSettings,
@@ -1079,11 +1092,13 @@ struct ActorState {
     group_last_applied_seq: HashMap<String, u64>,
     tested_nodes: BTreeSet<String>,
     next_poll_at: Option<TokioInstant>,
+    active_poll: Option<ActivePoll>,
+    poll_session: u64,
     next_auto_refresh_at: Option<TokioInstant>,
     auto_refresh_backoff: HashMap<String, TokioInstant>,
     streams_rt: StreamsRuntime,
     stream_notices_rx: async_channel::Receiver<StreamNotice>,
-    auto_launch_backend: Arc<Mutex<Box<dyn AutoLaunchBackend + Send>>>,
+    auto_launch_backend: Arc<Mutex<Box<dyn AutoLaunchRestoreBackend + Send>>>,
     deep_link_backend: Arc<Mutex<Box<dyn DeepLinkBackend + Send>>>,
     platform_exe_path: PathBuf,
     pending_deep_link: Option<(DeepLinkImportPrompt, String)>,
@@ -1166,10 +1181,10 @@ impl ActorState {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let auto_launch_backend: Box<dyn AutoLaunchBackend + Send> = options
+        let auto_launch_backend: Box<dyn AutoLaunchRestoreBackend + Send> = options
             .auto_launch_backend
             .take()
-            .unwrap_or_else(|| Box::new(WindowsAutoLaunchBackend));
+            .unwrap_or_else(|| Box::new(WindowsAutoLaunchRestoreBackend(WindowsAutoLaunchBackend)));
         let deep_link_backend: Box<dyn DeepLinkBackend + Send> = options
             .deep_link_backend
             .take()
@@ -1209,6 +1224,8 @@ impl ActorState {
             group_last_applied_seq: HashMap::new(),
             tested_nodes: BTreeSet::new(),
             next_poll_at: None,
+            active_poll: None,
+            poll_session: 0,
             next_auto_refresh_at,
             auto_refresh_backoff: HashMap::new(),
             streams_rt,
@@ -1274,7 +1291,7 @@ impl ActorState {
         match built {
             Ok(backend) => {
                 self.core_events_rx = Some(backend.events());
-                self.core = Some(backend);
+                self.core = Some(Arc::from(backend));
                 self.core_init_error = None;
                 self.settings = settings;
                 let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
@@ -1396,7 +1413,8 @@ impl ActorState {
             if pending.is_empty() {
                 let next_poll_at = self.next_poll_at;
                 let next_auto_refresh_at = self.next_auto_refresh_at;
-                let polling = self.should_poll_connections();
+                let has_active_poll = self.active_poll.is_some();
+                let polling = self.should_poll_connections() && !has_active_poll;
                 let auto_timer = !matches!(
                     self.snapshot.phase,
                     ActorPhase::ShuttingDown | ActorPhase::Stopped
@@ -1420,7 +1438,11 @@ impl ActorState {
                         continue;
                     }
                     _ = sleep_until_opt(next_poll_at), if polling => {
-                        self.poll_connections_tick().await;
+                        self.start_connection_poll();
+                        continue;
+                    }
+                    out = next_poll_output(&mut self.active_poll), if has_active_poll => {
+                        self.complete_active_poll_from(out);
                         continue;
                     }
                     _ = sleep_until_opt(next_auto_refresh_at), if auto_timer => {
@@ -1446,6 +1468,7 @@ impl ActorState {
                     }
                 }
             }
+            self.drain_finished_poll();
             let mut notice_changed = false;
             for _ in 0..64 {
                 match self.stream_notices_rx.try_recv() {
@@ -1517,6 +1540,7 @@ impl ActorState {
                 self.snapshot.busy.queued = 0;
                 self.next_poll_at = None;
                 self.next_auto_refresh_at = None;
+                self.cancel_active_poll();
                 self.snapshot.visibility.connection_polling = false;
                 self.publish();
 
@@ -1601,6 +1625,7 @@ impl ActorState {
                 self.snapshot.phase = ActorPhase::Ready;
                 self.snapshot.busy.active = None;
                 self.snapshot.busy.queued = pending.len().min(u32::MAX as usize) as u32;
+                self.rearm_auto_refresh_timer();
                 self.sync_connection_polling();
                 self.publish();
                 send_envelope_completion(env, op_seq, Ok(CommandOutcome::Shutdown(report)));
@@ -1976,6 +2001,7 @@ impl ActorState {
         self.snapshot.phase = ActorPhase::ShuttingDown;
         self.next_poll_at = None;
         self.next_auto_refresh_at = None;
+        self.cancel_active_poll();
         self.snapshot.visibility.connection_polling = false;
         self.streams_rt
             .stop_all(crate::snapshot::StreamConnectionStatus::Cancelled);
@@ -2455,7 +2481,7 @@ impl ActorState {
                 Ok(CommandOutcome::SystemProxyChanged { enabled: *enabled })
             }
             AppCommand::FetchConnections => self
-                .fetch_connections_inner(op_seq, false)
+                .fetch_connections_inner(op_seq)
                 .await
                 .map(CommandOutcome::ConnectionsSnapshot),
             AppCommand::FetchRules => self
@@ -3774,11 +3800,35 @@ impl ActorState {
                 .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }))
     }
 
+    fn current_running_gen_str(&self) -> Option<String> {
+        self.core.as_ref().and_then(|c| {
+            let st = c.status();
+            if matches!(st.state, CoreState::Running { .. }) {
+                status_core_generation(&st)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn cancel_active_poll(&mut self) {
+        if let Some(poll) = self.active_poll.take() {
+            poll.cancel.cancel();
+            poll.join.abort();
+        }
+    }
+
     fn sync_connection_polling(&mut self) {
         let should = self.should_poll_connections();
         self.snapshot.visibility.connection_polling = should;
+        let current_gen = self.current_running_gen_str();
+        if let Some(active) = self.active_poll.as_ref()
+            && (!should || Some(active.generation.as_str()) != current_gen.as_deref())
+        {
+            self.cancel_active_poll();
+        }
         if should {
-            if self.next_poll_at.is_none() {
+            if self.active_poll.is_none() && self.next_poll_at.is_none() {
                 self.next_poll_at = Some(TokioInstant::now());
             }
         } else {
@@ -3786,27 +3836,132 @@ impl ActorState {
         }
     }
 
-    async fn poll_connections_tick(&mut self) {
-        if !self.should_poll_connections() {
+    fn start_connection_poll(&mut self) {
+        if self.active_poll.is_some() || !self.should_poll_connections() {
             self.sync_connection_polling();
             return;
         }
-        if self.fetch_connections_inner(0, true).await.is_ok() {
+        let Some(core) = self.core.clone() else {
+            self.sync_connection_polling();
+            return;
+        };
+        let Some(gen_before) = status_core_generation(&core.status()) else {
+            self.sync_connection_polling();
+            return;
+        };
+
+        self.poll_session = self.poll_session.saturating_add(1);
+        let poll_id = self.poll_session;
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let limit = self.options.max_connections_snapshot;
+        let (tx, result_rx) = oneshot::channel();
+        let gen_for_task = gen_before.clone();
+        let join = tokio::spawn(async move {
+            let fetch = core.connections();
+            tokio::pin!(fetch);
+            let response_res = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => return,
+                res = &mut fetch => res,
+            };
+            let gen_after = match &core.status().state {
+                CoreState::Running { core_generation } => Some(core_generation.clone()),
+                _ => status_core_generation(&core.status()),
+            };
+            let result = response_res
+                .map(|resp| build_connections_snapshot(resp, Some(gen_for_task), 0, limit));
+            let _ = tx.send((gen_after, result));
+        });
+
+        self.active_poll = Some(ActivePoll {
+            id: poll_id,
+            generation: gen_before,
+            cancel,
+            join,
+            result_rx,
+        });
+        self.next_poll_at = None;
+    }
+
+    fn complete_active_poll_from(&mut self, finished: PollFinished) {
+        if finished.id == 0 {
+            self.active_poll = None;
+            self.schedule_next_poll();
+            return;
+        }
+        if let Some(active) = self.active_poll.take() {
+            self.apply_poll_result(active, finished.outcome);
+        }
+        self.schedule_next_poll();
+    }
+
+    fn drain_finished_poll(&mut self) {
+        enum Step {
+            Empty,
+            Done((Option<String>, Result<ConnectionsSnapshot, AppError>)),
+            Closed,
+        }
+        let step = match self.active_poll.as_mut() {
+            None => return,
+            Some(active) => match active.result_rx.try_recv() {
+                Ok(out) => Step::Done(out),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => Step::Empty,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Step::Closed,
+            },
+        };
+        match step {
+            Step::Empty => {}
+            Step::Done(out) => {
+                if let Some(active) = self.active_poll.take() {
+                    self.apply_poll_result(active, Some(out));
+                }
+                self.schedule_next_poll();
+            }
+            Step::Closed => {
+                self.active_poll = None;
+                self.schedule_next_poll();
+            }
+        }
+    }
+
+    fn apply_poll_result(
+        &mut self,
+        active: ActivePoll,
+        outcome: Option<(Option<String>, Result<ConnectionsSnapshot, AppError>)>,
+    ) {
+        let current_gen = self.current_running_gen_str();
+        let gen_ok = Some(active.generation.as_str()) == current_gen.as_deref();
+        if !self.should_poll_connections() || !gen_ok {
+            return;
+        }
+        let Some((gen_after, result)) = outcome else {
+            return;
+        };
+        if gen_after.as_deref() != Some(active.generation.as_str()) {
+            return;
+        }
+        if let Ok(snap) = result
+            && snap.core_generation.as_deref() == Some(active.generation.as_str())
+        {
+            self.snapshot.connections = snap;
             self.snapshot.visibility.polls_completed =
                 self.snapshot.visibility.polls_completed.saturating_add(1);
+            self.publish();
         }
+    }
+
+    fn schedule_next_poll(&mut self) {
         self.next_poll_at = if self.should_poll_connections() {
             Some(TokioInstant::now() + self.poll_interval_duration())
         } else {
             None
         };
-        self.publish();
     }
 
     async fn fetch_connections_inner(
         &mut self,
         op_seq: u64,
-        only_if_visible: bool,
     ) -> Result<ConnectionsSnapshot, AppError> {
         self.ensure_core_backend()?;
         let (gen_before, running_before) = {
@@ -3833,33 +3988,15 @@ impl ActorState {
         match res {
             Ok(response) => {
                 let limit = self.options.max_connections_snapshot;
-                let total_count = response.connections.len();
-                let truncated = total_count > limit;
-                let entries: Vec<ConnectionEntry> = response
-                    .connections
-                    .iter()
-                    .take(limit)
-                    .map(ConnectionEntry::from_info)
-                    .collect();
-                let snap = ConnectionsSnapshot {
-                    core_generation: gen_before.clone(),
-                    op_seq,
-                    download_total: response.download_total,
-                    upload_total: response.upload_total,
-                    connections: entries,
-                    total_count,
-                    truncated,
-                    last_error: None,
-                };
-                let still_current = gen_before.is_some() && gen_before == gen_after;
-                if still_current && (!only_if_visible || self.should_poll_connections()) {
+                let snap = build_connections_snapshot(response, gen_before.clone(), op_seq, limit);
+                if gen_before.is_some() && gen_before == gen_after {
                     self.snapshot.connections = snap.clone();
                     self.publish();
                 }
                 Ok(snap)
             }
             Err(err) => {
-                if gen_before == gen_after && (!only_if_visible || self.should_poll_connections()) {
+                if gen_before == gen_after {
                     self.snapshot.connections.last_error = Some(err.message.clone());
                     self.publish();
                 }
@@ -3966,7 +4103,7 @@ impl ActorState {
             .and_then(|c| status_core_generation(&c.status()));
         let applied_to_current = gen_after.as_deref() == Some(gen_before.as_str());
         if applied_to_current {
-            let _ = self.fetch_connections_inner(op_seq, false).await;
+            let _ = self.fetch_connections_inner(op_seq).await;
         } else {
             self.reconcile_streams_and_polling().await;
         }
@@ -3979,11 +4116,13 @@ impl ActorState {
     }
 
     fn apply_stream_notice(&mut self, notice: StreamNotice) -> bool {
-        let changed = self.streams_rt.apply_notice(notice.clone());
-        if changed {
-            *self.snapshot.streams.get_mut(notice.kind) = notice.summary;
+        let kind = notice.kind;
+        if self.streams_rt.apply_notice(notice) {
+            *self.snapshot.streams.get_mut(kind) = self.streams_rt.summary(kind);
+            true
+        } else {
+            false
         }
-        changed
     }
 
     async fn reconcile_streams_and_polling(&mut self) {
@@ -3992,6 +4131,7 @@ impl ActorState {
             ActorPhase::ShuttingDown | ActorPhase::Stopped
         ) {
             self.next_poll_at = None;
+            self.cancel_active_poll();
             self.snapshot.visibility.connection_polling = false;
             return;
         }
@@ -4114,55 +4254,100 @@ impl ActorState {
         }
     }
 
+    fn restore_prior_auto_launch_entry(&self, prior: &Option<RunValueEntry>) -> Result<(), String> {
+        let mut backend = self
+            .auto_launch_backend
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let write_res = match prior {
+            None => backend.delete_entry(DEFAULT_AUTOLAUNCH_VALUE_NAME),
+            Some(entry) => backend.restore_run_value(DEFAULT_AUTOLAUNCH_VALUE_NAME, entry),
+        };
+        write_res.map_err(|e| format!("registry restore failed: {e:#}"))?;
+        let actual = backend
+            .read_entry(DEFAULT_AUTOLAUNCH_VALUE_NAME)
+            .map_err(|e| format!("registry readback failed: {e:#}"))?;
+        if &actual != prior {
+            return Err(format!(
+                "registry rollback readback mismatch: expected {prior:?}, got {actual:?}"
+            ));
+        }
+        Ok(())
+    }
+
     async fn set_auto_launch_inner(
         &mut self,
         enabled: bool,
     ) -> Result<AutoLaunchSnapshot, AppError> {
         let secret = self.settings.controller_secret.clone();
+        let prior_entry = {
+            self.auto_launch_backend
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .read_entry(DEFAULT_AUTOLAUNCH_VALUE_NAME)
+                .map_err(|e| {
+                    AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret])
+                })?
+        };
         let mut mgr = self.auto_launch_mgr()?;
-        let prev_enabled = mgr.status().map(|s| s.enabled).unwrap_or(false);
-        let apply_res = if enabled { mgr.enable() } else { mgr.disable() };
-        if let Err(err) = apply_res {
-            self.refresh_auto_launch_snapshot();
-            self.publish();
-            return Err(AppError::from_anyhow(
-                AppErrorKind::AutoLaunchFailed,
-                &err,
-                &[&secret],
-            ));
-        }
-        let status = mgr
-            .status()
-            .map_err(|e| AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret]))?;
 
-        let mut settings = self
-            .settings_store
-            .load()
-            .map_err(|e| AppError::from_store(&e, &secret))?;
-        settings
-            .extra
-            .insert("auto_launch".to_string(), Value::Bool(enabled));
-        if let Err(e) = self.settings_store.save(&settings) {
-            let rollback_res = if prev_enabled {
-                mgr.enable()
-            } else {
-                mgr.disable()
-            };
-            let mut err = AppError::from_store(&e, &secret);
-            if let Err(rb) = rollback_res {
-                err.message = format!("{} (registry rollback also failed: {rb})", err.message);
+        let attempt: Result<AutoLaunchSnapshot, AppError> = (|| {
+            let apply_res = if enabled { mgr.enable() } else { mgr.disable() };
+            apply_res.map_err(|e| {
+                AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret])
+            })?;
+            let status = mgr.status().map_err(|e| {
+                AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret])
+            })?;
+
+            let mut settings = self
+                .settings_store
+                .load()
+                .map_err(|e| AppError::from_store(&e, &secret))?;
+            settings
+                .extra
+                .insert("auto_launch".to_string(), Value::Bool(enabled));
+            if self
+                .options
+                .fail_next_settings_save
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(AppError::new(
+                    AppErrorKind::StorageFailed,
+                    "injected settings persistence failure",
+                ));
             }
-            self.refresh_auto_launch_snapshot();
-            self.publish();
-            return Err(err);
-        }
+            self.settings_store
+                .save(&settings)
+                .map_err(|e| AppError::from_store(&e, &secret))?;
 
-        self.settings = settings;
-        self.refresh_settings_snapshot();
-        self.snapshot.auto_launch = Self::auto_launch_snapshot_from(&status, enabled);
-        let snap = self.snapshot.auto_launch.clone();
-        self.publish();
-        Ok(snap)
+            self.settings = settings;
+            self.refresh_settings_snapshot();
+            self.snapshot.auto_launch = Self::auto_launch_snapshot_from(&status, enabled);
+            Ok(self.snapshot.auto_launch.clone())
+        })();
+
+        match attempt {
+            Ok(snap) => {
+                self.publish();
+                Ok(snap)
+            }
+            Err(err) => {
+                let rollback = self.restore_prior_auto_launch_entry(&prior_entry);
+                self.refresh_auto_launch_snapshot();
+                self.publish();
+                match rollback {
+                    Ok(()) => Err(err),
+                    Err(rb_msg) => Err(AppError::with_secrets(
+                        AppErrorKind::AutoLaunchFailed,
+                        format!(
+                            "auto-launch change failed ({err}); prior registry entry rollback failed: {rb_msg}"
+                        ),
+                        &[&secret],
+                    )),
+                }
+            }
+        }
     }
 
     fn deep_link_registrar(&self) -> Result<DeepLinkRegistrar<SharedDeepLinkBackend>, AppError> {
@@ -4466,6 +4651,14 @@ impl ActorState {
         Ok(seq)
     }
 
+    fn rearm_auto_refresh_timer(&mut self) {
+        let tick = self
+            .options
+            .auto_refresh_tick_interval
+            .clamp(Duration::from_millis(50), Duration::from_secs(60));
+        self.next_auto_refresh_at = Some(TokioInstant::now() + tick);
+    }
+
     async fn run_auto_refresh_tick(&mut self) {
         let tick = self
             .options
@@ -4583,6 +4776,57 @@ impl ActorState {
             }
         }
         self.publish();
+    }
+}
+
+struct ActivePoll {
+    id: u64,
+    generation: String,
+    cancel: CancellationToken,
+    join: JoinHandle<()>,
+    result_rx: oneshot::Receiver<(Option<String>, Result<ConnectionsSnapshot, AppError>)>,
+}
+
+struct PollFinished {
+    id: u64,
+    outcome: Option<(Option<String>, Result<ConnectionsSnapshot, AppError>)>,
+}
+
+async fn next_poll_output(slot: &mut Option<ActivePoll>) -> PollFinished {
+    let Some(poll) = slot.as_mut() else {
+        return PollFinished {
+            id: 0,
+            outcome: None,
+        };
+    };
+    let id = poll.id;
+    let outcome = (&mut poll.result_rx).await.ok();
+    PollFinished { id, outcome }
+}
+
+fn build_connections_snapshot(
+    response: core_api::ConnectionsResponse,
+    core_generation: Option<String>,
+    op_seq: u64,
+    limit: usize,
+) -> ConnectionsSnapshot {
+    let total_count = response.connections.len();
+    let truncated = total_count > limit;
+    let entries: Vec<ConnectionEntry> = response
+        .connections
+        .iter()
+        .take(limit)
+        .map(ConnectionEntry::from_info)
+        .collect();
+    ConnectionsSnapshot {
+        core_generation,
+        op_seq,
+        download_total: response.download_total,
+        upload_total: response.upload_total,
+        connections: entries,
+        total_count,
+        truncated,
+        last_error: None,
     }
 }
 

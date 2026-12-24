@@ -20,6 +20,7 @@ use crate::snapshot::{
 #[derive(Clone)]
 pub(crate) struct StreamNotice {
     pub kind: StreamKind,
+    pub epoch: u64,
     pub summary: StreamStateSummary,
 }
 
@@ -32,6 +33,7 @@ pub(crate) struct StreamBusReceivers {
 
 struct ActiveStream {
     generation: String,
+    epoch: u64,
     cancel: CancellationToken,
     join: JoinHandle<()>,
     log_level: Option<LogLevel>,
@@ -51,6 +53,9 @@ pub(crate) struct StreamsRuntime {
     log_flush_interval: Duration,
     last_auto_start_gen: [Option<String>; 3],
     active: [Option<ActiveStream>; 3],
+    next_epoch: u64,
+    epochs: [u64; 3],
+    epoch_gate: Arc<Mutex<[u64; 3]>>,
     summaries: StreamsSnapshot,
     traffic_tx: watch::Sender<TrafficSnapshot>,
     memory_tx: watch::Sender<MemorySnapshot>,
@@ -68,6 +73,19 @@ fn idx(kind: StreamKind) -> usize {
     }
 }
 
+fn publish_if_current<T: Clone>(
+    gate: &Arc<Mutex<[u64; 3]>>,
+    kind: StreamKind,
+    epoch: u64,
+    tx: &watch::Sender<T>,
+    value: T,
+) {
+    let guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard[idx(kind)] == epoch {
+        tx.send_replace(value);
+    }
+}
+
 impl StreamsRuntime {
     pub fn new(log_flush_interval: Duration) -> (Self, StreamBusReceivers) {
         let (traffic_tx, traffic_rx) = watch::channel(TrafficSnapshot::default());
@@ -80,6 +98,9 @@ impl StreamsRuntime {
             log_flush_interval: log_flush_interval.max(Duration::from_millis(10)),
             last_auto_start_gen: [None, None, None],
             active: [None, None, None],
+            next_epoch: 1,
+            epochs: [0; 3],
+            epoch_gate: Arc::new(Mutex::new([0; 3])),
             summaries: StreamsSnapshot::default(),
             traffic_tx,
             memory_tx,
@@ -118,35 +139,73 @@ impl StreamsRuntime {
         }
     }
 
+    fn drop_stale_notices(&mut self) {
+        let mut kept: Vec<StreamNotice> = Vec::with_capacity(16);
+        for _ in 0..128 {
+            match self.notice_rx.try_recv() {
+                Ok(notice) => {
+                    if notice.epoch == self.epochs[idx(notice.kind)] {
+                        kept.push(notice);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        for notice in kept {
+            if let Err(async_channel::TrySendError::Full(notice)) = self.notice_tx.try_send(notice)
+            {
+                let _ = notice;
+                break;
+            }
+        }
+    }
+
+    fn invalidate_session(&mut self, kind: StreamKind) -> u64 {
+        self.stop_active(kind);
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        let epoch = self.next_epoch;
+        let i = idx(kind);
+        self.epochs[i] = epoch;
+        self.epoch_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[i] = epoch;
+        self.drop_stale_notices();
+        epoch
+    }
+
     fn clear_data_snapshot(
         &self,
         kind: StreamKind,
         gen_id: Option<String>,
         status: StreamConnectionStatus,
     ) {
+        let epoch = self.epochs[idx(kind)];
         match kind {
             StreamKind::Traffic => {
                 let mut snap = self.traffic_tx.borrow().clone();
+                snap.epoch = epoch;
                 snap.core_generation = gen_id;
                 snap.status = status;
                 snap.samples.clear();
                 snap.up = 0;
                 snap.down = 0;
-                self.traffic_tx.send_replace(snap);
+                publish_if_current(&self.epoch_gate, kind, epoch, &self.traffic_tx, snap);
             }
             StreamKind::Memory => {
                 let mut snap = self.memory_tx.borrow().clone();
+                snap.epoch = epoch;
                 snap.core_generation = gen_id;
                 snap.status = status;
                 snap.in_use = 0;
                 snap.oslimit = 0;
-                self.memory_tx.send_replace(snap);
+                publish_if_current(&self.epoch_gate, kind, epoch, &self.memory_tx, snap);
             }
             StreamKind::Logs => {
                 let mut snap = self.logs_tx.borrow().clone();
+                snap.epoch = epoch;
                 snap.core_generation = gen_id;
                 snap.status = status;
-                self.logs_tx.send_replace(snap);
+                publish_if_current(&self.epoch_gate, kind, epoch, &self.logs_tx, snap);
             }
         }
     }
@@ -165,7 +224,7 @@ impl StreamsRuntime {
         let i = idx(kind);
         self.enabled[i] = false;
         self.last_auto_start_gen[i] = None;
-        self.stop_active(kind);
+        self.invalidate_session(kind);
         let summary = StreamStateSummary {
             enabled: false,
             status: StreamConnectionStatus::Disabled,
@@ -179,7 +238,7 @@ impl StreamsRuntime {
 
     pub fn mark_waiting_for_core(&mut self, kind: StreamKind) {
         let i = idx(kind);
-        self.stop_active(kind);
+        self.invalidate_session(kind);
         let enabled = self.enabled[i];
         let status = if enabled {
             StreamConnectionStatus::WaitingForCore
@@ -226,7 +285,7 @@ impl StreamsRuntime {
             return Ok(self.summary(kind));
         }
 
-        self.stop_active(kind);
+        let epoch = self.invalidate_session(kind);
         self.enabled[i] = true;
         self.last_auto_start_gen[i] = Some(gen_str.clone());
         if kind == StreamKind::Logs {
@@ -304,6 +363,9 @@ impl StreamsRuntime {
         self.set_summary(kind, summary.clone());
 
         let common = PumpCommon {
+            kind,
+            epoch,
+            epoch_gate: Arc::clone(&self.epoch_gate),
             gen_uuid: transport.core_generation(),
             gen_str: gen_str.clone(),
             cancel: cancel.clone(),
@@ -335,6 +397,7 @@ impl StreamsRuntime {
 
         self.active[i] = Some(ActiveStream {
             generation: gen_str,
+            epoch,
             cancel,
             join,
             log_level: expected_level,
@@ -359,16 +422,13 @@ impl StreamsRuntime {
                 continue;
             }
 
-            if let Some(active) = self.active[i].take() {
-                let active_gen = active.generation.clone();
-                active.cancel.cancel();
-                active.join.abort();
+            if self.active[i].is_some() {
+                self.invalidate_session(kind);
+                let enabled = self.enabled[i];
                 let already_attempted_for_current_gen = running.as_ref().is_some_and(|(_, g)| {
                     self.last_auto_start_gen[i].as_deref() == Some(g.as_str())
-                }) && Some(active_gen.as_str())
-                    == running.as_ref().map(|(_, g)| g.as_str());
-                if !already_attempted_for_current_gen {
-                    let enabled = self.enabled[i];
+                });
+                if !already_attempted_for_current_gen || !enabled {
                     let status = if enabled {
                         StreamConnectionStatus::WaitingForCore
                     } else {
@@ -379,7 +439,7 @@ impl StreamsRuntime {
                         StreamStateSummary {
                             enabled,
                             status: status.clone(),
-                            core_generation: Some(active_gen),
+                            core_generation: None,
                             dropped_frames: 0,
                             invalid_frames: 0,
                         },
@@ -389,7 +449,12 @@ impl StreamsRuntime {
             }
 
             if !self.enabled[i] {
-                self.mark_waiting_for_core(kind);
+                if !matches!(
+                    self.summaries.get(kind).status,
+                    StreamConnectionStatus::Disabled
+                ) {
+                    self.mark_waiting_for_core(kind);
+                }
                 continue;
             }
             match &running {
@@ -427,14 +492,43 @@ impl StreamsRuntime {
         }
         let summary = self.summary(StreamKind::Logs);
         let mut snap = self.logs_tx.borrow().clone();
+        snap.epoch = self.epochs[idx(StreamKind::Logs)];
         snap.entries.clear();
         snap.status = summary.status;
-        self.logs_tx.send_replace(snap);
+        publish_if_current(
+            &self.epoch_gate,
+            StreamKind::Logs,
+            self.epochs[idx(StreamKind::Logs)],
+            &self.logs_tx,
+            snap,
+        );
     }
 
     pub fn apply_notice(&mut self, notice: StreamNotice) -> bool {
+        let i = idx(notice.kind);
+        if notice.epoch != self.epochs[i] {
+            return false;
+        }
+        if notice.summary.enabled {
+            if !self.enabled[i] {
+                return false;
+            }
+            let session_matches = self.active[i].as_ref().is_some_and(|active| {
+                active.epoch == notice.epoch
+                    && notice.summary.core_generation.as_deref() == Some(active.generation.as_str())
+            });
+            if !session_matches {
+                return false;
+            }
+        } else if !matches!(
+            notice.summary.status,
+            StreamConnectionStatus::Disabled | StreamConnectionStatus::Cancelled
+        ) {
+            return false;
+        }
+
         if notice.summary != *self.summaries.get(notice.kind) {
-            *self.summaries.get_mut(notice.kind) = notice.summary;
+            self.set_summary(notice.kind, notice.summary);
             return true;
         }
         false
@@ -444,7 +538,7 @@ impl StreamsRuntime {
         self.enabled = [false; 3];
         self.last_auto_start_gen = [None, None, None];
         for kind in StreamKind::ALL {
-            self.stop_active(kind);
+            self.invalidate_session(kind);
             let summary = StreamStateSummary {
                 enabled: false,
                 status: status.clone(),
@@ -455,6 +549,31 @@ impl StreamsRuntime {
             self.set_summary(kind, summary);
             self.clear_data_snapshot(kind, None, status.clone());
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_notice(&self, notice: StreamNotice) {
+        let _ = self.notice_tx.try_send(notice);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_epoch_for_test(&self, kind: StreamKind) -> u64 {
+        self.epochs[idx(kind)]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_notice_count_for_test(&self) -> usize {
+        self.notice_rx.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_next_notice_for_test(&self) -> Option<StreamNotice> {
+        self.notice_rx.try_recv().ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn traffic_snapshot_for_test(&self) -> TrafficSnapshot {
+        self.traffic_tx.borrow().clone()
     }
 }
 
@@ -513,6 +632,9 @@ fn emit_notice_bounded(
 }
 
 struct PumpCommon {
+    kind: StreamKind,
+    epoch: u64,
+    epoch_gate: Arc<Mutex<[u64; 3]>>,
     gen_uuid: Uuid,
     gen_str: String,
     cancel: CancellationToken,
@@ -527,6 +649,9 @@ async fn run_traffic_pump(
     common: PumpCommon,
 ) {
     let PumpCommon {
+        kind,
+        epoch,
+        epoch_gate,
         gen_uuid,
         gen_str,
         cancel,
@@ -536,6 +661,7 @@ async fn run_traffic_pump(
     } = common;
     let mut status_rx = stream.watch_status();
     let mut snap = TrafficSnapshot {
+        epoch,
         core_generation: Some(gen_str),
         status: map_stream_status(stream.status(), &secret),
         ..TrafficSnapshot::default()
@@ -557,14 +683,15 @@ async fn run_traffic_pump(
                 &notice_tx,
                 &notice_rx,
                 StreamNotice {
-                    kind: StreamKind::Traffic,
+                    kind,
+                    epoch,
                     summary,
                 },
             );
         }
     };
 
-    tx.send_replace(snap.clone());
+    publish_if_current(&epoch_gate, kind, epoch, &tx, snap.clone());
     push_summary(&snap, &mut last_summary);
 
     loop {
@@ -580,7 +707,7 @@ async fn run_traffic_pump(
                     snap.status = next;
                     snap.dropped_samples = stream.dropped_count();
                     snap.invalid_frames = stream.invalid_frame_count();
-                    tx.send_replace(snap.clone());
+                    publish_if_current(&epoch_gate, kind, epoch, &tx, snap.clone());
                     push_summary(&snap, &mut last_summary);
                 }
                 if matches!(
@@ -595,7 +722,7 @@ async fn run_traffic_pump(
                     snap.status = map_stream_status(stream.status(), &secret);
                     snap.dropped_samples = stream.dropped_count();
                     snap.invalid_frames = stream.invalid_frame_count();
-                    tx.send_replace(snap.clone());
+                    publish_if_current(&epoch_gate, kind, epoch, &tx, snap.clone());
                     push_summary(&snap, &mut last_summary);
                     break;
                 };
@@ -613,7 +740,7 @@ async fn run_traffic_pump(
                 snap.total_samples = snap.total_samples.saturating_add(1);
                 snap.dropped_samples = stream.dropped_count();
                 snap.invalid_frames = stream.invalid_frame_count();
-                tx.send_replace(snap.clone());
+                publish_if_current(&epoch_gate, kind, epoch, &tx, snap.clone());
                 push_summary(&snap, &mut last_summary);
             }
         }
@@ -626,6 +753,9 @@ async fn run_memory_pump(
     common: PumpCommon,
 ) {
     let PumpCommon {
+        kind,
+        epoch,
+        epoch_gate,
         gen_uuid,
         gen_str,
         cancel,
@@ -635,6 +765,7 @@ async fn run_memory_pump(
     } = common;
     let mut status_rx = stream.watch_status();
     let mut snap = MemorySnapshot {
+        epoch,
         core_generation: Some(gen_str),
         status: map_stream_status(stream.status(), &secret),
         ..MemorySnapshot::default()
@@ -655,14 +786,15 @@ async fn run_memory_pump(
                 &notice_tx,
                 &notice_rx,
                 StreamNotice {
-                    kind: StreamKind::Memory,
+                    kind,
+                    epoch,
                     summary,
                 },
             );
         }
     };
 
-    tx.send_replace(snap.clone());
+    publish_if_current(&epoch_gate, kind, epoch, &tx, snap.clone());
     push_summary(&snap, &mut last_summary);
 
     loop {
@@ -678,7 +810,7 @@ async fn run_memory_pump(
                     snap.status = next;
                     snap.dropped_samples = stream.dropped_count();
                     snap.invalid_frames = stream.invalid_frame_count();
-                    tx.send_replace(snap.clone());
+                    publish_if_current(&epoch_gate, kind, epoch, &tx, snap.clone());
                     push_summary(&snap, &mut last_summary);
                 }
                 if matches!(
@@ -693,7 +825,7 @@ async fn run_memory_pump(
                     snap.status = map_stream_status(stream.status(), &secret);
                     snap.dropped_samples = stream.dropped_count();
                     snap.invalid_frames = stream.invalid_frame_count();
-                    tx.send_replace(snap.clone());
+                    publish_if_current(&epoch_gate, kind, epoch, &tx, snap.clone());
                     push_summary(&snap, &mut last_summary);
                     break;
                 };
@@ -705,7 +837,7 @@ async fn run_memory_pump(
                 snap.total_samples = snap.total_samples.saturating_add(1);
                 snap.dropped_samples = stream.dropped_count();
                 snap.invalid_frames = stream.invalid_frame_count();
-                tx.send_replace(snap.clone());
+                publish_if_current(&epoch_gate, kind, epoch, &tx, snap.clone());
                 push_summary(&snap, &mut last_summary);
             }
         }
@@ -720,6 +852,9 @@ async fn run_logs_pump(
     common: PumpCommon,
 ) {
     let PumpCommon {
+        kind,
+        epoch,
+        epoch_gate,
         gen_uuid,
         gen_str,
         cancel,
@@ -745,6 +880,7 @@ async fn run_logs_pump(
         let dropped = stream.dropped_count();
         let invalid = stream.invalid_frame_count();
         let snap = LogSnapshot {
+            epoch,
             core_generation: Some(gen_str.clone()),
             status: status.clone(),
             entries,
@@ -761,14 +897,15 @@ async fn run_logs_pump(
             dropped_frames: dropped,
             invalid_frames: invalid,
         };
-        tx.send_replace(snap);
+        publish_if_current(&epoch_gate, kind, epoch, &tx, snap);
         if last.as_ref() != Some(&summary) {
             *last = Some(summary.clone());
             emit_notice_bounded(
                 &notice_tx,
                 &notice_rx,
                 StreamNotice {
-                    kind: StreamKind::Logs,
+                    kind,
+                    epoch,
                     summary,
                 },
             );
@@ -804,11 +941,18 @@ async fn run_logs_pump(
         }
     };
 
-    tx.send_replace(LogSnapshot {
-        core_generation: Some(gen_str.clone()),
-        status: status.clone(),
-        ..LogSnapshot::default()
-    });
+    publish_if_current(
+        &epoch_gate,
+        kind,
+        epoch,
+        &tx,
+        LogSnapshot {
+            epoch,
+            core_generation: Some(gen_str.clone()),
+            status: status.clone(),
+            ..LogSnapshot::default()
+        },
+    );
     flush_now(&status, &mut last_summary);
 
     loop {
