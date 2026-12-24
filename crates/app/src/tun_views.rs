@@ -560,7 +560,6 @@ impl AppView {
         self.service_guide_open = false;
         self.local_busy
             .insert(crate::tun::ELEVATION_BUSY_KEY.to_owned());
-        self.elevation_launch_query_floor = self.service_status_query_seq;
         self.elevation_state = ElevationUiState::Running(action);
         self.apply_status(
             format!(
@@ -587,8 +586,14 @@ impl AppView {
             let result = bg.spawn(async move { launcher.run(&request) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
-                this.elevation_state =
-                    ElevationUiState::from_elevation_result(action, &result);
+                let (next_state, next_floor) = tun::apply_launcher_result_at_query_seq(
+                    action,
+                    &result,
+                    this.service_status_query_seq,
+                    this.elevation_launch_query_floor,
+                );
+                this.elevation_state = next_state;
+                this.elevation_launch_query_floor = next_floor;
                 match &result {
                     Ok(()) => {
                         this.push_log("INFO", format!("提权安装器进程已拉起（{exe_display}），等待安装状态确认"));

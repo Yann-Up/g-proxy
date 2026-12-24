@@ -361,6 +361,21 @@ impl ElevationUiState {
     }
 }
 
+pub(crate) fn apply_launcher_result_at_query_seq(
+    action: ElevatedServiceAction,
+    result: &Result<(), ElevationError>,
+    current_query_seq: u64,
+    previous_floor_seq: u64,
+) -> (ElevationUiState, u64) {
+    let next_state = ElevationUiState::from_elevation_result(action, result);
+    let next_floor = if next_state.needs_post_launch_refresh() {
+        current_query_seq
+    } else {
+        previous_floor_seq
+    };
+    (next_state, next_floor)
+}
+
 pub(crate) fn confirm_elevation_after_status_refresh(
     state: &ElevationUiState,
     query_seq: u64,

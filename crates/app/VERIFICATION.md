@@ -322,3 +322,26 @@ Live isolated GPUI window re-verification (KimiCU UIA + keyboard + screenshots; 
 - **P2-3 live**: switched TUN on to Service host, killed only our test console service tree → disconnect-only `警报` (`服务宿主连接中断或正在重连`) appeared. Clicking `关闭提示` hid it immediately and it stayed hidden over 4.5 s across background poll ticks while TUN switch stayed `checked=off` (`服务宿主待确认`) and mutex stayed on. Restarted console service on same pipe/data, reconnected via TUN card `重连服务` (banner stayed hidden), then killed console service again → new disconnect incident re-showed the banner (`appeared2=true`). Also observed card service summary rendering `服务进程运行中，TUN 提交状态待确认` (non-confirming wording) while disconnected.
 - **P2-4 live**: after clean return to Local ordinary and killing our test console service, created a UAC-cancel elevation banner via keyboard (confirmed `ordinary btn before host_switch=true`), then pressed `Ctrl+Shift+T` to start a forward Local→Service switch that persisted unresolved `host_switch` (`Prepared`). In the combined state: `elevation ordinary hidden=true`, `elevation reconcile shown=true` (`[25] 按钮 name="重试未完成的宿主切换并对账，对账完成前不能直切普通模式"`), and banner text directed to `重试切换 / 对账` (screenshot). Restored console service, switch settled back to ordinary, `Ctrl+Q` exited cleanly (`last_exit_clean: true`).
 - Post-run audit: HKCU `ProxyEnable` remained `0` (never changed), no leftover `mihomo.exe`/`gpui-proxy-service.exe`/worktree `gpui-proxy.exe` processes, user instance PID 13832 untouched, and all `target/tmp/m24-r2-*` verification artifacts removed.
+
+
+---
+
+## Review round 2 localized rework (remaining P1 on `4632be4`)
+
+Reviewer r2 finding: `elevation_launch_query_floor` was set when entering `Running`, so a service-status refresh started while UAC/`ShellExecuteW` was still `Running` received a larger `query_seq` and could complete after launcher `Ok` with a stale pre-launch `installed && NotRequired` result, confirming repair/upgrade prematurely.
+
+Fix:
+- Removed the `elevation_launch_query_floor` assignment at `Running` start in `confirm_elevation_action`.
+- Added pure `apply_launcher_result_at_query_seq(action, result, current_query_seq, previous_floor_seq) -> (ElevationUiState, u64)` in `tun.rs` and called it at the start of the launcher completion callback (before any `apply_status`/`cx.notify()` exposes pending state): for launcher `Ok` (pending state), `next_floor = current_query_seq` (the current `service_status_query_seq` AFTER the launcher returned `Ok`, including any refresh started during `Running`); for non-`Ok` outcomes the previous floor is kept and `needs_post_launch_refresh()` is false.
+- In `refresh_service_status_action` completion, `confirm_elevation_after_status_refresh` still requires `query_seq > launch_floor_seq` (now the launcher-success boundary) and `installed && NotRequired`, and only acts while `needs_post_launch_refresh()`.
+
+Regression `refresh_started_during_running_cannot_confirm_after_launcher_ok` (loops `Install`, `Repair`, `Upgrade` with `installed && NotRequired`):
+- Enters `Running`, starts a refresh (`query_seq` 0→1, `floor` still 0), then applies launcher `Ok` via `apply_launcher_result_at_query_seq(action, &Ok(()), 1, 0)` — asserts state is `LaunchedPendingConfirmation` and `floor == 1`.
+- Completes that refresh started during `Running` with `installed && NotRequired` — asserts state stays `LaunchedPendingConfirmation` (banner tone `Info`, no confirmation).
+- Starts and completes a genuine post-launch refresh (`query_seq` 1→2) — asserts `ConfirmedInstalled`, and verifies a late stale completion cannot disturb `ConfirmedInstalled`.
+
+Checks (all `--locked`, `Cargo.lock` unchanged, no real UAC/SCM/TUN/routes/HKCU):
+- `cargo fmt --all -- --check` — passes.
+- `cargo clippy -p gpui-proxy --all-targets --locked -- -D warnings` — passes (0 warnings).
+- `cargo check --workspace --all-targets --locked` — passes.
+- `cargo test -p gpui-proxy --locked -- --test-threads=1` (with pinned mihomo and worktree `gpui-proxy-service.exe`) — **35 passed, 0 failed** (including `real_console_service_switch_ui_restart_reconnect_and_ordinary_return`).

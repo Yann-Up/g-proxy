@@ -671,6 +671,81 @@ fn disconnect_incident_dismissal_vs_recovery_and_new_incident() {
 }
 
 #[test]
+fn refresh_started_during_running_cannot_confirm_after_launcher_ok() {
+    for action in [
+        ElevatedServiceAction::Install,
+        ElevatedServiceAction::Repair,
+        ElevatedServiceAction::Upgrade,
+    ] {
+        let already_ready = gpui_proxy_app_service::ServiceSnapshot {
+            installed: true,
+            install_required: false,
+            install_requirement: ServiceInstallRequirement::NotRequired,
+            ..Default::default()
+        };
+        let mut query_seq: u64 = 0;
+        let mut floor: u64 = 0;
+
+        let running = ElevationUiState::Running(action);
+        assert!(!running.needs_post_launch_refresh());
+
+        query_seq += 1;
+        let refresh_started_while_running_seq = query_seq;
+        assert_eq!(
+            floor, 0,
+            "floor is not treated as post-launch before launcher Ok"
+        );
+
+        let (pending, advanced_floor) =
+            tun::apply_launcher_result_at_query_seq(action, &Ok(()), query_seq, floor);
+        floor = advanced_floor;
+        assert_eq!(
+            pending,
+            ElevationUiState::LaunchedPendingConfirmation { action }
+        );
+        assert_eq!(
+            floor, refresh_started_while_running_seq,
+            "launcher-Ok must advance floor to current query seq before exposing pending"
+        );
+
+        let after_stale_refresh = tun::confirm_elevation_after_status_refresh(
+            &pending,
+            refresh_started_while_running_seq,
+            floor,
+            Some(&already_ready),
+        );
+        assert_eq!(
+            after_stale_refresh, pending,
+            "refresh started during Running must not confirm {action:?} after launcher Ok"
+        );
+        assert_eq!(
+            after_stale_refresh.banner(false).unwrap().tone,
+            tun::BannerTone::Info
+        );
+
+        query_seq += 1;
+        let genuine_post_launch_seq = query_seq;
+        let confirmed = tun::confirm_elevation_after_status_refresh(
+            &pending,
+            genuine_post_launch_seq,
+            floor,
+            Some(&already_ready),
+        );
+        assert_eq!(confirmed, ElevationUiState::ConfirmedInstalled { action });
+        assert_eq!(
+            tun::confirm_elevation_after_status_refresh(
+                &confirmed,
+                refresh_started_while_running_seq,
+                floor,
+                Some(&already_ready),
+            ),
+            confirmed,
+            "late stale refresh completion must not disturb confirmed state"
+        );
+    }
+}
+
+#[test]
 fn elevation_ordinary_return_gated_during_unresolved_host_switch() {
     let mut snap = base_snapshot();
     snap.host_switch = Some(sample_record(
