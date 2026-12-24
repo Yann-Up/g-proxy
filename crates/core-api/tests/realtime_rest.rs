@@ -560,3 +560,34 @@ async fn rest_errors_redact_all_share_link_schemes() {
         }
     }
 }
+
+#[tokio::test]
+async fn rest_errors_redact_complete_links_containing_known_secret() {
+    let server = spawn_mock(|_| {
+        let link = format!(
+            "trojan://node-prefix-{FAKE_SECRET}-nodepasswordtail@example.com:443?peer=example.com"
+        );
+        MockResponse::json(
+            502,
+            serde_json::json!({ "message": format!("dial failed via {link} permanent failure") })
+                .to_string(),
+        )
+    })
+    .await;
+    let transport = LocalTransport::with_base_url(server.url.clone(), FAKE_SECRET).unwrap();
+    let err = transport.proxy_providers().await.unwrap_err();
+    assert_eq!(err.status(), Some(502));
+    for rendered in [err.to_string(), format!("{err:?}")] {
+        for leaked in [
+            FAKE_SECRET,
+            "nodepasswordtail",
+            "nodepassword",
+            "node-prefix-",
+            "<redacted>-",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked} leaked in {rendered}");
+        }
+        assert!(rendered.contains("trojan://example.com:443/<redacted>"));
+        assert!(rendered.contains("permanent failure"));
+    }
+}

@@ -847,3 +847,40 @@ async fn ws_payloads_and_log_entry_debug_redact_all_share_links() {
         }
     }
 }
+
+#[tokio::test]
+async fn streamed_ws_payload_and_log_debug_redact_links_with_known_secret() {
+    let server = spawn_ws_server(FAKE_SECRET, |_id, _uri, mut ws| {
+        Box::pin(async move {
+            let link =
+                format!("trojan://node-prefix-{FAKE_SECRET}-nodepasswordtail@example.com:443");
+            send_json(
+                &mut ws,
+                serde_json::json!({"type": "error", "payload": format!("outbound failed {link}")})
+                    .to_string(),
+            )
+            .await;
+            drain_until_closed(ws).await;
+        })
+    })
+    .await;
+    let transport = LocalTransport::with_base_url(server.url.clone(), FAKE_SECRET).unwrap();
+    let stream = transport.logs_stream(LogLevel::Error).await.unwrap();
+    let entry = recv_timeout(&stream, Duration::from_secs(2)).await.payload;
+
+    for rendered in [entry.payload.clone(), format!("{entry:?}")] {
+        for leaked in [
+            FAKE_SECRET,
+            "nodepasswordtail",
+            "nodepassword",
+            "node-prefix-",
+            "<redacted>-",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked} leaked in {rendered}");
+        }
+    }
+    assert_eq!(
+        entry.payload,
+        "outbound failed trojan://example.com:443/<redacted>"
+    );
+}

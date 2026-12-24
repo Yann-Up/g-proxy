@@ -117,13 +117,12 @@ pub(crate) fn bounded_summary(raw: &[u8], max_chars: usize, secrets: &[&str]) ->
 }
 
 pub(crate) fn redact_text(raw: &str, secrets: &[&str], max_chars: usize) -> String {
-    let mut text = raw.to_string();
+    let mut text = redact_urls(raw);
     for secret in secrets.iter().filter(|s| s.chars().count() >= 4) {
         if text.contains(*secret) {
             text = text.replace(secret, "<redacted>");
         }
     }
-    let text = redact_urls(&text);
     let text = redact_bearer_tokens(&text);
     let text = redact_assignments(&text);
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -559,6 +558,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn known_secret_inside_share_link_does_not_split_link_redaction() {
+        let secret = "fake-controller-secret-0123456789abcdef";
+        let mixed_links = [
+            (
+                format!("trojan://node-prefix-{secret}-nodepasswordtail@example.com:443"),
+                "nodepasswordtail",
+            ),
+            (
+                format!("vless://node-prefix-{secret}-uuidtailsecret@example.com:443"),
+                "uuidtailsecret",
+            ),
+            (
+                format!("ss://method-prefix-{secret}-sspasswordtail@example.com:8388"),
+                "sspasswordtail",
+            ),
+            (
+                format!("tuic://id-{secret}-uuidtail:{secret}-pass-tail@example.com:443"),
+                "pass-tail",
+            ),
+            (
+                format!("https://example.com/sub-{secret}-pathtailsecret?token={secret}-querytail"),
+                "querytail",
+            ),
+        ];
+        for (link, tail) in mixed_links {
+            let redacted = redact_text(&format!("err {link} done"), &[secret], 600);
+            for leaked in [secret, tail, "nodepassword", "node-prefix-"] {
+                assert!(!redacted.contains(leaked), "{leaked} leaked in {redacted}");
+            }
+            assert!(redacted.contains("<redacted>") || redacted.contains("<redacted-link>"));
+            assert!(redacted.ends_with("done"));
+        }
+        let exact = redact_text(
+            &format!("trojan://node-prefix-{secret}-nodepasswordtail@example.com:443"),
+            &[secret],
+            600,
+        );
+        assert_eq!(exact, "trojan://example.com:443/<redacted>");
     }
 
     #[test]
