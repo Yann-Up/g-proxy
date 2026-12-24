@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use gpui_proxy_platform::privilege::{
     PipeSecurityError, SYSTEM_SID, ServicePipeOptions, ServicePipeServer,
-    create_first_service_pipe_server, create_service_pipe_server,
-    create_service_pipe_server_with_sddl, inspect_service_pipe_security, read_handle_acl,
+    create_first_service_pipe_server, create_first_service_pipe_server_with_sddl,
+    create_service_pipe_server, create_service_pipe_server_with_sddl,
+    inspect_service_pipe_security, read_handle_acl,
 };
 use service_ipc::{
     FrameError, ResponseEnvelope, ServerFrame, ServiceCommand, ServiceError, ServiceErrorCode,
@@ -159,10 +160,7 @@ async fn start_pipe_server_with_config(
     let first = create_pipe_instance(
         &cfg.pipe_name,
         &cfg.authorized_user_sid,
-        &ServicePipeOptions {
-            first_instance: true,
-            ..platform_opts
-        },
+        &platform_opts,
         enforce_acl,
         true,
     )
@@ -195,7 +193,6 @@ async fn start_pipe_server_with_config(
                 &accept_sid,
                 &ServicePipeOptions {
                     max_instances,
-                    first_instance: false,
                     ..pipe_options(&cfg)
                 },
                 enforce_acl,
@@ -295,7 +292,6 @@ fn pipe_options(cfg: &PipeServerConfig) -> ServicePipeOptions {
         max_instances: (cfg.max_clients + 4).min(255) as u32,
         io_timeout_ms: cfg.io_timeout_ms,
         overlapped: true,
-        first_instance: false,
     }
 }
 
@@ -317,16 +313,17 @@ fn create_pipe_instance(
         if is_first {
             create_first_service_pipe_server(pipe_name, sid, opts)
         } else {
-            let mut o = *opts;
-            o.first_instance = false;
-            create_service_pipe_server(pipe_name, sid, &o)
+            create_service_pipe_server(pipe_name, sid, opts)
         }
     } else {
         // Non-elevated test processes lack the kernel privilege to create sibling pipe instances
         // when the first instance DACL omits FILE_CREATE_PIPE_INSTANCE from the creator's ACE.
-        let mut o = *opts;
-        o.first_instance = is_first;
-        create_service_pipe_server_with_sddl(pipe_name, &test_pipe_sddl(sid), &o)
+        let sddl = test_pipe_sddl(sid);
+        if is_first {
+            create_first_service_pipe_server_with_sddl(pipe_name, &sddl, opts)
+        } else {
+            create_service_pipe_server_with_sddl(pipe_name, &sddl, opts)
+        }
     }
 }
 
@@ -1045,7 +1042,6 @@ mod tests {
                 max_instances: 4,
                 io_timeout_ms: 5000,
                 overlapped: true,
-                first_instance: true,
             },
         )
         .unwrap();

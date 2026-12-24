@@ -182,6 +182,15 @@ fn reject_non_inline_certs(item: &Mapping, context: &str) -> Result<(), ServiceE
             "external plugin executables in {context} are not supported in service mode"
         )));
     }
+    if let Some(realm) = item.get(Value::String("realm-opts".to_string()))
+        && !realm.is_null()
+    {
+        let realm_map = realm
+            .as_mapping()
+            .ok_or_else(|| invalid(format!("realm-opts in {context} must be a mapping")))?;
+        let nested_context = format!("{context} realm-opts");
+        reject_non_inline_certs(realm_map, &nested_context)?;
+    }
     Ok(())
 }
 
@@ -763,5 +772,164 @@ rules:
         let fin = String::from_utf8(c.final_yaml).unwrap();
         assert!(fin.contains("external-controller: 127.0.0.1:19091"));
         assert!(fin.contains("中文密码测试"));
+    }
+
+    #[test]
+    fn hysteria2_realm_opts_nested_paths_rejected_direct_and_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let direct_path_cert = r#"
+proxies:
+  - name: H2R
+    type: hysteria2
+    server: 127.0.0.1
+    port: 443
+    password: x
+    realm-opts:
+      enable: true
+      server-url: https://127.0.0.1:8443
+      token: x
+      realm-id: x
+      certificate: C:\ProgramData\gpui-proxy\service\runtime\secret
+      private-key: C:\ProgramData\gpui-proxy\service\runtime\secret
+"#
+        .to_string()
+            + BASE_TAIL;
+        let err = compile(&direct_path_cert, Some("p1"), tmp.path())
+            .expect_err("realm-opts certificate path must be rejected");
+        assert!(matches!(err.code, ServiceErrorCode::InvalidRequest));
+
+        let direct_key_path = r#"
+proxies:
+  - name: H2R
+    type: hysteria2
+    server: 127.0.0.1
+    port: 443
+    password: x
+    realm-opts:
+      enable: true
+      private-key: C:\certs\private.key
+"#
+        .to_string()
+            + BASE_TAIL;
+        assert!(compile(&direct_key_path, Some("p1"), tmp.path()).is_err());
+
+        let direct_rel_path =
+            direct_key_path.replace(r"C:\certs\private.key", r"./keys/client.key");
+        assert!(compile(&direct_rel_path, Some("p1"), tmp.path()).is_err());
+
+        let inline_path = r#"
+proxy-providers:
+  hy:
+    type: inline
+    payload:
+      - name: H2Inline
+        type: hysteria2
+        server: 127.0.0.1
+        port: 443
+        password: x
+        realm-opts:
+          enable: true
+          certificate: C:\ProgramData\gpui-proxy\service\settings.json
+          private-key: C:\ProgramData\gpui-proxy\service\settings.json
+proxy-groups:
+  - name: G
+    type: select
+    use: [hy]
+rules:
+  - MATCH,G
+"#;
+        assert!(compile(inline_path, Some("p1"), tmp.path()).is_err());
+
+        let override_path = r#"
+proxy-providers:
+  p:
+    type: http
+    url: https://example.invalid/sub.yaml
+    override:
+      realm-opts:
+        certificate: C:\ProgramData\gpui-proxy\service\runtime\secret
+"#
+        .to_string()
+            + BASE_TAIL;
+        assert!(compile(&override_path, Some("p1"), tmp.path()).is_err());
+
+        let bad_realm_type = r#"
+proxies:
+  - name: H2R
+    type: hysteria2
+    server: 127.0.0.1
+    port: 443
+    password: x
+    realm-opts: C:\not-a-mapping
+"#
+        .to_string()
+            + BASE_TAIL;
+        assert!(compile(&bad_realm_type, Some("p1"), tmp.path()).is_err());
+    }
+
+    #[test]
+    fn hysteria2_realm_opts_inline_pem_accepted_direct_and_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let direct_pem = r#"
+proxies:
+  - name: H2Pem
+    type: hysteria2
+    server: 127.0.0.1
+    port: 443
+    password: x
+    realm-opts:
+      enable: true
+      server-url: https://127.0.0.1:8443
+      token: x
+      realm-id: x
+      certificate: |
+        -----BEGIN CERTIFICATE-----
+        MIIBszCCAVygAwIBAgIUBM
+        -----END CERTIFICATE-----
+      private-key: |
+        -----BEGIN PRIVATE KEY-----
+        MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7
+        -----END PRIVATE KEY-----
+"#
+        .to_string()
+            + BASE_TAIL;
+        let c1 = compile(&direct_pem, Some("p1"), tmp.path()).expect("direct realm-opts PEM ok");
+        assert!(c1.semantic_yaml.contains("BEGIN CERTIFICATE"));
+        assert!(c1.semantic_yaml.contains("BEGIN PRIVATE KEY"));
+
+        let inline_pem = r#"
+proxy-providers:
+  hy:
+    type: inline
+    payload:
+      - name: H2InlinePem
+        type: hysteria2
+        server: 127.0.0.1
+        port: 443
+        password: x
+        realm-opts:
+          enable: true
+          certificate: |
+            -----BEGIN CERTIFICATE-----
+            MIIBszCCAVygAwIBAgIUBM
+            -----END CERTIFICATE-----
+          private-key: |
+            -----BEGIN PRIVATE KEY-----
+            MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7
+            -----END PRIVATE KEY-----
+proxy-groups:
+  - name: G
+    type: select
+    use: [hy]
+rules:
+  - MATCH,G
+"#;
+        let c2 = compile(inline_pem, Some("p1"), tmp.path()).expect("inline realm-opts PEM ok");
+        assert!(c2.semantic_yaml.contains("H2InlinePem"));
+        assert!(
+            String::from_utf8(c2.final_yaml)
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
     }
 }
