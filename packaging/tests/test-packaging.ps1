@@ -425,6 +425,43 @@ Invoke-TestCase 'ProcessControl: StopCore stops only mihomo under CoreDir/instal
     }
 }
 
+function Assert-FatalStopCoreBeforeSideEffects([string]$SectionText, [string]$RetryLabel, [string[]]$SideEffectPatterns) {
+    $lines = @($SectionText -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    $labelIdx = [Array]::IndexOf([string[]]$lines, "${RetryLabel}:")
+    Assert-True ($labelIdx -ge 0) "retry label ${RetryLabel}: must exist in section"
+
+    $stopLineIdx = -1
+    for ($i = $labelIdx + 1; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -like '*-Action StopCore*') { $stopLineIdx = $i; break }
+    }
+    Assert-True ($stopLineIdx -gt $labelIdx -and ($stopLineIdx - $labelIdx) -le 3) 'StopCore command line must immediately follow retry label'
+    Assert-Equal 'nsExec::ExecToLog $R1' $lines[$stopLineIdx + 1] 'StopCore runs via nsExec::ExecToLog'
+    Assert-Equal 'Pop $0' $lines[$stopLineIdx + 2] 'StopCore exit code captured into $0'
+
+    Assert-Equal '${If} $0 != 0' $lines[$stopLineIdx + 3] 'any nonzero StopCore result triggers fatal branch'
+    Assert-Equal '${If} ${Silent}' $lines[$stopLineIdx + 4] 'silent branch must be checked first'
+    Assert-True ($lines[$stopLineIdx + 5].StartsWith('Abort ')) 'silent StopCore failure must Abort'
+    Assert-Equal '${Else}' $lines[$stopLineIdx + 6] 'interactive branch after silent Abort'
+    Assert-True ($lines[$stopLineIdx + 7].StartsWith('MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION ')) 'interactive StopCore failure offers Retry/Cancel'
+    Assert-True ($lines[$stopLineIdx + 7].EndsWith("/SD IDCANCEL IDRETRY ${RetryLabel}")) 'interactive StopCore Retry loops back to retry label with Cancel as silent default'
+    Assert-True ($lines[$stopLineIdx + 8].StartsWith('Abort ')) 'interactive StopCore Cancel must fall through to Abort'
+    Assert-Equal '${EndIf}' $lines[$stopLineIdx + 9] 'inner If EndIf closes failure handling'
+    Assert-Equal '${EndIf}' $lines[$stopLineIdx + 10] 'outer If EndIf closes failure branch before side effects'
+
+    $blockText = ($lines[$stopLineIdx .. ($stopLineIdx + 10)] -join ' ')
+    Assert-True ($blockText -notmatch 'DetailPrint|Warning:') 'StopCore failure must never be warning-only DetailPrint'
+
+    $sideEffectIndices = @()
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        foreach ($pattern in $SideEffectPatterns) {
+            if ($lines[$i] -like $pattern) { $sideEffectIndices += $i; break }
+        }
+    }
+    Assert-True ($sideEffectIndices.Count -gt 0) "section must contain expected side effects for ordering check ($RetryLabel)"
+    $minSideEffect = ($sideEffectIndices | Measure-Object -Minimum).Minimum
+    Assert-True ($minSideEffect -gt ($stopLineIdx + 10)) "every extraction, registry write/delete, file delete, RMDir and sync side effect must come AFTER confirmed StopCore (minSideEffect=$minSideEffect, stopEnd=$($stopLineIdx + 10))"
+}
+
 Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 isolation, uninstall preservation)' {
     $raw = Get-Content -LiteralPath $nsiScriptPath -Raw -Encoding UTF8
     $codeLines = @($raw -split "`r?`n" | Where-Object { $_ -notmatch '^\s*(;|#)' })
@@ -464,6 +501,38 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
     $runDeleteMatches = [regex]::Matches($code, 'DeleteRegValue HKCU "\$\{RUN_KEY\}"')
     Assert-True ($runDeleteMatches.Count -gt 0) 'Run deletion exists'
     Assert-True ($code.Contains('${If} $0 == ' + $singleQuote + '"$INSTDIR\gpui-proxy.exe"' + $singleQuote)) 'Run value deleted only if it points to this INSTDIR'
+
+    $installStart = $code.IndexOf('Section "-Prepare" SecPrepare')
+    $installEnd = $code.IndexOf('SectionEnd', $installStart)
+    Assert-True ($installStart -ge 0 -and $installEnd -gt $installStart) 'install section located'
+    $installSec = $code.Substring($installStart, $installEnd - $installStart)
+    Assert-FatalStopCoreBeforeSideEffects -SectionText $installSec -RetryLabel 'stop_core_retry' -SideEffectPatterns @(
+        'SetOutPath "$INSTDIR*"',
+        'File "${APP_EXE_PATH}"',
+        'File "${CORE_DIR}*',
+        '*-SourceDir "$INSTDIR\resources\core"*',
+        'CreateShortcut *',
+        'WriteRegStr *',
+        'WriteRegDWORD *',
+        'WriteUninstaller *',
+        'DeleteReg*',
+        'Delete "$*',
+        'RMDir *'
+    )
+
+    $uninstallStart = $code.IndexOf('Section "Uninstall"')
+    $uninstallEnd = $code.LastIndexOf('SectionEnd')
+    Assert-True ($uninstallStart -ge 0 -and $uninstallEnd -gt $uninstallStart) 'uninstall section located'
+    $uninstallSec = $code.Substring($uninstallStart, $uninstallEnd - $uninstallStart)
+    Assert-FatalStopCoreBeforeSideEffects -SectionText $uninstallSec -RetryLabel 'un_stop_core_retry' -SideEffectPatterns @(
+        'DeleteRegValue *',
+        'DeleteRegKey *',
+        'Delete "$*',
+        'RMDir *',
+        'SetOutPath "$INSTDIR*"',
+        'WriteRegStr *',
+        'CreateShortcut *'
+    )
 }
 
 Invoke-TestCase 'PackageScript: refuses unverified mihomo in -Offline mode and missing geo offline' {

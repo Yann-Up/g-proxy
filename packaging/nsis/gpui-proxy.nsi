@@ -163,11 +163,17 @@ Section "-Prepare" SecPrepare
     ${EndIf}
   ${EndIf}
 
+  stop_core_retry:
   StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopCore -InstallDir "$INSTDIR" -CoreDir "$AppCoreDir"'
   nsExec::ExecToLog $R1
   Pop $0
   ${If} $0 != 0
-    DetailPrint "Warning: an orphaned mihomo process may still be running (exit code $0)."
+    ${If} ${Silent}
+      Abort "Core process termination could not be confirmed (exit code $0). Close any running mihomo processes for this core directory, then run the installer again."
+    ${Else}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Core process termination could not be confirmed (exit code $0).$\r$\nA mihomo process may still be running and holding core files.$\r$\nClick Retry to try stopping it again, or Cancel to abort installation without modifying installed files or settings." /SD IDCANCEL IDRETRY stop_core_retry
+      Abort "Installation cancelled because core process termination could not be confirmed."
+    ${EndIf}
   ${EndIf}
 
   SetOutPath "$INSTDIR"
@@ -288,11 +294,17 @@ Section "Uninstall"
     ${EndIf}
   ${EndIf}
 
+  un_stop_core_retry:
   StrCpy $R1 '"$PowerShellExe" ${POWERSHELL_FLAGS} -File "$PLUGINSDIR\process-control.ps1" -Action StopCore -InstallDir "$INSTDIR" -CoreDir "$AppCoreDir"'
   nsExec::ExecToLog $R1
   Pop $0
   ${If} $0 != 0
-    DetailPrint "Warning: an orphaned mihomo process may still be running (exit code $0)."
+    ${If} ${Silent}
+      Abort "Core process termination could not be confirmed (exit code $0). Close any running mihomo processes for this core directory, then run uninstall again."
+    ${Else}
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Core process termination could not be confirmed (exit code $0).$\r$\nA mihomo process may still be running and holding core files or user data.$\r$\nClick Retry to try stopping it again, or Cancel to leave gpui-proxy installed and all user data unchanged." /SD IDCANCEL IDRETRY un_stop_core_retry
+      Abort "Uninstall cancelled because core process termination could not be confirmed."
+    ${EndIf}
   ${EndIf}
 
   ${If} $UnRemoveAutoLaunch == ${BST_CHECKED}
