@@ -4,7 +4,10 @@
 //! stored result / InProgress / Interrupted; different hash is `IdempotencyConflict`). Unknown IDs
 //! require `op_seq > highest_received_op_seq` and atomically raise the watermark; older or evicted
 //! sequence numbers return `StaleOperation`. Restart marks ordinary `InProgress` records as
-//! `Interrupted` while preserving config-pending operations for §5.4 recovery.
+//! `Interrupted` while preserving config-pending operations for §5.4 recovery. Capacity pressure
+//! only evicts non-`InProgress` (completed/failed/interrupted) entries; when all 64 slots are held
+//! by in-progress operations, new admissions are rejected with `AdmissionError::Overloaded` without
+//! mutating watermarks or entries, so every running operation can still finish and be queried.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -171,6 +174,7 @@ pub enum AdmissionError {
         incoming_op_seq: u64,
     },
     InvalidRequestHash,
+    Overloaded,
 }
 
 impl AdmissionError {
@@ -187,6 +191,7 @@ impl AdmissionError {
             Self::StaleOperation { .. } => ServiceErrorCode::StaleOperation,
             Self::IdempotencyConflict { .. } => ServiceErrorCode::IdempotencyConflict,
             Self::InvalidRequestHash => ServiceErrorCode::InvalidRequest,
+            Self::Overloaded => ServiceErrorCode::Overloaded,
         }
     }
 }
@@ -211,6 +216,9 @@ impl fmt::Display for AdmissionError {
                 "operation idempotency conflict (recorded op_seq {recorded_op_seq}, incoming op_seq {incoming_op_seq})"
             ),
             Self::InvalidRequestHash => f.write_str("request_hash must be non-empty and bounded"),
+            Self::Overloaded => f.write_str(
+                "operation journal is full of in-progress operations; retry after completion",
+            ),
         }
     }
 }
@@ -338,6 +346,18 @@ impl OperationJournal {
             });
         }
 
+        if self.entries.len() >= MAX_TRACKED_OPERATIONS {
+            if let Some(idx) = self
+                .entries
+                .iter()
+                .position(|r| r.state != OperationState::InProgress)
+            {
+                self.entries.remove(idx);
+            } else {
+                return Err(AdmissionError::Overloaded);
+            }
+        }
+
         self.highest_received_op_seq = op_seq;
         self.entries.push_back(OperationRecord {
             operation_id,
@@ -347,9 +367,6 @@ impl OperationJournal {
             result: None,
             error: None,
         });
-        while self.entries.len() > MAX_TRACKED_OPERATIONS {
-            self.entries.pop_front();
-        }
         Ok(AdmissionDecision::Execute)
     }
 

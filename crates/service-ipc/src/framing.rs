@@ -354,19 +354,17 @@ fn decode_framed_normal(frame: &[u8]) -> Result<&[u8], FrameError> {
     Ok(&frame[LENGTH_PREFIX_BYTES..])
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EarlyScan {
-    Clean,
-    Failed,
+fn utf8_probe_prefix(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(err) => &bytes[..err.valid_up_to()],
+    }
 }
 
-// MapAccess::Error is generic over serde::de::Error; serde_json renders Category::Eof with this prefix.
-fn is_serde_json_eof<E: fmt::Display>(e: &E) -> bool {
-    e.to_string().starts_with("EOF while parsing")
-}
-
+// Duplicate top-level keys are rejected eagerly; syntax/EOF errors from slicing an incomplete
+// trailing value or number are deferred to full-payload decoding once the frame is buffered.
 fn scan_early_top_level(bytes: &[u8]) -> Result<(), FrameError> {
-    struct ScanVisitor<'a>(&'a mut EarlyScan);
+    struct ScanVisitor<'a>(&'a mut bool);
 
     impl<'de> serde::de::Visitor<'de> for ScanVisitor<'_> {
         type Value = ();
@@ -379,40 +377,26 @@ fn scan_early_top_level(bytes: &[u8]) -> Result<(), FrameError> {
             let mut seen = std::collections::HashSet::new();
             loop {
                 match map.next_key::<String>() {
-                    Ok(None) => {
-                        *self.0 = EarlyScan::Clean;
-                        return Ok(());
-                    }
+                    Ok(None) => return Ok(()),
                     Ok(Some(key)) => {
                         if !seen.insert(key) {
-                            *self.0 = EarlyScan::Failed;
+                            *self.0 = true;
                             return Ok(());
                         }
                     }
-                    Err(e) => {
-                        if !is_serde_json_eof(&e) {
-                            *self.0 = EarlyScan::Failed;
-                        }
-                        return Ok(());
-                    }
+                    Err(_) => return Ok(()),
                 }
-                match map.next_value::<serde::de::IgnoredAny>() {
-                    Ok(_) => continue,
-                    Err(e) => {
-                        if !is_serde_json_eof(&e) {
-                            *self.0 = EarlyScan::Failed;
-                        }
-                        return Ok(());
-                    }
+                if map.next_value::<serde::de::IgnoredAny>().is_err() {
+                    return Ok(());
                 }
             }
         }
     }
 
-    let mut outcome = EarlyScan::Clean;
+    let mut duplicate_key = false;
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let _ = de.deserialize_map(ScanVisitor(&mut outcome));
-    if outcome == EarlyScan::Failed {
+    let _ = de.deserialize_map(ScanVisitor(&mut duplicate_key));
+    if duplicate_key {
         Err(FrameError::InvalidSchema { line: 0, column: 0 })
     } else {
         Ok(())
@@ -427,7 +411,7 @@ enum PartialRequestPrefix {
 
 fn assess_partial_request_prefix(payload: &[u8]) -> Result<PartialRequestPrefix, FrameError> {
     let probe_end = payload.len().min(MAX_CANONICAL_REQUEST_PREFIX_BYTES);
-    let probe = &payload[..probe_end];
+    let probe = utf8_probe_prefix(&payload[..probe_end]);
     match crate::strict_json::check_canonical_prefix(probe) {
         crate::strict_json::PrefixCheck::Invalid(reason) => {
             Err(FrameError::NonCanonicalFieldOrder(reason))
