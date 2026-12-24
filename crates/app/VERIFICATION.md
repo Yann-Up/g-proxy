@@ -183,3 +183,18 @@ Regressions:
 - `cargo clippy -p gpui-proxy --all-targets --locked -- -D warnings` — passes with zero warnings.
 - `cargo check --workspace --all-targets --locked` — passes.
 - `GPUI_PROXY_TEST_CORE=D:/Work/g-proxy/resources/core/mihomo.exe cargo test --workspace --locked` — passes with 0 failures across all workspace suites (app **22/22**, app-service 38 + 2, core-api all suites, core-manager all suites, platform 53, doc-tests). Opt-in HKCU/sysproxy suites remained ignored.
+
+---
+
+## Upstream remote-history reconciliation (M13/M15)
+
+- Actual remote commit reconciled: `937e609ff8624340ecc7a9eaa041ddb6640e798a` (`origin/main`, `feat(app): redesign window with mint navigation`).
+- Reviewed history merge commit: `17e8c18c303cbc59cf1e7a83bcc639bdedc50da6` (`Merge remote-tracking branch 'origin/main' into feat/upstream-history-sync`), with parents `e1623f9c120fc2a217a1b1146094928e30f3728c` (post-M12 `main`) and `937e609ff8624340ecc7a9eaa041ddb6640e798a` (`origin/main`), and tree `676f1d8e392f9a1d457f9083747a13fce3204681` identical to `e1623f9` (M12 already integrated the mint UI/navigation changes). M14 closed as zero-diff without moving `main`, so M15 carried `17e8c18` directly.
+- Branch `feat/upstream-ancestry-merge` fast-forwarded from `e1623f9` to `17e8c18` (preserving `17e8c18` and its parent links unchanged), then added only this documentation section. No product code, tests, `Cargo.lock`, or other files changed; the tree diff against `main` (`e1623f9`) is limited to `crates/app/VERIFICATION.md`.
+- Ancestry verification on the branch: `git merge-base --is-ancestor 937e609ff8624340ecc7a9eaa041ddb6640e798a HEAD` and `git merge-base --is-ancestor e1623f9c120fc2a217a1b1146094928e30f3728c HEAD` both exit 0 (and `17e8c18` itself is an ancestor of `HEAD`), so a normal non-force integration into `main` makes `origin/main` (`937e609`) an ancestor of `main`.
+- Push readiness: `git ls-remote --heads origin feat/upstream-ancestry-merge` is empty (no remote branch exists yet), and `937e609` (`origin/main`) is already an ancestor of `HEAD`, so a normal non-force `git push -u origin feat/upstream-ancestry-merge` is a clean fast-forward create with no force required.
+- Locked checks run on this branch:
+  - `cargo fmt --all -- --check` — passes.
+  - `cargo check -p gpui-proxy --all-targets --locked` — passes.
+  - `cargo clippy -p gpui-proxy --all-targets --locked -- -D warnings` — passes with zero warnings.
+  - `GPUI_PROXY_TEST_CORE=D:/Work/g-proxy/resources/core/mihomo.exe cargo test -p gpui-proxy --locked -- --test-threads=1` — 22 passed, 0 failed (`app_actor_p2_live_streams_visibility_deep_link_and_close` also passes when run alone). With default parallel test threads, that single test intermittently failed at `tests.rs:1132` with `ProfileDownload: subscription network transport error: error sending request`; the pre-existing `FixtureServer` read loop in `crates/app/src/tests.rs` breaks at `read_total >= 4` bytes and drops the socket with unread request bytes (TCP RST on Windows). Test code was left unchanged because product/test edits are out of scope for this history-only mission.
