@@ -1,5 +1,6 @@
 use std::fmt;
 
+use service_ipc::ServiceErrorCode;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -21,6 +22,13 @@ pub enum ApiErrorKind {
     },
     InvalidControllerUrl,
     InvalidPathEncoding,
+    Service {
+        code: ServiceErrorCode,
+        message: String,
+    },
+    InvalidConfiguration {
+        detail: String,
+    },
 }
 
 impl fmt::Debug for ApiErrorKind {
@@ -53,6 +61,16 @@ impl fmt::Display for ApiErrorKind {
             Self::InvalidPathEncoding => f.write_str(
                 "mihomo config path cannot be represented as UTF-8 for the JSON reload request",
             ),
+            Self::Service { code, message } => {
+                if message.is_empty() {
+                    write!(f, "service IPC error ({})", code.as_str())
+                } else {
+                    write!(f, "service IPC error ({}): {message}", code.as_str())
+                }
+            }
+            Self::InvalidConfiguration { detail } => {
+                write!(f, "service transport configuration is invalid: {detail}")
+            }
         }
     }
 }
@@ -95,6 +113,13 @@ impl ApiError {
 
     pub fn is_timeout(&self) -> bool {
         matches!(self.kind, ApiErrorKind::Timeout)
+    }
+
+    pub fn service_code(&self) -> Option<ServiceErrorCode> {
+        match self.kind {
+            ApiErrorKind::Service { code, .. } => Some(code),
+            _ => None,
+        }
     }
 }
 
