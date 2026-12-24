@@ -84,6 +84,8 @@ impl LocalTransport {
 
         let client = reqwest::Client::builder()
             .no_proxy()
+            // Never follow redirects: 3xx targets could escape loopback, downgrade, or leak the Bearer token.
+            .redirect(reqwest::redirect::Policy::none())
             // Fresh loopback TCP connection per request avoids reusing sockets closed by mihomo reload.
             .pool_max_idle_per_host(0)
             .default_headers(default_headers)
