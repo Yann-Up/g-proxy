@@ -44,13 +44,59 @@ impl ActorState {
     }
 
     pub(super) fn persisted_host_switch_present(&self) -> bool {
+        self.retry_cleared_host_switch_disk();
         match read_ui_state_map(self.ui_state_path()) {
-            Ok(map) => map.get("host_switch").is_some_and(|value| !value.is_null()),
+            Ok(map) => {
+                if map.get("host_switch").is_none_or(Value::is_null) {
+                    return false;
+                }
+                if let Ok(Some(record)) = parse_host_switch(&map)
+                    && self.cleared_host_switch_operation_id.as_deref()
+                        == Some(record.operation_id.as_str())
+                {
+                    return false;
+                }
+                true
+            }
             Err(_) => true,
         }
     }
 
+    fn retry_cleared_host_switch_disk(&self) {
+        if self.cleared_host_switch_operation_id.is_none() {
+            return;
+        }
+        if let Ok(map) = read_ui_state_map(self.ui_state_path()) {
+            if map.get("host_switch").is_none_or(Value::is_null) {
+                return;
+            }
+            if let Ok(Some(record)) = parse_host_switch(&map)
+                && self.cleared_host_switch_operation_id.as_deref()
+                    == Some(record.operation_id.as_str())
+            {
+                let _ = self.persist_host_switch_disk(None);
+            }
+        }
+    }
+
     fn persist_host_switch_disk(&self, record: Option<&HostSwitchRecord>) -> Result<(), AppError> {
+        #[cfg(test)]
+        if record.is_none()
+            && self
+                .options
+                .fail_host_switch_clears
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok()
+        {
+            return Err(AppError::new(
+                AppErrorKind::StorageFailed,
+                "injected host_switch clear persistence failure",
+            ));
+        }
         let value = match record {
             Some(record) => serde_json::to_value(record)
                 .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))?,
@@ -60,10 +106,19 @@ impl ActorState {
     }
 
     fn clear_host_switch(&mut self) -> Result<(), AppError> {
+        let cleared_id = self.host_switch.as_ref().map(|r| r.operation_id.clone());
         let persist_res = self.persist_host_switch_disk(None);
         self.host_switch = None;
         self.snapshot.host_switch = None;
         self.snapshot.tun.switching = false;
+        match &persist_res {
+            Ok(()) => self.cleared_host_switch_operation_id = None,
+            Err(_) => {
+                if cleared_id.is_some() {
+                    self.cleared_host_switch_operation_id = cleared_id;
+                }
+            }
+        }
         persist_res
     }
 
@@ -369,6 +424,7 @@ impl ActorState {
     }
 
     pub(super) fn should_poll_service(&self) -> bool {
+        self.retry_cleared_host_switch_disk();
         self.snapshot.phase == ActorPhase::Ready
             && self.host_switch.is_none()
             && (self.service_installed
@@ -388,24 +444,28 @@ impl ActorState {
         let was_connected = self.snapshot.service.connected;
         match self.fetch_service_status_once().await {
             Ok(st) => {
-                if !self.host_ownership_unconfirmed {
+                if self.host_switch.is_none() {
                     self.snapshot.service.reconnecting = false;
                 }
                 if was_active_service {
                     let generation_changed = previous_gen != st.core_generation;
-                    if let Err(err) = self.install_service_backend(st.clone()) {
-                        self.record_service_disconnected(&err.message);
-                    } else if st.state == ServiceCoreState::Running {
-                        if generation_changed
-                            || self.snapshot.proxies.core_generation.as_deref()
-                                != st.core_generation.map(|g| g.to_string()).as_deref()
-                        {
-                            let _ = self.refresh_proxies_from_core().await;
+                    match self.install_service_backend(st.clone()) {
+                        Ok(()) => {
+                            self.host_ownership_unconfirmed = false;
+                            if st.state == ServiceCoreState::Running {
+                                if generation_changed
+                                    || self.snapshot.proxies.core_generation.as_deref()
+                                        != st.core_generation.map(|g| g.to_string()).as_deref()
+                                {
+                                    let _ = self.refresh_proxies_from_core().await;
+                                }
+                                self.reconcile_streams_and_polling().await;
+                            } else {
+                                self.snapshot.proxies = ProxiesSnapshot::default();
+                                self.reconcile_streams_and_polling().await;
+                            }
                         }
-                        self.reconcile_streams_and_polling().await;
-                    } else {
-                        self.snapshot.proxies = ProxiesSnapshot::default();
-                        self.reconcile_streams_and_polling().await;
+                        Err(err) => self.record_service_disconnected(&err.message),
                     }
                 } else if self.host_switch.is_none()
                     && (st.desired_running
@@ -429,6 +489,7 @@ impl ActorState {
                         self.publish();
                     }
                 } else if self.active_host == HostKind::Local {
+                    self.host_ownership_unconfirmed = false;
                     self.refresh_host_snapshots();
                     self.publish();
                 }
@@ -630,7 +691,6 @@ impl ActorState {
             self.host_ownership_unconfirmed = true;
             match self.reconcile_persisted_host_switch(record).await {
                 Ok(()) => {
-                    self.host_ownership_unconfirmed = false;
                     self.host_switch_sysproxy_reconciled = true;
                     self.refresh_host_snapshots();
                     self.publish();
@@ -767,6 +827,7 @@ impl ActorState {
                     self.drain_core_receiver(&local.events());
                     self.install_local_backend_arc(local);
                     self.clear_host_switch()?;
+                    self.host_ownership_unconfirmed = false;
                     self.recoverable_error = None;
                     self.last_failed_switch_target = None;
                     let _ = self.refresh_proxies_from_core().await;
@@ -828,6 +889,7 @@ impl ActorState {
         self.settings = settings;
         self.install_service_backend(st)?;
         self.clear_host_switch()?;
+        self.host_ownership_unconfirmed = false;
         self.recoverable_error = None;
         self.last_failed_switch_target = None;
         self.refresh_settings_snapshot();
@@ -1337,6 +1399,7 @@ impl ActorState {
             phase: HostSwitchPhase::Prepared,
             prev_system_proxy_enabled,
         };
+        self.cleared_host_switch_operation_id = None;
         self.persist_host_switch_disk(Some(&record))?;
         self.host_switch = Some(record.clone());
         self.snapshot.host_switch = Some(record.clone());
@@ -1362,7 +1425,6 @@ impl ActorState {
                     .await;
                 match comp {
                     Ok(()) => {
-                        self.host_ownership_unconfirmed = false;
                         self.publish();
                         Err(reason)
                     }
@@ -1852,6 +1914,7 @@ impl ActorState {
                         }
                     }
                     self.clear_host_switch()?;
+                    self.host_ownership_unconfirmed = false;
                     let detail = match &proxy_error {
                         Some(err) => format!(
                             "{reason_message}; local active restored but system proxy restore failed: {proxy_message}",
@@ -1931,6 +1994,7 @@ impl ActorState {
             self.settings = settings;
             self.install_service_backend(st)?;
             self.clear_host_switch()?;
+            self.host_ownership_unconfirmed = false;
             let combined = AppError::new(
                 reason.kind,
                 format!(
@@ -1979,6 +2043,7 @@ impl ActorState {
                 self.coordinate_local_commit_settings(&st, None, false)?;
                 self.install_local_backend_arc(local);
                 self.clear_host_switch()?;
+                self.host_ownership_unconfirmed = false;
                 let combined = AppError::new(
                     reason.kind,
                     format!(
@@ -2040,6 +2105,7 @@ impl ActorState {
         if let Err(err) = self.clear_host_switch() {
             self.record_recoverable_error(&err, Some(record.to_host));
         }
+        self.host_ownership_unconfirmed = true;
         self.record_recoverable_error(&AppError::new(reason.kind, detail), Some(record.to_host));
         self.reconcile_streams_and_polling().await;
         self.refresh_settings_snapshot();
@@ -2067,7 +2133,7 @@ impl ActorState {
             self.active_host = HostKind::Local;
             self.core = None;
         }
-        self.host_ownership_unconfirmed = self.service_installed;
+        self.host_ownership_unconfirmed = true;
         self.snapshot.proxies = ProxiesSnapshot::default();
         let detail = format!(
             "{}; service unreachable during rollback ({}); host_switch cleared, local core kept stopped and system proxy guarded until service status confirmed",
@@ -2396,6 +2462,7 @@ impl ActorState {
                 }
                 Err(err) => {
                     if self.scm_service_stopped_hint() {
+                        self.host_ownership_unconfirmed = false;
                         return Ok(());
                     }
                     self.host_ownership_unconfirmed = true;

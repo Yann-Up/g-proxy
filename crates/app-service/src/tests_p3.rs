@@ -461,6 +461,7 @@ struct ServiceSim {
     fail_stops: usize,
     status_failures: usize,
     unreachable: bool,
+    disconnect_on_failed_start: bool,
     start_delay_ms: u64,
 }
 
@@ -705,6 +706,9 @@ impl ServiceClient for MockServiceClient {
                     entry.error = Some(serr.clone());
                 }
                 s.status.last_error = Some("injected service start failure".to_string());
+                if s.disconnect_on_failed_start {
+                    s.unreachable = true;
+                }
                 return Err(service_api_err(ServiceErrorCode::Internal, &serr.message));
             }
             if self.world.lock().unwrap().local_running {
@@ -912,6 +916,7 @@ fn fixture_env() -> FixtureTuple {
         fail_stops: 0,
         status_failures: 0,
         unreachable: false,
+        disconnect_on_failed_start: false,
         start_delay_ms: 60,
     }));
     let next_pid = local_mocks.next_pid.clone();
@@ -2813,4 +2818,244 @@ async fn service_core_backend_uses_transport_op_seq_and_fresh_generation() {
     let s = sim.lock().unwrap();
     assert_eq!(s.apply_count, 1);
     assert_eq!(s.status.committed.as_ref().unwrap().op_seq, 0);
+}
+
+async fn assert_condition_holds_for<F: Fn() -> bool>(desc: &str, window: Duration, pred: F) {
+    let deadline = tokio::time::Instant::now() + window;
+    while tokio::time::Instant::now() < deadline {
+        assert!(pred(), "condition violated during window: {desc}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pred(), "condition violated at window end: {desc}");
+}
+
+fn make_remote_due_profile(paths: &AppPaths, pid: &str) {
+    let path = paths.profiles_json();
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for p in value["profiles"].as_array_mut().unwrap() {
+        if p["id"] == json!(pid) {
+            p["kind"] = json!("remote");
+            p["url"] = json!("http://127.0.0.1:9/never-auto-refresh");
+            p["auto_update"] = json!(true);
+            p["last_updated_at"] = json!(1i64);
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_to_service_unreachable_comp_keeps_ownership_unconfirmed_for_refresh() {
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    let (pid, _rev) = seed_profile(&paths);
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.host_switch_timeout = Duration::from_millis(250);
+    opts.service_status_timeout = Duration::from_millis(100);
+    opts.service_poll_interval = Duration::from_millis(40);
+    opts.auto_refresh_initial_delay = Duration::from_millis(40);
+    opts.auto_refresh_tick_interval = Duration::from_millis(40);
+    opts.download_options.allow_private_addresses = true;
+    let handle = spawn_opts(opts).await;
+
+    handle.start_core().await.unwrap();
+    make_remote_due_profile(&paths, &pid);
+    {
+        let mut s = sim.lock().unwrap();
+        s.fail_starts = 1;
+        s.leave_running_on_failed_start = false;
+        s.disconnect_on_failed_start = true;
+    }
+
+    let err = handle.set_tun_enabled(true).await.unwrap_err();
+    assert_ne!(err.kind, AppErrorKind::HostSwitchInProgress);
+    let snap = handle.snapshot();
+    assert!(snap.host_switch.is_none());
+    assert_eq!(snap.active_host, HostKind::Local);
+    assert_eq!(local.local.lock().unwrap().status.state, CoreState::Stopped);
+    assert!(local.local.lock().unwrap().status.pid.is_none());
+
+    let start_calls = local.local.lock().unwrap().start_calls;
+    let refresh_err = handle.refresh_subscription(&pid).await.unwrap_err();
+    assert_eq!(refresh_err.kind, AppErrorKind::HostSwitchInProgress);
+    assert_eq!(local.local.lock().unwrap().start_calls, start_calls);
+    assert_condition_holds_for(
+        "neither manual nor auto refresh may start local core while ownership unconfirmed",
+        Duration::from_millis(300),
+        || {
+            let snap = handle.snapshot();
+            local.local.lock().unwrap().start_calls == start_calls
+                && local.local.lock().unwrap().status.pid.is_none()
+                && snap.auto_update.running_profile_id.is_none()
+                && snap.auto_update.completed_refreshes == 0
+                && snap.auto_update.failed_refreshes == 0
+        },
+    )
+    .await;
+
+    {
+        let mut s = sim.lock().unwrap();
+        s.unreachable = false;
+        s.status.state = ServiceCoreState::Stopped;
+        s.status.desired_running = false;
+        s.status.pid = None;
+        s.status.core_generation = None;
+    }
+    handle.refresh_service_status().await.unwrap();
+    assert!(
+        handle.start_core().await.is_ok(),
+        "live service status confirmation should clear ownership-unconfirmed guard"
+    );
+    handle.stop_core().await.unwrap();
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_to_local_unreachable_comp_keeps_ownership_unconfirmed_for_refresh() {
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    let (pid, _rev) = seed_profile(&paths);
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.host_switch_timeout = Duration::from_millis(250);
+    opts.service_status_timeout = Duration::from_millis(100);
+    opts.service_poll_interval = Duration::from_millis(40);
+    opts.auto_refresh_initial_delay = Duration::from_millis(40);
+    opts.auto_refresh_tick_interval = Duration::from_millis(40);
+    opts.download_options.allow_private_addresses = true;
+    let handle = spawn_opts(opts).await;
+
+    handle.set_tun_enabled(true).await.unwrap();
+    assert_eq!(handle.snapshot().active_host, HostKind::Service);
+    make_remote_due_profile(&paths, &pid);
+    sim.lock().unwrap().unreachable = true;
+
+    let err = handle.set_tun_enabled(false).await.unwrap_err();
+    assert_ne!(err.kind, AppErrorKind::HostSwitchInProgress);
+    assert!(handle.snapshot().host_switch.is_none());
+    assert_eq!(local.local.lock().unwrap().status.state, CoreState::Stopped);
+    assert!(local.local.lock().unwrap().status.pid.is_none());
+
+    let start_calls = local.local.lock().unwrap().start_calls;
+    let refresh_err = handle.refresh_subscription(&pid).await.unwrap_err();
+    assert_eq!(refresh_err.kind, AppErrorKind::HostSwitchInProgress);
+    assert_eq!(local.local.lock().unwrap().start_calls, start_calls);
+    assert_condition_holds_for(
+        "service-to-local rollback with unreachable service must block refresh local starts",
+        Duration::from_millis(300),
+        || {
+            let snap = handle.snapshot();
+            local.local.lock().unwrap().start_calls == start_calls
+                && local.local.lock().unwrap().status.pid.is_none()
+                && snap.auto_update.running_profile_id.is_none()
+                && snap.auto_update.completed_refreshes == 0
+                && snap.auto_update.failed_refreshes == 0
+        },
+    )
+    .await;
+
+    {
+        let mut s = sim.lock().unwrap();
+        s.unreachable = false;
+        s.status.state = ServiceCoreState::Stopped;
+        s.status.desired_running = false;
+        s.status.pid = None;
+        s.status.core_generation = None;
+    }
+    handle.refresh_service_status().await.unwrap();
+    let after_recover_err = handle.refresh_subscription(&pid).await.unwrap_err();
+    assert_ne!(
+        after_recover_err.kind,
+        AppErrorKind::HostSwitchInProgress,
+        "live service confirmation must clear ownership-unconfirmed refresh guard: {after_recover_err:?}"
+    );
+    assert_eq!(local.local.lock().unwrap().status.pid, None);
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_switch_clear_write_failure_never_relocks_commands_and_retries_clear() {
+    use std::sync::atomic::Ordering;
+
+    for fault_count in [1usize, 50usize] {
+        let (_tmp, paths, world, local, service, sim) = fixture_env();
+        seed_profile(&paths);
+        let mut opts = base_options(&paths, &local, &service, &world);
+        opts.host_switch_timeout = Duration::from_millis(200);
+        opts.service_status_timeout = Duration::from_millis(80);
+        opts.fail_host_switch_clears
+            .store(fault_count, Ordering::SeqCst);
+        let clear_fault = opts.fail_host_switch_clears.clone();
+        let handle = spawn_opts(opts).await;
+
+        handle.start_core().await.unwrap();
+        sim.lock().unwrap().unreachable = true;
+
+        assert!(handle.set_tun_enabled(true).await.is_err());
+        assert!(handle.snapshot().host_switch.is_none());
+        assert!(
+            ui_state_json(&paths)["host_switch"].is_object(),
+            "fault_count={fault_count}: injected clear fault should leave stale disk record before retry"
+        );
+
+        if fault_count > 1 {
+            handle.stop_core().await.expect(
+                "ordinary StopCore must not be locked by stale disk record whose clear is failing",
+            );
+            assert!(ui_state_json(&paths)["host_switch"].is_object());
+        }
+
+        clear_fault.store(0, Ordering::SeqCst);
+
+        handle.stop_core().await.unwrap();
+        assert_eq!(
+            ui_state_json(&paths)["host_switch"],
+            Value::Null,
+            "fault_count={fault_count}: persisted stale record must be cleared once disk writes recover"
+        );
+        assert!(!world.lock().unwrap().double_core);
+        let _ = handle.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_clear_disk_record_is_still_reconciled_after_restart() {
+    use std::sync::atomic::Ordering;
+
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    seed_profile(&paths);
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.host_switch_timeout = Duration::from_millis(200);
+    opts.service_status_timeout = Duration::from_millis(80);
+    opts.fail_host_switch_clears.store(1000, Ordering::SeqCst);
+    let handle1 = spawn_opts(opts).await;
+    handle1.start_core().await.unwrap();
+    sim.lock().unwrap().unreachable = true;
+
+    assert!(handle1.set_tun_enabled(true).await.is_err());
+    assert!(handle1.snapshot().host_switch.is_none());
+    assert!(ui_state_json(&paths)["host_switch"].is_object());
+
+    // Fresh actor process state has no in-memory cleared marker: must reconcile persisted record.
+    let mut opts2 = base_options(&paths, &local, &service, &world);
+    opts2.host_switch_timeout = Duration::from_millis(200);
+    opts2.service_status_timeout = Duration::from_millis(80);
+    let handle2 = spawn_opts(opts2).await;
+    assert!(
+        handle2.snapshot().host_switch.is_some(),
+        "restart must not ignore a persisted host_switch record just because previous process compensated it"
+    );
+
+    let _ = handle1.force_shutdown().await;
+    {
+        let mut s = sim.lock().unwrap();
+        s.unreachable = false;
+        s.status.state = ServiceCoreState::Stopped;
+        s.status.desired_running = false;
+        s.status.pid = None;
+        s.status.core_generation = None;
+    }
+    let _ = handle2.recover_startup().await;
+    assert!(
+        handle2.snapshot().host_switch.is_none(),
+        "restart reconciliation should resolve persisted record once service reachable"
+    );
+    assert_eq!(ui_state_json(&paths)["host_switch"], Value::Null);
+    let _ = handle2.force_shutdown().await;
 }

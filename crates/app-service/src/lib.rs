@@ -139,7 +139,11 @@
 //!   compensation back to the original committed host (or safe stopped state) before clearing
 //!   `host_switch`. Service status is queried at startup whenever the service is installed, regardless
 //!   of `tun_enabled`. Unreachable service endpoints during an unresolved switch leave `host_switch`
-//!   intact, block local core starts and system-proxy enable, and set `recoverable_error`. Background
+//!   intact, block local core starts and system-proxy enable, and set `recoverable_error`. A failed
+//!   in-process switch whose compensation cannot reach the service clears `host_switch` (releasing
+//!   the command mutex and retrying any stale disk clear for that operation id) while keeping
+//!   `host_ownership_unconfirmed` until live service status or trusted SCM state confirms safety, so
+//!   local core starts and manual/auto refresh apply stay blocked meanwhile. Background
 //!   service adoption only switches transport after confirmed local PID exit and confirmed proxy-off;
 //!   local stop, proxy coordination or safe-stop verification failures stay unresolved/recoverable and
 //!   never persist unverified false mode flags or clear `host_switch`. Internal core-change proxy sync

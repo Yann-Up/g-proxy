@@ -1383,7 +1383,13 @@ async fn system_proxy_compare_restore_and_external_modification_protection() {
             || handle.snapshot().system_proxy.ownership == SystemProxyOwnership::Unowned,
             2000
         )
-        .await
+        .await,
+        "proxy ownership did not become Unowned: core={:?}, sysproxy={:?}, settings_proxy={}, proxy_now={:?}, last_notif={:?}",
+        handle.snapshot().core.state,
+        handle.snapshot().system_proxy,
+        handle.snapshot().settings.system_proxy_enabled,
+        env.proxy.snapshot(),
+        handle.snapshot().last_notification
     );
     assert_eq!(
         env.proxy.snapshot(),

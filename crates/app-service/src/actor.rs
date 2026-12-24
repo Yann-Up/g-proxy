@@ -127,6 +127,8 @@ pub struct AppActorOptions {
     pub(crate) fail_next_settings_save: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     pub(crate) fail_last_exit_clean_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) fail_host_switch_clears: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for AppActorOptions {
@@ -166,6 +168,8 @@ impl Default for AppActorOptions {
             fail_last_exit_clean_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             )),
+            #[cfg(test)]
+            fail_host_switch_clears: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 }
@@ -1272,6 +1276,7 @@ struct ActorState {
     service_core_backend: Option<Arc<ServiceCoreBackend>>,
     local_core: Option<Arc<dyn CoreBackend>>,
     host_switch: Option<HostSwitchRecord>,
+    cleared_host_switch_operation_id: Option<String>,
     recoverable_error: Option<RecoverableErrorSnapshot>,
     last_failed_switch_target: Option<HostKind>,
     host_ownership_unconfirmed: bool,
@@ -1445,6 +1450,7 @@ impl ActorState {
             service_core_backend: None,
             local_core: None,
             host_switch: initial_host_switch.clone(),
+            cleared_host_switch_operation_id: None,
             recoverable_error: None,
             last_failed_switch_target: None,
             host_ownership_unconfirmed: service_installed && initial_host_switch.is_none(),
@@ -2523,7 +2529,9 @@ impl ActorState {
     }
 
     async fn restore_owned_system_proxy(&mut self, errors: &mut Vec<AppError>) -> bool {
-        for attempt in 0..2 {
+        const MAX_ATTEMPTS: u32 = 4;
+        let mut last_err: Option<AppError> = None;
+        for attempt in 0..MAX_ATTEMPTS {
             match self.sysproxy_mgr.restore(&mut self.sysproxy_backend) {
                 Ok(RestoreOutcome::Restored { .. } | RestoreOutcome::AlreadyRestored { .. }) => {
                     self.refresh_sysproxy_snapshot();
@@ -2537,30 +2545,32 @@ impl ActorState {
                     ));
                     return false;
                 }
-                Ok(RestoreOutcome::RecoveryRequired(_)) if attempt == 0 => {
-                    let _ = self
-                        .sysproxy_mgr
-                        .recover_startup(&mut self.sysproxy_backend);
-                    continue;
-                }
                 Ok(RestoreOutcome::RecoveryRequired(_)) => {
-                    self.refresh_sysproxy_snapshot();
-                    errors.push(AppError::new(
+                    last_err = Some(AppError::new(
                         AppErrorKind::SystemProxyRecoveryRequired,
                         "system proxy recovery is required before it can be restored",
                     ));
-                    return false;
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        let _ = self
+                            .sysproxy_mgr
+                            .recover_startup(&mut self.sysproxy_backend);
+                    }
                 }
                 Err(e) => {
-                    self.refresh_sysproxy_snapshot();
-                    errors.push(AppError::from_anyhow(
+                    last_err = Some(AppError::from_anyhow(
                         AppErrorKind::SystemProxyFailed,
                         &e,
                         &[&self.settings.controller_secret],
                     ));
-                    return false;
                 }
             }
+            if attempt + 1 < MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.refresh_sysproxy_snapshot();
+        if let Some(err) = last_err {
+            errors.push(err);
         }
         false
     }
@@ -3181,6 +3191,12 @@ impl ActorState {
     }
 
     async fn apply_candidate(&mut self, input: CandidateInput) -> Result<CoreStatus, AppError> {
+        if self.active_host == HostKind::Local && self.host_ownership_unconfirmed {
+            return Err(AppError::new(
+                AppErrorKind::HostSwitchInProgress,
+                "service core ownership is unconfirmed; refusing local candidate apply/start",
+            ));
+        }
         self.ensure_core_backend()?;
         let events_rx = self.core_events_rx.clone();
         let (in_profile_id, in_source_rev, in_settings) = (
@@ -5947,12 +5963,25 @@ fn write_ui_state_fields(path: &Path, updates: &[(&str, Value)]) -> Result<(), A
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(map))
         .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))?;
     bytes.push(b'\n');
-    atomic_write_bytes_with_backup(path, &bytes, main_valid).map_err(|e| {
-        AppError::new(
-            AppErrorKind::StorageFailed,
-            format!("failed to update ui-state.json: {e}"),
-        )
-    })
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match atomic_write_bytes_with_backup(path, &bytes, main_valid) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(AppError::new(
+        AppErrorKind::StorageFailed,
+        format!(
+            "failed to update ui-state.json: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ),
+    ))
 }
 
 fn default_app_paths() -> AppPaths {

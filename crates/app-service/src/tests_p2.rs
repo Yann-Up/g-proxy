@@ -1270,8 +1270,13 @@ fn streams_coalesce_bound_logs_and_account_drops() {
             .unwrap();
         assert_eq!(traffic_summary.status, StreamConnectionStatus::Connected);
         let traffic_watch = handle.subscribe_traffic();
+        wait_for(
+            "server registered /traffic connection",
+            Duration::from_secs(3),
+            || ws.conns_for("/traffic").len() == 1,
+        )
+        .await;
         let t_conns = ws.conns_for("/traffic");
-        assert_eq!(t_conns.len(), 1);
         let t_tx = &t_conns[0];
         for i in 0..80u32 {
             ws_send(t_tx, format!("{{\"up\": {i}, \"down\": {}}}", i * 2)).await;
@@ -1304,6 +1309,12 @@ fn streams_coalesce_bound_logs_and_account_drops() {
 
         let mem_summary = handle.start_stream(StreamKind::Memory, None).await.unwrap();
         assert_eq!(mem_summary.status, StreamConnectionStatus::Connected);
+        wait_for(
+            "server registered /memory connection",
+            Duration::from_secs(3),
+            || ws.conns_for("/memory").len() == 1,
+        )
+        .await;
         let m_conns = ws.conns_for("/memory");
         ws_send(
             &m_conns[0],
@@ -1320,14 +1331,19 @@ fn streams_coalesce_bound_logs_and_account_drops() {
             .start_stream(StreamKind::Logs, Some(LogLevel::Debug))
             .await
             .unwrap();
-        assert!(
-            ws.shared
-                .lock()
-                .unwrap()
-                .handshakes
-                .iter()
-                .any(|u| u.starts_with("/logs") && u.contains("level=debug"))
-        );
+        wait_for(
+            "logs debug handshake recorded",
+            Duration::from_secs(3),
+            || {
+                ws.shared
+                    .lock()
+                    .unwrap()
+                    .handshakes
+                    .iter()
+                    .any(|u| u.starts_with("/logs") && u.contains("level=debug"))
+            },
+        )
+        .await;
         let l_conns = ws.conns_for("/logs");
         let l_tx = l_conns.last().unwrap();
         ws_send(l_tx, "this is not json{{{".to_string()).await;
@@ -1413,6 +1429,12 @@ fn streams_reconnect_and_rebind_on_generation_and_never_fake_success() {
             .start_stream(StreamKind::Traffic, None)
             .await
             .unwrap();
+        wait_for(
+            "first /traffic connection registered",
+            Duration::from_secs(3),
+            || !ws.conns_for("/traffic").is_empty(),
+        )
+        .await;
         let first_tx = ws.conns_for("/traffic").pop().unwrap();
         ws_send(&first_tx, "{\"up\": 11, \"down\": 22}".to_string()).await;
         wait_for("first traffic sample", Duration::from_secs(2), || {
@@ -1530,6 +1552,10 @@ fn shutdown_stops_active_streams_and_polling_and_cancels_connections() {
             .start_stream(StreamKind::Logs, Some(LogLevel::Info))
             .await
             .unwrap();
+        wait_for("logs connection registered", Duration::from_secs(3), || {
+            !ws.conns_for("/logs").is_empty()
+        })
+        .await;
         let l_tx = ws.conns_for("/logs").pop().unwrap();
         ws_send(
             &l_tx,
@@ -2275,6 +2301,12 @@ fn stream_notice_epochs_and_queued_reconnect_notices_never_revive_stopped_stream
             .start_stream(StreamKind::Traffic, None)
             .await
             .unwrap();
+        wait_for(
+            "traffic connection before stop registered",
+            Duration::from_secs(3),
+            || !ws.conns_for("/traffic").is_empty(),
+        )
+        .await;
         let conns_before_stop = ws.conns_for("/traffic").len();
         let conns = ws.conns_for("/traffic");
         let tx = conns.last().unwrap().clone();
