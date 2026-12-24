@@ -431,6 +431,7 @@ pub struct AppView {
     pub(crate) closing_connection_ids: BTreeSet<String>,
     pub(crate) close_all_busy: bool,
     pub(crate) conn_table_scroll: UniformListScrollHandle,
+    pub(crate) conn_h_scroll: ScrollHandle,
     pub(crate) conn_rows_cache: Arc<Vec<ConnectionEntry>>,
     pub(crate) conn_filtered_cache: Arc<Vec<usize>>,
     pub(crate) rule_search_input: Entity<InputState>,
@@ -438,6 +439,7 @@ pub struct AppView {
     pub(crate) rule_sort: RuleSort,
     pub(crate) rule_sort_asc: bool,
     pub(crate) rule_table_scroll: UniformListScrollHandle,
+    pub(crate) rule_h_scroll: ScrollHandle,
     pub(crate) rule_rows_cache: Arc<Vec<RuleEntry>>,
     pub(crate) rule_filtered_cache: Arc<Vec<usize>>,
     pub(crate) traffic_paused: bool,
@@ -467,6 +469,8 @@ pub struct AppView {
     pub(crate) custom_core_input: Entity<InputState>,
     pub(crate) custom_core_error: Option<String>,
     pub(crate) resource_status: crate::p2::CoreResourceStatus,
+    resource_status_seq: u64,
+    auto_launch_read_seq: u64,
     pub(crate) app_home_dir: std::path::PathBuf,
     pub(crate) window_visible: bool,
     selection_state: NodeSelectionState,
@@ -577,7 +581,14 @@ impl AppView {
                     .map(|v| std::path::PathBuf::from(v).join("gpui-proxy"))
                     .unwrap_or_else(|| std::path::PathBuf::from("data"))
             });
-        let resource_status = compute_resource_status(&initial.settings, &app_home_dir);
+        let initial_env_core = std::env::var_os("GPUI_PROXY_CORE_PATH")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let resource_status = crate::p2::pending_core_resource_status(
+            initial.settings.custom_core_path.as_deref(),
+            initial_env_core.as_deref(),
+            &app_home_dir,
+        );
         let initial_window_visible = crate::window::is_presentable(window);
         let self_weak = cx.weak_entity();
         let initial_conn_rows = initial.connections.connections.clone();
@@ -721,6 +732,7 @@ impl AppView {
             closing_connection_ids: BTreeSet::new(),
             close_all_busy: false,
             conn_table_scroll: UniformListScrollHandle::new(),
+            conn_h_scroll: ScrollHandle::new(),
             conn_rows_cache: Arc::new(initial_conn_rows),
             conn_filtered_cache: Arc::new(Vec::new()),
             rule_search_input,
@@ -728,6 +740,7 @@ impl AppView {
             rule_sort: RuleSort::Position,
             rule_sort_asc: true,
             rule_table_scroll: UniformListScrollHandle::new(),
+            rule_h_scroll: ScrollHandle::new(),
             rule_rows_cache: Arc::new(initial_rule_rows),
             rule_filtered_cache: Arc::new(Vec::new()),
             traffic_paused: false,
@@ -757,6 +770,8 @@ impl AppView {
             custom_core_input,
             custom_core_error: None,
             resource_status,
+            resource_status_seq: 0,
+            auto_launch_read_seq: 0,
             app_home_dir,
             window_visible: initial_window_visible,
             selection_state: NodeSelectionState::default(),
@@ -802,6 +817,7 @@ impl AppView {
         };
         view.rebuild_connection_cache();
         view.rebuild_rule_cache();
+        view.refresh_resource_status_async(cx);
         view.push_log("INFO", "界面已启动，加载 AppActor 初始快照".to_owned());
         view.local_busy.insert("recover".to_owned());
 
@@ -835,17 +851,25 @@ impl AppView {
 
         let mut logs_rx = view.actor.subscribe_logs();
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(150))
-                    .await;
-                let step = this.update(cx, |this, cx| {
-                    if !this.log_paused {
-                        let snapshot = logs_rx.borrow_and_update().clone();
-                        this.on_log_snapshot_batch(snapshot, cx);
-                    }
-                });
-                if step.is_err() {
+            while logs_rx.changed().await.is_ok() {
+                let needs_clone = this
+                    .update(cx, |this, _| {
+                        should_clone_log_snapshot(
+                            this.log_paused,
+                            this.window_visible,
+                            this.page,
+                            this.logs_view_mode,
+                        )
+                    })
+                    .unwrap_or(false);
+                if !needs_clone {
+                    continue;
+                }
+                let snapshot = logs_rx.borrow_and_update().clone();
+                if this
+                    .update(cx, |this, cx| this.on_log_snapshot_batch(snapshot, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -873,6 +897,7 @@ impl AppView {
                     if shown != this.window_visible {
                         this.note_window_visibility_changed(shown, cx);
                     }
+                    let mut write_job = None;
                     if let Some(probe) = this.frame_probe.as_mut() {
                         let now = Instant::now();
                         let recent: Vec<Instant> = probe
@@ -896,10 +921,7 @@ impl AppView {
                                     "{{\"frames_3s\":{},\"median_fps\":{:.1},\"median_ms\":{:.2},\"p95_ms\":{:.2}}}",
                                     intervals.len(), fps, median * 1000.0, p95_ms
                                 );
-                                let _ = std::fs::write(
-                                    this.app_home_dir.join("ui-frame-stats.json"),
-                                    json,
-                                );
+                                write_job = Some((this.app_home_dir.join("ui-frame-stats.json"), json));
                             }
                         }
                         if probe.len() > 2000 {
@@ -907,9 +929,15 @@ impl AppView {
                             *probe = tail;
                         }
                     }
+                    write_job
                 });
-                if step.is_err() {
-                    break;
+                match step {
+                    Ok(Some((path, json))) => {
+                        let bg = cx.background_executor();
+                        let _ = bg.spawn(async move { std::fs::write(path, json) }).await;
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
             }
         })
@@ -1113,8 +1141,7 @@ impl AppView {
             self.rebuild_rule_cache();
         }
         if self.snapshot.settings.custom_core_path != old_custom_core {
-            self.resource_status =
-                compute_resource_status(&self.snapshot.settings, &self.app_home_dir);
+            self.refresh_resource_status_async(cx);
         }
         cx.notify();
     }
@@ -1756,12 +1783,72 @@ impl AppView {
                 ExitResolution::KeepOpen { status } => {
                     this.shutdown_in_progress = false;
                     this.exit_failed = true;
+                    let _ = this.window_handle.update(cx, |_, window, _| {
+                        crate::window::show_and_activate(window);
+                    });
+                    this.note_window_visibility_changed(true, cx);
                     this.apply_status(status, NotificationLevel::Error, cx);
                 }
             });
             if should_quit {
                 cx.update(|app| app.quit());
             }
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_resource_status_async(&mut self, cx: &mut Context<Self>) {
+        self.resource_status_seq = self.resource_status_seq.wrapping_add(1);
+        let seq = self.resource_status_seq;
+        let custom_core = self.snapshot.settings.custom_core_path.clone();
+        let env_core = std::env::var_os("GPUI_PROXY_CORE_PATH")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let app_home = self.app_home_dir.clone();
+        self.local_busy.insert("resource-check".to_owned());
+        self.resource_status.source_label = "正在后台检查…";
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move {
+                    compute_resource_status(custom_core.as_deref(), env_core.as_deref(), &app_home)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.resource_status_seq != seq {
+                    return;
+                }
+                this.local_busy.remove("resource-check");
+                this.resource_status = status;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_auto_launch_live(&mut self, cx: &mut Context<Self>) {
+        self.auto_launch_read_seq = self.auto_launch_read_seq.wrapping_add(1);
+        let seq = self.auto_launch_read_seq;
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move {
+                    gpui_proxy_platform::autolaunch::AutoLaunchManager::for_current_user()
+                        .and_then(|mut mgr| mgr.status())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.auto_launch_read_seq != seq {
+                    return;
+                }
+                if let Ok(status) = status {
+                    let desired = this.snapshot.auto_launch.desired;
+                    this.snapshot.auto_launch =
+                        auto_launch_snapshot_from_platform(&status, desired);
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1773,6 +1860,9 @@ impl AppView {
         self.status_level = NotificationLevel::Info;
         if previous != page {
             self.handle_page_transition(previous, page, cx);
+        }
+        if page == Page::Settings {
+            self.refresh_auto_launch_live(cx);
         }
         cx.notify();
     }
@@ -2051,12 +2141,10 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .w_full()
+            .min_w_0()
             .overflow_y_scroll()
             .p_6()
             .gap_5()
-            .when(self.exit_failed, |this| {
-                this.child(self.render_exit_recovery(cx))
-            })
             .when(
                 self.action_error.is_some() && self.page != Page::Profiles,
                 |this| this.child(self.render_action_error(cx)),
@@ -3648,7 +3736,7 @@ impl AppView {
                         "开机自启",
                         auto_launch_status_text(&self.snapshot.auto_launch),
                         Switch::new("settings-auto-launch")
-                            .checked(self.snapshot.settings.auto_launch)
+                            .checked(effective_auto_launch_enabled(&self.snapshot.auto_launch))
                             .small()
                             .color(rgb(theme::ACCENT))
                             .disabled(self.local_busy.contains("auto-launch"))
@@ -3792,7 +3880,10 @@ impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.first_render_logged {
             self.first_render_logged = true;
-            println!("FIRST_RENDER_MS={}", self.started_at.elapsed().as_millis());
+            tracing::info!(
+                elapsed_ms = self.started_at.elapsed().as_millis(),
+                "ui first render"
+            );
         }
         if let Some(probe) = self.frame_probe.as_mut() {
             probe.push(Instant::now());
@@ -3807,7 +3898,19 @@ impl Render for AppView {
                 let weak = self.self_weak.clone();
                 move |event: &KeyDownEvent, _, app| {
                     if event.keystroke.key.eq_ignore_ascii_case("escape") {
-                        let _ = weak.update(app, |this, cx| this.handle_tun_escape(cx));
+                        let handled = weak
+                            .update(app, |this, cx| {
+                                let had_overlay = this.snapshot.deep_link.pending_import.is_some()
+                                    || this.elevation_confirm.is_some()
+                                    || this.tun_confirm_enable
+                                    || this.service_guide_open;
+                                this.handle_tun_escape(cx);
+                                had_overlay
+                            })
+                            .unwrap_or(false);
+                        if handled {
+                            app.stop_propagation();
+                        }
                     }
                 }
             })
@@ -3829,6 +3932,16 @@ impl Render for AppView {
                             .min_w_0()
                             .min_h_0()
                             .child(self.render_header(cx))
+                            .when(self.exit_failed, |col| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .px_6()
+                                        .pt_3()
+                                        .child(self.render_exit_recovery(cx)),
+                                )
+                            })
                             .when_some(self.render_tun_overlays(cx), |col, el| col.child(el))
                             .child(self.render_content(window, cx)),
                     ),
@@ -4037,14 +4150,11 @@ fn app_logo() -> Arc<Image> {
     .clone()
 }
 
-pub(crate) fn compute_resource_status(
-    settings: &SettingsSnapshot,
+fn compute_resource_status(
+    custom_core: Option<&std::path::Path>,
+    env_core: Option<&std::path::Path>,
     app_home: &std::path::Path,
 ) -> crate::p2::CoreResourceStatus {
-    // main.rs sets AppActorOptions.core_path from GPUI_PROXY_CORE_PATH and leaves supervisor_options None.
-    let env_core = std::env::var_os("GPUI_PROXY_CORE_PATH")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
@@ -4052,13 +4162,51 @@ pub(crate) fn compute_resource_status(
     let repo_core = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../resources/core/mihomo.exe");
     crate::p2::inspect_core_resources(
-        settings.custom_core_path.as_deref(),
-        env_core.as_deref(),
+        custom_core,
+        env_core,
         app_home,
         exe_dir.as_deref(),
         &cwd,
         &repo_core,
     )
+}
+
+pub(crate) fn core_path_editable(state: CoreLifecycleState) -> bool {
+    !matches!(
+        state,
+        CoreLifecycleState::Running
+            | CoreLifecycleState::Starting
+            | CoreLifecycleState::Restarting { .. }
+            | CoreLifecycleState::Stopping
+    )
+}
+
+pub(crate) fn should_clone_log_snapshot(
+    log_paused: bool,
+    window_visible: bool,
+    page: Page,
+    mode: LogsViewMode,
+) -> bool {
+    !log_paused && window_visible && page == Page::Logs && mode == LogsViewMode::Core
+}
+
+pub(crate) fn effective_auto_launch_enabled(
+    snap: &gpui_proxy_app_service::AutoLaunchSnapshot,
+) -> bool {
+    snap.enabled && snap.matches_current_exe
+}
+
+fn auto_launch_snapshot_from_platform(
+    status: &gpui_proxy_platform::autolaunch::AutoLaunchStatus,
+    desired: bool,
+) -> gpui_proxy_app_service::AutoLaunchSnapshot {
+    gpui_proxy_app_service::AutoLaunchSnapshot {
+        enabled: status.enabled,
+        entry_present: status.entry_present,
+        matches_current_exe: status.matches_current_exe,
+        desired,
+        expected_command: status.expected_command.clone(),
+    }
 }
 
 pub(crate) fn stream_status_text(status: &StreamConnectionStatus) -> String {

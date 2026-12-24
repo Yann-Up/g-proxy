@@ -1593,3 +1593,192 @@ fn invalid_only_log_batches_update_ui_gate_and_invalid_counter_text() {
     displayed = second_invalid_only;
     assert!(log_drop_stats_text(&displayed, 1).contains("无效帧 9"));
 }
+
+#[test]
+fn vmess_preview_decodes_utf8_and_json_unicode_escapes() {
+    let utf8_json = r#"{"ps":"香港 节点 🚀","add":"127.0.0.1","port":443}"#;
+    let escaped_json =
+        r#"{"ps":"\u9999\u6e2f\u8282\u70b9 \ud83d\ude80 A\"B\\C","name":"fallback"}"#;
+    let name_fallback = r#"{"ps":"  ","name":"备用名称"}"#;
+    let text = format!(
+        "vmess://{}\nvmess://{}\nvmess://{}",
+        encode_base64_test(utf8_json.as_bytes()),
+        encode_base64_test(escaped_json.as_bytes()),
+        encode_base64_test(name_fallback.as_bytes()),
+    );
+    let preview = preview_share_links(&text);
+    assert!(preview.skipped.is_empty(), "{:?}", preview.skipped);
+    assert_eq!(preview.items.len(), 3);
+    assert_eq!(preview.items[0].display_name, "香港 节点 🚀");
+    assert_eq!(preview.items[1].display_name, "香港节点 🚀 A\"B\\C");
+    assert_eq!(preview.items[2].display_name, "备用名称");
+
+    let invalid_utf8 = encode_base64_test(&[0xff, 0xfe, 0xfd]);
+    let bad = preview_share_links(&format!("vmess://{invalid_utf8}"));
+    assert!(bad.items.is_empty());
+    assert_eq!(bad.skipped.len(), 1);
+    assert!(bad.skipped[0].reason.contains("UTF-8"));
+}
+
+#[test]
+fn launch_args_and_secondary_actions_match_packaging_contract() {
+    use crate::{LaunchArgs, SecondaryAction, parse_launch_args, secondary_action};
+    assert_eq!(
+        parse_launch_args(["--exit"]),
+        LaunchArgs {
+            exit: true,
+            show_window: false
+        }
+    );
+    assert_eq!(
+        parse_launch_args(["gpui-proxy.exe", "--show-window"]),
+        LaunchArgs {
+            exit: false,
+            show_window: true
+        }
+    );
+    assert_eq!(
+        secondary_action(
+            LaunchArgs {
+                exit: true,
+                show_window: false
+            },
+            Some("https://example.com/s")
+        ),
+        SecondaryAction::Exit
+    );
+    assert_eq!(
+        secondary_action(LaunchArgs::default(), Some("https://example.com/s")),
+        SecondaryAction::Import("https://example.com/s".to_owned())
+    );
+    assert_eq!(
+        secondary_action(
+            LaunchArgs {
+                exit: false,
+                show_window: true
+            },
+            None
+        ),
+        SecondaryAction::ShowWindow
+    );
+    assert_eq!(
+        secondary_action(LaunchArgs::default(), None),
+        SecondaryAction::ShowWindow
+    );
+    assert_eq!(
+        serde_json::to_string(&gpui_proxy_platform::single_instance::InstanceCommand::Exit)
+            .unwrap(),
+        "{\"type\":\"exit\"}"
+    );
+}
+
+#[test]
+fn log_snapshot_clone_gate_only_runs_for_visible_active_log_view() {
+    use crate::ui::{LogsViewMode, Page, should_clone_log_snapshot};
+    assert!(should_clone_log_snapshot(
+        false,
+        true,
+        Page::Logs,
+        LogsViewMode::Core
+    ));
+    assert!(!should_clone_log_snapshot(
+        true,
+        true,
+        Page::Logs,
+        LogsViewMode::Core
+    ));
+    assert!(!should_clone_log_snapshot(
+        false,
+        false,
+        Page::Logs,
+        LogsViewMode::Core
+    ));
+    assert!(!should_clone_log_snapshot(
+        false,
+        true,
+        Page::Proxies,
+        LogsViewMode::Core
+    ));
+    assert!(!should_clone_log_snapshot(
+        false,
+        true,
+        Page::Logs,
+        LogsViewMode::UiEvents
+    ));
+}
+
+#[test]
+fn crashed_core_allows_custom_path_change_and_live_auto_launch_uses_registry_state() {
+    use crate::ui::{core_path_editable, effective_auto_launch_enabled};
+    use gpui_proxy_app_service::AutoLaunchSnapshot;
+
+    assert!(core_path_editable(CoreLifecycleState::Stopped));
+    assert!(core_path_editable(CoreLifecycleState::Crashed));
+    assert!(!core_path_editable(CoreLifecycleState::Running));
+    assert!(!core_path_editable(CoreLifecycleState::Starting));
+    assert!(!core_path_editable(CoreLifecycleState::Stopping));
+    assert!(!core_path_editable(CoreLifecycleState::Restarting {
+        attempt: 1
+    }));
+
+    let registry_on_settings_off = AutoLaunchSnapshot {
+        enabled: true,
+        entry_present: true,
+        matches_current_exe: true,
+        desired: false,
+        expected_command: "exe".into(),
+    };
+    assert!(effective_auto_launch_enabled(&registry_on_settings_off));
+    let wrong_exe = AutoLaunchSnapshot {
+        matches_current_exe: false,
+        ..registry_on_settings_off.clone()
+    };
+    assert!(!effective_auto_launch_enabled(&wrong_exe));
+
+    let missing_dir = std::env::temp_dir().join(format!(
+        "gpui-proxy-missing-core-check-{}",
+        std::process::id()
+    ));
+    let custom = missing_dir.join("custom-mihomo.exe");
+    let pending = crate::p2::pending_core_resource_status(Some(&custom), None, &missing_dir);
+    assert_eq!(pending.resolved_core, custom);
+    assert!(!pending.core_exists);
+    assert_eq!(pending.geodata.len(), 3);
+
+    let widths_sum: f32 = crate::p2_views::CONN_COL_WIDTHS.iter().sum();
+    assert!(crate::p2_views::CONN_TABLE_WIDTH >= widths_sum + 24.0);
+    assert!(crate::p2_views::CONN_TABLE_WIDTH > 1080.0);
+    let rule_sum: f32 = crate::p2_views::RULE_COL_WIDTHS.iter().sum();
+    assert!(crate::p2_views::RULE_TABLE_WIDTH >= rule_sum + 32.0);
+}
+
+#[test]
+fn single_instance_pipe_delivers_exit_show_window_and_stops_cleanly() {
+    use gpui_proxy_platform::single_instance::{
+        ClientOptions, InstanceCommand, ServerOptions, send_command, spawn_command_listener,
+    };
+
+    let name = format!(r"\\.\pipe\gpui-proxy-m33-test-{}", std::process::id());
+    let opts = ServerOptions::named(&name).expect("valid named pipe options");
+    let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<InstanceCommand>(8);
+    let server = spawn_command_listener(opts, std_tx).expect("spawn command listener");
+
+    let sender = std::thread::spawn(move || {
+        let client = ClientOptions::named(&name)
+            .unwrap()
+            .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+        send_command(&InstanceCommand::Exit, &client).expect("send Exit command");
+        send_command(&InstanceCommand::ShowWindow, &client).expect("send ShowWindow command");
+    });
+
+    assert_eq!(
+        std_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        InstanceCommand::Exit
+    );
+    assert_eq!(
+        std_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        InstanceCommand::ShowWindow
+    );
+    sender.join().expect("pipe sender thread finished");
+    server.stop();
+}

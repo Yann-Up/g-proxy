@@ -4,6 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -23,7 +24,7 @@ use crate::{
     },
     theme,
     ui::{
-        AppView, LogsViewMode, Page, PendingClose, card, compute_resource_status, format_bytes,
+        AppView, LogsViewMode, Page, PendingClose, card, core_path_editable, format_bytes,
         label_caption, labeled_input, mode_label, pill, section_heading, stat_card,
         stream_status_text, validate_subscription_url,
     },
@@ -36,8 +37,21 @@ const CONN_TABLE_H: f32 = 440.0;
 const RULE_TABLE_H: f32 = 500.0;
 const LOG_TABLE_H: f32 = 460.0;
 
-const CONN_COL_WIDTHS: [f32; 8] = [265., 76., 135., 155., 155., 100., 100., 110.];
-const RULE_COL_WIDTHS: [f32; 4] = [90., 170., 560., 240.];
+pub(crate) const CONN_COL_WIDTHS: [f32; 8] = [265., 76., 135., 155., 155., 100., 100., 110.];
+pub(crate) const RULE_COL_WIDTHS: [f32; 4] = [90., 170., 560., 240.];
+
+const fn sum_col_widths(widths: &[f32]) -> f32 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < widths.len() {
+        sum += widths[i];
+        i += 1;
+    }
+    sum
+}
+
+pub(crate) const CONN_TABLE_WIDTH: f32 = sum_col_widths(&CONN_COL_WIDTHS) + 24.0;
+pub(crate) const RULE_TABLE_WIDTH: f32 = sum_col_widths(&RULE_COL_WIDTHS) + 32.0;
 
 fn cell_text(text: String, width: f32) -> Div {
     div()
@@ -144,6 +158,10 @@ impl AppView {
             } else {
                 "窗口已隐藏或最小化：已通知 actor 停止连接轮询".to_owned()
             };
+            if visible && !self.log_paused && self.page == Page::Logs {
+                let snap = self.actor.logs_snapshot();
+                self.on_log_snapshot_batch(snap, cx);
+            }
             cx.notify();
         }
         let actor = self.actor.clone();
@@ -159,8 +177,14 @@ impl AppView {
         next: Page,
         cx: &mut Context<Self>,
     ) {
-        if next == Page::Logs && self.log_follow && self.logs_view_mode == LogsViewMode::Core {
-            self.log_table_scroll.scroll_to_bottom();
+        if next == Page::Logs {
+            if !self.log_paused {
+                let snap = self.actor.logs_snapshot();
+                self.on_log_snapshot_batch(snap, cx);
+            }
+            if self.log_follow && self.logs_view_mode == LogsViewMode::Core {
+                self.log_table_scroll.scroll_to_bottom();
+            }
         }
         if next != Page::Connections {
             let actor = self.actor.clone();
@@ -192,13 +216,16 @@ impl AppView {
                 }
                 if core_running {
                     let result = actor.refresh_connections().await;
-                    let _ = this.update(cx, |this, _cx| match result {
-                        Ok(snap) if snap.core_generation == expect_gen => {}
-                        Ok(_) => {}
-                        Err(err) => {
-                            this.status = format!("连接数据刷新失败：{}", err.message);
-                            this.status_level = NotificationLevel::Warning;
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok(snap) if snap.core_generation == expect_gen => {}
+                            Ok(_) => {}
+                            Err(err) => {
+                                this.status = format!("连接数据刷新失败：{}", err.message);
+                                this.status_level = NotificationLevel::Warning;
+                            }
                         }
+                        cx.notify();
                     });
                 }
             } else if leave_connections {
@@ -206,11 +233,12 @@ impl AppView {
             }
             if enter_rules && core_running {
                 let result = actor.refresh_rules().await;
-                let _ = this.update(cx, |this, _cx| {
+                let _ = this.update(cx, |this, cx| {
                     if let Err(err) = result {
                         this.status = format!("规则获取失败：{}", err.message);
                         this.status_level = NotificationLevel::Warning;
                     }
+                    cx.notify();
                 });
             }
             if enter_logs
@@ -219,9 +247,10 @@ impl AppView {
                     .start_stream(StreamKind::Logs, Some(LogLevel::Debug))
                     .await
             {
-                let _ = this.update(cx, |this, _cx| {
+                let _ = this.update(cx, |this, cx| {
                     this.status = format!("日志流启动失败：{}", err.message);
                     this.status_level = NotificationLevel::Warning;
+                    cx.notify();
                 });
             }
         })
@@ -235,6 +264,7 @@ impl AppView {
         self.local_busy.insert("fetch-connections".to_owned());
         self.status = "正在获取最新连接列表…".to_owned();
         self.status_level = NotificationLevel::Info;
+        cx.notify();
         let actor = self.actor.clone();
         let expect_gen = self.snapshot.core.core_generation.clone();
         cx.spawn(async move |this, cx| {
@@ -280,6 +310,7 @@ impl AppView {
         self.local_busy.insert("fetch-rules".to_owned());
         self.status = "正在获取最新分流规则…".to_owned();
         self.status_level = NotificationLevel::Info;
+        cx.notify();
         let actor = self.actor.clone();
         let expect_gen = self.snapshot.core.core_generation.clone();
         cx.spawn(async move |this, cx| {
@@ -462,7 +493,7 @@ impl AppView {
         let loaded = conns.connections.len();
         let filtered = self.conn_filtered_cache.len();
 
-        let mut root = v_flex().w_full().gap_4();
+        let mut root = v_flex().w_full().min_w_0().gap_4();
 
         root = root.child(
             h_flex()
@@ -694,7 +725,7 @@ impl AppView {
     }
 
     fn render_connections_table(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut card_el = card().v_flex().w_full().overflow_hidden();
+        let mut card_el = card().v_flex().w_full().min_w_0().overflow_hidden();
         if let Some(target) = &self.confirm_close_target {
             let prompt_text = match target {
                 PendingClose::Connection(id) => {
@@ -818,7 +849,6 @@ impl AppView {
         header = header.child(header_cell("操作".to_owned(), CONN_COL_WIDTHS[7]));
 
         let total = self.snapshot.connections.total_count;
-        card_el = card_el.child(header);
 
         if self.conn_filtered_cache.is_empty() {
             let empty_text = if !self.snapshot.core.is_running() {
@@ -957,7 +987,7 @@ impl AppView {
             },
         )
         .w_full()
-        .h(px(CONN_TABLE_H - 38.))
+        .h_full()
         .track_scroll(&self.conn_table_scroll);
 
         card_el = card_el.child(
@@ -969,9 +999,29 @@ impl AppView {
                     self.conn_filtered_cache.len()
                 ))
                 .w_full()
-                .h(px(CONN_TABLE_H))
-                .overflow_hidden()
-                .child(list),
+                .min_w_0()
+                .child(
+                    div()
+                        .id("connections-table-hscroll")
+                        .w_full()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.conn_h_scroll)
+                        .horizontal_scrollbar(&self.conn_h_scroll)
+                        .child(
+                            v_flex()
+                                .w(px(CONN_TABLE_WIDTH))
+                                .flex_shrink_0()
+                                .child(header)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(CONN_TABLE_H - 38.))
+                                        .overflow_hidden()
+                                        .child(list),
+                                ),
+                        ),
+                ),
         );
         card_el.into_any_element()
     }
@@ -1395,6 +1445,7 @@ impl AppView {
 
         let root = v_flex()
             .w_full()
+            .min_w_0()
             .gap_4()
             .child(section_heading(
                 "分流规则明细",
@@ -1485,7 +1536,7 @@ impl AppView {
                     }),
             );
 
-        let mut table = card().v_flex().w_full().overflow_hidden().child(col_header);
+        let mut table = card().v_flex().w_full().min_w_0().overflow_hidden();
         if self.rule_filtered_cache.is_empty() {
             let msg = if !self.snapshot.core.is_running() {
                 "内核未运行。启动内核后可读取控制器实时规则列表。"
@@ -1556,7 +1607,7 @@ impl AppView {
             },
         )
         .w_full()
-        .h(px(RULE_TABLE_H - 38.))
+        .h_full()
         .track_scroll(&self.rule_table_scroll);
 
         table = table.child(
@@ -1565,15 +1616,35 @@ impl AppView {
                 .role(Role::Table)
                 .aria_label(format!("实时分流规则表格，当前显示 {filtered} 条"))
                 .w_full()
-                .h(px(RULE_TABLE_H))
-                .overflow_hidden()
-                .child(list),
+                .min_w_0()
+                .child(
+                    div()
+                        .id("rules-table-hscroll")
+                        .w_full()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.rule_h_scroll)
+                        .horizontal_scrollbar(&self.rule_h_scroll)
+                        .child(
+                            v_flex()
+                                .w(px(RULE_TABLE_WIDTH))
+                                .flex_shrink_0()
+                                .child(col_header)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(RULE_TABLE_H - 38.))
+                                        .overflow_hidden()
+                                        .child(list),
+                                ),
+                        ),
+                ),
         );
         root.child(table).into_any_element()
     }
 
     pub(crate) fn render_logs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut root = v_flex().w_full().gap_4();
+        let mut root = v_flex().w_full().min_w_0().gap_4();
 
         let mode_switch = h_flex()
             .items_center()
@@ -1586,7 +1657,7 @@ impl AppView {
                     "界面会话事件"
                 },
                 if self.logs_view_mode == LogsViewMode::Core {
-                    "来自 /logs WebSocket · 最多保留 2000 条 · 150ms 批量刷新"
+                    "来自 /logs WebSocket · 最多保留 2000 条 · 变更推送且仅可见时更新"
                 } else {
                     "界面自身的操作与通知记录（已脱敏）"
                 },
@@ -1605,6 +1676,10 @@ impl AppView {
                             .accessibility_label("切换到内核实时日志")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.logs_view_mode = LogsViewMode::Core;
+                                if !this.log_paused {
+                                    let snap = this.actor.logs_snapshot();
+                                    this.on_log_snapshot_batch(snap, cx);
+                                }
                                 if this.log_follow {
                                     this.log_table_scroll.scroll_to_bottom();
                                 }
@@ -2516,6 +2591,7 @@ impl AppView {
             return;
         }
         self.local_busy.insert(key.clone());
+        cx.notify();
         let actor = self.actor.clone();
         cx.spawn(async move |this, cx| {
             let result = actor
@@ -2555,6 +2631,7 @@ impl AppView {
             return;
         }
         self.local_busy.insert(key.clone());
+        cx.notify();
         let actor = self.actor.clone();
         cx.spawn(async move |this, cx| {
             let result = actor.set_subscription_interval(&profile_id, hours).await;
@@ -2596,26 +2673,32 @@ impl AppView {
                 this.local_busy.remove("auto-launch");
                 match result {
                     Ok(status) if status.enabled == enabled && status.entry_present == enabled => {
+                        this.snapshot.auto_launch = status;
                         this.apply_status(
                             format!(
-                                "开机自启已{}（Run 项回读一致）",
+                                "开机自启已{}（Run 项实时回读一致）",
                                 if enabled { "开启" } else { "关闭" }
                             ),
                             NotificationLevel::Success,
                             cx,
                         );
                     }
-                    Ok(_) => this.apply_status(
-                        "开机自启状态回读与目标不一致，请检查安全软件拦截".to_owned(),
-                        NotificationLevel::Warning,
-                        cx,
-                    ),
+                    Ok(status) => {
+                        this.snapshot.auto_launch = status;
+                        this.apply_status(
+                            "开机自启状态实时回读与目标不一致，请检查安全软件拦截或外部篡改"
+                                .to_owned(),
+                            NotificationLevel::Warning,
+                            cx,
+                        );
+                    }
                     Err(err) => this.apply_status(
                         format!("设置开机自启失败：{}", err.message),
                         NotificationLevel::Error,
                         cx,
                     ),
                 }
+                this.refresh_auto_launch_live(cx);
             });
         })
         .detach();
@@ -2668,16 +2751,10 @@ impl AppView {
         if self.local_busy.contains("custom-core") {
             return;
         }
-        if self.snapshot.core.is_running()
-            || matches!(
-                self.snapshot.core.state,
-                gpui_proxy_app_service::CoreLifecycleState::Starting
-                    | gpui_proxy_app_service::CoreLifecycleState::Restarting { .. }
-            )
-        {
+        if !core_path_editable(self.snapshot.core.state) {
             self.custom_core_error = Some("请先停止内核再修改自定义内核路径".to_owned());
             self.apply_status(
-                "修改自定义内核路径被拒绝：内核仍在运行".to_owned(),
+                "修改自定义内核路径被拒绝：内核正在运行或处于启动/停止转换中（异常退出 Crashed 状态可直接修改或重置）".to_owned(),
                 NotificationLevel::Warning,
                 cx,
             );
@@ -2721,8 +2798,7 @@ impl AppView {
                                 state.set_value(display, window, cx);
                             });
                         });
-                        this.resource_status =
-                            compute_resource_status(&this.snapshot.settings, &this.app_home_dir);
+                        this.refresh_resource_status_async(cx);
                         this.apply_status(
                             if clear {
                                 "已恢复默认内核路径查找".to_owned()
@@ -2753,7 +2829,7 @@ impl AppView {
             .p_5()
             .child(section_heading(
                 "自定义内核路径（普通模式高级项）",
-                "优先于内置与自动查找路径；仅在内核停止时可修改，修改后重建内核后端。",
+                "优先于内置与自动查找路径；在内核已停止或异常退出（Crashed）时可修改或重置，修改后重建内核后端。",
             ))
             .child(
                 h_flex()
@@ -2779,8 +2855,7 @@ impl AppView {
                             })
                             .loading(busy)
                             .disabled(
-                                busy || self.snapshot.core.state
-                                    != gpui_proxy_app_service::CoreLifecycleState::Stopped,
+                                busy || !core_path_editable(self.snapshot.core.state),
                             )
                             .accessibility_label("应用自定义内核路径")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2795,8 +2870,7 @@ impl AppView {
                             .px_4()
                             .label("恢复默认路径")
                             .disabled(
-                                busy || self.snapshot.core.state
-                                    != gpui_proxy_app_service::CoreLifecycleState::Stopped,
+                                busy || !core_path_editable(self.snapshot.core.state),
                             )
                             .accessibility_label("清除自定义内核路径恢复默认")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2855,14 +2929,16 @@ impl AppView {
                             .secondary()
                             .small()
                             .h_9()
-                            .label("重新检查资源")
+                            .label(if self.local_busy.contains("resource-check") {
+                                "检查中…"
+                            } else {
+                                "重新检查资源"
+                            })
+                            .loading(self.local_busy.contains("resource-check"))
+                            .disabled(self.local_busy.contains("resource-check"))
                             .accessibility_label("重新检查内核与资源文件状态")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.resource_status = compute_resource_status(
-                                    &this.snapshot.settings,
-                                    &this.app_home_dir,
-                                );
-                                cx.notify();
+                                this.refresh_resource_status_async(cx);
                             })),
                     ),
             )
@@ -3138,6 +3214,7 @@ impl AppView {
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .bg(rgba(0x0f172a80))
             .flex()
             .items_center()
@@ -3146,6 +3223,7 @@ impl AppView {
                 let weak = self.self_weak.clone();
                 move |event: &KeyDownEvent, _, app| {
                     if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        app.stop_propagation();
                         let _ = weak.update(app, |this, cx| {
                             this.dismiss_deep_link_import_action(cx);
                         });

@@ -1,3 +1,6 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod logging;
 mod p2;
 mod p2_views;
 mod theme;
@@ -38,6 +41,47 @@ use gpui_proxy_platform::{
 use tray::TrayAction;
 use ui::AppView;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaunchArgs {
+    pub(crate) exit: bool,
+    pub(crate) show_window: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SecondaryAction {
+    Exit,
+    Import(String),
+    ShowWindow,
+}
+
+pub(crate) fn parse_launch_args<'a, I>(args: I) -> LaunchArgs
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut parsed = LaunchArgs::default();
+    for arg in args {
+        match arg {
+            "--exit" => parsed.exit = true,
+            "--show-window" => parsed.show_window = true,
+            _ => {}
+        }
+    }
+    parsed
+}
+
+pub(crate) fn secondary_action(
+    launch: LaunchArgs,
+    initial_import_url: Option<&str>,
+) -> SecondaryAction {
+    if launch.exit {
+        SecondaryAction::Exit
+    } else if let Some(url) = initial_import_url {
+        SecondaryAction::Import(url.to_owned())
+    } else {
+        SecondaryAction::ShowWindow
+    }
+}
+
 fn pipe_server_options(pipe_name: Option<&str>) -> Result<ServerOptions> {
     match pipe_name {
         Some(name) => Ok(ServerOptions::named(name)?),
@@ -52,67 +96,72 @@ fn pipe_client_options(pipe_name: Option<&str>) -> Result<ClientOptions> {
     }
 }
 
-fn forward_import_to_pipe(url: &str, pipe_name: Option<&str>) {
-    let result = InstanceCommand::import_url(url)
-        .map_err(|err| anyhow::anyhow!("{err}"))
-        .and_then(|cmd| {
-            let client = pipe_client_options(pipe_name)?;
-            send_command(&cmd, &client).map_err(|err| anyhow::anyhow!("{err}"))
-        });
-    match result {
-        Ok(()) => println!("DEEP_LINK_FORWARDED_TO_PRIMARY"),
-        Err(err) => eprintln!("DEEP_LINK_FORWARD_FAILED: {err}"),
-    }
+fn send_to_primary(command: &InstanceCommand, pipe_name: Option<&str>) -> Result<()> {
+    send_command(command, &pipe_client_options(pipe_name)?).map_err(|err| {
+        tracing::error!(error = %err, "single-instance command forwarding failed");
+        anyhow::anyhow!(err)
+    })
 }
 
 fn main() -> Result<()> {
     let started_at = Instant::now();
-    let isolated_home = std::env::var_os(gpui_proxy_app_service::GPUI_PROXY_HOME_ENV)
-        .is_some_and(|value| !value.is_empty());
+    let raw_args: Vec<String> = std::env::args().collect();
+    let launch = parse_launch_args(raw_args.iter().skip(1).map(String::as_str));
+    let home_override = std::env::var_os(gpui_proxy_app_service::GPUI_PROXY_HOME_ENV)
+        .filter(|value| !value.is_empty());
+    let data_root = home_override
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| AppPaths::from_env().ok().map(|p| p.root().to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("data"));
+    let _log_guard = logging::init_file_logging(&logging::logs_dir_for_root(&data_root));
+
+    tracing::info!(
+        exit_flag = launch.exit,
+        show_window_flag = launch.show_window,
+        "gpui-proxy starting"
+    );
+
+    let initial_import_url = match extract_deep_link_from_args(raw_args.iter()) {
+        Ok(url) => url,
+        Err(err) => {
+            tracing::warn!(error = %err, "deep-link CLI argument rejected");
+            None
+        }
+    };
     let pipe_name_override = std::env::var("GPUI_PROXY_PIPE_NAME")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let initial_import_url = match extract_deep_link_from_args(std::env::args()) {
-        Ok(url) => url,
-        Err(err) => {
-            eprintln!("DEEP_LINK_ARG_REJECTED: {err}");
-            None
-        }
-    };
 
-    if isolated_home && std::env::var("GPUI_PROXY_FORWARD_PIPE").ok().as_deref() == Some("1") {
-        if let Some(url) = initial_import_url.as_deref() {
-            forward_import_to_pipe(url, pipe_name_override.as_deref());
-        }
-        return Ok(());
-    }
-
-    let _instance_guard = if isolated_home {
-        println!("APP_SINGLE_INSTANCE_ISOLATED_HOME");
-        None
-    } else {
-        match acquire_single_instance()? {
-            InstanceStatus::Primary(guard) => {
-                println!("APP_SINGLE_INSTANCE_PRIMARY");
-                Some(guard)
-            }
-            InstanceStatus::AlreadyRunning => {
-                println!("APP_SINGLE_INSTANCE_SECONDARY");
-                if let Some(url) = initial_import_url.as_deref() {
-                    forward_import_to_pipe(url, pipe_name_override.as_deref());
-                }
+    let _instance_guard = match acquire_single_instance()? {
+        InstanceStatus::Primary(guard) => {
+            if launch.exit {
+                tracing::info!("--exit requested with no running primary instance");
                 return Ok(());
             }
+            tracing::info!("single-instance primary acquired");
+            guard
+        }
+        InstanceStatus::AlreadyRunning => {
+            let action = secondary_action(launch, initial_import_url.as_deref());
+            let command = match action {
+                SecondaryAction::Exit => InstanceCommand::Exit,
+                SecondaryAction::Import(url) => {
+                    InstanceCommand::import_url(&url).map_err(|err| anyhow::anyhow!("{err}"))?
+                }
+                SecondaryAction::ShowWindow => InstanceCommand::ShowWindow,
+            };
+            send_to_primary(&command, pipe_name_override.as_deref())?;
+            tracing::info!("command forwarded to running primary instance; secondary exiting");
+            return Ok(());
         }
     };
 
     let runtime = AppRuntime::new(2)?;
     let runtime_handle = runtime.handle();
     let mut actor_options = AppActorOptions::default();
-    if let Some(home) = std::env::var_os(gpui_proxy_app_service::GPUI_PROXY_HOME_ENV)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(home) = home_override {
         actor_options.paths = Some(AppPaths::new(home));
     }
     if let Some(core_path) =
@@ -120,60 +169,51 @@ fn main() -> Result<()> {
     {
         actor_options.core_path = Some(PathBuf::from(core_path));
     }
-    if isolated_home {
-        actor_options = actor_options
-            .with_auto_launch_backend(p2::MemoryAutoLaunchBackend::default())
-            .with_deep_link_backend(p2::MemoryDeepLinkBackend::default())
-            .with_sysproxy_backend(p2::MemoryProxyBackend::default());
-        if let Ok(pipe) = std::env::var("GPUI_PROXY_SERVICE_PIPE") {
-            let pipe = pipe.trim().to_owned();
-            if !pipe.is_empty() {
-                actor_options = actor_options.with_service_pipe_name(pipe);
-            }
+    if let Ok(pipe) = std::env::var("GPUI_PROXY_SERVICE_PIPE") {
+        let pipe = pipe.trim().to_owned();
+        if !pipe.is_empty() {
+            actor_options = actor_options.with_service_pipe_name(pipe);
         }
-        match std::env::var("GPUI_PROXY_SERVICE_INSTALLED")
-            .ok()
-            .as_deref()
-        {
-            Some("1") => actor_options = actor_options.with_service_installed(true),
-            Some("0") => actor_options = actor_options.with_service_installed(false),
-            _ => {}
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            actor_options = actor_options.with_platform_exe_path(exe);
-        }
-        println!("APP_PLATFORM_BACKENDS_ISOLATED_MOCK");
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        actor_options = actor_options.with_platform_exe_path(exe);
     }
     let actor = AppActor::spawn(&runtime_handle, actor_options)?;
 
     let mut pipe_async_rx: Option<async_channel::Receiver<InstanceCommand>> = None;
-    let want_listener = !isolated_home || pipe_name_override.is_some();
-    if want_listener {
-        let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<InstanceCommand>(32);
-        let (async_tx, async_rx) = async_channel::bounded::<InstanceCommand>(32);
-        let spawn_res = pipe_server_options(pipe_name_override.as_deref())
-            .map_err(|err| err.to_string())
-            .and_then(|opts| {
-                std::thread::Builder::new()
-                    .name("deep-link-pipe-bridge".to_owned())
-                    .spawn(move || {
-                        while let Ok(command) = std_rx.recv() {
-                            if async_tx.send_blocking(command).is_err() {
-                                break;
-                            }
+    let mut command_server: Option<CommandServerHandle> = None;
+    let mut pipe_bridge_join: Option<std::thread::JoinHandle<()>> = None;
+    let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<InstanceCommand>(32);
+    let (async_tx, async_rx) = async_channel::bounded::<InstanceCommand>(32);
+    let spawn_res = pipe_server_options(pipe_name_override.as_deref())
+        .map_err(|err| err.to_string())
+        .and_then(|opts| {
+            let bridge = std::thread::Builder::new()
+                .name("deep-link-pipe-bridge".to_owned())
+                .spawn(move || {
+                    while let Ok(command) = std_rx.recv() {
+                        if async_tx.send_blocking(command).is_err() {
+                            break;
                         }
-                    })
-                    .map_err(|err| err.to_string())?;
-                spawn_command_listener(opts, std_tx).map_err(|err| err.to_string())
-            });
-        match spawn_res {
-            Ok(handle) => {
-                let _server: &'static CommandServerHandle = Box::leak(Box::new(handle));
-                pipe_async_rx = Some(async_rx);
+                    }
+                })
+                .map_err(|err| err.to_string())?;
+            match spawn_command_listener(opts, std_tx) {
+                Ok(handle) => Ok((handle, bridge)),
+                Err(err) => {
+                    drop(bridge);
+                    Err(err.to_string())
+                }
             }
-            Err(err) => {
-                eprintln!("DEEP_LINK_LISTENER_UNAVAILABLE pipe={pipe_name_override:?}: {err}")
-            }
+        });
+    match spawn_res {
+        Ok((handle, bridge)) => {
+            command_server = Some(handle);
+            pipe_bridge_join = Some(bridge);
+            pipe_async_rx = Some(async_rx);
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "single-instance pipe listener unavailable");
         }
     }
 
@@ -183,6 +223,7 @@ fn main() -> Result<()> {
     let close_to_tray = Arc::new(AtomicBool::new(true));
     let exit_done = Arc::new(AtomicBool::new(false));
     let shutdown_actor = actor.clone();
+    let pipe_async_rx_for_view = pipe_async_rx.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -235,14 +276,6 @@ fn main() -> Result<()> {
                         cx,
                     )
                 });
-                if isolated_home && let Ok(script) = std::env::var("GPUI_PROXY_ELEVATION_MOCK") {
-                    match tun::ScriptedElevationLauncher::from_script(&script) {
-                        Ok(launcher) => view.update(cx, |view, _| {
-                            view.set_elevation_launcher(Arc::new(launcher));
-                        }),
-                        Err(err) => eprintln!("ELEVATION_MOCK_SCRIPT_INVALID: {err}"),
-                    }
-                }
                 let view_weak = view.downgrade();
 
                 cx.on_action({
@@ -347,9 +380,17 @@ fn main() -> Result<()> {
                                     view.note_window_visibility_changed(shown, cx);
                                 });
                             }),
-                            UiEvent::ExitRequested => view_weak_events
-                                .update(cx, |view, cx| view.request_exit(false, cx))
-                                .map(|_| ()),
+                            UiEvent::ExitRequested => {
+                                let _ = window_handle.update(cx, |_, window, _| {
+                                    window::show_and_activate(window);
+                                });
+                                view_weak_events
+                                    .update(cx, |view, cx| {
+                                        view.note_window_visibility_changed(true, cx);
+                                        view.request_exit(false, cx);
+                                    })
+                                    .map(|_| ())
+                            }
                         };
                         if result.is_err() {
                             break;
@@ -378,33 +419,34 @@ fn main() -> Result<()> {
                 })
                 .detach();
 
-                if let Some(pipe_rx) = pipe_async_rx {
+                if let Some(pipe_rx) = pipe_async_rx_for_view {
                     let view_weak_pipe = view.downgrade();
                     let window_handle_pipe = window.window_handle();
                     cx.spawn(async move |cx| {
                         while let Ok(command) = pipe_rx.recv().await {
-                            let shown = match command {
+                            match command {
                                 InstanceCommand::ImportUrl { url } => {
+                                    let _ = window_handle_pipe.update(cx, |_, window, _| {
+                                        window::show_and_activate(window);
+                                    });
                                     let _ = view_weak_pipe.update(cx, |view, cx| {
+                                        view.note_window_visibility_changed(true, cx);
                                         view.request_external_import(&url, cx);
                                     });
-                                    true
                                 }
-                                InstanceCommand::ShowWindow => true,
+                                InstanceCommand::ShowWindow => {
+                                    let _ = window_handle_pipe.update(cx, |_, window, _| {
+                                        window::show_and_activate(window);
+                                    });
+                                    let _ = view_weak_pipe.update(cx, |view, cx| {
+                                        view.note_window_visibility_changed(true, cx);
+                                    });
+                                }
                                 InstanceCommand::Exit => {
                                     let _ = view_weak_pipe.update(cx, |view, cx| {
                                         view.request_exit(false, cx);
                                     });
-                                    false
                                 }
-                            };
-                            let _ = window_handle_pipe.update(cx, |_, window, _| {
-                                window::show_and_activate(window);
-                            });
-                            if shown {
-                                let _ = view_weak_pipe.update(cx, |view, cx| {
-                                    view.note_window_visibility_changed(true, cx);
-                                });
                             }
                         }
                     })
@@ -421,10 +463,19 @@ fn main() -> Result<()> {
             .detach_and_log_err(cx);
         });
 
+    if let Some(server) = command_server.take() {
+        server.stop();
+    }
+    drop(pipe_async_rx);
+    if let Some(bridge) = pipe_bridge_join.take() {
+        let _ = bridge.join();
+    }
+
     runtime
         .handle()
         .tokio_handle()
         .block_on(async move { shutdown_actor.shutdown().await.ok() });
     drop(runtime);
+    tracing::info!("gpui-proxy exited cleanly");
     Ok(())
 }

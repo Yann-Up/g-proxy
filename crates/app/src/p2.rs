@@ -1,10 +1,17 @@
+#[cfg(test)]
 use std::collections::{BTreeSet, HashMap};
 
-use gpui_proxy_app_service::{ConnectionEntry, LogLine, RuleEntry, RunValueEntry};
+#[cfg(test)]
+use gpui_proxy_app_service::RunValueEntry;
+use gpui_proxy_app_service::{ConnectionEntry, LogLine, RuleEntry};
+#[cfg(test)]
 use gpui_proxy_platform::autolaunch::AutoLaunchBackend;
+#[cfg(test)]
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
+#[cfg(test)]
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
 
+#[cfg(test)]
 const REG_SZ: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,50 +477,14 @@ fn decode_base64_flexible(input: &str) -> Option<Vec<u8>> {
 }
 
 fn extract_json_ps(json_text: &str) -> Option<String> {
-    let bytes = json_text.as_bytes();
-    for key in ["\"ps\"", "\"name\""] {
-        let mut search_from = 0usize;
-        while let Some(rel) = json_text[search_from..].find(key) {
-            let key_pos = search_from + rel + key.len();
-            let mut cursor = key_pos;
-            while cursor < bytes.len() && (bytes[cursor] as char).is_ascii_whitespace() {
-                cursor += 1;
+    let value: serde_json::Value =
+        serde_json::from_str(json_text.trim_start_matches('\u{feff}')).ok()?;
+    for key in ["ps", "name"] {
+        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
             }
-            if cursor >= bytes.len() || bytes[cursor] != b':' {
-                search_from = key_pos;
-                continue;
-            }
-            cursor += 1;
-            while cursor < bytes.len() && (bytes[cursor] as char).is_ascii_whitespace() {
-                cursor += 1;
-            }
-            if cursor >= bytes.len() || bytes[cursor] != b'"' {
-                search_from = cursor;
-                continue;
-            }
-            cursor += 1;
-            let mut value = String::new();
-            let mut escaped = false;
-            while cursor < bytes.len() {
-                let ch = bytes[cursor] as char;
-                if escaped {
-                    value.push(match ch {
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        other => other,
-                    });
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    return Some(value.trim().to_owned()).filter(|s| !s.is_empty());
-                } else {
-                    value.push(ch);
-                }
-                cursor += 1;
-            }
-            search_from = key_pos;
         }
     }
     None
@@ -575,7 +546,7 @@ pub(crate) fn preview_share_links(text: &str) -> ShareLinkPreview {
                     preview.skipped.push(ShareLinkSkipItem {
                         line: line_no,
                         scheme: scheme.clone(),
-                        reason: "vmess 内容不是有效的 Base64 文本".to_owned(),
+                        reason: "vmess 内容不是有效的 Base64/UTF-8 文本".to_owned(),
                     });
                     continue;
                 };
@@ -710,6 +681,32 @@ pub(crate) fn inspect_core_resources(
     }
 }
 
+pub(crate) fn pending_core_resource_status(
+    custom_core: Option<&std::path::Path>,
+    explicit_core: Option<&std::path::Path>,
+    app_home: &std::path::Path,
+) -> CoreResourceStatus {
+    let resolved_core = custom_core
+        .filter(|p| !p.as_os_str().is_empty())
+        .or(explicit_core)
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| app_home.join("core").join("mihomo.exe"));
+    CoreResourceStatus {
+        core_exists: false,
+        resolved_core,
+        source_label: "正在后台检查内核资源…",
+        core_bytes: 0,
+        geodata: ["geoip.metadb", "geosite.dat", "country.mmdb"]
+            .into_iter()
+            .map(|name| GeoResourceState {
+                name,
+                present: false,
+                bytes: 0,
+            })
+            .collect(),
+    }
+}
+
 pub(crate) fn log_snapshot_needs_ui_update(
     current: &gpui_proxy_app_service::LogSnapshot,
     next: &gpui_proxy_app_service::LogSnapshot,
@@ -740,11 +737,13 @@ pub(crate) fn log_drop_stats_text(
     )
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MemoryAutoLaunchBackend {
     entries: HashMap<String, RunValueEntry>,
 }
 
+#[cfg(test)]
 impl AutoLaunchBackend for MemoryAutoLaunchBackend {
     fn read_entry(&mut self, value_name: &str) -> anyhow::Result<Option<RunValueEntry>> {
         Ok(self.entries.get(value_name).cloned())
@@ -767,12 +766,14 @@ impl AutoLaunchBackend for MemoryAutoLaunchBackend {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MemoryDeepLinkBackend {
     keys: BTreeSet<String>,
     values: HashMap<(String, String), DeepLinkValue>,
 }
 
+#[cfg(test)]
 impl DeepLinkBackend for MemoryDeepLinkBackend {
     fn read_value(
         &mut self,
@@ -814,11 +815,13 @@ impl DeepLinkBackend for MemoryDeepLinkBackend {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MemoryProxyBackend {
     snapshot: ProxySnapshot,
 }
 
+#[cfg(test)]
 impl ProxyBackend for MemoryProxyBackend {
     fn read_snapshot(&mut self) -> anyhow::Result<ProxySnapshot> {
         Ok(self.snapshot.clone())

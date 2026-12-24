@@ -1,3 +1,5 @@
+> 2026-12-25 更新（M33）：下文早期验证记录中的 `GPUI_PROXY_HOME`（isolated_home）旁路单实例锁与内存 Mock 后端行为已移除。现在 `GPUI_PROXY_HOME` 只改变数据目录；生产与 debug 二进制始终使用真实系统代理/自启/深链后端并持有单实例锁。单元/集成测试通过 `cfg(test)` 内存后端与 `GPUI_PROXY_TEST_CORE` 指定测试内核运行，不在生产环境注入 Mock。生产二进制支持 `--exit` 与 `--show-window` 单实例命令，日志写入数据目录 `logs/app.log.*` 按天滚动。
+
 # Live Interface Verification (M6)
 
 ## Automated checks
