@@ -1124,8 +1124,19 @@ Invoke-TestCase 'ServiceQuery: fail-closed on query failure, empty path and unqu
     Assert-Equal $u (Resolve-ServiceExecutablePath ('"' + $u + '" --flag value')) 'quoted path with arguments resolves exact quoted path'
     Assert-Equal 'C:\tools\foo.exe\bar\svc.exe' (Resolve-ServiceExecutablePath 'C:\tools\foo.exe\bar\svc.exe') '.exe directory segment does not confuse unquoted boundary parser'
 
-    foreach ($badRaw in @('', '   ', $null, 'unavailable', 'relative-path\svc.exe', '"C:\unterminated.exe', 'C:\foo.exe bar\baz.exe')) {
-        Assert-True ([string]::IsNullOrWhiteSpace((Resolve-ServiceExecutablePath $badRaw))) "unparseable/ambiguous input returns null: '$badRaw'"
+    $uncPath = '\\server\svc share\bin\gpui-proxy-service.exe'
+    Assert-Equal $uncPath (Resolve-ServiceExecutablePath $uncPath) 'valid UNC path resolves'
+    Assert-Equal $uncPath (Resolve-ServiceExecutablePath ('"' + $uncPath + '" --arg')) 'quoted valid UNC path with args resolves'
+
+    $rootRel = '\Users\Jane Doe\AppData\Local\Programs\gpui-proxy\gpui-proxy-service.exe'
+    foreach ($badRaw in @(
+        '', '   ', $null, 'unavailable', 'relative-path\svc.exe', '"C:\unterminated.exe', 'C:\foo.exe bar\baz.exe',
+        'C:service.exe', 'C:gpui-proxy-service.exe', 'C:Users\Jane Doe\gpui-proxy-service.exe', 'd:dir\svc.exe',
+        '"C:service.exe"', '"C:dir\gpui-proxy-service.exe"',
+        '\gpui-proxy-service.exe', $rootRel, ('"' + $rootRel + '"'), '":\gpui-proxy-service.exe"',
+        '\\server', '\\server\', '\\?\C:\dir\gpui-proxy-service.exe', '\\.\pipe\x\gpui-proxy-service.exe', '\\\\share.exe'
+    )) {
+        Assert-True ([string]::IsNullOrWhiteSpace((Resolve-ServiceExecutablePath $badRaw))) "unparseable/ambiguous/non-fully-qualified input returns null: '$badRaw'"
     }
 
     # Simulate underlying config query throwing (type absent in test process so native call fails) -> QueryFailed=$true
@@ -1169,6 +1180,22 @@ Invoke-TestCase 'ServiceQuery: fail-closed on query failure, empty path and unqu
     Assert-Equal 64 $ns1.ExitCode 'SimulatedBinaryPath rejected outside TestMode'
     $ns2 = Invoke-ChildScript $serviceUninstallScript @('-Action', 'QueryService', '-SimulatedConfigQueryFail') -TimeoutSec 60
     Assert-Equal 64 $ns2.ExitCode 'SimulatedConfigQueryFail rejected outside TestMode'
+
+    # R2 regression: drive-relative and root-relative paths (quoted or not) must exit 2, even when cwd is another drive root.
+    $driveRelList = @(
+        'C:service.exe',
+        '"C:service.exe"',
+        'C:Users\Jane Doe\gpui-proxy-service.exe',
+        ('"' + 'C:Users\Jane Doe\gpui-proxy-service.exe' + '"'),
+        '\gpui-proxy-service.exe',
+        $rootRel,
+        ('"' + $rootRel + '"')
+    )
+    foreach ($rawP in $driveRelList) {
+        $rd = Invoke-ChildScript $serviceUninstallScript @('-Action', 'QueryService', '-TestMode', '-SimulatedBinaryPath', $rawP, '-InstallDir', $unsafeDir) -TimeoutSec 60 -WorkingDirectory 'D:\'
+        Assert-Equal 2 $rd.ExitCode "non-fully-qualified path must fail closed with exit 2 from D:\ cwd (got $($rd.ExitCode) for '$rawP': $($rd.StdOut) $($rd.StdErr))"
+        Assert-True ($rd.StdOut -notmatch 'SERVICE_QUERY present=true') "non-fully-qualified path must not print present=true ($rawP)"
+    }
 
     # NSIS install gate must not treat query failure (exit 2) or unsafe path (exit 4) as safe.
     $nsiRaw = Get-Content -LiteralPath $nsiScriptPath -Raw -Encoding UTF8

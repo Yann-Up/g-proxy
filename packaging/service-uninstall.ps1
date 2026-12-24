@@ -179,19 +179,24 @@ function Resolve-ServiceExecutablePath([string]$RawBinaryPath) {
     try {
         if ([string]::IsNullOrWhiteSpace($RawBinaryPath)) { return $null }
         $s = $RawBinaryPath.Trim()
+        $candidate = $null
         if ($s.StartsWith('"')) {
             $endQuote = $s.IndexOf('"', 1)
             if ($endQuote -lt 2) { return $null }
-            $p = $s.Substring(1, $endQuote - 1).Trim()
-            if ($p.Length -eq 0 -or $p.Contains('"')) { return $null }
-            if (-not [IO.Path]::IsPathRooted($p)) { return $null }
-            return $p
+            $candidate = $s.Substring(1, $endQuote - 1).Trim()
+        } else {
+            $bounds = @([regex]::Matches($s, '(?i)\.exe(?=\s|$)'))
+            if ($bounds.Count -ne 1) { return $null }
+            $candidate = $s.Substring(0, $bounds[0].Index + 4).Trim()
         }
-        $bounds = @([regex]::Matches($s, '(?i)\.exe(?=\s|$)'))
-        if ($bounds.Count -ne 1) { return $null }
-        $p = $s.Substring(0, $bounds[0].Index + 4).Trim()
-        if ($p.Length -eq 0 -or -not [IO.Path]::IsPathRooted($p)) { return $null }
-        return $p
+        if ([string]::IsNullOrWhiteSpace($candidate) -or $candidate.Contains('"')) { return $null }
+
+        $fqPattern = '^(?:(?:[A-Za-z]:[\\/])|(?:\\\\[^\\/\s"]+\\[^\\/"]+[\\/]))[^"]+$'
+        if ($candidate -notmatch $fqPattern) { return $null }
+        if ($candidate.StartsWith('\\?\') -or $candidate.StartsWith('\\.\')) { return $null }
+        $full = [IO.Path]::GetFullPath($candidate)
+        if ([string]::IsNullOrWhiteSpace($full) -or $full -notmatch $fqPattern) { return $null }
+        return $full
     } catch {
         return $null
     }
