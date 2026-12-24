@@ -594,6 +594,23 @@ pub fn write_new_immutable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommittedMetadataHost {
+    #[default]
+    Local,
+    Service,
+}
+
+pub fn reconcile_committed_metadata_for_host(
+    paths: &AppPaths,
+    host: CommittedMetadataHost,
+) -> Result<bool, RuntimeError> {
+    match host {
+        CommittedMetadataHost::Local => reconcile_committed_metadata(paths),
+        CommittedMetadataHost::Service => Ok(false),
+    }
+}
+
 /// Replays committed kernel settings and profile/revision metadata after a crash between Commit
 /// and settings/profiles updates (design §5.4 step 5). Non-kernel preferences are preserved.
 pub fn reconcile_committed_metadata(paths: &AppPaths) -> Result<bool, RuntimeError> {

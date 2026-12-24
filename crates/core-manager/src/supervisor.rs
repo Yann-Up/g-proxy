@@ -21,13 +21,14 @@ use crate::logs::{
 };
 use crate::merge::{generate_semantic_candidate, inject_host_runtime};
 use crate::paths::{AppPaths, canonical_or_absolute};
-use crate::ports::{MAX_PORT_ATTEMPTS_LIMIT, select_port_pair};
+use crate::ports::{MAX_PORT_ATTEMPTS_LIMIT, next_free_port, select_port_pair};
 use crate::profile::ProfileStore;
 use crate::service::ProfileService;
 use crate::settings::{AppSettings, CoreSettingsSnapshot, SettingsStore};
 use crate::subscription::ParseLimits;
 use crate::transaction::{
-    OperationStatus, PendingOperation, RuntimeStore, reconcile_committed_metadata,
+    CommittedMetadataHost, OperationStatus, PendingOperation, RuntimeStore,
+    reconcile_committed_metadata,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -140,6 +141,8 @@ pub struct SupervisorOptions {
     pub log_max_file_bytes: u64,
     pub log_max_backups: usize,
     pub hot_reload: bool,
+    pub metadata_host: CommittedMetadataHost,
+    pub reconcile_local_metadata_on_init: bool,
     pub fault_hooks: Arc<SupervisorFaultHooks>,
 }
 
@@ -182,8 +185,20 @@ impl SupervisorOptions {
             log_max_file_bytes: DEFAULT_CORE_LOG_MAX_BYTES,
             log_max_backups: DEFAULT_CORE_LOG_BACKUPS,
             hot_reload: true,
+            metadata_host: CommittedMetadataHost::Local,
+            reconcile_local_metadata_on_init: true,
             fault_hooks: Arc::new(SupervisorFaultHooks::default()),
         }
+    }
+
+    pub fn with_metadata_host(mut self, host: CommittedMetadataHost) -> Self {
+        self.metadata_host = host;
+        self
+    }
+
+    pub fn with_reconcile_local_metadata_on_init(mut self, enabled: bool) -> Self {
+        self.reconcile_local_metadata_on_init = enabled;
+        self
     }
 
     pub fn with_auto_restart(mut self, enabled: bool) -> Self {
@@ -352,7 +367,11 @@ impl CoreSupervisor {
             .core_settings_snapshot()
             .validate()
             .map_err(ConfigError::InvalidSettings)?;
-        reconcile_committed_metadata(&paths)?;
+        if options.metadata_host == CommittedMetadataHost::Local
+            && options.reconcile_local_metadata_on_init
+        {
+            reconcile_committed_metadata(&paths)?;
+        }
 
         let runtime_store = RuntimeStore::from_paths(paths.clone());
         let state = runtime_store.load_state()?;
@@ -384,6 +403,7 @@ impl CoreSupervisor {
             desired_running: false,
             logs_slot: logs_slot.clone(),
             settings_slot: settings_slot.clone(),
+            active_cancel: active_cancel.clone(),
         };
 
         let task = tokio::spawn(run_actor(inner));
@@ -733,6 +753,21 @@ struct SupervisorInner {
     desired_running: bool,
     logs_slot: Arc<Mutex<Option<LogBuffer>>>,
     settings_slot: Arc<RwLock<CoreSettingsSnapshot>>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+fn ensure_status_running_generation(
+    status: &Arc<RwLock<CoreStatus>>,
+    expected: Uuid,
+) -> Result<(), SupervisorError> {
+    let guard = status.read().unwrap_or_else(|e| e.into_inner());
+    let expected_str = expected.to_string();
+    match &guard.state {
+        CoreState::Running { core_generation } if core_generation == &expected_str => Ok(()),
+        _ => Err(SupervisorError::Unhealthy {
+            detail: "core_generation changed during control request".to_string(),
+        }),
+    }
 }
 
 enum LoopEvent {
@@ -830,6 +865,7 @@ impl SupervisorInner {
                     // Candidate apply replaces pending via begin_applying; never pre-clear LKG pending.
                     self.run_candidate(input, cancel).await
                 };
+                let result = self.settle_lifecycle_result(result);
                 let _ = reply.send(result);
                 false
             }
@@ -840,6 +876,7 @@ impl SupervisorInner {
             } => {
                 self.desired_running = true;
                 let result = self.run_candidate(input, cancel).await;
+                let result = self.settle_lifecycle_result(result);
                 let _ = reply.send(result);
                 false
             }
@@ -854,6 +891,7 @@ impl SupervisorInner {
                     }
                     Err(err) => Err(err),
                 };
+                let result = self.settle_lifecycle_result(result);
                 let _ = reply.send(result);
                 false
             }
@@ -862,6 +900,7 @@ impl SupervisorInner {
                 // Preserve pending recovery_error throughout manual recovery until verified success.
                 let result = self.restart_or_bootstrap(cancel).await;
                 let result = self.finalize_manual_recovery(result);
+                let result = self.settle_lifecycle_result(result);
                 let _ = reply.send(result);
                 false
             }
@@ -903,8 +942,7 @@ impl SupervisorInner {
                 timeout_ms,
                 reply,
             } => {
-                let result = self.do_delay_test(&name, &test_url, timeout_ms).await;
-                let _ = reply.send(result);
+                self.spawn_delay_test(name, test_url, timeout_ms, reply);
                 false
             }
             ActorCommand::GroupDelayTest {
@@ -913,11 +951,142 @@ impl SupervisorInner {
                 timeout_ms,
                 reply,
             } => {
-                let result = self.do_group_delay(&group, &test_url, timeout_ms).await;
-                let _ = reply.send(result);
+                self.spawn_group_delay_test(group, test_url, timeout_ms, reply);
                 false
             }
         }
+    }
+
+    fn settle_lifecycle_result(
+        &mut self,
+        result: Result<CoreStatus, SupervisorError>,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let state = self.read_status().state;
+        let in_progress = matches!(
+            state,
+            CoreState::Starting { .. } | CoreState::Restarting { .. }
+        );
+        if result.is_err() && (in_progress || matches!(result, Err(SupervisorError::Cancelled))) {
+            self.restore_status_after_cancel();
+        }
+        result
+    }
+
+    fn restore_status_after_cancel(&mut self) {
+        self.desired_running = false;
+        let state = self.runtime_store.load_state().ok();
+        let pending_error = state
+            .as_ref()
+            .and_then(|s| s.pending.as_ref())
+            .and_then(|p| p.recovery_error.as_ref())
+            .is_some();
+        if pending_error || !self.failed_cleanup.is_empty() {
+            self.update_status(|s| {
+                s.state = CoreState::Crashed {
+                    last_core_generation: s.last_core_generation.clone(),
+                };
+                s.desired_running = false;
+                s.pid = None;
+            });
+            return;
+        }
+        let active_gen = state.and_then(|s| s.active_config_generation);
+        self.update_status(|s| {
+            s.state = CoreState::Stopped;
+            s.desired_running = false;
+            s.pid = None;
+            s.active_config_generation = active_gen;
+            s.last_error = None;
+        });
+    }
+
+    fn register_lifecycle_cancel(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        let mut slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+        *slot = Some(token.clone());
+        token
+    }
+
+    fn delay_cancel_token(&self) -> CancellationToken {
+        let slot = self.active_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_ref().map(|t| t.child_token()).unwrap_or_default()
+    }
+
+    fn spawn_delay_test(
+        &self,
+        name: String,
+        test_url: String,
+        timeout_ms: u32,
+        reply: oneshot::Sender<Result<DelayOutcome, SupervisorError>>,
+    ) {
+        if !matches!(self.read_status().state, CoreState::Running { .. }) {
+            let _ = reply.send(Err(SupervisorError::NotRunning));
+            return;
+        }
+        let Some(inst) = self.running.as_ref() else {
+            let _ = reply.send(Err(SupervisorError::NotRunning));
+            return;
+        };
+        let client = inst.client.clone();
+        let expected_gen = inst.core_generation;
+        let status = self.status.clone();
+        let cancel = self.delay_cancel_token();
+        tokio::spawn(async move {
+            let fetched = tokio::select! {
+                _ = cancel.cancelled() => Err(SupervisorError::Cancelled),
+                res = client.node_delay(&name, &test_url, timeout_ms) => {
+                    res.map_err(SupervisorError::Api)
+                }
+            };
+            let result = match fetched {
+                Ok(delay_ms) => {
+                    ensure_status_running_generation(&status, expected_gen).map(|()| DelayOutcome {
+                        core_generation: expected_gen,
+                        delay_ms,
+                        usable: delay_ms != 0 && delay_ms < timeout_ms,
+                    })
+                }
+                Err(err) => Err(err),
+            };
+            let _ = reply.send(result);
+        });
+    }
+
+    fn spawn_group_delay_test(
+        &self,
+        group: String,
+        test_url: String,
+        timeout_ms: u32,
+        reply: oneshot::Sender<Result<BTreeMap<String, u32>, SupervisorError>>,
+    ) {
+        if !matches!(self.read_status().state, CoreState::Running { .. }) {
+            let _ = reply.send(Err(SupervisorError::NotRunning));
+            return;
+        }
+        let Some(inst) = self.running.as_ref() else {
+            let _ = reply.send(Err(SupervisorError::NotRunning));
+            return;
+        };
+        let client = inst.client.clone();
+        let expected_gen = inst.core_generation;
+        let status = self.status.clone();
+        let cancel = self.delay_cancel_token();
+        tokio::spawn(async move {
+            let fetched = tokio::select! {
+                _ = cancel.cancelled() => Err(SupervisorError::Cancelled),
+                res = client.group_delay(&group, &test_url, timeout_ms) => {
+                    res.map_err(SupervisorError::Api)
+                }
+            };
+            let result = match fetched {
+                Ok(map) => ensure_status_running_generation(&status, expected_gen).map(|()| map),
+                Err(err) => Err(err),
+            };
+            let _ = reply.send(result);
+        });
     }
 
     fn finalize_successful_restart_pending(&self) {
@@ -995,42 +1164,6 @@ impl SupervisorInner {
             core_generation: expected_gen,
             proxies,
         })
-    }
-
-    async fn do_delay_test(
-        &self,
-        name: &str,
-        test_url: &str,
-        timeout_ms: u32,
-    ) -> Result<DelayOutcome, SupervisorError> {
-        let inst = self.running.as_ref().ok_or(SupervisorError::NotRunning)?;
-        if !matches!(self.read_status().state, CoreState::Running { .. }) {
-            return Err(SupervisorError::NotRunning);
-        }
-        let expected_gen = inst.core_generation;
-        let delay = inst.client.node_delay(name, test_url, timeout_ms).await?;
-        self.ensure_running_generation(expected_gen).await?;
-        Ok(DelayOutcome {
-            core_generation: expected_gen,
-            delay_ms: delay,
-            usable: delay != 0 && delay < timeout_ms,
-        })
-    }
-
-    async fn do_group_delay(
-        &self,
-        group: &str,
-        test_url: &str,
-        timeout_ms: u32,
-    ) -> Result<BTreeMap<String, u32>, SupervisorError> {
-        let inst = self.running.as_ref().ok_or(SupervisorError::NotRunning)?;
-        if !matches!(self.read_status().state, CoreState::Running { .. }) {
-            return Err(SupervisorError::NotRunning);
-        }
-        let expected_gen = inst.core_generation;
-        let map = inst.client.group_delay(group, test_url, timeout_ms).await?;
-        self.ensure_running_generation(expected_gen).await?;
-        Ok(map)
     }
 
     async fn ensure_running_generation(&self, expected: Uuid) -> Result<(), SupervisorError> {
@@ -1232,7 +1365,11 @@ impl SupervisorInner {
         } else {
             let mut excluded = HashSet::new();
             excluded.insert(running_mixed);
-            crate::ports::next_free_port(input.settings.mixed_port.max(1024), ctrl_port, &excluded)
+            next_free_port(input.settings.mixed_port.max(1024), ctrl_port, &excluded).map_err(
+                |e| SupervisorError::NoAvailablePort {
+                    detail: e.to_string(),
+                },
+            )?
         };
         let mut attempt_settings = input.settings.clone();
         attempt_settings.mixed_port = mixed_port;
@@ -1657,13 +1794,29 @@ impl SupervisorInner {
                     OperationStatus::Failed,
                     None,
                 );
+                self.restore_status_after_cancel();
                 return Err(SupervisorError::Cancelled);
             }
-            let (mixed_port, ctrl_port) = select_port_pair(
+            let (mixed_port, ctrl_port) = match select_port_pair(
                 input.settings.mixed_port,
                 input.settings.controller_port,
                 &failed_ports,
-            );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let msg = format!("port selection failed: {e}");
+                    if let Ok(st) = self.runtime_store.load_state()
+                        && let Some(p) = st.pending
+                    {
+                        let _ = self
+                            .runtime_store
+                            .set_recovery_error(&p.config_generation, &msg);
+                    }
+                    self.desired_running = false;
+                    self.mark_crashed(last_core_gen, &msg);
+                    return Err(SupervisorError::NoAvailablePort { detail: msg });
+                }
+            };
             let mut attempt_settings = input.settings.clone();
             attempt_settings.mixed_port = mixed_port;
             attempt_settings.controller_port = ctrl_port;
@@ -1741,6 +1894,7 @@ impl SupervisorInner {
                                 OperationStatus::Failed,
                                 Some("start cancelled after spawn".to_string()),
                             );
+                            self.restore_status_after_cancel();
                             return Err(SupervisorError::Cancelled);
                         }
                         self.failed_cleanup.push(inst);
@@ -1798,6 +1952,7 @@ impl SupervisorInner {
                             OperationStatus::Failed,
                             None,
                         );
+                        self.restore_status_after_cancel();
                         return Err(SupervisorError::Cancelled);
                     }
                     if err.retryable_port && attempt + 1 < max_attempts {
@@ -1816,6 +1971,7 @@ impl SupervisorInner {
                                     OperationStatus::Failed,
                                     None,
                                 );
+                                self.restore_status_after_cancel();
                                 return Err(SupervisorError::Cancelled);
                             }
                         }
@@ -1978,13 +2134,20 @@ impl SupervisorInner {
         let mut last_detail = String::from("committed active start failed");
         let mut last_core_gen = Uuid::new_v4();
         let mut last_gen_for_recovery = active_gen.clone();
+        let mut pending_op: Option<(String, String)> = None;
 
         for attempt in 0..max_attempts {
             if cancel.is_cancelled() {
-                return Err(SupervisorError::Cancelled);
+                return Err(self.cancel_restart_cleanup(&mut pending_op));
             }
             let (mixed_port, ctrl_port) =
-                select_port_pair(requested_mixed, requested_ctrl, &failed_ports);
+                match select_port_pair(requested_mixed, requested_ctrl, &failed_ports) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        last_detail = format!("port selection failed: {e}");
+                        break;
+                    }
+                };
             let ports_unchanged = mixed_port == requested_mixed && ctrl_port == requested_ctrl;
 
             let (gen_for_spawn, final_path, is_new_config) = if ports_unchanged {
@@ -2000,8 +2163,9 @@ impl SupervisorInner {
                     .runtime_store
                     .prepare_generation_files(&semantic, &final_bytes)?;
                 // Port-only recovery preserves all prior committed identity metadata.
+                let port_op_id = Uuid::new_v4().to_string();
                 let pending = PendingOperation {
-                    operation_id: Uuid::new_v4().to_string(),
+                    operation_id: port_op_id.clone(),
                     op_seq: meta.as_ref().map(|m| m.op_seq).unwrap_or(1),
                     config_generation: new_gen.clone(),
                     previous_active: Some(active_gen.clone()),
@@ -2019,6 +2183,7 @@ impl SupervisorInner {
                     recovery_error: None,
                 };
                 self.runtime_store.begin_applying(pending)?;
+                pending_op = Some((port_op_id, new_gen.clone()));
                 (new_gen, path, true)
             };
 
@@ -2061,6 +2226,18 @@ impl SupervisorInner {
                 .await
             {
                 Ok(mut inst) => {
+                    if cancel.is_cancelled() {
+                        let clean = self.cleanup_failed_spawn(inst).await;
+                        if !clean || !self.failed_cleanup.is_empty() {
+                            let msg =
+                                "cancelled restart candidate cleanup was unconfirmed".to_string();
+                            let _ = self.runtime_store.set_recovery_error(&gen_for_spawn, &msg);
+                            self.desired_running = false;
+                            self.mark_crashed(core_gen, &msg);
+                            return Err(SupervisorError::Crashed { detail: msg });
+                        }
+                        return Err(self.cancel_restart_cleanup(&mut pending_op));
+                    }
                     inst.mixed_port = mixed_port;
                     inst.controller_port = ctrl_port;
                     if is_new_config {
@@ -2113,14 +2290,16 @@ impl SupervisorInner {
                         break;
                     }
                     if err.cancelled || cancel.is_cancelled() {
-                        return Err(SupervisorError::Cancelled);
+                        return Err(self.cancel_restart_cleanup(&mut pending_op));
                     }
                     if err.retryable_port && attempt + 1 < max_attempts {
                         failed_ports.insert(mixed_port);
                         failed_ports.insert(ctrl_port);
                         tokio::select! {
                             _ = sleep(self.options.readiness_interval.min(Duration::from_millis(500))) => {}
-                            _ = cancel.cancelled() => return Err(SupervisorError::Cancelled),
+                            _ = cancel.cancelled() => {
+                                return Err(self.cancel_restart_cleanup(&mut pending_op));
+                            }
                         }
                         continue;
                     }
@@ -2566,6 +2745,22 @@ impl SupervisorInner {
         }
     }
 
+    fn cancel_restart_cleanup(
+        &mut self,
+        pending_op: &mut Option<(String, String)>,
+    ) -> SupervisorError {
+        if let Some((op_id, cfg_gen)) = pending_op.take() {
+            let _ = self.runtime_store.finish_without_commit(
+                &op_id,
+                Some(&cfg_gen),
+                OperationStatus::Failed,
+                Some("restart cancelled".to_string()),
+            );
+        }
+        self.restore_status_after_cancel();
+        SupervisorError::Cancelled
+    }
+
     async fn cleanup_failed_spawn(&mut self, mut inst: RunningInstance) -> bool {
         if self.kill_and_wait_checked(&mut inst).await.is_ok() {
             self.drop_waited_instance(inst);
@@ -2577,6 +2772,20 @@ impl SupervisorInner {
     }
 
     fn apply_post_commit_metadata(&self, meta: PostCommitMeta<'_>) {
+        if self.options.metadata_host == CommittedMetadataHost::Service {
+            if let Some(pw) = meta
+                .prune_warning
+                .as_ref()
+                .map(|w| redact_for_error(w, &self.local_secret))
+            {
+                self.update_status(|s| {
+                    s.last_error = Some(format!(
+                        "configuration committed; maintenance warning: {pw}"
+                    ));
+                });
+            }
+            return;
+        }
         let mut first_err: Option<String> = None;
         if let Err(e) =
             self.persist_committed_settings(meta.snapshot, meta.actual_mixed, meta.actual_ctrl)
@@ -2705,8 +2914,13 @@ impl SupervisorInner {
             return false;
         }
 
+        let cancel = self.register_lifecycle_cancel();
         let mut attempt: u32 = 1;
         loop {
+            if cancel.is_cancelled() || !self.desired_running {
+                self.restore_status_after_cancel();
+                return false;
+            }
             let now = Instant::now();
             self.restart_times
                 .retain(|t| now.saturating_duration_since(*t) < MAX_RESTART_WINDOW);
@@ -2726,6 +2940,7 @@ impl SupervisorInner {
                     core_generation: old_str.clone(),
                     attempt,
                 };
+                s.desired_running = true;
             });
             self.emit(old_gen, CoreRuntimeEventKind::Restarting { attempt });
 
@@ -2743,6 +2958,11 @@ impl SupervisorInner {
                     break;
                 }
                 tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        self.restore_status_after_cancel();
+                        return false;
+                    }
                     _ = sleep(remaining) => break,
                     cmd = self.cmd_rx.recv() => {
                         match cmd {
@@ -2754,8 +2974,11 @@ impl SupervisorInner {
                             }
                             Some(ActorCommand::Shutdown { reply }) => {
                                 self.desired_running = false;
+                                let stop_res = self.stop_running_internal().await;
                                 let status = self.update_status(|s| {
-                                    s.state = CoreState::Stopped;
+                                    if stop_res.is_ok() {
+                                        s.state = CoreState::Stopped;
+                                    }
                                     s.desired_running = false;
                                     s.pid = None;
                                 });
@@ -2788,21 +3011,41 @@ impl SupervisorInner {
             }
 
             if let Some(cmd) = interrupted_cmd {
+                // A user lifecycle command supersedes auto-restart of the exited generation.
                 let shutdown = self.handle_command(cmd).await;
-                if shutdown {
-                    return true;
-                }
-                if self.running.is_some() {
-                    return false;
-                }
-                attempt = attempt.saturating_add(1);
-                continue;
+                return shutdown;
             }
 
-            let cancel = CancellationToken::new();
-            match self.restart_committed_active(cancel).await {
+            if cancel.is_cancelled() || !self.desired_running {
+                self.restore_status_after_cancel();
+                return false;
+            }
+
+            match self.restart_committed_active(cancel.clone()).await {
                 Ok(_) => return false,
-                Err(_) => {
+                Err(SupervisorError::Cancelled) => {
+                    self.restore_status_after_cancel();
+                    return false;
+                }
+                Err(err) => {
+                    if cancel.is_cancelled()
+                        || !self.desired_running
+                        || matches!(self.read_status().state, CoreState::Crashed { .. })
+                    {
+                        // mark_crashed inside restart_committed_active (or explicit cancellation)
+                        // must never be followed by further automatic restart rounds.
+                        return false;
+                    }
+                    if let Ok(state) = self.runtime_store.load_state()
+                        && (state.active_config_generation.is_none()
+                            || state
+                                .pending
+                                .as_ref()
+                                .is_some_and(|p| p.recovery_error.is_some()))
+                    {
+                        self.mark_crashed(old_gen, &err.to_string());
+                        return false;
+                    }
                     attempt = attempt.saturating_add(1);
                     continue;
                 }
