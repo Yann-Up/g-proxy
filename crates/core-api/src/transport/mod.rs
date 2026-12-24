@@ -3,7 +3,10 @@ use std::future::Future;
 use std::path::Path;
 
 use crate::error::ApiError;
-use crate::types::{ProxiesResponse, RulesResponse, RuntimeConfigs, VersionInfo};
+use crate::types::{
+    ConnectionsResponse, ProxiesResponse, ProxyProvidersResponse, RulesResponse, RuntimeConfigs,
+    VersionInfo,
+};
 
 pub mod local;
 
@@ -38,4 +41,18 @@ pub trait Transport: Clone + Send + Sync + 'static {
         test_url: &str,
         timeout_ms: u32,
     ) -> impl Future<Output = Result<BTreeMap<String, u32>, ApiError>> + Send;
+    fn connections(&self) -> impl Future<Output = Result<ConnectionsResponse, ApiError>> + Send;
+    fn close_connection(&self, id: &str) -> impl Future<Output = Result<(), ApiError>> + Send;
+    fn close_all_connections(&self) -> impl Future<Output = Result<(), ApiError>> + Send;
+    fn proxy_providers(
+        &self,
+    ) -> impl Future<Output = Result<ProxyProvidersResponse, ApiError>> + Send;
+    fn update_proxy_provider(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send;
+    fn proxy_provider_healthcheck(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send;
 }
