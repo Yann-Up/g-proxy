@@ -177,31 +177,133 @@ impl<'de> Visitor<'de> for NoDupValueVisitor {
     }
 }
 
-pub(crate) fn extract_command_type_from_prefix(bytes: &[u8]) -> Option<String> {
-    struct TypeVisitor<'a>(&'a mut Option<String>);
-    impl<'de> Visitor<'de> for TypeVisitor<'_> {
-        type Value = ();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrefixCheck {
+    Complete(String),
+    NeedMore,
+    Invalid(&'static str),
+}
 
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("JSON object with a string 'type' field")
-        }
+fn skip_json_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
 
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "type" {
-                    let value = map.next_value::<String>()?;
-                    *self.0 = Some(value);
-                    return Ok(());
-                }
-                let _: serde::de::IgnoredAny = map.next_value()?;
-            }
-            Ok(())
+fn expect_lit(
+    b: &[u8],
+    i: &mut usize,
+    lit: &[u8],
+    reason: &'static str,
+) -> Result<(), PrefixCheck> {
+    let rem = b.len().saturating_sub(*i);
+    let n = rem.min(lit.len());
+    for k in 0..n {
+        if b[*i + k] != lit[k] {
+            return Err(PrefixCheck::Invalid(reason));
         }
     }
-    let mut found = None;
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    let _ = de.deserialize_map(TypeVisitor(&mut found));
-    found
+    if rem < lit.len() {
+        return Err(PrefixCheck::NeedMore);
+    }
+    *i += lit.len();
+    Ok(())
+}
+
+fn read_prefix_string(
+    b: &[u8],
+    i: &mut usize,
+    max_bytes: usize,
+    reason: &'static str,
+) -> Result<Vec<u8>, PrefixCheck> {
+    match b.get(*i) {
+        None => return Err(PrefixCheck::NeedMore),
+        Some(b'"') => *i += 1,
+        Some(_) => return Err(PrefixCheck::Invalid(reason)),
+    }
+    let start = *i;
+    while *i < b.len() {
+        let ch = b[*i];
+        if ch == b'"' {
+            let out = b[start..*i].to_vec();
+            *i += 1;
+            return Ok(out);
+        }
+        if ch == b'\\' || ch < 0x20 {
+            return Err(PrefixCheck::Invalid(reason));
+        }
+        *i += 1;
+        if *i - start > max_bytes {
+            return Err(PrefixCheck::Invalid(reason));
+        }
+    }
+    Err(PrefixCheck::NeedMore)
+}
+
+fn canonical_prefix_inner(b: &[u8]) -> Result<String, PrefixCheck> {
+    let mut i = 0usize;
+    skip_json_ws(b, &mut i);
+    expect_lit(
+        b,
+        &mut i,
+        b"{",
+        "request frame must start with a JSON object",
+    )?;
+    skip_json_ws(b, &mut i);
+    expect_lit(
+        b,
+        &mut i,
+        b"\"request_id\"",
+        "first request field must be literal 'request_id' before command fields",
+    )?;
+    skip_json_ws(b, &mut i);
+    expect_lit(b, &mut i, b":", "expected ':' after 'request_id'")?;
+    skip_json_ws(b, &mut i);
+    read_prefix_string(
+        b,
+        &mut i,
+        128,
+        "request_id value must be a string of at most 128 bytes",
+    )?;
+    skip_json_ws(b, &mut i);
+    expect_lit(
+        b,
+        &mut i,
+        b",",
+        "expected ',' after request_id and then second field 'type'",
+    )?;
+    skip_json_ws(b, &mut i);
+    expect_lit(
+        b,
+        &mut i,
+        b"\"type\"",
+        "second request field must be literal 'type' before all command fields",
+    )?;
+    skip_json_ws(b, &mut i);
+    expect_lit(b, &mut i, b":", "expected ':' after 'type'")?;
+    skip_json_ws(b, &mut i);
+    let ty_bytes = read_prefix_string(
+        b,
+        &mut i,
+        64,
+        "type tag must be an unescaped string of at most 64 bytes",
+    )?;
+    if !ty_bytes
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    {
+        return Err(PrefixCheck::Invalid(
+            "type tag must contain only ASCII alphanumeric or '_' characters",
+        ));
+    }
+    String::from_utf8(ty_bytes).map_err(|_| PrefixCheck::Invalid("type tag must be valid ASCII"))
+}
+
+pub(crate) fn check_canonical_prefix(bytes: &[u8]) -> PrefixCheck {
+    match canonical_prefix_inner(bytes) {
+        Ok(ty) => PrefixCheck::Complete(ty),
+        Err(reason) => reason,
+    }
 }
 
 #[cfg(test)]
@@ -209,20 +311,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_type_from_full_and_truncated_objects() {
-        let full = br#"{"request_id":"x","type":"start_core","semantic_yaml":"..."}"#;
+    fn canonical_prefix_handles_whitespace_partial_and_reordered_inputs() {
+        let full = b" \r\n\t { \"request_id\" : \"abc-123\" ,\n \"type\" : \"start_core\" , \"semantic_yaml\":\"x\"}";
         assert_eq!(
-            extract_command_type_from_prefix(full).as_deref(),
-            Some("start_core")
+            check_canonical_prefix(full),
+            PrefixCheck::Complete("start_core".to_string())
         );
-        let truncated = br#"{"request_id":"x","type":"apply_config","semantic_yaml":"unfinished"#;
+        let needle = b"\"start_core\"";
+        let type_done = full
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap()
+            + needle.len();
+        for cut in 0..type_done {
+            match check_canonical_prefix(&full[..cut]) {
+                PrefixCheck::NeedMore => {}
+                other => panic!("expected NeedMore at cut {cut}, got {other:?}"),
+            }
+        }
+        for cut in type_done..=full.len() {
+            assert_eq!(
+                check_canonical_prefix(&full[..cut]),
+                PrefixCheck::Complete("start_core".to_string()),
+                "expected Complete at cut {cut}"
+            );
+        }
+        assert!(matches!(
+            check_canonical_prefix(b"{\"type\":\"start_core\",\"request_id\":\"abc\"}"),
+            PrefixCheck::Invalid(_)
+        ));
+        assert!(matches!(
+            check_canonical_prefix(
+                b"{\"request_id\":\"abc\",\"semantic_yaml\":\"x\",\"type\":\"start_core\"}"
+            ),
+            PrefixCheck::Invalid(_)
+        ));
         assert_eq!(
-            extract_command_type_from_prefix(truncated).as_deref(),
-            Some("apply_config")
-        );
-        assert_eq!(
-            extract_command_type_from_prefix(br#"{"request_id":"x","type":"st"#),
-            None
+            check_canonical_prefix(b"{\"request_id\":\"abc\",\"type\":\"stop_core\"}"),
+            PrefixCheck::Complete("stop_core".to_string())
         );
     }
 }

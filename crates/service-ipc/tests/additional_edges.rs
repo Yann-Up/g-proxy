@@ -1,3 +1,4 @@
+mod common;
 use serde_json::{Value, json};
 use service_ipc::*;
 use uuid::Uuid;
@@ -25,7 +26,7 @@ fn every_command_variant_rejects_unknown_extra_fields() {
     for base in bases {
         let mut valid = base.clone();
         let type_str = valid.get("type").unwrap().as_str().unwrap().to_string();
-        let raw_ok = serde_json::to_vec(&valid).unwrap();
+        let raw_ok = common::canonical_json_bytes(&valid);
         assert!(
             decode_request_payload(&raw_ok).is_ok(),
             "{type_str} should decode: {base}"
@@ -35,7 +36,7 @@ fn every_command_variant_rejects_unknown_extra_fields() {
             .unwrap()
             .insert("unexpected_extra_field".to_string(), json!(123));
         assert!(
-            decode_request_payload(&serde_json::to_vec(&valid).unwrap()).is_err(),
+            decode_request_payload(&common::canonical_json_bytes(&valid)).is_err(),
             "{type_str} accepted unknown field"
         );
 
@@ -46,7 +47,7 @@ fn every_command_variant_rejects_unknown_extra_fields() {
                 .unwrap()
                 .insert(forbidden.to_string(), json!("C:\\bad.exe"));
             assert!(
-                decode_request_payload(&serde_json::to_vec(&with_forbidden).unwrap()).is_err(),
+                decode_request_payload(&common::canonical_json_bytes(&with_forbidden)).is_err(),
                 "{type_str} accepted {forbidden}"
             );
         }

@@ -4,6 +4,12 @@
 //! - Configuration requests (`start_core` / `apply_config`): full JSON frame at most 32 MiB,
 //!   and `semantic_yaml` raw UTF-8 bytes checked separately against 5 MiB.
 //! - Length prefixes are validated before any payload allocation.
+//!
+//! Canonical request field order: request payloads MUST be JSON objects whose first two members
+//! are `"request_id"` and `"type"` (in that order, before any command-specific fields); optional
+//! JSON whitespace is allowed around tokens. All request decoders enforce this order so the
+//! 64 KiB normal vs 32 MiB config class is known before large allocations; violations return
+//! `FrameError::NonCanonicalFieldOrder` rather than silently applying a guessed size class.
 
 use std::fmt;
 use std::io;
@@ -33,6 +39,7 @@ pub enum FrameError {
         limit: usize,
     },
     InvalidLengthPrefix,
+    NonCanonicalFieldOrder(&'static str),
     LengthMismatch {
         declared: usize,
         actual: usize,
@@ -70,6 +77,9 @@ impl fmt::Display for FrameError {
                 write!(f, "IPC frame of {size} bytes exceeds {limit} byte limit")
             }
             Self::InvalidLengthPrefix => f.write_str("invalid 4-byte little-endian length prefix"),
+            Self::NonCanonicalFieldOrder(reason) => {
+                write!(f, "non-canonical request field order: {reason}")
+            }
             Self::LengthMismatch { declared, actual } => write!(
                 f,
                 "frame length mismatch: prefix declares {declared} bytes, buffer holds {actual}"
@@ -224,7 +234,18 @@ pub fn decode_request_payload(payload: &[u8]) -> Result<ServiceRequest, FrameErr
     if payload.is_empty() {
         return Err(FrameError::EmptyFrame);
     }
-    let limit = payload_frame_limit(payload);
+    let ty = match crate::strict_json::check_canonical_prefix(payload) {
+        crate::strict_json::PrefixCheck::Complete(ty) => ty,
+        crate::strict_json::PrefixCheck::NeedMore => {
+            return Err(FrameError::NonCanonicalFieldOrder(
+                "incomplete canonical prefix: expected request_id then type as first two fields",
+            ));
+        }
+        crate::strict_json::PrefixCheck::Invalid(reason) => {
+            return Err(FrameError::NonCanonicalFieldOrder(reason));
+        }
+    };
+    let limit = command_type_frame_limit(&ty);
     if payload.len() > limit {
         return Err(FrameError::FrameTooLarge {
             size: payload.len(),
@@ -424,6 +445,8 @@ impl FrameDecoder {
         Ok(Some(payload))
     }
 
+    /// Extracts the next complete request and enforces the canonical request_id/type prefix and
+    /// per-class size limits via `decode_request_payload`.
     pub fn next_request(&mut self) -> Result<Option<ServiceRequest>, FrameError> {
         match self.next_payload()? {
             Some(payload) => decode_request_payload(&payload).map(Some),
@@ -471,15 +494,10 @@ async fn read_length_prefix_bytes<R: AsyncRead + Unpin>(
     Ok(prefix)
 }
 
-fn payload_is_config_type(probe: &[u8]) -> bool {
-    crate::strict_json::extract_command_type_from_prefix(probe)
-        .as_deref()
-        .is_some_and(|t| matches!(t, "start_core" | "apply_config"))
-}
+pub const MAX_CANONICAL_REQUEST_PREFIX_BYTES: usize = 1024;
 
-fn payload_frame_limit(payload: &[u8]) -> usize {
-    let probe = &payload[..payload.len().min(MAX_NORMAL_FRAME_BYTES)];
-    if payload_is_config_type(probe) {
+fn command_type_frame_limit(command_type: &str) -> usize {
+    if matches!(command_type, "start_core" | "apply_config") {
         MAX_CONFIG_FRAME_BYTES
     } else {
         MAX_NORMAL_FRAME_BYTES
@@ -596,9 +614,10 @@ pub async fn read_response<R: AsyncRead + Unpin>(
     decode_response_payload(&payload)
 }
 
-/// Auto-selects the 64 KiB normal or 32 MiB config limit from the leading `"type"` tag before
-/// allocating/reading a payload larger than 64 KiB (canonical encoding writes `type` second). For
-/// oversized non-config frames this returns after reading only a small prefix probe, never the body.
+/// Canonical type-first request reader: reads `request_id` then `type` (before any command payload
+/// field) from a bounded prefix probe to select the 64 KiB normal or 32 MiB config limit before
+/// allocating or reading the full payload. Non-canonical prefixes return `NonCanonicalFieldOrder`;
+/// oversized non-config frames return `FrameTooLarge` after the small prefix probe only.
 pub async fn read_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
@@ -606,58 +625,55 @@ pub async fn read_request<R: AsyncRead + Unpin>(
     let op = async {
         let prefix = read_length_prefix_bytes(reader).await?;
         let declared = decode_length_prefix(&prefix, MAX_CONFIG_FRAME_BYTES)?;
-        if declared <= MAX_NORMAL_FRAME_BYTES {
-            let mut payload = vec![0u8; declared];
-            let _ = reader.read_exact(&mut payload).await.map_err(|e| {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    FrameError::TruncatedFrame
-                } else {
-                    FrameError::Io {
-                        operation: "read_payload",
-                        kind: e.kind(),
-                    }
+        let mut probe: Vec<u8> = Vec::new();
+        let command_type = loop {
+            match crate::strict_json::check_canonical_prefix(&probe) {
+                crate::strict_json::PrefixCheck::Complete(ty) => break ty,
+                crate::strict_json::PrefixCheck::Invalid(reason) => {
+                    return Err(FrameError::NonCanonicalFieldOrder(reason));
                 }
-            })?;
-            return Ok(payload);
-        }
-
-        let mut probe = Vec::new();
-        let is_config = loop {
-            if probe.len() >= MAX_NORMAL_FRAME_BYTES {
-                break payload_is_config_type(&probe);
-            }
-            if let Some(ty) = crate::strict_json::extract_command_type_from_prefix(&probe) {
-                break matches!(ty.as_str(), "start_core" | "apply_config");
-            }
-            let want = (MAX_NORMAL_FRAME_BYTES - probe.len()).min(4096);
-            let mut chunk = [0u8; 4096];
-            let n = reader.read(&mut chunk[..want]).await.map_err(|e| {
-                if e.kind() == io::ErrorKind::UnexpectedEof {
-                    FrameError::TruncatedFrame
-                } else {
-                    FrameError::Io {
-                        operation: "read_probe",
-                        kind: e.kind(),
+                crate::strict_json::PrefixCheck::NeedMore => {
+                    if probe.len() >= MAX_CANONICAL_REQUEST_PREFIX_BYTES
+                        || probe.len() >= declared as usize
+                    {
+                        return Err(FrameError::NonCanonicalFieldOrder(
+                            "canonical request_id/type prefix exceeds probe bound or frame length",
+                        ));
                     }
+                    let want = (MAX_CANONICAL_REQUEST_PREFIX_BYTES - probe.len())
+                        .min(4096)
+                        .min(declared as usize - probe.len());
+                    let mut chunk = [0u8; 4096];
+                    let n = reader.read(&mut chunk[..want]).await.map_err(|e| {
+                        if e.kind() == io::ErrorKind::UnexpectedEof {
+                            FrameError::TruncatedFrame
+                        } else {
+                            FrameError::Io {
+                                operation: "read_probe",
+                                kind: e.kind(),
+                            }
+                        }
+                    })?;
+                    if n == 0 {
+                        return Err(FrameError::TruncatedFrame);
+                    }
+                    probe.extend_from_slice(&chunk[..n]);
                 }
-            })?;
-            if n == 0 {
-                return Err(FrameError::TruncatedFrame);
             }
-            probe.extend_from_slice(&chunk[..n]);
         };
 
-        if !is_config {
+        let limit = command_type_frame_limit(&command_type);
+        if declared as usize > limit {
             return Err(FrameError::FrameTooLarge {
-                size: declared,
-                limit: MAX_NORMAL_FRAME_BYTES,
+                size: declared as usize,
+                limit,
             });
         }
 
-        let mut payload = Vec::with_capacity(declared);
+        let mut payload = Vec::with_capacity(declared as usize);
         payload.extend_from_slice(&probe);
         let already = probe.len();
-        payload.resize(declared, 0);
+        payload.resize(declared as usize, 0);
         let _ = reader
             .read_exact(&mut payload[already..])
             .await

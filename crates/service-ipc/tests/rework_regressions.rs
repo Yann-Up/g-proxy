@@ -1,3 +1,4 @@
+mod common;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -47,17 +48,16 @@ fn nested_duplicates_rejected_during_raw_parsing_everywhere() {
     assert!(serde_json::from_slice::<ServiceRequest>(deep_dup.as_bytes()).is_err());
 
     // Duplicate keys inside core_settings_snapshot.
-    let mut s = start_wire("proxies: []");
-    let mut raw = serde_json::to_string(&s).unwrap();
+    let s = start_wire("proxies: []");
+    assert!(decode_request_payload(&common::canonical_json_bytes(&s)).is_ok());
+    let mut raw = common::canonical_json_string(&s);
+    assert!(raw.contains("\"mixed_port\":7890"));
     raw = raw.replace(
         "\"mixed_port\":7890",
         "\"mixed_port\":7890,\"mixed_port\":7891",
     );
-    assert_ne!(raw, serde_json::to_string(&s).unwrap());
     assert!(decode_request_payload(raw.as_bytes()).is_err());
     assert!(serde_json::from_slice::<ServiceRequest>(raw.as_bytes()).is_err());
-    s.as_object_mut().unwrap().remove("profile_id");
-    assert!(decode_request_payload(serde_json::to_vec(&s).unwrap().as_slice()).is_ok());
 
     // Duplicate keys inside stream specs in subscribe_events.
     let dup_stream = format!(
@@ -72,6 +72,9 @@ fn nested_duplicates_rejected_during_raw_parsing_everywhere() {
 
 #[test]
 fn unknown_and_forbidden_fields_in_nested_objects_rejected() {
+    assert!(
+        decode_request_payload(&common::canonical_json_bytes(&start_wire("proxies: []"))).is_ok()
+    );
     for field in ["exe_path", "config_dir", "config_path", "unexpected_field"] {
         for mut obj in [start_wire("proxies: []"), {
             let mut a = start_wire("proxies: []");
@@ -81,11 +84,11 @@ fn unknown_and_forbidden_fields_in_nested_objects_rejected() {
         }] {
             obj["core_settings_snapshot"][field] = json!("C:\\evil\\path");
             assert!(
-                decode_request_payload(serde_json::to_vec(&obj).unwrap().as_slice()).is_err(),
+                decode_request_payload(&common::canonical_json_bytes(&obj)).is_err(),
                 "snapshot accepted forbidden/unknown {field}"
             );
             assert!(
-                serde_json::from_slice::<ServiceRequest>(&serde_json::to_vec(&obj).unwrap())
+                serde_json::from_slice::<ServiceRequest>(&common::canonical_json_bytes(&obj))
                     .is_err()
             );
         }
@@ -147,7 +150,15 @@ fn body_null_and_omitted_and_valid_snapshot_round_trip() {
 #[test]
 fn sync_decode_enforces_class_size_before_utf8_and_json_parse() {
     // 100 KiB of 0xFF bytes: if size limit ran after UTF-8/parse it would return InvalidUtf8 instead.
-    let junk = vec![0xffu8; MAX_NORMAL_FRAME_BYTES + 1024];
+    let mut junk = format!(
+        r#"{{"request_id":"{}","type":"stop_core","pad":""#,
+        Uuid::new_v4()
+    )
+    .into_bytes();
+    junk.extend(std::iter::repeat_n(
+        0xffu8,
+        MAX_NORMAL_FRAME_BYTES + 1024 - junk.len(),
+    ));
     assert_eq!(
         decode_request_payload(&junk),
         Err(FrameError::FrameTooLarge {

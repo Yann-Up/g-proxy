@@ -1,3 +1,4 @@
+mod common;
 use serde_json::{Value, json};
 use service_ipc::*;
 use uuid::Uuid;
@@ -201,9 +202,13 @@ fn duplicate_unknown_and_malformed_json_rejected_without_leaking_secrets() {
     let double = [valid.as_slice(), valid.as_slice()].concat();
     assert!(decode_request_frame(&double).is_err());
 
-    let utf8_bad = b"{\"request_id\":\"\xff\xfe\"}";
+    let mut utf8_bad =
+        br#"{"request_id":"6a1c2d30-1111-2222-3333-444455556666","type":"operation_status","operation_id":""#
+            .to_vec();
+    utf8_bad.extend_from_slice(&[0xff, 0xfe]);
+    utf8_bad.extend_from_slice(br#""}"#);
     assert_eq!(
-        decode_request_payload(utf8_bad),
+        decode_request_payload(&utf8_bad),
         Err(FrameError::InvalidUtf8)
     );
 }
@@ -767,7 +772,7 @@ fn core_request_denies_configs_mutation_paths_and_bad_schemas() {
         "query": "force=true",
         "body": {"path": "C:\\evil.yaml"}
     });
-    assert!(decode_request_payload(&serde_json::to_vec(&raw_forbidden).unwrap()).is_err());
+    assert!(decode_request_payload(&common::canonical_json_bytes(&raw_forbidden)).is_err());
 }
 
 #[test]
