@@ -224,11 +224,18 @@ impl Drop for LiveEntryCleanup {
     }
 }
 
-pub fn run_live_autolaunch_roundtrip(value_name: &str) -> Result<LiveAutoLaunchReport> {
-    ensure_live_autolaunch_opt_in()?;
-    if value_name == DEFAULT_AUTOLAUNCH_VALUE_NAME || value_name.trim().is_empty() {
+pub fn ensure_live_autolaunch_value_name_safe(value_name: &str) -> Result<()> {
+    if value_name.trim().is_empty()
+        || value_name.eq_ignore_ascii_case(DEFAULT_AUTOLAUNCH_VALUE_NAME)
+    {
         bail!("live test requires a non-default value name to protect the real launch entry");
     }
+    Ok(())
+}
+
+pub fn run_live_autolaunch_roundtrip(value_name: &str) -> Result<LiveAutoLaunchReport> {
+    ensure_live_autolaunch_opt_in()?;
+    ensure_live_autolaunch_value_name_safe(value_name)?;
 
     let mut backend = WindowsAutoLaunchBackend;
     if backend.read_entry(value_name)?.is_some() {
@@ -404,5 +411,25 @@ mod tests {
         let report = run_live_autolaunch_roundtrip("gpui-proxy-test-only");
         assert!(report.is_err());
         assert!(run_live_autolaunch_roundtrip(DEFAULT_AUTOLAUNCH_VALUE_NAME).is_err());
+    }
+
+    #[test]
+    fn live_value_name_safeguard_is_case_insensitive() {
+        for variant in [
+            DEFAULT_AUTOLAUNCH_VALUE_NAME,
+            "GPUI-PROXY",
+            "GpUi-PrOxY",
+            "gpuI-pRoXy",
+        ] {
+            assert!(
+                ensure_live_autolaunch_value_name_safe(variant).is_err(),
+                "case variant {variant} must be rejected by live safeguard"
+            );
+        }
+        for invalid in ["", "   ", "\t\n"] {
+            assert!(ensure_live_autolaunch_value_name_safe(invalid).is_err());
+        }
+        assert!(ensure_live_autolaunch_value_name_safe("gpui-proxy-live-test-123").is_ok());
+        assert!(ensure_live_autolaunch_value_name_safe("GPUI-PROXY-test").is_ok());
     }
 }

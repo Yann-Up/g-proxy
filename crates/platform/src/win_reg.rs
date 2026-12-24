@@ -5,9 +5,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+    RegQueryValueExW, RegSetValueExW,
 };
 
 pub(crate) const MAX_REGISTRY_SZ_BYTES: u32 = 64 * 1024;
@@ -184,7 +184,34 @@ pub(crate) fn delete_hkcu_key_if_empty(subkey: &str) -> Result<()> {
     const ERROR_DIR_NOT_EMPTY: u32 = 145;
     const ERROR_ACCESS_DENIED: u32 = 5;
     let subkey_w = wide_null(subkey)?;
+    let Some(key) = open_hkcu(subkey, KEY_QUERY_VALUE)? else {
+        return Ok(());
+    };
     unsafe {
+        let mut subkey_count = 0u32;
+        let mut value_count = 0u32;
+        let rc = RegQueryInfoKeyW(
+            key.as_raw(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &mut subkey_count,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut value_count,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(reg_error("RegQueryInfoKeyW failed", rc));
+        }
+        drop(key);
+        if subkey_count != 0 || value_count != 0 {
+            return Ok(());
+        }
+
         let rc = RegDeleteKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr());
         if rc == ERROR_SUCCESS
             || rc == ERROR_FILE_NOT_FOUND

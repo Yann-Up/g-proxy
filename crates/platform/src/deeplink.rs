@@ -207,6 +207,8 @@ pub trait DeepLinkBackend {
     fn read_value(&mut self, subkey: &str, value_name: &str) -> Result<Option<DeepLinkValue>>;
     fn write_sz_value(&mut self, subkey: &str, value_name: &str, data: &str) -> Result<()>;
     fn delete_value(&mut self, subkey: &str, value_name: &str) -> Result<()>;
+    /// Removes `subkey` only when it has zero child subkeys AND zero values. Implementations
+    /// must never delete a value through key removal (unlike raw Win32 `RegDeleteKeyW`).
     fn delete_key_if_empty(&mut self, subkey: &str) -> Result<()>;
 }
 
@@ -369,11 +371,36 @@ pub fn ensure_live_deeplink_opt_in() -> Result<()> {
     Ok(())
 }
 
-pub fn run_live_deeplink_roundtrip(scheme: &str) -> Result<DeepLinkStatus> {
-    ensure_live_deeplink_opt_in()?;
-    if scheme.eq_ignore_ascii_case(CLASH_SCHEME) {
+pub fn ensure_live_deeplink_scheme_safe(scheme: &str) -> Result<()> {
+    if scheme.trim().is_empty() || scheme.eq_ignore_ascii_case(CLASH_SCHEME) {
         bail!("live test refuses to touch the real clash:// handler; use a synthetic test scheme");
     }
+    Ok(())
+}
+
+const LIVE_FOREIGN_MARKER_VALUE: &str = "ForeignMarker";
+
+struct LiveSchemeCleanup {
+    scheme: String,
+}
+
+impl Drop for LiveSchemeCleanup {
+    fn drop(&mut self) {
+        if let Ok(exe) = env::current_exe()
+            && let Ok(mut reg) =
+                DeepLinkRegistrar::for_scheme(WindowsDeepLinkBackend, &self.scheme, exe)
+        {
+            for sub in [&reg.command_subkey, &reg.root_subkey] {
+                let _ = reg.backend.delete_value(sub, LIVE_FOREIGN_MARKER_VALUE);
+            }
+            let _ = reg.unregister();
+        }
+    }
+}
+
+pub fn run_live_deeplink_roundtrip(scheme: &str) -> Result<DeepLinkStatus> {
+    ensure_live_deeplink_opt_in()?;
+    ensure_live_deeplink_scheme_safe(scheme)?;
     let exe_path = env::current_exe().context("failed to resolve current executable")?;
     let mut registrar = DeepLinkRegistrar::for_scheme(WindowsDeepLinkBackend, scheme, exe_path)?;
     let before = registrar.status()?;
@@ -381,19 +408,42 @@ pub fn run_live_deeplink_roundtrip(scheme: &str) -> Result<DeepLinkStatus> {
         bail!("synthetic test scheme already registered; refusing to overwrite");
     }
 
+    let _cleanup = LiveSchemeCleanup {
+        scheme: scheme.to_string(),
+    };
+
     registrar.register()?;
     let registered = registrar.status()?;
+    registrar.backend.write_sz_value(
+        &registrar.command_subkey,
+        LIVE_FOREIGN_MARKER_VALUE,
+        "keep-leaf",
+    )?;
+    registrar.backend.write_sz_value(
+        &registrar.root_subkey,
+        LIVE_FOREIGN_MARKER_VALUE,
+        "keep-root",
+    )?;
     registrar.unregister()?;
+
     let after = registrar.status()?;
-    if !registered.matches_current_exe || after.registered {
-        bail!("live deep-link roundtrip failed verification or cleanup");
+    let leaf_kept = registrar
+        .backend
+        .read_value(&registrar.command_subkey, LIVE_FOREIGN_MARKER_VALUE)?
+        .is_some_and(|v| v.data == "keep-leaf");
+    let root_kept = registrar
+        .backend
+        .read_value(&registrar.root_subkey, LIVE_FOREIGN_MARKER_VALUE)?
+        .is_some_and(|v| v.data == "keep-root");
+    if !registered.matches_current_exe || after.registered || !leaf_kept || !root_kept {
+        bail!("live deep-link roundtrip failed verification or foreign-value preservation");
     }
     Ok(registered)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
 
@@ -538,57 +588,133 @@ mod tests {
 
     #[derive(Default)]
     struct MemoryDeepLinkBackend {
+        keys: BTreeSet<String>,
         values: BTreeMap<(String, String), DeepLinkValue>,
+    }
+
+    impl MemoryDeepLinkBackend {
+        fn norm_key(subkey: &str) -> String {
+            subkey.to_ascii_lowercase()
+        }
+
+        fn insert_hierarchy(&mut self, subkey: &str) {
+            let parts: Vec<&str> = subkey.split('\\').collect();
+            let mut prefix = String::new();
+            for part in parts {
+                if !prefix.is_empty() {
+                    prefix.push('\\');
+                }
+                prefix.push_str(part);
+                self.keys.insert(Self::norm_key(&prefix));
+            }
+        }
+
+        fn put_sz(&mut self, subkey: &str, name: &str, data: &str) {
+            self.insert_hierarchy(subkey);
+            self.values.insert(
+                (Self::norm_key(subkey), name.to_ascii_lowercase()),
+                DeepLinkValue {
+                    reg_type: REG_SZ,
+                    data: data.to_string(),
+                },
+            );
+        }
+
+        fn has_subkeys(&self, key: &str) -> bool {
+            let prefix = format!("{key}\\");
+            self.keys
+                .iter()
+                .any(|other| other != key && other.starts_with(&prefix))
+        }
+
+        fn raw_reg_delete_key_w(&mut self, subkey: &str) -> bool {
+            let key = Self::norm_key(subkey);
+            if !self.keys.contains(&key) || self.has_subkeys(&key) {
+                return false;
+            }
+            self.values.retain(|(k, _), _| k != &key);
+            self.keys.remove(&key);
+            true
+        }
+
+        fn key_exists(&self, subkey: &str) -> bool {
+            self.keys.contains(&Self::norm_key(subkey))
+        }
     }
 
     impl DeepLinkBackend for MemoryDeepLinkBackend {
         fn read_value(&mut self, subkey: &str, value_name: &str) -> Result<Option<DeepLinkValue>> {
             Ok(self
                 .values
-                .get(&(subkey.to_string(), value_name.to_string()))
+                .get(&(Self::norm_key(subkey), value_name.to_ascii_lowercase()))
                 .cloned())
         }
 
         fn write_sz_value(&mut self, subkey: &str, value_name: &str, data: &str) -> Result<()> {
-            self.values.insert(
-                (subkey.to_string(), value_name.to_string()),
-                DeepLinkValue {
-                    reg_type: REG_SZ,
-                    data: data.to_string(),
-                },
-            );
+            self.put_sz(subkey, value_name, data);
             Ok(())
         }
 
         fn delete_value(&mut self, subkey: &str, value_name: &str) -> Result<()> {
             self.values
-                .remove(&(subkey.to_string(), value_name.to_string()));
+                .remove(&(Self::norm_key(subkey), value_name.to_ascii_lowercase()));
             Ok(())
         }
 
         fn delete_key_if_empty(&mut self, subkey: &str) -> Result<()> {
-            let prefix = format!(r"{subkey}\");
-            let has_children = self
-                .values
-                .keys()
-                .any(|(key, _)| key == subkey || key.starts_with(&prefix));
-            if !has_children {
-                self.values.retain(|(key, _), _| key != subkey);
+            let key = Self::norm_key(subkey);
+            if !self.keys.contains(&key) || self.has_subkeys(&key) {
+                return Ok(());
+            }
+            let has_values = self.values.keys().any(|(k, _)| k == &key);
+            if !has_values {
+                self.keys.remove(&key);
             }
             Ok(())
         }
     }
 
     #[test]
+    fn mock_models_win32_reg_delete_key_deleting_values() {
+        let mut backend = MemoryDeepLinkBackend::default();
+        let command = r"Software\Classes\clash\shell\open\command";
+        backend.put_sz(command, "Foreign", "keep-me");
+        assert!(backend.raw_reg_delete_key_w(command));
+        assert!(!backend.key_exists(command));
+        assert!(backend.values.is_empty());
+
+        let shell = r"Software\Classes\clash\shell";
+        backend.put_sz(command, "", r#""C:\App\gpui-proxy.exe" "%1""#);
+        backend.put_sz(shell, "ForeignOnShell", "shell-data");
+        assert!(!backend.raw_reg_delete_key_w(shell));
+        assert!(backend.key_exists(shell));
+        assert_eq!(
+            backend
+                .read_value(shell, "ForeignOnShell")
+                .unwrap()
+                .unwrap()
+                .data,
+            "shell-data"
+        );
+
+        let mut backend2 = MemoryDeepLinkBackend::default();
+        backend2.put_sz(command, "Foreign", "leaf-value");
+        backend2.delete_key_if_empty(command).unwrap();
+        assert!(backend2.key_exists(command));
+        assert_eq!(
+            backend2
+                .read_value(command, "Foreign")
+                .unwrap()
+                .unwrap()
+                .data,
+            "leaf-value"
+        );
+    }
+
+    #[test]
     fn registration_is_explicit_opt_in_and_unregister_removes_only_owned_values() {
         let mut backend = MemoryDeepLinkBackend::default();
-        backend.values.insert(
-            (r"Software\Classes\clash".to_string(), "Foreign".to_string()),
-            DeepLinkValue {
-                reg_type: REG_SZ,
-                data: "keep-me".to_string(),
-            },
-        );
+        backend.put_sz(r"Software\Classes\clash", "Foreign", "keep-me");
         let mut registrar = DeepLinkRegistrar::for_scheme(
             backend,
             "clash",
@@ -606,15 +732,95 @@ mod tests {
         assert_eq!(
             registrar
                 .backend
-                .values
-                .get(&(r"Software\Classes\clash".to_string(), "Foreign".to_string()))
-                .map(|v| v.data.as_str()),
-            Some("keep-me")
+                .read_value(r"Software\Classes\clash", "Foreign")
+                .unwrap()
+                .map(|v| v.data),
+            Some("keep-me".to_string())
         );
+    }
+
+    #[test]
+    fn unregister_preserves_foreign_values_in_all_keys_under_win32_semantics() {
+        let backend = MemoryDeepLinkBackend::default();
+        let mut registrar = DeepLinkRegistrar::for_scheme(
+            backend,
+            "clash",
+            PathBuf::from(r"C:\Apps\gpui-proxy\gpui-proxy.exe"),
+        )
+        .unwrap();
+        assert!(!registrar.status().unwrap().registered);
+
+        registrar.register().unwrap();
+        assert!(registrar.status().unwrap().registered);
+
+        let open_subkey = format!(r"{}\shell\open", registrar.root_subkey());
+        let shell_subkey = format!(r"{}\shell", registrar.root_subkey());
+        let root = registrar.root_subkey().to_string();
+        let command = registrar.command_subkey().to_string();
+        registrar
+            .backend
+            .put_sz(&command, "ForeignCmd", "leaf-foreign");
+        registrar
+            .backend
+            .put_sz(&open_subkey, "ForeignOpen", "open-foreign");
+        registrar
+            .backend
+            .put_sz(&shell_subkey, "ForeignShell", "shell-foreign");
+        registrar.backend.put_sz(&root, "Foreign", "root-foreign");
+
+        registrar.unregister().unwrap();
+        assert!(!registrar.status().unwrap().registered);
+
+        for (sub, name, expected) in [
+            (&command, "ForeignCmd", "leaf-foreign"),
+            (&open_subkey, "ForeignOpen", "open-foreign"),
+            (&shell_subkey, "ForeignShell", "shell-foreign"),
+            (&root, "Foreign", "root-foreign"),
+        ] {
+            assert!(
+                registrar.backend.key_exists(sub),
+                "non-empty key {sub} must be retained"
+            );
+            assert_eq!(
+                registrar
+                    .backend
+                    .read_value(sub, name)
+                    .unwrap()
+                    .expect("foreign value must survive unregister")
+                    .data,
+                expected,
+                "mismatch on {sub}"
+            );
+        }
+
+        registrar
+            .backend
+            .delete_value(&command, "ForeignCmd")
+            .unwrap();
+        registrar
+            .backend
+            .delete_value(&open_subkey, "ForeignOpen")
+            .unwrap();
+        registrar
+            .backend
+            .delete_value(&shell_subkey, "ForeignShell")
+            .unwrap();
+        registrar.backend.delete_value(&root, "Foreign").unwrap();
+        registrar.unregister().unwrap();
+        for sub in [&command, &open_subkey, &shell_subkey, &root] {
+            assert!(
+                !registrar.backend.key_exists(sub),
+                "genuinely empty key {sub} should be removed"
+            );
+        }
     }
 
     #[test]
     fn live_roundtrip_refuses_real_clash_scheme_without_opt_in() {
         assert!(run_live_deeplink_roundtrip("gpui-proxy-test").is_err());
+        for bad in ["clash", "CLASH", "Clash", "", "  "] {
+            assert!(ensure_live_deeplink_scheme_safe(bad).is_err());
+        }
+        assert!(ensure_live_deeplink_scheme_safe("gpui-proxy-test-clash").is_ok());
     }
 }
