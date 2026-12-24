@@ -1,3 +1,5 @@
+mod p2;
+mod p2_views;
 mod theme;
 mod tray;
 mod ui;
@@ -16,18 +18,72 @@ use std::{
 };
 
 use anyhow::Result;
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use gpui_proxy_app_service::{
     AppActor, AppActorOptions, AppPaths, AppRuntime, UiEvent, bounded_events,
 };
-use gpui_proxy_platform::{InstanceStatus, acquire_single_instance};
+use gpui_proxy_platform::{
+    InstanceStatus, acquire_single_instance,
+    deeplink::extract_deep_link_from_args,
+    single_instance::{
+        ClientOptions, CommandServerHandle, InstanceCommand, ServerOptions, send_command,
+        spawn_command_listener,
+    },
+};
 use tray::TrayAction;
 use ui::AppView;
+
+fn pipe_server_options(pipe_name: Option<&str>) -> Result<ServerOptions> {
+    match pipe_name {
+        Some(name) => Ok(ServerOptions::named(name)?),
+        None => Ok(ServerOptions::for_current_user()?),
+    }
+}
+
+fn pipe_client_options(pipe_name: Option<&str>) -> Result<ClientOptions> {
+    match pipe_name {
+        Some(name) => Ok(ClientOptions::named(name)?),
+        None => Ok(ClientOptions::for_current_user()?),
+    }
+}
+
+fn forward_import_to_pipe(url: &str, pipe_name: Option<&str>) {
+    let result = InstanceCommand::import_url(url)
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .and_then(|cmd| {
+            let client = pipe_client_options(pipe_name)?;
+            send_command(&cmd, &client).map_err(|err| anyhow::anyhow!("{err}"))
+        });
+    match result {
+        Ok(()) => println!("DEEP_LINK_FORWARDED_TO_PRIMARY"),
+        Err(err) => eprintln!("DEEP_LINK_FORWARD_FAILED: {err}"),
+    }
+}
 
 fn main() -> Result<()> {
     let started_at = Instant::now();
     let isolated_home = std::env::var_os(gpui_proxy_app_service::GPUI_PROXY_HOME_ENV)
         .is_some_and(|value| !value.is_empty());
+    let pipe_name_override = std::env::var("GPUI_PROXY_PIPE_NAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let initial_import_url = match extract_deep_link_from_args(std::env::args()) {
+        Ok(url) => url,
+        Err(err) => {
+            eprintln!("DEEP_LINK_ARG_REJECTED: {err}");
+            None
+        }
+    };
+
+    if isolated_home && std::env::var("GPUI_PROXY_FORWARD_PIPE").ok().as_deref() == Some("1") {
+        if let Some(url) = initial_import_url.as_deref() {
+            forward_import_to_pipe(url, pipe_name_override.as_deref());
+        }
+        return Ok(());
+    }
+
     let _instance_guard = if isolated_home {
         println!("APP_SINGLE_INSTANCE_ISOLATED_HOME");
         None
@@ -39,6 +95,9 @@ fn main() -> Result<()> {
             }
             InstanceStatus::AlreadyRunning => {
                 println!("APP_SINGLE_INSTANCE_SECONDARY");
+                if let Some(url) = initial_import_url.as_deref() {
+                    forward_import_to_pipe(url, pipe_name_override.as_deref());
+                }
                 return Ok(());
             }
         }
@@ -57,7 +116,48 @@ fn main() -> Result<()> {
     {
         actor_options.core_path = Some(PathBuf::from(core_path));
     }
+    if isolated_home {
+        actor_options = actor_options
+            .with_auto_launch_backend(p2::MemoryAutoLaunchBackend::default())
+            .with_deep_link_backend(p2::MemoryDeepLinkBackend::default())
+            .with_sysproxy_backend(p2::MemoryProxyBackend::default());
+        if let Ok(exe) = std::env::current_exe() {
+            actor_options = actor_options.with_platform_exe_path(exe);
+        }
+        println!("APP_PLATFORM_BACKENDS_ISOLATED_MOCK");
+    }
     let actor = AppActor::spawn(&runtime_handle, actor_options)?;
+
+    let mut pipe_async_rx: Option<async_channel::Receiver<InstanceCommand>> = None;
+    let want_listener = !isolated_home || pipe_name_override.is_some();
+    if want_listener {
+        let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<InstanceCommand>(32);
+        let (async_tx, async_rx) = async_channel::bounded::<InstanceCommand>(32);
+        let spawn_res = pipe_server_options(pipe_name_override.as_deref())
+            .map_err(|err| err.to_string())
+            .and_then(|opts| {
+                std::thread::Builder::new()
+                    .name("deep-link-pipe-bridge".to_owned())
+                    .spawn(move || {
+                        while let Ok(command) = std_rx.recv() {
+                            if async_tx.send_blocking(command).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|err| err.to_string())?;
+                spawn_command_listener(opts, std_tx).map_err(|err| err.to_string())
+            });
+        match spawn_res {
+            Ok(handle) => {
+                let _server: &'static CommandServerHandle = Box::leak(Box::new(handle));
+                pipe_async_rx = Some(async_rx);
+            }
+            Err(err) => {
+                eprintln!("DEEP_LINK_LISTENER_UNAVAILABLE pipe={pipe_name_override:?}: {err}")
+            }
+        }
+    }
 
     let (events_tx, events_rx) = bounded_events();
     let (tray_actions_tx, tray_actions_rx) = async_channel::bounded::<TrayAction>(16);
@@ -80,24 +180,28 @@ fn main() -> Result<()> {
                 KeyBinding::new("ctrl-4", ui::NavRules, None),
                 KeyBinding::new("ctrl-5", ui::NavLogs, None),
                 KeyBinding::new("ctrl-6", ui::NavSettings, None),
+                KeyBinding::new("ctrl-shift-p", ui::ToggleTrafficPause, None),
             ]);
 
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("GProxy".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
+                app_owns_titlebar_drag: true,
                 window_bounds: Some(WindowBounds::centered(
                     None,
                     size(px(1280.0), px(800.0)),
                     cx,
                 )),
                 window_min_size: Some(size(px(1080.0), px(700.0))),
-                ..Default::default()
+                ..TitleBar::window_options()
             };
 
             let close_to_tray_for_window = close_to_tray.clone();
             let exit_done_for_window = exit_done.clone();
+            let initial_import_for_view = initial_import_url.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 window::set_icon(window);
                 let view = cx.new(|cx| {
@@ -157,6 +261,12 @@ fn main() -> Result<()> {
                         let _ = weak.update(app, |view, cx| view.navigate(ui::Page::Settings, cx));
                     }
                 });
+                cx.on_action({
+                    let weak = view.downgrade();
+                    move |_: &ui::ToggleTrafficPause, app| {
+                        let _ = weak.update(app, |view, cx| view.toggle_traffic_paused(cx));
+                    }
+                });
 
                 window.on_window_should_close(cx, move |window, app| {
                     if exit_done_for_window.load(Ordering::SeqCst) {
@@ -164,6 +274,9 @@ fn main() -> Result<()> {
                     }
                     if close_to_tray_for_window.load(Ordering::SeqCst) {
                         window::hide_to_tray(window);
+                        let _ = view_weak.update(app, |view, cx| {
+                            view.note_window_visibility_changed(false, cx);
+                        });
                         return false;
                     }
                     let _ = view_weak.update(app, |view, cx| view.request_exit(false, cx));
@@ -182,14 +295,24 @@ fn main() -> Result<()> {
                             UiEvent::BackgroundCompleted(message) => view_weak_events
                                 .update(cx, |view, cx| view.set_status(message, cx))
                                 .map(|_| ()),
-                            UiEvent::HideWindow => window_handle.update(cx, |_, window, _| {
+                            UiEvent::HideWindow => window_handle.update(cx, |_, window, app| {
                                 window::hide_to_tray(window);
+                                let _ = view_weak_events.update(app, |view, cx| {
+                                    view.note_window_visibility_changed(false, cx);
+                                });
                             }),
-                            UiEvent::ShowWindow => window_handle.update(cx, |_, window, _| {
+                            UiEvent::ShowWindow => window_handle.update(cx, |_, window, app| {
                                 window::show_and_activate(window);
+                                let _ = view_weak_events.update(app, |view, cx| {
+                                    view.note_window_visibility_changed(true, cx);
+                                });
                             }),
-                            UiEvent::ToggleWindow => window_handle.update(cx, |_, window, _| {
+                            UiEvent::ToggleWindow => window_handle.update(cx, |_, window, app| {
                                 window::toggle(window);
+                                let shown = window::is_presentable(window);
+                                let _ = view_weak_events.update(app, |view, cx| {
+                                    view.note_window_visibility_changed(shown, cx);
+                                });
                             }),
                             UiEvent::ExitRequested => view_weak_events
                                 .update(cx, |view, cx| view.request_exit(false, cx))
@@ -218,6 +341,38 @@ fn main() -> Result<()> {
                     }
                 })
                 .detach();
+
+                if let Some(pipe_rx) = pipe_async_rx {
+                    let view_weak_pipe = view.downgrade();
+                    let window_handle_pipe = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        while let Ok(command) = pipe_rx.recv().await {
+                            let shown = match command {
+                                InstanceCommand::ImportUrl { url } => {
+                                    let _ = view_weak_pipe.update(cx, |view, cx| {
+                                        view.request_external_import(&url, cx);
+                                    });
+                                    true
+                                }
+                                InstanceCommand::ShowWindow => true,
+                            };
+                            let _ = window_handle_pipe.update(cx, |_, window, _| {
+                                window::show_and_activate(window);
+                            });
+                            if shown {
+                                let _ = view_weak_pipe.update(cx, |view, cx| {
+                                    view.note_window_visibility_changed(true, cx);
+                                });
+                            }
+                        }
+                    })
+                    .detach();
+                }
+
+                if let Some(url) = initial_import_for_view {
+                    view.update(cx, |view, cx| view.request_external_import(&url, cx));
+                    window.activate_window();
+                }
 
                 view
             })

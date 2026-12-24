@@ -7,22 +7,30 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{theme, tray::AppTray};
+use crate::{
+    p2::{
+        ConnectionNetworkFilter, ConnectionSort, LogLevelFilter, RuleSort, ShareLinkPreview,
+        filter_log_indices, preview_share_links, reconcile_connection_selection,
+    },
+    theme,
+    tray::AppTray,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable, WindowExt as _};
+use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable, TitleBar, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::{
-    ActorPhase, AppActorHandle, AppError, AppSnapshot, CommandOutcome, CoreLifecycleState,
-    NotificationLevel, ProfileKind, ProfileSummary, ProxiesSnapshot, ProxyGroupSnapshot, ProxyMode,
-    ProxyNodeSnapshot, SettingsPatch, SettingsSnapshot, ShutdownReport, SystemProxyOwnership,
-    UiEvent,
+    ActorPhase, AppActorHandle, AppError, AppPaths, AppSnapshot, CommandOutcome, ConnectionEntry,
+    CoreLifecycleState, LogLine, LogSnapshot, MemorySnapshot, NotificationLevel, ProfileKind,
+    ProfileSummary, ProxiesSnapshot, ProxyGroupSnapshot, ProxyMode, ProxyNodeSnapshot, RuleEntry,
+    SettingsPatch, SettingsSnapshot, ShutdownReport, StreamConnectionStatus, SystemProxyOwnership,
+    TrafficSnapshot, UiEvent,
 };
 
 gpui_kit::actions!(
@@ -34,13 +42,12 @@ gpui_kit::actions!(
         NavProfiles,
         NavRules,
         NavLogs,
-        NavSettings
+        NavSettings,
+        ToggleTrafficPause
     ]
 );
 
 const MAX_UI_LOGS: usize = 200;
-const COLOR_TEXT: u32 = 0xffffff;
-const LATENCY_COLORS: u32 = 0xdbe7f3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
@@ -76,22 +83,11 @@ impl Page {
     fn subtitle(self) -> &'static str {
         match self {
             Self::Proxies => "选择出站节点，查看当前代理状态",
-            Self::Connections => "内核运行概览与控制器数据可用性",
-            Self::Profiles => "管理远程订阅与本地配置",
-            Self::Rules => "查看出站模式与策略组走向",
-            Self::Logs => "查看本次界面会话的真实事件记录",
+            Self::Connections => "实时连接、60 样本速率趋势与可见性轮询",
+            Self::Profiles => "管理远程订阅、自动更新与分享链接导入",
+            Self::Rules => "查看控制器实时规则列表与匹配目标",
+            Self::Logs => "实时内核日志流（2000 条缓冲）与界面事件",
             Self::Settings => "调整端口、系统代理与运行偏好",
-        }
-    }
-
-    fn icon(self) -> IconName {
-        match self {
-            Self::Proxies => IconName::Globe,
-            Self::Connections => IconName::Network,
-            Self::Profiles => IconName::FolderClosed,
-            Self::Rules => IconName::Menu,
-            Self::Logs => IconName::FileText,
-            Self::Settings => IconName::Settings,
         }
     }
 }
@@ -369,25 +365,36 @@ pub(crate) fn overview_delay_presentation(
         Some(ms) => OverviewDelayPresentation {
             value: ms.to_string(),
             caption: "ms 延迟",
-            color: theme::ACCENT_BRIGHT,
+            color: theme::ACCENT_TEXT,
         },
         None if tested => OverviewDelayPresentation {
             value: "—".to_owned(),
             caption: "超时",
-            color: 0xf87171,
+            color: theme::DANGER,
         },
         None => OverviewDelayPresentation {
             value: "—".to_owned(),
             caption: "尚未测速",
-            color: 0x94a3b8,
+            color: theme::MUTED_TEXT,
         },
     }
 }
 
-struct LogEntry {
-    stamp: String,
-    level: &'static str,
-    message: String,
+pub(crate) enum PendingClose {
+    Connection(String),
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogsViewMode {
+    Core,
+    UiEvents,
+}
+
+pub(crate) struct LogEntry {
+    pub(crate) stamp: String,
+    pub(crate) level: &'static str,
+    pub(crate) message: String,
 }
 
 pub struct AppView {
@@ -411,15 +418,64 @@ pub struct AppView {
     pub(crate) testing_all: bool,
     pub(crate) pending_mode: Option<ProxyMode>,
     pub(crate) pending_core_action: Option<CoreAction>,
+    pub(crate) self_weak: WeakEntity<Self>,
+    pub(crate) conn_search_input: Entity<InputState>,
+    pub(crate) conn_query: String,
+    pub(crate) conn_network_filter: ConnectionNetworkFilter,
+    pub(crate) conn_sort: ConnectionSort,
+    pub(crate) conn_sort_asc: bool,
+    pub(crate) selected_connection_id: Option<String>,
+    pub(crate) confirm_close_target: Option<PendingClose>,
+    pub(crate) closing_connection_ids: BTreeSet<String>,
+    pub(crate) close_all_busy: bool,
+    pub(crate) conn_table_scroll: UniformListScrollHandle,
+    pub(crate) conn_rows_cache: Arc<Vec<ConnectionEntry>>,
+    pub(crate) conn_filtered_cache: Arc<Vec<usize>>,
+    pub(crate) rule_search_input: Entity<InputState>,
+    pub(crate) rule_query: String,
+    pub(crate) rule_sort: RuleSort,
+    pub(crate) rule_sort_asc: bool,
+    pub(crate) rule_table_scroll: UniformListScrollHandle,
+    pub(crate) rule_rows_cache: Arc<Vec<RuleEntry>>,
+    pub(crate) rule_filtered_cache: Arc<Vec<usize>>,
+    pub(crate) traffic_paused: bool,
+    pub(crate) traffic_display: TrafficSnapshot,
+    pub(crate) traffic_focus: FocusHandle,
+    pub(crate) memory_display: MemorySnapshot,
+    pub(crate) log_level_filter: LogLevelFilter,
+    pub(crate) log_search_input: Entity<InputState>,
+    pub(crate) log_query: String,
+    pub(crate) log_paused: bool,
+    pub(crate) log_follow: bool,
+    pub(crate) logs_view_mode: LogsViewMode,
+    pub(crate) log_table_scroll: UniformListScrollHandle,
+    pub(crate) log_display: LogSnapshot,
+    pub(crate) log_entries_cache: Arc<Vec<LogLine>>,
+    pub(crate) log_filtered_cache: Arc<Vec<usize>>,
+    pub(crate) links_input: Entity<TextareaState>,
+    pub(crate) links_name_input: Entity<InputState>,
+    pub(crate) links_preview: Option<ShareLinkPreview>,
+    pub(crate) links_error: Option<String>,
+    pub(crate) links_import_summary: Option<String>,
+    pub(crate) activate_links: bool,
+    pub(crate) deep_link_name_input: Entity<InputState>,
+    pub(crate) deep_link_activate: bool,
+    pub(crate) deep_link_busy: bool,
+    pub(crate) deep_link_error: Option<String>,
+    pub(crate) custom_core_input: Entity<InputState>,
+    pub(crate) custom_core_error: Option<String>,
+    pub(crate) resource_status: crate::p2::CoreResourceStatus,
+    pub(crate) app_home_dir: std::path::PathBuf,
+    pub(crate) window_visible: bool,
     selection_state: NodeSelectionState,
-    local_busy: BTreeSet<String>,
-    ui_logs: VecDeque<LogEntry>,
+    pub(crate) local_busy: BTreeSet<String>,
+    pub(crate) ui_logs: VecDeque<LogEntry>,
     last_notification_seq: u64,
     last_seen_core_state: CoreLifecycleState,
-    actor: AppActorHandle,
+    pub(crate) actor: AppActorHandle,
     tray: AppTray,
-    window_handle: AnyWindowHandle,
-    url_input: Entity<InputState>,
+    pub(crate) window_handle: AnyWindowHandle,
+    pub(crate) url_input: Entity<InputState>,
     name_input: Entity<InputState>,
     search_input: Entity<InputState>,
     mixed_port_input: Entity<InputState>,
@@ -433,6 +489,7 @@ pub struct AppView {
     _subscriptions: Vec<Subscription>,
     started_at: Instant,
     first_render_logged: bool,
+    frame_probe: Option<Vec<Instant>>,
 }
 
 impl AppView {
@@ -469,6 +526,53 @@ impl AppView {
         let bypass_input = cx.new(|cx| {
             InputState::new(window, cx).default_value(initial.settings.system_proxy_bypass.clone())
         });
+        let conn_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("按域名、IP、进程、规则或出站链过滤")
+        });
+        let rule_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按类型、匹配内容或目标策略过滤"));
+        let log_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索内核日志正文"));
+        let links_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("每行粘贴一个分享链接（支持 ss://、vmess://、trojan://、vless://）")
+        });
+        let links_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("本地配置名称（默认：分享链接导入）")
+        });
+        let deep_link_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("订阅名称（可选，留空自动命名）"));
+        let custom_core_input = cx.new(|cx| {
+            let current = initial
+                .settings
+                .custom_core_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            InputState::new(window, cx)
+                .default_value(current)
+                .placeholder("mihomo.exe 完整路径，例如 D:\\tools\\mihomo.exe")
+        });
+
+        let app_home_dir = AppPaths::from_env()
+            .map(|p| p.root().to_path_buf())
+            .unwrap_or_else(|_| {
+                std::env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| std::path::PathBuf::from(v).join("gpui-proxy"))
+                    .unwrap_or_else(|| std::path::PathBuf::from("data"))
+            });
+        let resource_status = compute_resource_status(&initial.settings, &app_home_dir);
+        let initial_window_visible = crate::window::is_presentable(window);
+        let self_weak = cx.weak_entity();
+        let initial_conn_rows = initial.connections.connections.clone();
+        let initial_rule_rows = initial.rules.rules.clone();
+        let initial_traffic = actor.traffic_snapshot();
+        let initial_memory = actor.memory_snapshot();
+        let initial_logs = actor.logs_snapshot();
+        let initial_log_entries = Arc::new(initial_logs.entries.clone());
+        let initial_log_filtered =
+            filter_log_indices(&initial_logs.entries, LogLevelFilter::All, "");
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&url_input, |this, _, event: &InputEvent, cx| {
@@ -491,6 +595,53 @@ impl AppView {
             cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.cx_notify_search(cx);
+                }
+            }),
+        );
+        subscriptions.push(cx.subscribe(
+            &conn_search_input,
+            |this, entity, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.conn_query = entity.read(cx).value().to_string();
+                    this.rebuild_connection_cache();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &rule_search_input,
+            |this, entity, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.rule_query = entity.read(cx).value().to_string();
+                    this.rebuild_rule_cache();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &log_search_input,
+            |this, entity, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.log_query = entity.read(cx).value().to_string();
+                    this.rebuild_log_cache();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(
+            cx.subscribe(&links_input, |this, entity, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = entity.read(cx).value().to_string();
+                    this.links_preview = Some(preview_share_links(&text));
+                    this.links_error = None;
+                    cx.notify();
+                }
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&custom_core_input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_custom_core_path(false, cx);
                 }
             }),
         );
@@ -544,6 +695,55 @@ impl AppView {
             testing_all: false,
             pending_mode: None,
             pending_core_action: None,
+            self_weak,
+            conn_search_input,
+            conn_query: String::new(),
+            conn_network_filter: ConnectionNetworkFilter::All,
+            conn_sort: ConnectionSort::Download,
+            conn_sort_asc: false,
+            selected_connection_id: None,
+            confirm_close_target: None,
+            closing_connection_ids: BTreeSet::new(),
+            close_all_busy: false,
+            conn_table_scroll: UniformListScrollHandle::new(),
+            conn_rows_cache: Arc::new(initial_conn_rows),
+            conn_filtered_cache: Arc::new(Vec::new()),
+            rule_search_input,
+            rule_query: String::new(),
+            rule_sort: RuleSort::Position,
+            rule_sort_asc: true,
+            rule_table_scroll: UniformListScrollHandle::new(),
+            rule_rows_cache: Arc::new(initial_rule_rows),
+            rule_filtered_cache: Arc::new(Vec::new()),
+            traffic_paused: false,
+            traffic_display: initial_traffic,
+            traffic_focus: cx.focus_handle(),
+            memory_display: initial_memory,
+            log_level_filter: LogLevelFilter::All,
+            log_search_input,
+            log_query: String::new(),
+            log_paused: false,
+            log_follow: true,
+            logs_view_mode: LogsViewMode::Core,
+            log_table_scroll: UniformListScrollHandle::new(),
+            log_display: initial_logs,
+            log_entries_cache: initial_log_entries,
+            log_filtered_cache: Arc::new(initial_log_filtered),
+            links_input,
+            links_name_input,
+            links_preview: None,
+            links_error: None,
+            links_import_summary: None,
+            activate_links: true,
+            deep_link_name_input,
+            deep_link_activate: true,
+            deep_link_busy: false,
+            deep_link_error: None,
+            custom_core_input,
+            custom_core_error: None,
+            resource_status,
+            app_home_dir,
+            window_visible: initial_window_visible,
             selection_state: NodeSelectionState::default(),
             local_busy: BTreeSet::new(),
             ui_logs: VecDeque::with_capacity(MAX_UI_LOGS),
@@ -566,9 +766,126 @@ impl AppView {
             _subscriptions: subscriptions,
             started_at,
             first_render_logged: false,
+            frame_probe: if std::env::var("GPUI_PROXY_FRAME_PROBE").ok().as_deref() == Some("1") {
+                Some(Vec::with_capacity(8192))
+            } else {
+                None
+            },
         };
+        view.rebuild_connection_cache();
+        view.rebuild_rule_cache();
         view.push_log("INFO", "界面已启动，加载 AppActor 初始快照".to_owned());
         view.local_busy.insert("recover".to_owned());
+
+        let mut traffic_rx = view.actor.subscribe_traffic();
+        cx.spawn(async move |this, cx| {
+            while traffic_rx.changed().await.is_ok() {
+                let traffic = traffic_rx.borrow_and_update().clone();
+                if this
+                    .update(cx, |this, cx| this.on_traffic_snapshot(traffic, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut memory_rx = view.actor.subscribe_memory();
+        cx.spawn(async move |this, cx| {
+            while memory_rx.changed().await.is_ok() {
+                let memory = memory_rx.borrow_and_update().clone();
+                if this
+                    .update(cx, |this, cx| this.on_memory_snapshot(memory, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut logs_rx = view.actor.subscribe_logs();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let step = this.update(cx, |this, cx| {
+                    if !this.log_paused {
+                        let snapshot = logs_rx.borrow_and_update().clone();
+                        this.on_log_snapshot_batch(snapshot, cx);
+                    }
+                });
+                if step.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let initial_visibility_actor = view.actor.clone();
+        cx.spawn(async move |_this, _cx| {
+            let _ = initial_visibility_actor
+                .set_window_visible(initial_window_visible)
+                .await;
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let step = this.update(cx, |this, cx| {
+                    let shown = this
+                        .window_handle
+                        .update(cx, |_, window, _| crate::window::is_presentable(window))
+                        .unwrap_or(true);
+                    if shown != this.window_visible {
+                        this.note_window_visibility_changed(shown, cx);
+                    }
+                    if let Some(probe) = this.frame_probe.as_mut() {
+                        let now = Instant::now();
+                        let recent: Vec<Instant> = probe
+                            .iter()
+                            .filter(|t| now.duration_since(**t).as_millis() < 3000)
+                            .copied()
+                            .collect();
+                        if recent.len() > 10 {
+                            let mut intervals: Vec<f64> = recent
+                                .windows(2)
+                                .map(|w| w[1].duration_since(w[0]).as_secs_f64())
+                                .filter(|d| *d > 0.0 && *d < 1.0)
+                                .collect();
+                            intervals.sort_by(|a, b| a.total_cmp(b));
+                            if !intervals.is_empty() {
+                                let median = intervals[intervals.len() / 2];
+                                let p95 = intervals[(intervals.len() * 95 / 100).min(intervals.len() - 1)];
+                                let fps = 1.0 / median;
+                                let p95_ms = p95 * 1000.0;
+                                let json = format!(
+                                    "{{\"frames_3s\":{},\"median_fps\":{:.1},\"median_ms\":{:.2},\"p95_ms\":{:.2}}}",
+                                    intervals.len(), fps, median * 1000.0, p95_ms
+                                );
+                                let _ = std::fs::write(
+                                    this.app_home_dir.join("ui-frame-stats.json"),
+                                    json,
+                                );
+                            }
+                        }
+                        if probe.len() > 2000 {
+                            let tail = probe.split_off(probe.len() - 500);
+                            *probe = tail;
+                        }
+                    }
+                });
+                if step.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -636,14 +953,19 @@ impl AppView {
         cx.notify();
     }
 
-    fn apply_status(&mut self, message: String, level: NotificationLevel, cx: &mut Context<Self>) {
+    pub(crate) fn apply_status(
+        &mut self,
+        message: String,
+        level: NotificationLevel,
+        cx: &mut Context<Self>,
+    ) {
         self.push_log(log_level_tag(level), message.clone());
         self.status = message;
         self.status_level = level;
         cx.notify();
     }
 
-    fn push_log(&mut self, level: &'static str, message: String) {
+    pub(crate) fn push_log(&mut self, level: &'static str, message: String) {
         if self.ui_logs.len() >= MAX_UI_LOGS {
             self.ui_logs.pop_front();
         }
@@ -726,7 +1048,45 @@ impl AppView {
             self.local_busy.contains("core"),
             self.local_busy.contains("sysproxy"),
         );
+        let mut selected_conn = self.selected_connection_id.clone();
+        if reconcile_connection_selection(&mut selected_conn, &snapshot.connections.connections) {
+            self.selected_connection_id = selected_conn;
+        }
+        if matches!(
+            self.confirm_close_target.as_ref(),
+            Some(PendingClose::Connection(id))
+                if !snapshot.connections.connections.iter().any(|c| &c.id == id)
+        ) {
+            self.confirm_close_target = None;
+        }
+        let conns_changed = snapshot.connections != self.snapshot.connections;
+        let rules_changed = snapshot.rules != self.snapshot.rules;
+        if conns_changed {
+            self.conn_rows_cache = Arc::new(snapshot.connections.connections.clone());
+        }
+        if rules_changed {
+            self.rule_rows_cache = Arc::new(snapshot.rules.rules.clone());
+        }
+        let old_custom_core = self.snapshot.settings.custom_core_path.clone();
+        let prompt_opened = snapshot.deep_link.pending_import.is_some()
+            && self.snapshot.deep_link.pending_import.is_none();
+        if prompt_opened {
+            let name_input = self.deep_link_name_input.clone();
+            let _ = self.window_handle.update(cx, move |_, window, app| {
+                name_input.update(app, |state, cx| state.focus(window, cx));
+            });
+        }
         self.snapshot = snapshot;
+        if conns_changed {
+            self.rebuild_connection_cache();
+        }
+        if rules_changed {
+            self.rebuild_rule_cache();
+        }
+        if self.snapshot.settings.custom_core_path != old_custom_core {
+            self.resource_status =
+                compute_resource_status(&self.snapshot.settings, &self.app_home_dir);
+        }
         cx.notify();
     }
 
@@ -1359,9 +1719,13 @@ impl AppView {
     }
 
     pub(crate) fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        let previous = self.page;
         self.page = page;
         self.status = format!("已打开{}页面", page.title());
         self.status_level = NotificationLevel::Info;
+        if previous != page {
+            self.handle_page_transition(previous, page, cx);
+        }
         cx.notify();
     }
 
@@ -1385,137 +1749,137 @@ impl AppView {
             .display_selected(group, &self.snapshot.proxies.core_generation)
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let running = self.snapshot.core.is_running();
-        let active_profile = self
-            .snapshot
-            .profiles
-            .active_profile()
-            .map_or("默认直连模板", |profile| profile.name.as_str())
-            .to_owned();
-
-        v_flex()
-            .w(px(216.))
-            .h_full()
-            .flex_shrink_0()
-            .bg(rgb(theme::SIDEBAR))
-            .px_3()
-            .py_5()
-            .gap_6()
+    fn render_title_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let close_to_tray = self.close_to_tray_flag.clone();
+        let exit_done = self.exit_done_flag.clone();
+        let weak = self.self_weak.clone();
+        TitleBar::new()
+            .bg(rgb(theme::CANVAS_TOP))
+            .border_color(rgb(theme::BORDER))
+            .text_color(rgb(theme::TEXT))
+            .on_close_window(move |_, window, app| {
+                if exit_done.load(Ordering::SeqCst) {
+                    app.quit();
+                    return;
+                }
+                if close_to_tray.load(Ordering::SeqCst) {
+                    crate::window::hide_to_tray(window);
+                    let _ = weak.update(app, |view, cx| {
+                        view.note_window_visibility_changed(false, cx);
+                    });
+                } else {
+                    let _ = weak.update(app, |view, cx| view.request_exit(false, cx));
+                }
+            })
             .child(
                 h_flex()
-                    .h_12()
-                    .flex_shrink_0()
                     .items_center()
-                    .gap_3()
-                    .px_2()
-                    .child(img(app_logo()).size_10().rounded_lg())
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_semibold()
-                                    .text_color(rgb(COLOR_TEXT))
-                                    .child("GProxy"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::SIDEBAR_MUTED))
-                                    .child("NETWORK CONTROL"),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_1()
+                    .gap_2()
+                    .child(img(app_logo()).size_5().rounded_lg())
+                    .child(div().text_sm().font_semibold().child("GProxy"))
                     .child(
                         div()
-                            .px_3()
-                            .pb_2()
+                            .pl_2()
                             .text_xs()
-                            .font_medium()
-                            .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child("工作区"),
-                    )
-                    .children(
-                        Page::ALL
-                            .into_iter()
-                            .map(|page| self.nav_item(page, cx).into_any_element()),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_shrink_0()
-                    .gap_3()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(rgb(theme::SIDEBAR_HOVER))
-                    .bg(rgb(theme::SIDEBAR_HOVER))
-                    .p_4()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(rgb(theme::SIDEBAR_TEXT))
-                                    .child(core_state_label(self.snapshot.core.state)),
-                            )
-                            .child(dot(if running {
-                                theme::ACCENT_BRIGHT
-                            } else {
-                                theme::SIDEBAR_MUTED
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child(format!("当前配置：{active_profile}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::SIDEBAR_MUTED))
-                            .child("Ctrl+1~6 切换页面 · Ctrl+Q 退出"),
+                            .text_color(rgb(theme::MUTED_TEXT))
+                            .child(self.page.title()),
                     ),
             )
             .into_any_element()
     }
 
-    fn nav_item(&self, page: Page, cx: &mut Context<Self>) -> Button {
+    fn render_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.snapshot.core.is_running();
+
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .justify_center()
+            .px_6()
+            .pt_4()
+            .pb_2()
+            .child(
+                h_flex()
+                    .w(px(860.))
+                    .h(px(52.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(theme::HERO_BORDER))
+                    .bg(rgb(theme::SURFACE_SUBTLE))
+                    .shadow_lg()
+                    .p_2()
+                    .child(
+                        h_flex()
+                            .w(px(112.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .child(img(app_logo()).size_5().rounded_lg())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(rgb(theme::NAV_TEXT))
+                                    .child("GPROXY"),
+                            ),
+                    )
+                    .child(
+                        h_flex().flex_1().items_center().gap_1().children(
+                            Page::ALL
+                                .into_iter()
+                                .map(|page| self.navigation_item(page, cx).into_any_element()),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(72.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(dot(if running {
+                                theme::ACCENT
+                            } else {
+                                theme::SIDEBAR_MUTED
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(rgb(if running {
+                                        theme::ACCENT_TEXT
+                                    } else {
+                                        theme::MUTED_TEXT
+                                    }))
+                                    .child(if running { "RUN" } else { "STOP" }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn navigation_item(&self, page: Page, cx: &mut Context<Self>) -> Button {
         let selected = self.page == page;
         let button = Button::new(("nav", page as usize))
             .custom(
                 ButtonCustomVariant::new(cx)
-                    .color(rgb(theme::PRIMARY).into())
-                    .foreground(rgb(theme::SIDEBAR_TEXT).into())
-                    .hover(rgb(theme::SIDEBAR_HOVER).into())
-                    .active(rgb(theme::PRIMARY).into()),
+                    .color(rgb(theme::NAV_ACTIVE).into())
+                    .foreground(rgb(theme::NAV_TEXT).into())
+                    .hover(rgb(theme::NAV_HOVER).into())
+                    .active(rgb(theme::NAV_ACTIVE).into()),
             )
             .selected(selected)
             .aria_selected(selected)
             .accessibility_label(format!("打开{}页面", page.title()))
-            .rounded_lg()
-            .h_11()
-            .w_full()
-            .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .child(Icon::new(page.icon()).size_4())
-                    .child(div().text_sm().font_medium().child(page.title())),
-            );
+            .rounded_full()
+            .h_9()
+            .w(px(78.))
+            .label(page.title())
+            .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)));
         if page == Page::Proxies {
             button.track_focus(&self.nav_focus)
         } else {
@@ -1527,15 +1891,12 @@ impl AppView {
         let sysproxy_busy = self.local_busy.contains("sysproxy")
             || self.snapshot.system_proxy.ownership == SystemProxyOwnership::WriteInProgress;
         h_flex()
-            .h(px(80.))
+            .h(px(72.))
             .w_full()
             .flex_shrink_0()
             .items_center()
             .justify_between()
             .px_6()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::SURFACE))
             .child(
                 v_flex()
                     .gap_1()
@@ -1609,12 +1970,12 @@ impl AppView {
             .into_any_element()
     }
 
-    fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let page = match self.page {
             Page::Proxies => self.render_proxies(cx),
-            Page::Connections => self.render_connections(),
+            Page::Connections => self.render_connections(window, cx),
             Page::Profiles => self.render_profiles(cx),
-            Page::Rules => self.render_rules(),
+            Page::Rules => self.render_rules(cx),
             Page::Logs => self.render_logs(cx),
             Page::Settings => self.render_settings(cx),
         };
@@ -1774,13 +2135,15 @@ impl AppView {
                     .h(px(164.))
                     .justify_between()
                     .rounded_xl()
-                    .bg(rgb(theme::PRIMARY))
+                    .border_1()
+                    .border_color(rgb(theme::HERO_BORDER))
+                    .bg(rgb(theme::HERO))
                     .p_5()
                     .child(
                         h_flex()
                             .items_center()
                             .justify_between()
-                            .child(pill("当前出站", theme::PRIMARY_HOVER, COLOR_TEXT))
+                            .child(pill("当前出站", theme::SURFACE_SUBTLE, theme::ACCENT_TEXT))
                             .child(
                                 h_flex()
                                     .items_center()
@@ -1790,13 +2153,15 @@ impl AppView {
                                     } else {
                                         theme::SIDEBAR_MUTED
                                     }))
-                                    .child(div().text_xs().text_color(rgb(LATENCY_COLORS)).child(
-                                        format!(
-                                            "内核 {} · {} 模式",
-                                            core_state_label(self.snapshot.core.state),
-                                            mode_label(self.snapshot.settings.mode)
+                                    .child(
+                                        div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
+                                            format!(
+                                                "内核 {} · {} 模式",
+                                                core_state_label(self.snapshot.core.state),
+                                                mode_label(self.snapshot.settings.mode)
+                                            ),
                                         ),
-                                    )),
+                                    ),
                             ),
                     )
                     .child(
@@ -1806,9 +2171,14 @@ impl AppView {
                                 Label::new(title.to_owned())
                                     .text_2xl()
                                     .font_semibold()
-                                    .text_color(rgb(COLOR_TEXT)),
+                                    .text_color(rgb(theme::TEXT)),
                             )
-                            .child(div().text_sm().text_color(rgb(0xc5d4e4)).child(subtitle)),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .child(subtitle),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -1828,14 +2198,14 @@ impl AppView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(LATENCY_COLORS))
+                                            .text_color(rgb(theme::MUTED_TEXT))
                                             .child(delay_presentation.caption),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(LATENCY_COLORS))
+                                    .text_color(rgb(theme::MUTED_TEXT))
                                     .child(format!("当前组 {selected_group_nodes} 个候选")),
                             ),
                     ),
@@ -2017,7 +2387,7 @@ impl AppView {
             .child(
                 h_flex()
                     .gap_1()
-                    .rounded_lg()
+                    .rounded_full()
                     .bg(rgb(theme::HOVER))
                     .p_1()
                     .children(
@@ -2044,9 +2414,18 @@ impl AppView {
             .disabled(mode_busy)
             .on_click(cx.listener(move |this, _, _, cx| this.set_proxy_mode(mode, cx)));
         if selected {
-            button.primary().icon(Icon::new(IconName::Check).size_3p5())
+            button
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(rgb(theme::SURFACE).into())
+                        .foreground(rgb(theme::TEXT).into())
+                        .hover(rgb(theme::SURFACE).into())
+                        .active(rgb(theme::SURFACE).into()),
+                )
+                .rounded_full()
+                .icon(Icon::new(IconName::Check).size_3p5())
         } else {
-            button.ghost()
+            button.ghost().rounded_full()
         }
     }
 
@@ -2331,7 +2710,7 @@ impl AppView {
         let selected_name = self.display_selected_node(group).map(str::to_owned);
         let selecting = self.snapshot.busy.selecting_groups.contains(&group_name);
         let mut rows = Vec::new();
-        for row in visible.chunks(3) {
+        for row in visible.chunks(4) {
             let mut row_element = h_flex().w_full().gap_3();
             for (node_index, node) in row.iter().copied() {
                 let node_snapshot = node.clone();
@@ -2344,7 +2723,7 @@ impl AppView {
                     cx,
                 )));
             }
-            for _ in row.len()..3 {
+            for _ in row.len()..4 {
                 row_element = row_element.child(div().flex_1());
             }
             rows.push(row_element.into_any_element());
@@ -2368,7 +2747,6 @@ impl AppView {
             None if node.tested => ("超时".to_owned(), theme::DANGER_SOFT, theme::DANGER),
             None => ("未测速".to_owned(), theme::HOVER, theme::MUTED_TEXT),
         };
-        let badge: String = node.name.chars().take(2).collect();
         let delay_ms_label = accessible_delay_label(node.delay_ms, node.tested);
         let status_note = if selected && selecting_group {
             " · 正在应用切换".to_owned()
@@ -2409,6 +2787,7 @@ impl AppView {
                 v_flex()
                     .size_full()
                     .justify_between()
+                    .gap_2()
                     .child(
                         h_flex()
                             .w_full()
@@ -2416,48 +2795,32 @@ impl AppView {
                             .justify_between()
                             .child(
                                 h_flex()
-                                    .min_w_0()
                                     .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .size_10()
-                                            .flex_shrink_0()
-                                            .rounded_lg()
-                                            .bg(rgb(theme::PRIMARY))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(rgb(COLOR_TEXT))
-                                            .child(badge),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(
-                                                Label::new(node.name.clone())
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(rgb(theme::TEXT)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(theme::MUTED_TEXT))
-                                                    .child(node.proxy_type.clone()),
-                                            ),
-                                    ),
+                                    .gap_2()
+                                    .child(dot(if selected {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::SIDEBAR_MUTED
+                                    }))
+                                    .child(pill(
+                                        node.proxy_type.clone(),
+                                        theme::ACCENT_SOFT,
+                                        theme::ACCENT_TEXT,
+                                    )),
                             )
                             .when(selected, |this| {
                                 this.child(
                                     Icon::new(IconName::CircleCheck)
-                                        .size_5()
+                                        .size_4()
                                         .text_color(rgb(theme::ACCENT)),
                                 )
                             }),
+                    )
+                    .child(
+                        Label::new(node.name.clone())
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(theme::TEXT)),
                     )
                     .child(
                         h_flex()
@@ -2476,71 +2839,6 @@ impl AppView {
                             .child(pill(latency_text, latency_background, latency_foreground)),
                     ),
             )
-    }
-
-    fn render_connections(&self) -> AnyElement {
-        let groups = &self.snapshot.proxies.groups;
-        let port_value = self
-            .snapshot
-            .settings
-            .actual_mixed_port
-            .map_or("未监听".to_owned(), |port| port.to_string());
-        let rows: Vec<Vec<String>> = groups
-            .iter()
-            .map(|group| {
-                vec![
-                    group.name.clone(),
-                    group.group_type.clone(),
-                    group.selected.clone().unwrap_or_else(|| "—".to_owned()),
-                    group.nodes.len().to_string(),
-                ]
-            })
-            .collect();
-
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .child(stat_card(
-                        "内核运行状态",
-                        core_state_label(self.snapshot.core.state),
-                        "来自 AppActor 实时快照",
-                    ))
-                    .child(stat_card("当前混合端口", port_value, "内核实际监听端口"))
-                    .child(stat_card(
-                        "策略组数量",
-                        groups.len().to_string(),
-                        "实时控制器策略组",
-                    )),
-            )
-            .child(
-                card()
-                    .v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(rgb(theme::TEXT))
-                            .child("连接明细与实时速率接口说明"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::MUTED_TEXT))
-                            .child("M5 AppActor 快照暂未暴露控制器 /connections 与流量采样流，因此这里不展示模拟连接或伪造速率。下方列出当前真实策略组路由概览。"),
-                    ),
-            )
-            .child(simple_table(
-                &["策略组", "类型", "当前选中", "候选数"],
-                &rows,
-            ))
-            .into_any_element()
     }
 
     fn render_profiles(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2577,6 +2875,7 @@ impl AppView {
         );
 
         list = list.child(self.render_subscription_form(cx, adding));
+        list = list.child(self.render_share_link_import_card(cx));
 
         if profiles.is_empty() {
             list = list.child(
@@ -2668,20 +2967,39 @@ impl AppView {
                             ),
                     )
                     .child(
-                        Button::new("add-subscription")
-                            .primary()
-                            .h_10()
-                            .px_5()
-                            .label(if adding {
-                                "正在添加…"
-                            } else {
-                                "添加订阅"
-                            })
-                            .icon(Icon::new(IconName::Plus).size_4())
-                            .loading(adding)
-                            .disabled(adding)
-                            .accessibility_label("添加订阅")
-                            .on_click(cx.listener(|this, _, _, cx| this.submit_subscription(cx))),
+                        h_flex()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("preview-url-confirm-import")
+                                    .secondary()
+                                    .h_10()
+                                    .px_3()
+                                    .label("经确认导入")
+                                    .accessibility_label("通过确认对话框导入当前订阅地址")
+                                    .disabled(adding || self.deep_link_busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_url_confirmation(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-subscription")
+                                    .primary()
+                                    .h_10()
+                                    .px_5()
+                                    .label(if adding {
+                                        "正在添加…"
+                                    } else {
+                                        "添加订阅"
+                                    })
+                                    .icon(Icon::new(IconName::Plus).size_4())
+                                    .loading(adding)
+                                    .disabled(adding)
+                                    .accessibility_label("添加订阅")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.submit_subscription(cx)),
+                                    ),
+                            ),
                     ),
             )
             .child(
@@ -2984,6 +3302,8 @@ impl AppView {
                 ),
         );
 
+        card_el = card_el.child(self.render_profile_schedule_controls(profile, cx));
+
         if let Some(error) = self.profile_errors.get(&profile.id) {
             card_el = card_el.child(
                 div()
@@ -2999,175 +3319,6 @@ impl AppView {
         }
 
         card_el.into_any_element()
-    }
-
-    fn render_rules(&self) -> AnyElement {
-        let rows: Vec<Vec<String>> = self
-            .snapshot
-            .proxies
-            .groups
-            .iter()
-            .map(|group| {
-                vec![
-                    group.name.clone(),
-                    group.group_type.clone(),
-                    group.selected.clone().unwrap_or_else(|| "—".to_owned()),
-                    group.nodes.len().to_string(),
-                ]
-            })
-            .collect();
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(section_heading(
-                "分流模式与策略组走向",
-                format!("当前出站模式：{}（{}）", mode_label(self.snapshot.settings.mode), self.snapshot.settings.mode.as_str()),
-            ))
-            .child(
-                card()
-                    .v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(rgb(theme::TEXT))
-                            .child("规则明细来源说明"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(theme::MUTED_TEXT))
-                            .child("当前 AppActor 快照未包含控制器 GET /rules 列表，页面不展示静态演示规则。下表为内核返回的真实策略组与当前选中出站。"),
-                    ),
-            )
-            .child(simple_table(
-                &["策略组", "类型", "当前出站", "候选数"],
-                &rows,
-            ))
-            .into_any_element()
-    }
-
-    fn render_logs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let filtered: Vec<&LogEntry> = self
-            .ui_logs
-            .iter()
-            .filter(|entry| self.log_filter.is_none_or(|level| entry.level == level))
-            .collect();
-        let filters = [
-            (None, "全部"),
-            (Some("INFO"), "INFO"),
-            (Some("WARN"), "WARN"),
-            (Some("ERROR"), "ERROR"),
-        ];
-
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(section_heading(
-                        "运行日志",
-                        format!(
-                            "界面会话真实事件 · 最近 {} / {} 条 · 时间 UTC · 已脱敏",
-                            filtered.len(),
-                            self.ui_logs.len()
-                        ),
-                    ))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .children(filters.into_iter().map(|(level, label)| {
-                                let selected = self.log_filter == level;
-                                let button = Button::new(format!("log-filter-{}", label))
-                                    .small()
-                                    .h_8()
-                                    .px_3()
-                                    .label(label)
-                                    .selected(selected)
-                                    .aria_selected(selected)
-                                    .accessibility_label(format!("筛选日志等级 {label}"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.log_filter = level;
-                                        cx.notify();
-                                    }));
-                                if selected {
-                                    button.primary()
-                                } else {
-                                    button.secondary()
-                                }
-                            }))
-                            .child(
-                                Button::new("clear-logs")
-                                    .secondary()
-                                    .small()
-                                    .h_8()
-                                    .px_3()
-                                    .label("清空视图")
-                                    .accessibility_label("清空界面日志视图")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ui_logs.clear();
-                                        this.status = "已清空界面日志视图".to_owned();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .rounded_xl()
-                    .bg(rgb(theme::LOG_BACKGROUND))
-                    .p_5()
-                    .when(filtered.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(theme::SIDEBAR_MUTED))
-                                .child("当前筛选条件下暂无界面事件记录"),
-                        )
-                    })
-                    .children(filtered.into_iter().map(|entry| {
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .gap_4()
-                            .text_sm()
-                            .child(
-                                div()
-                                    .w(px(72.))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(theme::SIDEBAR_MUTED))
-                                    .child(entry.stamp.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(52.))
-                                    .flex_shrink_0()
-                                    .font_medium()
-                                    .text_color(rgb(match entry.level {
-                                        "WARN" => 0xfacc15,
-                                        "ERROR" => 0xf87171,
-                                        _ => theme::ACCENT_BRIGHT,
-                                    }))
-                                    .child(entry.level),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(rgb(0xe5e7eb))
-                                    .child(entry.message.clone()),
-                            )
-                    })),
-            )
-            .into_any_element()
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3390,6 +3541,12 @@ impl AppView {
                         true,
                     ))
                     .child(setting_row(
+                        "自动更新调度状态",
+                        auto_update_scheduler_text(&self.snapshot),
+                        div().into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
                         "内核异常时关闭系统代理",
                         "内核崩溃或退出失败时自动断开系统代理以防断网",
                         Switch::new("disable-proxy-on-failure")
@@ -3429,6 +3586,36 @@ impl AppView {
                                     SettingsPatchOrigin::Preference,
                                     cx,
                                 );
+                            }))
+                            .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "开机自启",
+                        auto_launch_status_text(&self.snapshot.auto_launch),
+                        Switch::new("settings-auto-launch")
+                            .checked(self.snapshot.settings.auto_launch)
+                            .small()
+                            .color(rgb(theme::ACCENT))
+                            .disabled(self.local_busy.contains("auto-launch"))
+                            .accessibility_label("切换开机自启")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.set_auto_launch_preference(*checked, cx);
+                            }))
+                            .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "clash:// 深链协议注册",
+                        deep_link_status_text(&self.snapshot.deep_link),
+                        Switch::new("settings-deep-link-reg")
+                            .checked(self.snapshot.deep_link.registered)
+                            .small()
+                            .color(rgb(theme::ACCENT))
+                            .disabled(self.local_busy.contains("deep-link-reg"))
+                            .accessibility_label("切换 clash:// 深链协议注册")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.set_deep_link_registration_preference(*checked, cx);
                             }))
                             .into_any_element(),
                         true,
@@ -3491,6 +3678,8 @@ impl AppView {
                     .child(h_flex().gap_2().children(self.core_action_buttons(cx)))
                     .into_any_element(),
             )
+            .child(self.render_custom_core_card(cx))
+            .child(self.render_resource_status_card(cx))
             .into_any_element()
     }
 
@@ -3546,26 +3735,43 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.first_render_logged {
             self.first_render_logged = true;
             println!("FIRST_RENDER_MS={}", self.started_at.elapsed().as_millis());
         }
+        if let Some(probe) = self.frame_probe.as_mut() {
+            probe.push(Instant::now());
+        }
 
-        h_flex()
+        div()
+            .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(theme::CANVAS))
-            .text_color(rgb(theme::TEXT))
-            .child(self.render_sidebar(cx))
             .child(
                 v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.render_header(cx))
-                    .child(self.render_content(cx)),
+                    .size_full()
+                    .overflow_hidden()
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(theme::CANVAS_TOP), 0.),
+                        linear_color_stop(rgb(theme::CANVAS), 1.),
+                    ))
+                    .text_color(rgb(theme::TEXT))
+                    .child(self.render_title_bar(cx))
+                    .child(self.render_navigation(cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.render_header(cx))
+                            .child(self.render_content(window, cx)),
+                    ),
             )
+            .when(self.snapshot.deep_link.pending_import.is_some(), |root| {
+                root.child(self.render_deep_link_confirm_dialog(cx))
+            })
     }
 }
 
@@ -3656,7 +3862,7 @@ fn status_badge_label(level: NotificationLevel) -> &'static str {
     }
 }
 
-fn mode_label(mode: ProxyMode) -> &'static str {
+pub(crate) fn mode_label(mode: ProxyMode) -> &'static str {
     match mode {
         ProxyMode::Rule => "规则",
         ProxyMode::Global => "全局",
@@ -3767,7 +3973,83 @@ fn app_logo() -> Arc<Image> {
     .clone()
 }
 
-fn card() -> Div {
+pub(crate) fn compute_resource_status(
+    settings: &SettingsSnapshot,
+    app_home: &std::path::Path,
+) -> crate::p2::CoreResourceStatus {
+    let env_core = std::env::var_os("GPUI_PROXY_CORE_PATH")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    crate::p2::inspect_core_resources(
+        settings.custom_core_path.as_deref(),
+        env_core.as_deref(),
+        app_home,
+        &exe_dir,
+    )
+}
+
+pub(crate) fn stream_status_text(status: &StreamConnectionStatus) -> String {
+    match status {
+        StreamConnectionStatus::Disabled => "未启动".to_owned(),
+        StreamConnectionStatus::WaitingForCore => "等待内核启动".to_owned(),
+        StreamConnectionStatus::Connecting => "正在连接".to_owned(),
+        StreamConnectionStatus::Connected => "已连接".to_owned(),
+        StreamConnectionStatus::Reconnecting { attempt, .. } => {
+            format!("重连中（第 {attempt} 次）")
+        }
+        StreamConnectionStatus::Closed { error } => error
+            .as_ref()
+            .map_or_else(|| "已断开".to_owned(), |err| format!("已断开：{err}")),
+        StreamConnectionStatus::Cancelled => "已取消".to_owned(),
+    }
+}
+
+fn auto_update_scheduler_text(snap: &AppSnapshot) -> String {
+    let au = &snap.auto_update;
+    let mut text = format!(
+        "全局{} · 已完成 {} 次 · 失败 {} 次",
+        if snap.settings.auto_update_subscriptions {
+            "启用"
+        } else {
+            "停用"
+        },
+        au.completed_refreshes,
+        au.failed_refreshes
+    );
+    if let Some(id) = &au.running_profile_id {
+        text.push_str(&format!(" · 正在刷新 {id}"));
+    }
+    if let Some(err) = &au.last_error {
+        text.push_str(&format!(" · 最近错误：{err}"));
+    }
+    text
+}
+
+fn auto_launch_status_text(status: &gpui_proxy_app_service::AutoLaunchSnapshot) -> String {
+    if status.entry_present && !status.matches_current_exe {
+        "自启注册表项指向其他路径，请重新开启以更新".to_owned()
+    } else if status.enabled {
+        "开机自启注册表项已通过回读验证（指向当前程序）".to_owned()
+    } else {
+        "关闭时不会写入 Run 键；开启后通过 actor 写入并回读验证".to_owned()
+    }
+}
+
+fn deep_link_status_text(status: &gpui_proxy_app_service::DeepLinkSnapshot) -> String {
+    if status.registered && status.matches_current_exe {
+        "clash:// 已指向当前程序；外部链接会进入确认对话框".to_owned()
+    } else if status.registered {
+        "clash:// 已注册但指向其他程序，可重新开启以修正".to_owned()
+    } else {
+        "开启后注册 clash://；外部请求一律需确认后才下载".to_owned()
+    }
+}
+
+pub(crate) fn card() -> Div {
     div()
         .rounded_xl()
         .border_1()
@@ -3779,7 +4061,7 @@ fn dot(color: u32) -> Div {
     div().size_2().flex_shrink_0().rounded_full().bg(rgb(color))
 }
 
-fn pill(text: impl Into<SharedString>, background: u32, foreground: u32) -> Div {
+pub(crate) fn pill(text: impl Into<SharedString>, background: u32, foreground: u32) -> Div {
     let text = text.into();
     div()
         .h_flex()
@@ -3795,7 +4077,7 @@ fn pill(text: impl Into<SharedString>, background: u32, foreground: u32) -> Div 
         .child(text)
 }
 
-fn label_caption(text: impl Into<SharedString>) -> Div {
+pub(crate) fn label_caption(text: impl Into<SharedString>) -> Div {
     div()
         .text_xs()
         .font_medium()
@@ -3803,7 +4085,10 @@ fn label_caption(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn section_heading(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
+pub(crate) fn section_heading(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+) -> Div {
     v_flex()
         .gap_1()
         .child(
@@ -3821,7 +4106,7 @@ fn section_heading(title: impl Into<SharedString>, subtitle: impl Into<SharedStr
         )
 }
 
-fn stat_card(
+pub(crate) fn stat_card(
     title: impl Into<SharedString>,
     value: impl Into<SharedString>,
     detail: impl Into<SharedString>,
@@ -3878,62 +4163,7 @@ fn overview_line(label: &'static str, value: String) -> AnyElement {
         .into_any_element()
 }
 
-fn simple_table(headers: &[&str], rows: &[Vec<String>]) -> Div {
-    let mut table = card().v_flex().w_full().overflow_hidden();
-    table = table.child(
-        h_flex()
-            .w_full()
-            .bg(rgb(theme::SURFACE_SUBTLE))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .px_4()
-            .py_3()
-            .children(headers.iter().map(|header| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(rgb(theme::MUTED_TEXT))
-                    .child((*header).to_owned())
-            })),
-    );
-    if rows.is_empty() {
-        return table.child(
-            div()
-                .w_full()
-                .px_4()
-                .py_6()
-                .text_sm()
-                .text_color(rgb(theme::MUTED_TEXT))
-                .child("暂无实时数据（请确认内核已启动并加载配置）"),
-        );
-    }
-    for (index, row) in rows.iter().enumerate() {
-        table = table.child(
-            h_flex()
-                .w_full()
-                .px_4()
-                .py_4()
-                .when(index + 1 < rows.len(), |this| {
-                    this.border_b_1().border_color(rgb(theme::BORDER))
-                })
-                .children(row.iter().map(|cell| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_sm()
-                        .text_color(rgb(theme::TEXT))
-                        .child(cell.clone())
-                })),
-        );
-    }
-    table
-}
-
-fn labeled_input(
+pub(crate) fn labeled_input(
     input: &Entity<InputState>,
     id: &'static str,
     aria: &'static str,

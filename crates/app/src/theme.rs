@@ -1,29 +1,33 @@
 use gpui_kit::component::Theme;
 use gpui_kit::{App, px, rgb};
 
-pub const CANVAS: u32 = 0xf3f5f7;
+pub const CANVAS: u32 = 0xf2f5f6;
+pub const CANVAS_TOP: u32 = 0xdcebe5;
 pub const SURFACE: u32 = 0xffffff;
-pub const SURFACE_SUBTLE: u32 = 0xf8fafc;
-pub const HOVER: u32 = 0xedf2f7;
-pub const BORDER: u32 = 0xdde5ec;
-pub const TEXT: u32 = 0x0f172a;
-pub const MUTED_TEXT: u32 = 0x596b80;
-pub const PRIMARY: u32 = 0x1e3a5f;
-pub const PRIMARY_HOVER: u32 = 0x294d75;
-pub const PRIMARY_ACTIVE: u32 = 0x142a45;
-pub const ACCENT: u32 = 0x16a34a;
+pub const SURFACE_SUBTLE: u32 = 0xf6f9f7;
+pub const HOVER: u32 = 0xe7efeb;
+pub const BORDER: u32 = 0xd6e2dc;
+pub const TEXT: u32 = 0x182520;
+pub const MUTED_TEXT: u32 = 0x566a61;
+pub const PRIMARY: u32 = 0x245143;
+pub const PRIMARY_HOVER: u32 = 0x316a56;
+pub const PRIMARY_ACTIVE: u32 = 0x193b31;
+pub const ACCENT: u32 = 0x238c68;
 pub const ACCENT_BRIGHT: u32 = 0x22c55e;
-pub const ACCENT_SOFT: u32 = 0xe8f5ec;
-pub const ACCENT_TEXT: u32 = 0x166534;
-pub const SIDEBAR: u32 = 0x0f172a;
-pub const SIDEBAR_HOVER: u32 = 0x192134;
-pub const SIDEBAR_TEXT: u32 = 0xe2e8f0;
-pub const SIDEBAR_MUTED: u32 = 0x94a3b8;
+pub const ACCENT_SOFT: u32 = 0xe2f2ea;
+pub const ACCENT_TEXT: u32 = 0x176347;
+pub const HERO: u32 = 0xd8e9e2;
+pub const HERO_BORDER: u32 = 0xc4dcd1;
+pub const NAV_HOVER: u32 = 0xe6efea;
+pub const NAV_ACTIVE: u32 = 0xffffff;
+pub const NAV_TEXT: u32 = 0x2c4037;
+pub const SIDEBAR_MUTED: u32 = 0x62736a;
 pub const WARNING: u32 = 0xa16207;
 pub const WARNING_SOFT: u32 = 0xfef9c3;
 pub const DANGER: u32 = 0xdc2626;
 pub const DANGER_SOFT: u32 = 0xfee2e2;
 pub const LOG_BACKGROUND: u32 = 0x111827;
+pub const LOG_MUTED: u32 = 0xa8b5c4;
 
 pub fn configure(cx: &mut App) {
     Theme::update(cx, |theme| {
@@ -60,11 +64,13 @@ pub fn configure(cx: &mut App) {
         theme.button_secondary_hover = rgb(HOVER).into();
         theme.button_secondary_active = rgb(BORDER).into();
         theme.button_secondary_foreground = rgb(TEXT).into();
-        theme.sidebar = rgb(SIDEBAR).into();
-        theme.sidebar_accent = rgb(SIDEBAR_HOVER).into();
-        theme.sidebar_accent_foreground = rgb(SIDEBAR_TEXT).into();
-        theme.sidebar_border = rgb(SIDEBAR_HOVER).into();
-        theme.sidebar_foreground = rgb(SIDEBAR_TEXT).into();
+        theme.sidebar = rgb(CANVAS_TOP).into();
+        theme.sidebar_accent = rgb(NAV_HOVER).into();
+        theme.sidebar_accent_foreground = rgb(NAV_TEXT).into();
+        theme.sidebar_border = rgb(BORDER).into();
+        theme.sidebar_foreground = rgb(NAV_TEXT).into();
+        theme.title_bar = rgb(CANVAS_TOP).into();
+        theme.title_bar_border = rgb(BORDER).into();
         theme.switch = rgb(BORDER).into();
         theme.switch_thumb = rgb(SURFACE).into();
         theme.radius = px(8.);
