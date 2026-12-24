@@ -752,3 +752,98 @@ async fn ws_log_payloads_redact_complete_quoted_credentials() {
         }
     }
 }
+
+fn share_link_fixtures() -> Vec<(&'static str, &'static [&'static str])> {
+    vec![
+        (
+            "ss://method:ssuserpasssecret@example.com:8388?plugin=pluginsecret#frag",
+            &["ssuserpasssecret", "pluginsecret"],
+        ),
+        (
+            "ss://bWV0aG9kOnBhc3M@example.com:8388#frag",
+            &["bWV0aG9kOnBhc3M"],
+        ),
+        (
+            "ss://YWVzLTEyOC1nY206bGVnYWN5c2VjcmV0YmFzZTY0",
+            &["YWVzLTEyOC1nY206bGVnYWN5c2VjcmV0YmFzZTY0"],
+        ),
+        (
+            "ssr://c3NyLW9wYXF1ZS1zZWNyZXQtdG9rZW4=",
+            &["c3NyLW9wYXF1ZS1zZWNyZXQtdG9rZW4="],
+        ),
+        (
+            "vmess://eyJhZGQiOiJleGFtcGxlLmNvbSIsInBhc3MiOiJ2bWVzcy1pZC1zZWNyZXQifQ==",
+            &["eyJhZGQiOiJleGFtcGxlLmNvbSIsInBhc3MiOiJ2bWVzcy1pZC1zZWNyZXQifQ=="],
+        ),
+        (
+            "vless://vlessuuidsecrettoken@example.com:443?pbk=pbksecretvalue",
+            &["vlessuuidsecrettoken", "pbksecretvalue"],
+        ),
+        (
+            "trojan://trojanpasswordsecret@example.com:443?sni=example.com",
+            &["trojanpasswordsecret"],
+        ),
+        (
+            "hysteria2://hy2longpasswordsecret@example.com:443?auth=hyauthsecret",
+            &["hy2longpasswordsecret", "hyauthsecret"],
+        ),
+        (
+            "hy2://hyshortpasswordsecret@example.com:443",
+            &["hyshortpasswordsecret"],
+        ),
+        (
+            "tuic://tuicuuidsecret:tuicpasswordsecret@example.com:443",
+            &["tuicuuidsecret", "tuicpasswordsecret"],
+        ),
+        (
+            "snell://snellpskcredsecret@example.com:443",
+            &["snellpskcredsecret"],
+        ),
+        (
+            "snell://example.com:443?psk=snellquerypsksecret",
+            &["snellquerypsksecret"],
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn ws_payloads_and_log_entry_debug_redact_all_share_links() {
+    let fixtures = share_link_fixtures();
+    let server_fixtures = fixtures.clone();
+    let server = spawn_ws_server(FAKE_SECRET, move |_id, _uri, mut ws| {
+        let links = server_fixtures.clone();
+        Box::pin(async move {
+            for (link, _) in links {
+                send_json(
+                    &mut ws,
+                    serde_json::json!({"type": "warning", "payload": format!("node parse failed: {link}")}).to_string(),
+                )
+                .await;
+            }
+            drain_until_closed(ws).await;
+        })
+    })
+    .await;
+    let transport = LocalTransport::with_base_url(server.url.clone(), FAKE_SECRET).unwrap();
+    let stream = transport.logs_stream(LogLevel::Warning).await.unwrap();
+
+    for (link, forbidden) in &fixtures {
+        let entry = recv_timeout(&stream, Duration::from_secs(2)).await.payload;
+        for rendered in [entry.payload.clone(), format!("{entry:?}")] {
+            assert!(!rendered.contains(link), "{link} leaked in {rendered}");
+            for secret in *forbidden {
+                assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+            }
+        }
+
+        let standalone = core_api::LogEntry {
+            log_type: "info".to_string(),
+            payload: format!("standalone debug {link}"),
+        };
+        let debug = format!("{standalone:?}");
+        assert!(!debug.contains(link));
+        for secret in *forbidden {
+            assert!(!debug.contains(secret), "{secret} leaked in {debug}");
+        }
+    }
+}

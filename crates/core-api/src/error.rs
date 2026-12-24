@@ -135,48 +135,118 @@ pub(crate) fn redact_text(raw: &str, secrets: &[&str], max_chars: usize) -> Stri
     out
 }
 
+const URL_SCHEMES: [&str; 13] = [
+    "http://",
+    "https://",
+    "ws://",
+    "wss://",
+    "ss://",
+    "ssr://",
+    "vmess://",
+    "vless://",
+    "trojan://",
+    "hysteria2://",
+    "hy2://",
+    "tuic://",
+    "snell://",
+];
+
 fn redact_urls(text: &str) -> String {
-    text.split_whitespace()
-        .map(|token| {
-            let Some(scheme_pos) = find_scheme(token) else {
-                return token.to_string();
-            };
-            let after_scheme = scheme_pos + 3;
-            let authority_end = token[after_scheme..]
-                .find(['/', '?', '#', '\\', '"', '\'', ')', ']', '>'])
-                .map(|i| after_scheme + i)
-                .unwrap_or(token.len());
-            let authority = &token[after_scheme..authority_end];
-            let authority = authority
-                .rsplit_once('@')
-                .map(|(_, host)| host)
-                .unwrap_or(authority);
-            let has_tail = token[authority_end..]
-                .chars()
-                .any(|c| matches!(c, '/' | '?' | '#'));
-            let mut out = format!(
-                "{}{authority}{}",
-                &token[scheme_pos..after_scheme],
-                if has_tail { "/<redacted>" } else { "" }
-            );
-            if !has_tail {
-                out.push_str(&token[authority_end..]);
-            }
-            out
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some((start, scheme)) = find_next_url_scheme(&lower, cursor) {
+        let after_scheme = start + scheme.len();
+        let end = url_token_end(text, after_scheme);
+        out.push_str(&text[cursor..start]);
+
+        let raw_link = &text[start..end];
+        let summary = if matches!(scheme, "http://" | "https://" | "ws://" | "wss://") {
+            safe_host_summary(raw_link, false)
+        } else {
+            share_host_summary(scheme, raw_link)
+        };
+        out.push_str(summary.as_deref().unwrap_or("<redacted-link>"));
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
-fn find_scheme(token: &str) -> Option<usize> {
-    for scheme in ["http://", "https://", "ws://", "wss://"] {
-        if let Some(pos) = token.find(scheme)
-            && (pos == 0 || !token.as_bytes()[pos - 1].is_ascii_alphanumeric())
-        {
-            return Some(pos);
+fn find_next_url_scheme(lower: &str, from: usize) -> Option<(usize, &'static str)> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for scheme in URL_SCHEMES {
+        let mut search = from;
+        while search <= lower.len() {
+            let Some(rel) = lower[search..].find(scheme) else {
+                break;
+            };
+            let pos = search + rel;
+            let boundary_ok = pos == 0
+                || !matches!(
+                    lower.as_bytes()[pos - 1],
+                    b'a'..=b'z' | b'0'..=b'9' | b'_' | b'+' | b'-' | b'.'
+                );
+            if boundary_ok && best.is_none_or(|(b, _)| pos < b) {
+                best = Some((pos, scheme));
+                break;
+            }
+            search = pos + scheme.len();
         }
     }
-    None
+    best
+}
+
+fn url_token_end(text: &str, from: usize) -> usize {
+    let mut end = from;
+    for (offset, ch) in text[from..].char_indices() {
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '`' | '<' | '>') {
+            break;
+        }
+        end = from + offset + ch.len_utf8();
+    }
+    end
+}
+
+fn share_host_summary(scheme: &str, raw_link: &str) -> Option<String> {
+    if matches!(scheme, "ssr://" | "vmess://") {
+        return None;
+    }
+    let after_scheme = &raw_link[scheme.len()..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(after_scheme.len());
+    let has_userinfo = after_scheme[..authority_end].contains('@');
+    let require_port = if scheme == "snell://" && !has_userinfo {
+        true
+    } else if has_userinfo {
+        false
+    } else {
+        return None;
+    };
+    safe_host_summary(raw_link, require_port)
+}
+
+fn safe_host_summary(raw_link: &str, require_port: bool) -> Option<String> {
+    let parsed = url::Url::parse(raw_link).ok()?;
+    if require_port && parsed.port().is_none() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let host_fmt = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!(
+        "{}://{}{port}/<redacted>",
+        parsed.scheme(),
+        host_fmt
+    ))
 }
 
 fn redact_bearer_tokens(text: &str) -> String {
@@ -356,6 +426,138 @@ mod tests {
             "quoted pass",
         ] {
             assert!(!redacted.contains(leaked), "{leaked} leaked in {redacted}");
+        }
+    }
+
+    fn sample_share_links() -> Vec<(&'static str, String, Vec<&'static str>)> {
+        vec![
+            (
+                "ss-userinfo",
+                "ss://method:ssuserpasssecret@example.com:8388?plugin=pluginsecret#frag".into(),
+                vec!["ssuserpasssecret", "pluginsecret", "frag"],
+            ),
+            (
+                "ss-base64-userinfo",
+                "ss://bWV0aG9kOnBhc3M@example.com:8388#frag".into(),
+                vec!["bWV0aG9kOnBhc3M"],
+            ),
+            (
+                "ss-legacy",
+                "ss://YWVzLTEyOC1nY206bGVnYWN5c2VjcmV0YmFzZTY0#legacyfrag".into(),
+                vec!["YWVzLTEyOC1nY206bGVnYWN5c2VjcmV0YmFzZTY0", "legacyfrag"],
+            ),
+            (
+                "ssr",
+                "ssr://c3NyLW9wYXF1ZS1zZWNyZXQtdG9rZW4=".into(),
+                vec!["c3NyLW9wYXF1ZS1zZWNyZXQtdG9rZW4="],
+            ),
+            (
+                "vmess",
+                "vmess://eyJhZGQiOiJleGFtcGxlLmNvbSIsInBhc3MiOiJ2bWVzcy1pZC1zZWNyZXQifQ==".into(),
+                vec![
+                    "eyJhZGQiOiJleGFtcGxlLmNvbSIsInBhc3MiOiJ2bWVzcy1pZC1zZWNyZXQifQ==",
+                    "vmess-id-secret",
+                ],
+            ),
+            (
+                "vless",
+                "vless://vlessuuidsecrettoken@example.com:443?pbk=pbksecretvalue#vlessfrag".into(),
+                vec!["vlessuuidsecrettoken", "pbksecretvalue", "vlessfrag"],
+            ),
+            (
+                "trojan",
+                "trojan://trojanpasswordsecret@example.com:443?sni=example.com#trojanfrag".into(),
+                vec!["trojanpasswordsecret", "trojanfrag"],
+            ),
+            (
+                "hysteria2",
+                "hysteria2://hy2longpasswordsecret@example.com:443?auth=hyauthsecret#hyfrag".into(),
+                vec!["hy2longpasswordsecret", "hyauthsecret"],
+            ),
+            (
+                "hy2",
+                "hy2://hyshortpasswordsecret@example.com:443#hyshortfrag".into(),
+                vec!["hyshortpasswordsecret", "hyshortfrag"],
+            ),
+            (
+                "tuic",
+                "tuic://tuicuuidsecret:tuicpasswordsecret@example.com:443?alpn=h3".into(),
+                vec!["tuicuuidsecret", "tuicpasswordsecret"],
+            ),
+            (
+                "snell-userinfo",
+                "snell://snellpskcredsecret@example.com:443?version=4".into(),
+                vec!["snellpskcredsecret"],
+            ),
+            (
+                "snell-query",
+                "snell://example.com:443?psk=snellquerypsksecret".into(),
+                vec!["snellquerypsksecret"],
+            ),
+        ]
+    }
+
+    #[test]
+    fn share_links_redact_userinfo_and_bodies_with_host_summaries() {
+        let cases = sample_share_links();
+        for (name, link, forbidden) in &cases {
+            let redacted = redact_text(&format!("prefix {link} suffix"), &[], 600);
+            for secret in forbidden {
+                assert!(
+                    !redacted.contains(secret),
+                    "{name}: {secret} leaked in {redacted}"
+                );
+            }
+            assert!(
+                redacted.ends_with("suffix"),
+                "{name}: tail lost in {redacted}"
+            );
+        }
+
+        let trojan = redact_text("trojan://trojanpasswordsecret@example.com:443#x", &[], 600);
+        assert_eq!(trojan, "trojan://example.com:443/<redacted>");
+        let ss = redact_text("ss://method:ssuserpasssecret@example.com:8388", &[], 600);
+        assert_eq!(ss, "ss://example.com:8388/<redacted>");
+        assert!(redact_text("ss://bGVnYWN5YmFzZTY0", &[], 600).contains("<redacted-link>"));
+        assert_eq!(
+            redact_text("TROJAN://upperpasswordsecret@example.com:443", &[], 600),
+            "trojan://example.com:443/<redacted>"
+        );
+        for malformed in [
+            "trojan://onlycredentialtoken",
+            "vless://onlycredentialtoken",
+            "snell://onlycredentialtoken",
+        ] {
+            let out = redact_text(malformed, &[], 600);
+            assert!(!out.contains("onlycredentialtoken"), "{out}");
+        }
+
+        let embedded = format!(
+            "{{\"url\":\"{}\"}} (trojan://embeddedpassword@example.com:443)",
+            cases[4].1
+        );
+        let embedded_out = redact_text(&embedded, &[], 600);
+        assert!(
+            !embedded_out
+                .contains("eyJhZGQiOiJleGFtcGxlLmNvbSIsInBhc3MiOiJ2bWVzcy1pZC1zZWNyZXQifQ==")
+        );
+        assert!(!embedded_out.contains("vmess://"));
+        assert!(!embedded_out.contains("embeddedpassword"));
+
+        let all_joined = cases
+            .iter()
+            .map(|(_, link, _)| link.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let bounded = redact_text(&all_joined, &[], 80);
+        assert!(bounded.chars().count() <= 81);
+        for (_, _, forbidden) in &cases {
+            for secret in forbidden {
+                assert!(
+                    !bounded.contains(secret),
+                    "{secret} leaked after truncation"
+                );
+            }
         }
     }
 

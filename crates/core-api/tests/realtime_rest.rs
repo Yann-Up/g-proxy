@@ -452,3 +452,111 @@ async fn rest_errors_redact_complete_quoted_secrets_with_whitespace() {
         }
     }
 }
+
+fn share_link_fixtures() -> Vec<(&'static str, &'static [&'static str])> {
+    vec![
+        (
+            "ss://method:ssuserpasssecret@example.com:8388?plugin=pluginsecret#frag",
+            &["ssuserpasssecret", "pluginsecret"],
+        ),
+        (
+            "ss://bWV0aG9kOnBhc3M@example.com:8388#frag",
+            &["bWV0aG9kOnBhc3M"],
+        ),
+        (
+            "ss://YWVzLTEyOC1nY206bGVnYWN5c2VjcmV0YmFzZTY0",
+            &["YWVzLTEyOC1nY206bGVnYWN5c2VjcmV0YmFzZTY0"],
+        ),
+        (
+            "ssr://c3NyLW9wYXF1ZS1zZWNyZXQtdG9rZW4=",
+            &["c3NyLW9wYXF1ZS1zZWNyZXQtdG9rZW4="],
+        ),
+        (
+            "vmess://eyJhZGQiOiJleGFtcGxlLmNvbSIsInBhc3MiOiJ2bWVzcy1pZC1zZWNyZXQifQ==",
+            &["eyJhZGQiOiJleGFtcGxlLmNvbSIsInBhc3MiOiJ2bWVzcy1pZC1zZWNyZXQifQ=="],
+        ),
+        (
+            "vless://vlessuuidsecrettoken@example.com:443?pbk=pbksecretvalue",
+            &["vlessuuidsecrettoken", "pbksecretvalue"],
+        ),
+        (
+            "trojan://trojanpasswordsecret@example.com:443?sni=example.com",
+            &["trojanpasswordsecret"],
+        ),
+        (
+            "hysteria2://hy2longpasswordsecret@example.com:443?auth=hyauthsecret",
+            &["hy2longpasswordsecret", "hyauthsecret"],
+        ),
+        (
+            "hy2://hyshortpasswordsecret@example.com:443",
+            &["hyshortpasswordsecret"],
+        ),
+        (
+            "tuic://tuicuuidsecret:tuicpasswordsecret@example.com:443",
+            &["tuicuuidsecret", "tuicpasswordsecret"],
+        ),
+        (
+            "snell://snellpskcredsecret@example.com:443",
+            &["snellpskcredsecret"],
+        ),
+        (
+            "snell://example.com:443?psk=snellquerypsksecret",
+            &["snellquerypsksecret"],
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn rest_errors_redact_all_share_link_schemes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixtures = share_link_fixtures();
+    let server_fixtures = fixtures.clone();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let server_counter = Arc::clone(&counter);
+    let server = spawn_mock(move |_| {
+        let i = server_counter.fetch_add(1, Ordering::SeqCst);
+        let message = if i < server_fixtures.len() {
+            format!(
+                "request failed for {} [local={FAKE_SECRET}]",
+                server_fixtures[i].0
+            )
+        } else {
+            let all = server_fixtures
+                .iter()
+                .map(|(link, _)| *link)
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("many links {all} {FAKE_SECRET}")
+        };
+        MockResponse::json(502, serde_json::json!({ "message": message }).to_string())
+    })
+    .await;
+    let transport = LocalTransport::with_base_url(server.url.clone(), FAKE_SECRET).unwrap();
+
+    for (index, (link, forbidden)) in fixtures.iter().enumerate() {
+        let err = transport.proxy_providers().await.unwrap_err();
+        assert_eq!(err.status(), Some(502));
+        for rendered in [err.to_string(), format!("{err:?}")] {
+            assert!(rendered.chars().count() < 360);
+            assert!(!rendered.contains(link), "{link} leaked in {rendered}");
+            for secret in *forbidden {
+                assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+            }
+            assert!(!rendered.contains(FAKE_SECRET));
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), index + 1);
+    }
+
+    let combined_err = transport.proxy_providers().await.unwrap_err();
+    assert_eq!(combined_err.status(), Some(502));
+    for rendered in [combined_err.to_string(), format!("{combined_err:?}")] {
+        assert!(rendered.chars().count() < 360);
+        assert!(!rendered.contains(FAKE_SECRET));
+        for (_, forbidden) in &fixtures {
+            for secret in *forbidden {
+                assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+            }
+        }
+    }
+}
