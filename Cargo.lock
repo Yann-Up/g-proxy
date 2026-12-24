@@ -3008,6 +3008,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-proxy-service"
+version = "0.1.0"
+dependencies = [
+ "gpui-proxy-core-api",
+ "gpui-proxy-core-manager",
+ "gpui-proxy-platform",
+ "gpui-proxy-service-ipc",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tempfile",
+ "thiserror 2.0.22",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "gpui-proxy-service-ipc"
 version = "0.1.0"
 dependencies = [
