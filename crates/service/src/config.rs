@@ -1,14 +1,28 @@
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_proxy_platform::privilege::{
-    ProtectedAclPolicy, SERVICE_NAME, ServicePaths, apply_protected_dacl, is_strict_sid_string,
+    ANCESTOR_UNSAFE_MASK, AclSnapshot, AclTarget, AclViolation, CREATOR_OWNER_SID,
+    PathBoundaryError, ProtectedAclPolicy, SERVICE_NAME, ServicePaths, ancestor_paths_through,
+    apply_protected_dacl, evaluate_os_ancestor_acl, evaluate_protected_acl, is_strict_sid_string,
+    is_trusted_os_root_owner, paths_lexically_equal, read_file_handle_acl,
     service_runtime_dacl_sddl, validate_absolute_disk_path, validate_protected_directory_acl,
     verify_no_reparse_points,
 };
 use serde::{Deserialize, Serialize};
 use service_ipc::SERVICE_PIPE_NAME;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile,
+    VOLUME_NAME_DOS,
+};
 
 use crate::error::HostError;
 use crate::faults::ServiceFaultHooks;
@@ -66,9 +80,9 @@ impl ServiceConfigFile {
     }
 
     pub fn load(path: &Path) -> Result<Self, HostError> {
-        let bytes = std::fs::read(path).map_err(|e| HostError::ProtectedPath {
+        let bytes = read_settings_protected(path).map_err(|e| HostError::ProtectedPath {
             path: path.to_path_buf(),
-            detail: format!("read service settings.json: {e}"),
+            detail: format!("protected settings.json read rejected: {e}"),
         })?;
         let cfg: Self = serde_json::from_slice(&bytes).map_err(|e| {
             HostError::InvalidConfig(format!("parse service settings.json failed: {e}"))
@@ -95,6 +109,341 @@ impl ServiceConfigFile {
     }
 }
 
+const MAX_SETTINGS_FILE_BYTES: u64 = 64 * 1024;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+
+struct PinnedHandle(HANDLE);
+
+impl Drop for PinnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn final_path_for_handle(handle: HANDLE) -> Result<String, PathBoundaryError> {
+    unsafe {
+        let mut buf = vec![0u16; 1024];
+        let len = GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
+        );
+        if len == 0 || (len as usize) >= buf.len() {
+            return Err(PathBoundaryError::Io {
+                operation: "GetFinalPathNameByHandleW",
+                code: GetLastError(),
+            });
+        }
+        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+        Ok(resolved
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&resolved)
+            .to_string())
+    }
+}
+
+fn open_pinned_directory(path: &Path) -> Result<PinnedHandle, PathBoundaryError> {
+    let wide = wide_null(&path.to_string_lossy());
+    unsafe {
+        let raw = CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        );
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            let code = GetLastError();
+            return Err(
+                if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
+                    PathBoundaryError::NotFound(path.to_path_buf())
+                } else {
+                    PathBoundaryError::Io {
+                        operation: "CreateFileW(dir)",
+                        code,
+                    }
+                },
+            );
+        }
+        let guard = PinnedHandle(raw);
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(guard.0, &mut info) == 0 {
+            return Err(PathBoundaryError::Io {
+                operation: "GetFileInformationByHandle",
+                code: GetLastError(),
+            });
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(PathBoundaryError::ReparsePoint(path.to_path_buf()));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(PathBoundaryError::Io {
+                operation: "pinned directory object type",
+                code: 267,
+            });
+        }
+        let resolved = final_path_for_handle(guard.0)?;
+        if resolved.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(&resolved), path) {
+            return Err(PathBoundaryError::CanonicalPathMismatch {
+                expected: path.to_path_buf(),
+                resolved,
+            });
+        }
+        Ok(guard)
+    }
+}
+
+const BUILTIN_USERS_SID: &str = "S-1-5-32-545";
+const ACE_FLAG_INHERIT_ONLY: u8 = 8;
+
+fn evaluate_service_os_ancestor_acl(snapshot: &AclSnapshot) -> Result<(), AclViolation> {
+    if evaluate_os_ancestor_acl(snapshot).is_ok() {
+        return Ok(());
+    }
+    // Stock C:\ProgramData grants BUILTIN\Users FILE_WRITE_DATA (0x2) to create new entries in
+    // ProgramData root; that cannot replace an existing child whose own DACL/owner are pinned and
+    // strict-verified. Still reject non-trusted owners, NULL DACLs, delete-child, DELETE and ACL rights.
+    match snapshot.owner_sid.as_deref() {
+        Some(owner) if is_trusted_os_root_owner(owner) => {}
+        Some(owner) => {
+            return Err(AclViolation::UntrustedOwner {
+                owner_sid: owner.to_string(),
+            });
+        }
+        None => return Err(AclViolation::OwnerMissing),
+    }
+    if !snapshot.dacl_present {
+        return Err(AclViolation::DaclMissingOrNull);
+    }
+    for ace in &snapshot.entries {
+        if ace.is_deny() || ace.access_mask & ANCESTOR_UNSAFE_MASK == 0 {
+            continue;
+        }
+        if !matches!(ace.ace_type, 0 | 4 | 5 | 9 | 11) || ace.ace_flags & ACE_FLAG_INHERIT_ONLY != 0
+        {
+            continue;
+        }
+        if ace.ace_type != 0 {
+            return Err(AclViolation::UnsupportedAllowAce {
+                ace_type: ace.ace_type,
+                access_mask: ace.access_mask,
+            });
+        }
+        if ace.sid.eq_ignore_ascii_case(CREATOR_OWNER_SID) || is_trusted_os_root_owner(&ace.sid) {
+            continue;
+        }
+        if ace.sid.eq_ignore_ascii_case(BUILTIN_USERS_SID)
+            && ace.access_mask & (ANCESTOR_UNSAFE_MASK & !FILE_WRITE_DATA) == 0
+        {
+            continue;
+        }
+        return Err(AclViolation::UntrustedWriteAce {
+            sid: ace.sid.clone(),
+            access_mask: ace.access_mask,
+        });
+    }
+    Ok(())
+}
+
+fn verify_pinned_dir_acl(
+    handle: &PinnedHandle,
+    strict: bool,
+    enforce_acl: bool,
+) -> Result<(), PathBoundaryError> {
+    if !enforce_acl {
+        return Ok(());
+    }
+    let snapshot = unsafe { read_file_handle_acl(handle.0) }.map_err(PathBoundaryError::Acl)?;
+    if strict {
+        evaluate_protected_acl(
+            &snapshot,
+            service_runtime_acl_policy(),
+            AclTarget::Directory,
+        )?;
+    } else {
+        evaluate_service_os_ancestor_acl(&snapshot)?;
+    }
+    Ok(())
+}
+
+fn ensure_tree_dir(target: &Path, root: &Path, enforce_acl: bool) -> Result<(), HostError> {
+    if !target.is_absolute() || validate_absolute_disk_path(target).is_err() {
+        if enforce_acl {
+            return Err(HostError::ProtectedPath {
+                path: target.to_path_buf(),
+                detail: "protected directory target is not a valid absolute disk path".to_string(),
+            });
+        }
+        std::fs::create_dir_all(target).map_err(|e| HostError::ProtectedPath {
+            path: target.to_path_buf(),
+            detail: format!("create directory: {e}"),
+        })?;
+        return Ok(());
+    }
+    let chain = ancestor_paths_through(target).map_err(|e| HostError::ProtectedPath {
+        path: target.to_path_buf(),
+        detail: format!("ancestor chain build failed: {e}"),
+    })?;
+    let mut pinned: Vec<PinnedHandle> = Vec::new();
+    for anc in &chain {
+        let is_strict = anc.starts_with(root);
+        match open_pinned_directory(anc) {
+            Ok(handle) => {
+                verify_pinned_dir_acl(&handle, is_strict, enforce_acl).map_err(|e| {
+                    HostError::ProtectedPath {
+                        path: anc.clone(),
+                        detail: format!("pre-create directory ACL/reparse validation failed: {e}"),
+                    }
+                })?;
+                pinned.push(handle);
+            }
+            Err(PathBoundaryError::NotFound(_)) => {
+                match std::fs::create_dir(anc) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(HostError::ProtectedPath {
+                            path: anc.clone(),
+                            detail: format!("create single-level directory: {e}"),
+                        });
+                    }
+                }
+                if enforce_acl {
+                    apply_runtime_dacl(anc)?;
+                }
+                let handle = open_pinned_directory(anc).map_err(|e| HostError::ProtectedPath {
+                    path: anc.clone(),
+                    detail: format!("open newly created directory: {e}"),
+                })?;
+                verify_pinned_dir_acl(&handle, true, enforce_acl).map_err(|e| {
+                    HostError::ProtectedPath {
+                        path: anc.clone(),
+                        detail: format!("post-create directory ACL/reparse validation failed: {e}"),
+                    }
+                })?;
+                pinned.push(handle);
+            }
+            Err(e) => {
+                return Err(HostError::ProtectedPath {
+                    path: anc.clone(),
+                    detail: format!("open ancestor directory for validation: {e}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_settings_protected(path: &Path) -> Result<Vec<u8>, String> {
+    validate_absolute_disk_path(path).map_err(|e| format!("invalid settings path: {e}"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "settings path has no parent directory".to_string())?;
+    validate_absolute_disk_path(parent).map_err(|e| format!("invalid parent path: {e}"))?;
+    verify_no_reparse_points(parent).map_err(|e| format!("settings parent reparse check: {e}"))?;
+
+    let chain = ancestor_paths_through(parent).map_err(|e| e.to_string())?;
+    let mut pinned_dirs: Vec<PinnedHandle> = Vec::new();
+    let last_idx = chain.len().saturating_sub(1);
+    for (idx, dir) in chain.iter().enumerate() {
+        let handle =
+            open_pinned_directory(dir).map_err(|e| format!("pin ancestor {dir:?}: {e}"))?;
+        let snapshot = unsafe { read_file_handle_acl(handle.0) }.map_err(|e| e.to_string())?;
+        if idx == last_idx {
+            evaluate_protected_acl(
+                &snapshot,
+                service_runtime_acl_policy(),
+                AclTarget::Directory,
+            )
+            .map_err(|e| format!("settings parent directory ACL rejected: {e}"))?;
+        } else {
+            evaluate_service_os_ancestor_acl(&snapshot)
+                .map_err(|e| format!("settings ancestor {dir:?} ACL rejected: {e}"))?;
+        }
+        pinned_dirs.push(handle);
+    }
+
+    let wide = wide_null(&path.to_string_lossy());
+    unsafe {
+        let raw = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        );
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "CreateFileW(settings) failed with OS error {}",
+                GetLastError()
+            ));
+        }
+        let file_handle = PinnedHandle(raw);
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file_handle.0, &mut info) == 0 {
+            return Err("GetFileInformationByHandle failed".to_string());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("settings.json is a reparse point".to_string());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err("settings.json is a directory".to_string());
+        }
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        if size == 0 || size > MAX_SETTINGS_FILE_BYTES {
+            return Err(format!("settings.json size {size} outside allowed bounds"));
+        }
+        let resolved = final_path_for_handle(file_handle.0).map_err(|e| e.to_string())?;
+        if resolved.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(&resolved), path) {
+            return Err(format!(
+                "settings.json final path mismatch: resolved {resolved}"
+            ));
+        }
+        let snapshot = read_file_handle_acl(file_handle.0).map_err(|e| e.to_string())?;
+        evaluate_protected_acl(&snapshot, service_runtime_acl_policy(), AclTarget::File)
+            .map_err(|e| format!("settings.json file ACL rejected: {e}"))?;
+
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut chunk = [0u8; 8192];
+        loop {
+            if bytes.len() as u64 >= MAX_SETTINGS_FILE_BYTES {
+                return Err("settings.json exceeded maximum size during read".to_string());
+            }
+            let mut read = 0u32;
+            let ok = ReadFile(
+                file_handle.0,
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                &mut read,
+                ptr::null_mut(),
+            );
+            if ok == 0 {
+                return Err(format!("ReadFile(settings) failed: {}", GetLastError()));
+            }
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read as usize]);
+        }
+        if bytes.len() as u64 != size {
+            return Err("settings.json size changed while reading pinned handle".to_string());
+        }
+        Ok(bytes)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPaths {
     pub root: PathBuf,
@@ -116,10 +465,10 @@ impl HostPaths {
             service_state_file: runtime_dir.join("service-state.json"),
             providers_dir: root.join("providers"),
             logs_dir: root.join("logs"),
-            // mihomo -d home dir is the protected service data root so that both
-            // runtime/generations/<cfg>.yaml and providers/<profile>/<hash>.dat are subpaths
-            // accepted by mihomo's PUT /configs and provider path boundary checks.
-            core_home_dir: root.clone(),
+            // Isolated mihomo -d home subdirectory so relative cache/geo writes never
+            // share the root containing settings.json and runtime/secret. runtime/ and
+            // providers/ remain reachable via the SAFE_PATHS set by core spawn.
+            core_home_dir: root.join("core-home"),
             settings_file: root.join(SERVICE_CONFIG_FILE_NAME),
             root,
             runtime_dir,
@@ -141,16 +490,12 @@ impl HostPaths {
         dirs.sort();
         dirs.dedup();
         for dir in dirs {
-            std::fs::create_dir_all(dir).map_err(|e| HostError::ProtectedPath {
-                path: dir.clone(),
-                detail: format!("create directory: {e}"),
-            })?;
+            ensure_tree_dir(dir, &self.root, enforce_acl)?;
             if enforce_acl {
                 verify_no_reparse_points(dir).map_err(|e| HostError::ProtectedPath {
                     path: dir.clone(),
                     detail: format!("reparse check: {e}"),
                 })?;
-                apply_runtime_dacl(dir)?;
                 validate_protected_directory_acl(dir, service_runtime_acl_policy())
                     .map_err(|e| HostError::Acl(format!("dir {} ACL: {e}", dir.display())))?;
             }
@@ -326,6 +671,11 @@ impl HostOptions {
                 "runtime_dir must be directly under data root".to_string(),
             ));
         }
+        if self.paths.core_home_dir.parent() != Some(self.paths.root.as_path()) {
+            return Err(HostError::InvalidConfig(
+                "core_home_dir must be a direct subdirectory of data root".to_string(),
+            ));
+        }
         if self.enforce_binary_boundary {
             validate_absolute_disk_path(&self.core_exe)
                 .map_err(|e| HostError::CoreBoundary(e.to_string()))?;
@@ -395,3 +745,118 @@ impl HostOptions {
 }
 
 pub const SERVICE_SCM_NAME: &str = SERVICE_NAME;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn core_home_dir_is_isolated_direct_child() {
+        let paths = HostPaths::from_data_dir(r"C:\ProgramData\gpui-proxy\service");
+        assert_ne!(paths.core_home_dir, paths.root);
+        assert_eq!(paths.core_home_dir.parent(), Some(paths.root.as_path()));
+        assert_eq!(paths.core_home_dir.file_name().unwrap(), "core-home");
+        assert_eq!(paths.providers_dir, paths.root.join("providers"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = HostOptions::for_testing(
+            tmp.path(),
+            tmp.path().join("mihomo.exe"),
+            r"\\.\pipe\test-cfg",
+            "S-1-5-21-1000-2000-3000-1001",
+        );
+        assert!(opts.validate().is_ok());
+        opts.paths.core_home_dir = opts.paths.root.clone();
+        assert!(opts.validate().is_err());
+    }
+
+    #[test]
+    fn settings_schema_validation_still_enforced() {
+        let ok = ServiceConfigFile {
+            version: 1,
+            authorized_user_sid: "S-1-5-21-1000-2000-3000-1001".into(),
+            service_version: "0.1.0".into(),
+            core_sha256: None,
+        };
+        assert!(ok.validate().is_ok());
+        let mut bad = ok.clone();
+        bad.authorized_user_sid = "S-1-5-18; BA".into();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn service_config_load_rejects_unprotected_temp_file_before_trusting_sid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let attacker_sid = "S-1-5-21-999999-888888-777777-999";
+        let cfg = ServiceConfigFile {
+            version: 1,
+            authorized_user_sid: attacker_sid.into(),
+            service_version: "0.1.0".into(),
+            core_sha256: None,
+        };
+        let path = tmp.path().join("settings.json");
+        std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let err = ServiceConfigFile::load(&path).unwrap_err();
+        assert!(matches!(
+            err,
+            HostError::ProtectedPath { .. } | HostError::Acl(_)
+        ));
+    }
+
+    #[test]
+    fn prepare_rejects_reparse_root_without_creating_children_in_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        let base = tmp.path().join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        let link = base.join("linked-root");
+        let out = Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output();
+        let Ok(out) = out else { return };
+        if !out.status.success() {
+            return;
+        }
+        let paths = HostPaths::from_data_dir(&link);
+        assert!(paths.prepare(false).is_err());
+        assert!(!outside.join("runtime").exists());
+        assert!(!outside.join("providers").exists());
+    }
+
+    #[test]
+    fn prepare_non_acl_creates_isolated_dirs_in_normal_temp_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = HostPaths::from_data_dir(tmp.path().join("svc-data"));
+        paths.prepare(false).unwrap();
+        assert!(paths.runtime_dir.is_dir());
+        assert!(paths.core_home_dir.is_dir());
+        assert_ne!(paths.core_home_dir, paths.root);
+    }
+
+    #[test]
+    fn stock_programdata_ancestor_acl_accepted_but_delete_child_rejected() {
+        let bu = "S-1-5-32-545";
+        let mut snap = AclSnapshot {
+            owner_sid: Some(gpui_proxy_platform::privilege::TRUSTED_INSTALLER_SID.to_string()),
+            dacl_present: true,
+            dacl_protected: true,
+            dacl_defaulted: false,
+            entries: vec![
+                gpui_proxy_platform::privilege::AceEntry::allowed("S-1-5-18", 0x1f01ff),
+                gpui_proxy_platform::privilege::AceEntry::allowed("S-1-5-32-544", 0x1f01ff),
+                gpui_proxy_platform::privilege::AceEntry::allowed(bu, 0x0000_0116),
+            ],
+        };
+        assert!(evaluate_service_os_ancestor_acl(&snap).is_ok());
+        snap.entries
+            .push(gpui_proxy_platform::privilege::AceEntry::allowed(
+                bu,
+                0x0001_0000 | 64,
+            ));
+        assert!(evaluate_service_os_ancestor_acl(&snap).is_err());
+    }
+}
