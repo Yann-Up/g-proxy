@@ -21,6 +21,8 @@ pub const SIDEBAR_TEXT: u32 = 0xe2e8f0;
 pub const SIDEBAR_MUTED: u32 = 0x94a3b8;
 pub const WARNING: u32 = 0xa16207;
 pub const WARNING_SOFT: u32 = 0xfef9c3;
+pub const DANGER: u32 = 0xdc2626;
+pub const DANGER_SOFT: u32 = 0xfee2e2;
 pub const LOG_BACKGROUND: u32 = 0x111827;
 
 pub fn configure(cx: &mut App) {
