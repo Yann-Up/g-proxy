@@ -305,6 +305,7 @@ async fn reader_loop(mut reader: PipeReader, conn: Arc<Connection>, read_idle_ti
 enum RtError {
     Timeout,
     Disconnected,
+    Protocol,
     Service(ServiceError),
     Api(ApiError),
 }
@@ -588,6 +589,7 @@ impl ServiceTransport {
         conn: &Arc<Connection>,
         command: &ServiceCommand,
         timeout_dur: Duration,
+        explicit_op_seq: Option<u64>,
     ) -> Result<ResponseEnvelope, RtError> {
         if conn.is_closed() {
             return Err(RtError::Disconnected);
@@ -598,11 +600,17 @@ impl ServiceTransport {
                 .await
                 .map_err(|_| RtError::Timeout)?;
         if let Some(seq_ref) = command_seq_mut(&mut req.command) {
-            let seq = self
-                .inner
-                .next_op_seq
-                .fetch_add(1, Ordering::Relaxed)
-                .max(1);
+            let seq = match explicit_op_seq.filter(|s| *s != 0) {
+                Some(seq) => {
+                    self.bump_op_watermark(seq);
+                    seq
+                }
+                None => self
+                    .inner
+                    .next_op_seq
+                    .fetch_add(1, Ordering::Relaxed)
+                    .max(1),
+            };
             *seq_ref = seq;
         }
         req.validate().map_err(RtError::Service)?;
@@ -655,10 +663,7 @@ impl ServiceTransport {
                     || (env.op_seq.is_some() && env.op_seq != req.op_seq())
                 {
                     conn.close();
-                    return Err(RtError::Api(self.invalid_response(
-                        "response operation_id/op_seq does not match request",
-                        None,
-                    )));
+                    return Err(RtError::Protocol);
                 }
                 Ok(env)
             }
@@ -690,7 +695,10 @@ impl ServiceTransport {
                     continue;
                 }
             };
-            match self.roundtrip_on_conn(&conn, &command, timeout_dur).await {
+            match self
+                .roundtrip_on_conn(&conn, &command, timeout_dur, None)
+                .await
+            {
                 Ok(env) => {
                     return env
                         .into_result()
@@ -702,7 +710,7 @@ impl ServiceTransport {
                     last_timeout = true;
                     broken = None;
                 }
-                Err(RtError::Disconnected) => {
+                Err(RtError::Disconnected | RtError::Protocol) => {
                     last_timeout = false;
                     conn.close();
                     broken = Some(conn);
@@ -898,7 +906,29 @@ impl ServiceTransport {
                     return Err(self.tag(e, None));
                 }
             };
-            match self.roundtrip_on_conn(&conn, &command, timeout_dur).await {
+            let explicit_seq = if attempt == 0 {
+                command.op_seq().filter(|s| *s != 0)
+            } else {
+                None
+            };
+            let round = match self
+                .roundtrip_on_conn(&conn, &command, timeout_dur, explicit_seq)
+                .await
+            {
+                Ok(env) => {
+                    if env.result.as_ref().is_some_and(|r| {
+                        !matches!(r, ServiceResult::OperationStatus(_))
+                            && !result_matches_command(&command, r)
+                    }) {
+                        conn.close();
+                        Err(RtError::Protocol)
+                    } else {
+                        Ok(env)
+                    }
+                }
+                other => other,
+            };
+            match round {
                 Ok(env) => match env.into_result() {
                     Ok(ServiceResult::OperationStatus(report)) => {
                         return self.reconcile_from_report(op_id, report, timeout_dur).await;
@@ -931,7 +961,7 @@ impl ServiceTransport {
                 },
                 Err(RtError::Service(e)) => return Err(self.map_service_error(e, None)),
                 Err(RtError::Api(e)) => return Err(self.tag(e, None)),
-                Err(RtError::Timeout | RtError::Disconnected) => {
+                Err(RtError::Timeout | RtError::Disconnected | RtError::Protocol) => {
                     if conn.is_closed() {
                         broken = Some(conn.clone());
                     } else {
@@ -1012,33 +1042,34 @@ impl ServiceTransport {
                 .max(Duration::from_millis(10));
 
             let query = ServiceCommand::OperationStatus { operation_id };
-            let fetched: Result<OperationStatusReport, ApiError> = match self
-                .get_connection(broken.as_ref())
-                .await
-            {
-                Ok(conn) => match self.roundtrip_on_conn(&conn, &query, attempt_timeout).await {
-                    Ok(env) => match env.into_result() {
-                        Ok(ServiceResult::OperationStatus(report)) => Ok(report),
-                        Ok(_) => Err(self.invalid_response(
-                            "expected operation_status result during reconciliation",
-                            None,
-                        )),
-                        Err(e) => Err(self.map_service_error(e, None)),
+            let fetched: Result<OperationStatusReport, ApiError> =
+                match self.get_connection(broken.as_ref()).await {
+                    Ok(conn) => match self
+                        .roundtrip_on_conn(&conn, &query, attempt_timeout, None)
+                        .await
+                    {
+                        Ok(env) => match env.into_result() {
+                            Ok(ServiceResult::OperationStatus(report)) => Ok(report),
+                            Ok(_) => Err(self.invalid_response(
+                                "expected operation_status result during reconciliation",
+                                None,
+                            )),
+                            Err(e) => Err(self.map_service_error(e, None)),
+                        },
+                        Err(RtError::Timeout) => Err(ApiError::new(ApiErrorKind::Timeout)),
+                        Err(RtError::Disconnected | RtError::Protocol) => {
+                            conn.close();
+                            broken = Some(conn);
+                            Err(ApiError::new(ApiErrorKind::Transport {
+                                detail: "disconnected during operation_status reconciliation"
+                                    .to_string(),
+                            }))
+                        }
+                        Err(RtError::Service(e)) => Err(self.map_service_error(e, None)),
+                        Err(RtError::Api(e)) => Err(e),
                     },
-                    Err(RtError::Timeout) => Err(ApiError::new(ApiErrorKind::Timeout)),
-                    Err(RtError::Disconnected) => {
-                        conn.close();
-                        broken = Some(conn);
-                        Err(ApiError::new(ApiErrorKind::Transport {
-                            detail: "disconnected during operation_status reconciliation"
-                                .to_string(),
-                        }))
-                    }
-                    Err(RtError::Service(e)) => Err(self.map_service_error(e, None)),
-                    Err(RtError::Api(e)) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
+                    Err(e) => Err(e),
+                };
 
             match fetched {
                 Ok(report) => {
@@ -1115,6 +1146,7 @@ impl ServiceTransport {
         Some(outcome)
     }
 
+    /// Starts the service core. Non-zero `cmd.op_seq` is preserved for explicit idempotent replay.
     pub async fn start_core(&self, mut cmd: StartCoreCommand) -> Result<StartCoreResult, ApiError> {
         if cmd.operation_id.is_nil() {
             cmd.operation_id = Uuid::new_v4();
@@ -1408,123 +1440,214 @@ impl ServiceTransport {
             cmd.validate()
                 .map_err(|e| self.map_service_error(e, Some(core_generation)))?;
             let sub_op_id = cmd.operation_id;
-            match self
+            let timeout_err =
+                || self.tag(ApiError::new(ApiErrorKind::Timeout), Some(core_generation));
+            let round = self
                 .roundtrip_on_conn(
                     &conn,
                     &ServiceCommand::SubscribeEvents(cmd),
                     self.inner.options.request_timeout,
+                    None,
                 )
-                .await
-            {
+                .await;
+
+            let step: SubStep = match round {
                 Ok(env) => match env.into_result() {
                     Ok(ServiceResult::SubscribeEvents(sub))
-                        if sub.core_generation == core_generation
-                            && sub.streams.len() == 1
-                            && sub.streams[0].kind == kind
-                            && sub.streams[0].level == level =>
+                        if sub_matches_spec(&sub, kind, level, core_generation) =>
                     {
-                        return Ok((conn, sub));
+                        SubStep::Done(Ok((conn, sub)))
                     }
-                    Ok(ServiceResult::SubscribeEvents(_)) => {
-                        return Err(self.invalid_response(
+                    Ok(ServiceResult::SubscribeEvents(sub)) => {
+                        let mut confirmed = true;
+                        for st in &sub.streams {
+                            if !self.confirmed_unsubscribe(&conn, st.stream_id).await {
+                                confirmed = false;
+                            }
+                        }
+                        if !confirmed {
+                            conn.close();
+                        }
+                        SubStep::Done(Err(self.invalid_response(
                             "subscribe_events result did not match requested stream spec",
                             Some(core_generation),
-                        ));
+                        )))
                     }
                     Ok(ServiceResult::OperationStatus(_)) => {
-                        if conn.is_closed() {
-                            broken = Some(conn);
-                        } else {
-                            broken = None;
-                        }
-                        if attempt == 0 {
-                            continue;
-                        }
-                        return Err(
-                            self.tag(ApiError::new(ApiErrorKind::Timeout), Some(core_generation))
-                        );
+                        let outcome = self.reconcile_bounded(sub_op_id).await;
+                        self.decide_sub_reconcile(
+                            outcome,
+                            conn,
+                            kind,
+                            level,
+                            core_generation,
+                            attempt,
+                        )
+                        .await
                     }
                     Ok(_) => {
-                        return Err(self.invalid_response(
-                            "unexpected result variant for subscribe_events",
-                            Some(core_generation),
-                        ));
+                        conn.close();
+                        if attempt == 0 {
+                            SubStep::Retry(Some(conn))
+                        } else {
+                            SubStep::Done(Err(timeout_err()))
+                        }
                     }
                     Err(e) => {
                         if e.code == ServiceErrorCode::StaleOperation {
                             if let Some(st) = &e.status {
                                 self.bump_op_watermark(st.highest_received_op_seq);
                             }
-                            broken = if conn.is_closed() { Some(conn) } else { None };
                             if attempt == 0 {
-                                continue;
+                                SubStep::Retry(if conn.is_closed() { Some(conn) } else { None })
+                            } else {
+                                SubStep::Done(Err(self.map_service_error(e, Some(core_generation))))
                             }
+                        } else {
+                            SubStep::Done(Err(self.map_service_error(e, Some(core_generation))))
                         }
-                        return Err(self.map_service_error(e, Some(core_generation)));
                     }
                 },
                 Err(RtError::Service(e)) => {
-                    return Err(self.map_service_error(e, Some(core_generation)));
+                    SubStep::Done(Err(self.map_service_error(e, Some(core_generation))))
                 }
-                Err(RtError::Api(e)) => return Err(self.tag(e, Some(core_generation))),
+                Err(RtError::Api(e)) => SubStep::Done(Err(self.tag(e, Some(core_generation)))),
                 Err(RtError::Timeout) => {
-                    if !conn.is_closed() {
-                        self.cleanup_late_subscription(&conn, sub_op_id).await;
-                    }
-                    if attempt == 0 {
-                        broken = if conn.is_closed() { Some(conn) } else { None };
-                        continue;
+                    if conn.is_closed() {
+                        if attempt == 0 {
+                            SubStep::Retry(Some(conn))
+                        } else {
+                            SubStep::Done(Err(timeout_err()))
+                        }
+                    } else {
+                        let outcome = self.reconcile_bounded(sub_op_id).await;
+                        self.decide_sub_reconcile(
+                            outcome,
+                            conn,
+                            kind,
+                            level,
+                            core_generation,
+                            attempt,
+                        )
+                        .await
                     }
                 }
-                Err(RtError::Disconnected) => {
+                Err(RtError::Disconnected | RtError::Protocol) => {
                     conn.close();
-                    broken = Some(conn);
                     if attempt == 0 {
-                        continue;
+                        SubStep::Retry(Some(conn))
+                    } else {
+                        SubStep::Done(Err(timeout_err()))
                     }
+                }
+            };
+
+            match step {
+                SubStep::Done(res) => return res,
+                SubStep::Retry(next_broken) => {
+                    broken = next_broken;
+                    continue;
                 }
             }
         }
         Err(self.tag(ApiError::new(ApiErrorKind::Timeout), Some(core_generation)))
     }
 
-    async fn cleanup_late_subscription(&self, conn: &Arc<Connection>, operation_id: Uuid) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let query = ServiceCommand::OperationStatus { operation_id };
-            let env = self
-                .roundtrip_on_conn(
-                    conn,
-                    &query,
-                    UNSUBSCRIBE_TIMEOUT.min(Duration::from_millis(500)),
-                )
-                .await;
-            let Ok(env) = env else {
-                return;
-            };
-            let Ok(ServiceResult::OperationStatus(report)) = env.into_result() else {
-                return;
-            };
-            match report.state {
-                OperationState::Completed | OperationState::Committed => {
-                    if let Some(ServiceResult::SubscribeEvents(sub)) = report
-                        .result
-                        .and_then(|v| serde_json::from_value::<ServiceResult>(v).ok())
-                    {
-                        for s in sub.streams {
-                            self.best_effort_unsubscribe(conn, s.stream_id).await;
-                        }
-                    }
-                    return;
-                }
-                OperationState::InProgress => {
-                    if tokio::time::Instant::now() >= deadline || conn.is_closed() {
-                        return;
-                    }
-                    tokio::time::sleep(RECONCILE_POLL_INTERVAL).await;
-                }
-                _ => return,
+    async fn decide_sub_reconcile(
+        &self,
+        outcome: ReconcileOutcome,
+        conn: Arc<Connection>,
+        kind: EventStreamKind,
+        level: Option<service_ipc::LogLevel>,
+        core_generation: Uuid,
+        attempt: u32,
+    ) -> SubStep {
+        let timeout_err = || self.tag(ApiError::new(ApiErrorKind::Timeout), Some(core_generation));
+        match outcome {
+            ReconcileOutcome::Resolved(Ok(ServiceResult::SubscribeEvents(sub)))
+                if sub_matches_spec(&sub, kind, level, core_generation) && !conn.is_closed() =>
+            {
+                // Adopt the original committed subscription on the pipe it was activated on.
+                SubStep::Done(Ok((conn, sub)))
             }
+            ReconcileOutcome::Resolved(Ok(ServiceResult::SubscribeEvents(sub))) => {
+                let mut confirmed = !conn.is_closed();
+                if conn.is_closed() {
+                    return if attempt == 0 {
+                        SubStep::Retry(Some(conn))
+                    } else {
+                        SubStep::Done(Err(timeout_err()))
+                    };
+                }
+                for st in &sub.streams {
+                    if !self.confirmed_unsubscribe(&conn, st.stream_id).await {
+                        confirmed = false;
+                    }
+                }
+                if confirmed {
+                    SubStep::Done(Err(self.invalid_response(
+                        "timed-out subscribe_events completed with unexpected stream spec",
+                        Some(core_generation),
+                    )))
+                } else if attempt == 0 {
+                    // Unconfirmed cleanup on a live pipe: close pipe so server connection cleanup
+                    // removes every stream bound to it before retrying on a fresh pipe.
+                    conn.close();
+                    SubStep::Retry(Some(conn))
+                } else {
+                    conn.close();
+                    SubStep::Done(Err(timeout_err()))
+                }
+            }
+            ReconcileOutcome::Resolved(Err(err)) => SubStep::Done(Err(err)),
+            ReconcileOutcome::NotFound {
+                highest_received_op_seq,
+            } => {
+                self.bump_op_watermark(highest_received_op_seq);
+                // Confirmed original operation was never admitted, so retrying cannot duplicate it.
+                if attempt == 0 {
+                    SubStep::Retry(if conn.is_closed() { Some(conn) } else { None })
+                } else {
+                    SubStep::Done(Err(timeout_err()))
+                }
+            }
+            ReconcileOutcome::Resolved(Ok(_)) | ReconcileOutcome::Exhausted => {
+                // Inconclusive outcome: never retry on the still-open pipe. Close it so the server
+                // tears down any stream that later finishes activating for this connection.
+                conn.close();
+                if attempt == 0 {
+                    SubStep::Retry(Some(conn))
+                } else {
+                    SubStep::Done(Err(timeout_err()))
+                }
+            }
+        }
+    }
+
+    async fn confirmed_unsubscribe(&self, conn: &Arc<Connection>, stream_id: Uuid) -> bool {
+        conn.remove_route(stream_id);
+        if conn.is_closed() {
+            return false;
+        }
+        let cmd = UnsubscribeEventsCommand {
+            operation_id: Uuid::new_v4(),
+            op_seq: 0,
+            stream_id,
+        };
+        match self
+            .roundtrip_on_conn(
+                conn,
+                &ServiceCommand::UnsubscribeEvents(cmd),
+                UNSUBSCRIBE_TIMEOUT,
+                None,
+            )
+            .await
+        {
+            Ok(env) => matches!(
+                env.into_result(),
+                Ok(ServiceResult::UnsubscribeEvents(r)) if r.stream_id == stream_id
+            ),
+            Err(_) => false,
         }
     }
 
@@ -1543,6 +1666,7 @@ impl ServiceTransport {
                 conn,
                 &ServiceCommand::UnsubscribeEvents(cmd),
                 UNSUBSCRIBE_TIMEOUT,
+                None,
             )
             .await;
     }
@@ -1695,6 +1819,57 @@ fn new_route_channel(
         EventStreamKind::Logs => 256,
     };
     async_channel::bounded(cap)
+}
+
+fn sub_matches_spec(
+    sub: &SubscribeEventsResult,
+    kind: EventStreamKind,
+    level: Option<service_ipc::LogLevel>,
+    core_generation: Uuid,
+) -> bool {
+    sub.core_generation == core_generation
+        && sub.streams.len() == 1
+        && sub.streams[0].kind == kind
+        && sub.streams[0].level == level
+}
+
+enum SubStep {
+    Done(Result<(Arc<Connection>, SubscribeEventsResult), ApiError>),
+    Retry(Option<Arc<Connection>>),
+}
+
+fn result_matches_command(command: &ServiceCommand, result: &ServiceResult) -> bool {
+    matches!(
+        (command, result),
+        (ServiceCommand::StartCore(_), ServiceResult::StartCore(_))
+            | (
+                ServiceCommand::ApplyConfig(_),
+                ServiceResult::ApplyConfig(_)
+            )
+            | (ServiceCommand::StopCore { .. }, ServiceResult::StopCore)
+            | (
+                ServiceCommand::RestartCore { .. },
+                ServiceResult::RestartCore
+            )
+            | (ServiceCommand::Status { .. }, ServiceResult::Status(_))
+            | (
+                ServiceCommand::OperationStatus { .. },
+                ServiceResult::OperationStatus(_)
+            )
+            | (
+                ServiceCommand::CoreRequest(_),
+                ServiceResult::CoreRequest(_)
+            )
+            | (
+                ServiceCommand::SubscribeEvents(_),
+                ServiceResult::SubscribeEvents(_)
+            )
+            | (
+                ServiceCommand::UnsubscribeEvents(_),
+                ServiceResult::UnsubscribeEvents(_)
+            )
+            | (ServiceCommand::GetLogTail(_), ServiceResult::GetLogTail(_))
+    )
 }
 
 fn command_seq_mut(command: &mut ServiceCommand) -> Option<&mut u64> {

@@ -6,13 +6,18 @@ use std::time::Duration;
 use core_api::ReconnectPolicy;
 use core_api::{ApiErrorKind, LogLevel, ServiceTransport, ServiceTransportOptions, StreamOptions};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
 use service_ipc::{
-    AdmissionDecision, CoreMethod, CoreRequestCommand, CoreResponseResult, EventEnvelope,
-    EventStreamKind, EventStreamKind as Kind, EventStreamSpec, LogTailResult,
-    MAX_NORMAL_FRAME_BYTES, OperationJournal, OperationState, OperationStatusReport,
-    ResponseEnvelope, ServiceCommand, ServiceCoreState, ServiceError, ServiceErrorCode,
-    ServiceEvent, ServiceRequest, ServiceResult, ServiceStatus, StreamEndReason,
-    SubscribeEventsResult, SubscribedStream, UnsubscribeEventsResult,
+    AdmissionDecision, ApplyConfigCommand, ApplyConfigResult, CoreMethod, CoreRequestCommand,
+    CoreResponseResult, CoreSettingsSnapshot, EventEnvelope, EventStreamKind,
+    EventStreamKind as Kind, EventStreamSpec, LogTailResult, MAX_NORMAL_FRAME_BYTES,
+    OperationJournal, OperationState, OperationStatusReport, ResponseEnvelope, ServiceCommand,
+    ServiceCoreState, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRequest, ServiceResult,
+    ServiceStatus, StreamEndReason, SubscribeEventsResult, SubscribedStream,
+    UnsubscribeEventsResult,
 };
 use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -1240,4 +1245,626 @@ async fn transport_trait_business_surface_matches_whitelist() {
 
     exercise_trait_surface(&client).await;
     server_task.await.unwrap();
+}
+
+enum ReadOutcome {
+    Req(ServiceRequest),
+    Timeout,
+    Closed,
+}
+
+async fn read_outcome(conn: &mut ServerStream, dur: Duration) -> ReadOutcome {
+    match tokio::time::timeout(
+        dur,
+        service_ipc::read_request(&mut conn.r, Duration::from_secs(30)),
+    )
+    .await
+    {
+        Ok(Ok(req)) => ReadOutcome::Req(req),
+        Err(_) => ReadOutcome::Timeout,
+        Ok(Err(service_ipc::FrameError::Timeout(_))) => ReadOutcome::Timeout,
+        Ok(Err(_)) => ReadOutcome::Closed,
+    }
+}
+
+fn one_sub_result(core_gen: Uuid, stream_id: Uuid, kind: EventStreamKind) -> SubscribeEventsResult {
+    SubscribeEventsResult {
+        core_generation: core_gen,
+        streams: vec![SubscribedStream {
+            stream_id,
+            kind,
+            level: None,
+        }],
+    }
+}
+
+fn apply_cmd_fixture(operation_id: Uuid, op_seq: u64, core_gen: Uuid) -> ApplyConfigCommand {
+    ApplyConfigCommand {
+        operation_id,
+        op_seq,
+        expected_core_generation: core_gen,
+        semantic_yaml: "proxies: []\n".to_string(),
+        profile_id: None,
+        source_revision: None,
+        settings_revision: 1,
+        core_settings_snapshot: CoreSettingsSnapshot::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_subscribe_reconciles_completed_and_adopts_without_orphan() {
+    let mut pipe = start_mock_pipe("sub-adopt");
+    let core_gen = Uuid::new_v4();
+    let sid_orig = Uuid::new_v4();
+    let opts = ServiceTransportOptions {
+        request_timeout: Duration::from_millis(150),
+        reconcile_timeout: Duration::from_secs(2),
+        ..test_options(&pipe.name)
+    };
+    let client = ServiceTransport::connect_with_options(opts)
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let server_task = tokio::spawn(async move {
+        let mut conn = next_server(&mut pipe).await;
+        let mut sub_req: Option<ServiceRequest> = None;
+        let mut sub_op_id = Uuid::nil();
+        let mut sub_seq = 0u64;
+        let mut sub_received_at = None;
+        let mut activated = false;
+        let mut subscribe_count = 0usize;
+        let mut status_queries = 0usize;
+        let mut late_sent = false;
+        let reconcile_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        while tokio::time::Instant::now() < reconcile_deadline {
+            if !activated
+                && sub_received_at.is_some_and(|t: tokio::time::Instant| {
+                    t.elapsed() >= Duration::from_millis(250)
+                })
+            {
+                activated = true;
+            }
+            match read_outcome(&mut conn, Duration::from_millis(40)).await {
+                ReadOutcome::Req(req) => match &req.command {
+                    ServiceCommand::SubscribeEvents(_) => {
+                        subscribe_count += 1;
+                        assert_eq!(
+                            subscribe_count, 1,
+                            "must not retry subscribe while original can complete"
+                        );
+                        sub_op_id = req.operation_id().unwrap();
+                        sub_seq = req.op_seq().unwrap();
+                        sub_received_at = Some(tokio::time::Instant::now());
+                        sub_req = Some(req);
+                    }
+                    ServiceCommand::OperationStatus { operation_id } => {
+                        assert_eq!(*operation_id, sub_op_id);
+                        status_queries += 1;
+                        if activated {
+                            let sub = one_sub_result(core_gen, sid_orig, EventStreamKind::Traffic);
+                            let report = core_report(
+                                sub_op_id,
+                                Some(sub_seq),
+                                OperationState::Completed,
+                                Some(
+                                    serde_json::to_value(ServiceResult::SubscribeEvents(
+                                        sub.clone(),
+                                    ))
+                                    .unwrap(),
+                                ),
+                                sub_seq,
+                            );
+                            conn.send_resp(
+                                &req.ok_response(ServiceResult::OperationStatus(report)),
+                            )
+                            .await;
+                            if !late_sent {
+                                late_sent = true;
+                                // Late original subscribe response arrives on the same pipe after adoption.
+                                conn.send_resp(&sub_req.as_ref().unwrap().ok_response(
+                                    ServiceResult::SubscribeEvents(one_sub_result(
+                                        core_gen,
+                                        sid_orig,
+                                        EventStreamKind::Traffic,
+                                    )),
+                                ))
+                                .await;
+                            }
+                            break;
+                        } else {
+                            let report = core_report(
+                                sub_op_id,
+                                Some(sub_seq),
+                                OperationState::InProgress,
+                                None,
+                                sub_seq,
+                            );
+                            conn.send_resp(
+                                &req.ok_response(ServiceResult::OperationStatus(report)),
+                            )
+                            .await;
+                        }
+                    }
+                    other => panic!("unexpected command in adopt phase: {other:?}"),
+                },
+                ReadOutcome::Timeout => {}
+                ReadOutcome::Closed => {
+                    panic!("client closed pipe before delayed subscribe completed")
+                }
+            }
+        }
+        assert!(
+            activated,
+            "mock subscribe must have completed before adoption"
+        );
+
+        // Send event immediately (tests route registration draining pre-attached buffered events),
+        // then verify unsubscribe targets the adopted original stream_id only.
+        conn.send_ev(&EventEnvelope::new(
+            core_gen,
+            sid_orig,
+            ServiceEvent::Traffic { up: 77, down: 88 },
+        ))
+        .await;
+
+        let un = conn.read_req_or_panic(Duration::from_secs(3)).await;
+        let ServiceCommand::UnsubscribeEvents(u) = &un.command else {
+            panic!(
+                "expected unsubscribe_events on cancel, got {:?}",
+                un.command
+            );
+        };
+        assert_eq!(u.stream_id, sid_orig);
+        conn.send_resp(&un.ok_response(ServiceResult::UnsubscribeEvents(
+            UnsubscribeEventsResult {
+                stream_id: sid_orig,
+                removed: true,
+            },
+        )))
+        .await;
+
+        assert!(
+            late_sent,
+            "late original response was sent and must have been ignored"
+        );
+        (subscribe_count, status_queries)
+    });
+
+    let stream = client.traffic_stream().await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(2), stream.recv())
+        .await
+        .expect("adopted stream delivered event")
+        .unwrap();
+    assert_eq!((ev.payload.up, ev.payload.down), (77, 88));
+    assert_eq!(ev.core_generation, core_gen);
+    stream.cancel();
+    assert!(stream.is_cancelled());
+
+    let (subscribe_count, status_queries) = server_task.await.unwrap();
+    assert_eq!(
+        subscribe_count, 1,
+        "adopted original subscription, never created a duplicate"
+    );
+    assert!(
+        status_queries >= 1,
+        "polled operation_status to reconcile delayed subscribe"
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_subscribe_with_status_timeout_closes_pipe_and_leaves_no_orphan() {
+    struct MockStreamState {
+        active: HashMap<Uuid, u32>,
+        ever_activated: Vec<Uuid>,
+        status_queries_conn1: usize,
+        conn1_closed_observed: bool,
+    }
+    let mut pipe = start_mock_pipe("sub-status-timeout");
+    let core_gen = Uuid::new_v4();
+    let sid_a = Uuid::new_v4();
+    let sid_b = Uuid::new_v4();
+    let opts = ServiceTransportOptions {
+        request_timeout: Duration::from_millis(150),
+        reconcile_timeout: Duration::from_millis(500),
+        ..test_options(&pipe.name)
+    };
+    let client = ServiceTransport::connect_with_options(opts)
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let state = Arc::new(Mutex::new(MockStreamState {
+        active: HashMap::new(),
+        ever_activated: Vec::new(),
+        status_queries_conn1: 0,
+        conn1_closed_observed: false,
+    }));
+
+    let c1 = next_server(&mut pipe).await;
+    let state_c1 = state.clone();
+    let conn1_task = tokio::spawn(async move {
+        let mut c1 = c1;
+        let mut sub_received_at: Option<tokio::time::Instant> = None;
+        let mut activated = false;
+        let safety_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < safety_deadline {
+            if !activated
+                && sub_received_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(220))
+            {
+                activated = true;
+                let mut st = state_c1.lock().unwrap();
+                st.active.insert(sid_a, 1);
+                st.ever_activated.push(sid_a);
+            }
+            match read_outcome(&mut c1, Duration::from_millis(40)).await {
+                ReadOutcome::Req(req) => match &req.command {
+                    ServiceCommand::SubscribeEvents(_) => {
+                        assert!(
+                            sub_received_at.is_none(),
+                            "inconclusive subscribe must never be retried on the same live pipe"
+                        );
+                        sub_received_at = Some(tokio::time::Instant::now());
+                    }
+                    ServiceCommand::OperationStatus { .. } => {
+                        // Simulate operation_status queries hanging/timing out with no response.
+                        state_c1.lock().unwrap().status_queries_conn1 += 1;
+                    }
+                    other => panic!("unexpected command on conn1: {other:?}"),
+                },
+                ReadOutcome::Timeout => {}
+                ReadOutcome::Closed => {
+                    // Mirror M21 StreamRegistry::close_connection(conn_id, Disconnected): all streams
+                    // belonging to the closed pipe connection are removed on EOF.
+                    let mut st = state_c1.lock().unwrap();
+                    st.active.retain(|_, owner| *owner != 1);
+                    st.conn1_closed_observed = true;
+                    break;
+                }
+            }
+        }
+    });
+
+    let state_c2 = state.clone();
+    let client_task = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let stream = client.traffic_stream().await.unwrap();
+            stream.cancel();
+            stream
+        })
+    };
+
+    let mut c2 = next_server(&mut pipe).await;
+    let sub2 = c2.read_req_or_panic(Duration::from_secs(3)).await;
+    assert!(matches!(sub2.command, ServiceCommand::SubscribeEvents(_)));
+    c2.send_resp(
+        &sub2.ok_response(ServiceResult::SubscribeEvents(one_sub_result(
+            core_gen,
+            sid_b,
+            EventStreamKind::Traffic,
+        ))),
+    )
+    .await;
+    state_c2.lock().unwrap().active.insert(sid_b, 2);
+
+    // Handle unsubscribe for sid_b on cancel and confirm stream is removed from active registry.
+    let un2 = c2.read_req_or_panic(Duration::from_secs(3)).await;
+    let ServiceCommand::UnsubscribeEvents(u) = &un2.command else {
+        panic!("expected unsubscribe on conn2, got {:?}", un2.command);
+    };
+    assert_eq!(u.stream_id, sid_b);
+    c2.send_resp(
+        &un2.ok_response(ServiceResult::UnsubscribeEvents(UnsubscribeEventsResult {
+            stream_id: sid_b,
+            removed: true,
+        })),
+    )
+    .await;
+    state_c2.lock().unwrap().active.remove(&sid_b);
+
+    client_task.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(6), conn1_task)
+        .await
+        .expect("conn1 handler observed pipe close within timeout")
+        .unwrap();
+
+    let st = state.lock().unwrap();
+    assert!(
+        st.conn1_closed_observed,
+        "transport must close live pipe on inconclusive cleanup"
+    );
+    assert!(
+        st.status_queries_conn1 >= 1,
+        "attempted operation_status reconciliation before closing pipe"
+    );
+    assert!(
+        st.ever_activated.contains(&sid_a),
+        "test genuinely exercised a late-activated server stream that would have been orphaned"
+    );
+    assert!(
+        !st.active.contains_key(&sid_a),
+        "orphan sid_a must have been cleaned up by pipe close"
+    );
+    assert!(
+        st.active.is_empty(),
+        "no active streams remain after cancel"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_same_id_and_op_seq_replay_no_reexecution_and_conflict() {
+    let mut pipe = start_mock_pipe("explicit-replay");
+    let core_gen = Uuid::new_v4();
+    let cfg_gen = Uuid::new_v4();
+    let client = ServiceTransport::connect_with_options(test_options(&pipe.name))
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let exec_count = Arc::new(AtomicUsize::new(0));
+    let replay_count = Arc::new(AtomicUsize::new(0));
+    let seen_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let exec_s = exec_count.clone();
+    let replay_s = replay_count.clone();
+    let seqs_s = seen_seqs.clone();
+
+    let server_task = tokio::spawn(async move {
+        let mut journal = OperationJournal::new();
+        let mut conn = next_server(&mut pipe).await;
+        while let Some(req) = conn.read_req(Duration::from_secs(3)).await {
+            let st = ServiceStatus {
+                highest_received_op_seq: journal.highest_received_op_seq(),
+                last_completed_op_seq: journal.last_completed_op_seq(),
+                ..running_status(core_gen)
+            };
+            if let ServiceCommand::OperationStatus { operation_id } = req.command {
+                let report = journal.operation_status(operation_id);
+                conn.send_resp(&req.ok_response(ServiceResult::OperationStatus(report)))
+                    .await;
+                continue;
+            }
+            let (Some(op_id), Some(op_seq)) = (req.operation_id(), req.op_seq()) else {
+                panic!("expected journaled command, got {:?}", req.command);
+            };
+            seqs_s.lock().unwrap().push(op_seq);
+            let hash = req.request_hash().unwrap();
+            match journal.admit(op_id, op_seq, &hash) {
+                Ok(AdmissionDecision::Execute) => {
+                    exec_s.fetch_add(1, Ordering::SeqCst);
+                    let result = match &req.command {
+                        ServiceCommand::CoreRequest(_) => {
+                            ServiceResult::CoreRequest(CoreResponseResult {
+                                status: 200,
+                                body: Some(json!({ "version": "original-v1" })),
+                            })
+                        }
+                        ServiceCommand::ApplyConfig(_) => {
+                            ServiceResult::ApplyConfig(ApplyConfigResult {
+                                core_generation: core_gen,
+                                config_generation: cfg_gen,
+                            })
+                        }
+                        other => panic!("unexpected journaled command: {other:?}"),
+                    };
+                    let state = if matches!(req.command, ServiceCommand::ApplyConfig(_)) {
+                        OperationState::Committed
+                    } else {
+                        OperationState::Completed
+                    };
+                    journal
+                        .finish(
+                            op_id,
+                            state,
+                            Some(serde_json::to_value(&result).unwrap()),
+                            None,
+                        )
+                        .unwrap();
+                    conn.send_resp(&req.ok_response(result)).await;
+                }
+                Ok(AdmissionDecision::Replay(record)) => {
+                    replay_s.fetch_add(1, Ordering::SeqCst);
+                    if let Some(err) = record.error {
+                        conn.send_resp(&req.error_response(err)).await;
+                    } else {
+                        let r: ServiceResult =
+                            serde_json::from_value(record.result.unwrap()).unwrap();
+                        conn.send_resp(&req.ok_response(r)).await;
+                    }
+                }
+                Ok(AdmissionDecision::InProgress(_) | AdmissionDecision::Interrupted(_)) => {
+                    let report = journal.operation_status(op_id);
+                    conn.send_resp(&req.ok_response(ServiceResult::OperationStatus(report)))
+                        .await;
+                }
+                Err(ae) => {
+                    conn.send_resp(&req.error_response(ae.to_service_error(Some(st))))
+                        .await;
+                }
+            }
+        }
+    });
+
+    let core_cmd = CoreRequestCommand {
+        operation_id: Uuid::new_v4(),
+        op_seq: 700,
+        core_generation: core_gen,
+        method: CoreMethod::Get,
+        path: "/version".to_string(),
+        query: String::new(),
+        body: None,
+    };
+    let r1 = client.core_request(core_cmd.clone()).await.unwrap();
+    let r2 = client.core_request(core_cmd.clone()).await.unwrap();
+    assert_eq!(r1, r2);
+    assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+    assert_eq!(replay_count.load(Ordering::SeqCst), 1);
+
+    let ac = apply_cmd_fixture(Uuid::new_v4(), 800, core_gen);
+    let a1 = client.apply_config(ac.clone()).await.unwrap();
+    let a2 = client.apply_config(ac.clone()).await.unwrap();
+    assert_eq!(a1, a2);
+    assert_eq!(a1.config_generation, cfg_gen);
+    assert_eq!(
+        exec_count.load(Ordering::SeqCst),
+        2,
+        "apply replay must not re-execute"
+    );
+    assert_eq!(replay_count.load(Ordering::SeqCst), 2);
+
+    // Auto-allocated op_seq after explicit 800 must exceed 800 without StaleOperation reexecution.
+    let v_auto = client.version().await.unwrap();
+    assert_eq!(v_auto.version, "original-v1");
+    assert_eq!(exec_count.load(Ordering::SeqCst), 3);
+    assert_eq!(replay_count.load(Ordering::SeqCst), 2);
+
+    // Same operation_id + same explicit op_seq but different content -> IdempotencyConflict, no execution.
+    let mut conflict_cmd = core_cmd.clone();
+    conflict_cmd.path = "/proxies".to_string();
+    let e1 = client.core_request(conflict_cmd).await.unwrap_err();
+    assert_eq!(
+        e1.service_code(),
+        Some(ServiceErrorCode::IdempotencyConflict)
+    );
+    // Same operation_id with op_seq 0 (fresh seq) and different content also conflicts.
+    let e2 = client
+        .core_request(CoreRequestCommand {
+            op_seq: 0,
+            path: "/proxies".to_string(),
+            ..core_cmd
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e2.service_code(),
+        Some(ServiceErrorCode::IdempotencyConflict)
+    );
+    assert_eq!(
+        exec_count.load(Ordering::SeqCst),
+        3,
+        "conflicts never execute business command"
+    );
+
+    client.close().await;
+    server_task.await.unwrap();
+    let seqs = seen_seqs.lock().unwrap();
+    assert_eq!(seqs[0], 700);
+    assert_eq!(seqs[1], 700);
+    assert!(seqs[2] > 700);
+}
+
+async fn assert_mismatch_reconciles_committed(is_apply: bool) {
+    let mut pipe = start_mock_pipe(if is_apply { "mm-apply" } else { "mm-core" });
+    let core_gen = Uuid::new_v4();
+    let real_cfg = Uuid::new_v4();
+    let bogus_cfg = Uuid::new_v4();
+    let client = ServiceTransport::connect_with_options(test_options(&pipe.name))
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let server_task = tokio::spawn(async move {
+        let mut c1 = next_server(&mut pipe).await;
+        let first = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        let op_id = first.operation_id().unwrap();
+        let op_seq = first.op_seq().unwrap();
+
+        let bogus_result = if is_apply {
+            assert!(matches!(first.command, ServiceCommand::ApplyConfig(_)));
+            ServiceResult::ApplyConfig(ApplyConfigResult {
+                core_generation: core_gen,
+                config_generation: bogus_cfg,
+            })
+        } else {
+            assert!(matches!(first.command, ServiceCommand::CoreRequest(_)));
+            ServiceResult::CoreRequest(CoreResponseResult {
+                status: 200,
+                body: Some(json!({ "version": "bogus-wrong-version" })),
+            })
+        };
+        let bogus_env = ResponseEnvelope {
+            request_id: Some(first.request_id),
+            operation_id: if is_apply {
+                Some(Uuid::new_v4())
+            } else {
+                Some(op_id)
+            },
+            op_seq: Some(if is_apply { op_seq } else { op_seq + 1 }),
+            result: Some(bogus_result),
+            error: None,
+        };
+        c1.send_resp(&bogus_env).await;
+        drop(c1);
+
+        // Reconciliation must occur on a fresh pipe before any retry.
+        let mut c2 = next_server(&mut pipe).await;
+        let probe = c2.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(
+            matches!(probe.command, ServiceCommand::OperationStatus { operation_id } if operation_id == op_id),
+            "first frame after metadata mismatch must be operation_status, got {:?}",
+            probe.command
+        );
+
+        if is_apply {
+            let real_result = ServiceResult::ApplyConfig(ApplyConfigResult {
+                core_generation: core_gen,
+                config_generation: real_cfg,
+            });
+            let report = core_report(
+                op_id,
+                Some(op_seq),
+                OperationState::Committed,
+                Some(serde_json::to_value(real_result).unwrap()),
+                op_seq,
+            );
+            c2.send_resp(&probe.ok_response(ServiceResult::OperationStatus(report)))
+                .await;
+            assert!(
+                c2.read_req(Duration::from_millis(300)).await.is_none(),
+                "committed apply must never be retried after mismatch"
+            );
+        } else {
+            // Confirm NotFound-only retry: report NotFound, then expect exactly one retried core_request.
+            let report = core_report(op_id, None, OperationState::NotFound, None, op_seq);
+            c2.send_resp(&probe.ok_response(ServiceResult::OperationStatus(report)))
+                .await;
+            let retry = c2.read_req_or_panic(Duration::from_secs(3)).await;
+            assert!(matches!(retry.command, ServiceCommand::CoreRequest(_)));
+            assert_eq!(retry.operation_id(), Some(op_id));
+            assert!(retry.op_seq().unwrap() > op_seq);
+            c2.send_resp(&core_result(
+                &retry,
+                200,
+                json!({ "version": "retried-after-notfound" }),
+            ))
+            .await;
+        }
+    });
+
+    if is_apply {
+        let out = client
+            .apply_config(apply_cmd_fixture(Uuid::new_v4(), 0, core_gen))
+            .await
+            .unwrap();
+        assert_eq!(
+            out.config_generation, real_cfg,
+            "returns committed journal result, not bogus mismatched frame"
+        );
+    } else {
+        let out = client.version().await.unwrap();
+        assert_eq!(out.version, "retried-after-notfound");
+    }
+    server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_config_metadata_mismatch_reconciles_committed_without_retry() {
+    assert_mismatch_reconciles_committed(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_request_metadata_mismatch_reconciles_before_notfound_retry() {
+    assert_mismatch_reconciles_committed(false).await;
 }
