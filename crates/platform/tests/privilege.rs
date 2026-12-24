@@ -1533,11 +1533,17 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
             matches!(err, PipeSecurityError::Os { .. }),
             "first-instance creation on squatted pipe name must fail, got {err:?}"
         );
-        let opts_first = ServicePipeOptions {
-            first_instance: true,
-            ..ServicePipeOptions::default()
+        assert!(
+            create_first_service_pipe_server(&pipe_name, &sid, &ServicePipeOptions::default())
+                .is_err()
+        );
+        // Unmodified three-field literal construction still compiles and works.
+        let legacy_opts = ServicePipeOptions {
+            max_instances: 4,
+            io_timeout_ms: 5000,
+            overlapped: true,
         };
-        assert!(create_service_pipe_server(&pipe_name, &sid, &opts_first).is_err());
+        assert!(create_first_service_pipe_server(&pipe_name, &sid, &legacy_opts).is_err());
         let _ = CloseHandle(squatter);
     }
 
@@ -1551,7 +1557,6 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
         &pipe_name,
         &sid,
         &ServicePipeOptions {
-            first_instance: false,
             overlapped: true,
             ..ServicePipeOptions::default()
         },
@@ -1565,21 +1570,29 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
         );
     }
 
-    // Subsequent instances with first_instance: false succeed when the FIRST instance DACL
-    // grants the creator instance rights (test SDDL on a separate pipe name).
+    // Custom-SDDL first entry point also forces FIRST_PIPE_INSTANCE; subsequent instances with
+    // first=false succeed when the FIRST instance DACL grants the creator instance rights.
     let pipe_name_b = format!("{pipe_name}-b");
     let test_sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;{ADMINISTRATORS_SID})");
-    let first_b = create_service_pipe_server_with_sddl(
+    let first_b = create_first_service_pipe_server_with_sddl(
         &pipe_name_b,
         &test_sddl,
         &ServicePipeOptions::default(),
     )
     .unwrap();
+    assert!(
+        create_first_service_pipe_server_with_sddl(
+            &pipe_name_b,
+            &test_sddl,
+            &ServicePipeOptions::default()
+        )
+        .is_err(),
+        "second first-instance call with custom SDDL must fail"
+    );
     let second = create_service_pipe_server_with_sddl(
         &pipe_name_b,
         &test_sddl,
         &ServicePipeOptions {
-            first_instance: false,
             overlapped: true,
             ..ServicePipeOptions::default()
         },

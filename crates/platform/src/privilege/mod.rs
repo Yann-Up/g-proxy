@@ -39,10 +39,11 @@ pub use pipe::{
     AUTHORIZED_USER_PIPE_ACCESS, FORBIDDEN_USER_PIPE_RIGHTS, PIPE_USER_REQUIRED_ACCESS,
     PipeSecurityError, SERVICE_PIPE_NAME, ServicePipeOptions, ServicePipeSecurity,
     ServicePipeSecurityPolicy, ServicePipeSecurityReport, ServicePipeServer,
-    create_first_service_pipe_server, create_service_pipe_server,
-    create_service_pipe_server_with_sddl, evaluate_service_pipe_security,
-    evaluate_service_pipe_security_with_policy, inspect_service_pipe_security,
-    inspect_service_pipe_security_with_policy, open_service_pipe_client, service_pipe_sddl,
+    create_first_service_pipe_server, create_first_service_pipe_server_with_sddl,
+    create_service_pipe_server, create_service_pipe_server_with_sddl,
+    evaluate_service_pipe_security, evaluate_service_pipe_security_with_policy,
+    inspect_service_pipe_security, inspect_service_pipe_security_with_policy,
+    open_service_pipe_client, service_pipe_sddl,
 };
 pub use service::{
     CreateServiceParams, InstallOutcome, ProtectedBinaryVerifier, SERVICE_DISPLAY_NAME,

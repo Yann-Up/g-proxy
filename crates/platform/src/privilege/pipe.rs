@@ -284,14 +284,14 @@ pub fn evaluate_service_pipe_security_with_policy(
     })
 }
 
+/// Named-pipe server creation options. Layout is unchanged for source compatibility with existing
+/// callers; whether to pass `FILE_FLAG_FIRST_PIPE_INSTANCE` is chosen by the entry point used
+/// (`create_first_service_pipe_server` vs `create_service_pipe_server`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServicePipeOptions {
     pub max_instances: u32,
     pub io_timeout_ms: u32,
     pub overlapped: bool,
-    /// Must be `true` only for the very first server instance of a pipe name, forcing Windows
-    /// `FILE_FLAG_FIRST_PIPE_INSTANCE` so an attacker who squatted the name fails creation.
-    pub first_instance: bool,
 }
 
 impl Default for ServicePipeOptions {
@@ -300,7 +300,6 @@ impl Default for ServicePipeOptions {
             max_instances: 4,
             io_timeout_ms: 5_000,
             overlapped: true,
-            first_instance: false,
         }
     }
 }
@@ -341,17 +340,47 @@ pub fn create_service_pipe_server(
     options: &ServicePipeOptions,
 ) -> Result<ServicePipeServer, PipeSecurityError> {
     let sddl = service_pipe_sddl(authorized_user_sid)?;
-    create_service_pipe_server_with_sddl(pipe_name, &sddl, options)
+    create_pipe_with_sddl_inner(pipe_name, &sddl, options, false)
 }
 
-/// Creates a local named-pipe server instance with a caller-supplied SDDL that must contain an
-/// explicit protected DACL and `PIPE_REJECT_REMOTE_CLIENTS` is still always set.
+/// Creates the very first server instance of a service pipe, always forcing
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` so an already-squatted pipe name fails creation.
+pub fn create_first_service_pipe_server(
+    pipe_name: &str,
+    authorized_user_sid: &str,
+    options: &ServicePipeOptions,
+) -> Result<ServicePipeServer, PipeSecurityError> {
+    let sddl = service_pipe_sddl(authorized_user_sid)?;
+    create_pipe_with_sddl_inner(pipe_name, &sddl, options, true)
+}
+
+/// Creates a subsequent local named-pipe server instance with a caller-supplied SDDL that must
+/// contain an explicit protected DACL; `PIPE_REJECT_REMOTE_CLIENTS` is always enabled.
 /// Intended for non-elevated unit tests whose server process must create multiple instances on a
 /// pipe it owns (production service code uses `create_service_pipe_server`).
 pub fn create_service_pipe_server_with_sddl(
     pipe_name: &str,
     sddl: &str,
     options: &ServicePipeOptions,
+) -> Result<ServicePipeServer, PipeSecurityError> {
+    create_pipe_with_sddl_inner(pipe_name, sddl, options, false)
+}
+
+/// Creates the first server instance of a pipe name with a caller-supplied SDDL and forces
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE`. Used by non-elevated unit tests with a test-only SDDL.
+pub fn create_first_service_pipe_server_with_sddl(
+    pipe_name: &str,
+    sddl: &str,
+    options: &ServicePipeOptions,
+) -> Result<ServicePipeServer, PipeSecurityError> {
+    create_pipe_with_sddl_inner(pipe_name, sddl, options, true)
+}
+
+fn create_pipe_with_sddl_inner(
+    pipe_name: &str,
+    sddl: &str,
+    options: &ServicePipeOptions,
+    first_instance: bool,
 ) -> Result<ServicePipeServer, PipeSecurityError> {
     validate_pipe_name(pipe_name).map_err(|err| {
         PipeSecurityError::InvalidPipeName(match err {
@@ -379,7 +408,7 @@ pub fn create_service_pipe_server_with_sddl(
     if options.overlapped {
         open_mode |= FILE_FLAG_OVERLAPPED;
     }
-    if options.first_instance {
+    if first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
     let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
@@ -407,20 +436,6 @@ pub fn create_service_pipe_server_with_sddl(
             sddl: sddl_owned,
         })
     }
-}
-
-/// Creates the very first server instance of a service pipe, forcing `FILE_FLAG_FIRST_PIPE_INSTANCE`
-/// and rejecting an already-squatted pipe name before creating the handle.
-pub fn create_first_service_pipe_server(
-    pipe_name: &str,
-    authorized_user_sid: &str,
-    options: &ServicePipeOptions,
-) -> Result<ServicePipeServer, PipeSecurityError> {
-    let opts = ServicePipeOptions {
-        first_instance: true,
-        ..*options
-    };
-    create_service_pipe_server(pipe_name, authorized_user_sid, &opts)
 }
 
 /// Opens a local named pipe client with minimal explicit read/write data rights (`0x3`) and

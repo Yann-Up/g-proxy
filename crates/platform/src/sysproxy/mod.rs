@@ -154,7 +154,7 @@ pub fn ensure_local_bypass(bypass: &str) -> String {
 /// write `ProxyServer` and `ProxyOverride` before `ProxyEnable` so traffic never switches to a stale
 /// server/bypass; when the target disables the proxy, write `ProxyEnable` first to stop routing.
 pub fn proxy_write_order(target: &ProxySnapshot) -> [ProxyKey; 3] {
-    if matches!(target.proxy_enable, Some(RegistryValue::Dword(1))) {
+    if matches!(target.proxy_enable, Some(RegistryValue::Dword(v)) if v != 0) {
         [
             ProxyKey::ProxyServer,
             ProxyKey::ProxyOverride,
@@ -486,13 +486,23 @@ impl SysproxyManager {
         let mut state = self.store.load()?;
 
         if let Some(mut intent) = state.sysproxy_write_in_progress.clone() {
-            if intent.kind == WriteIntentKind::Restore
-                && let Some(backup) = state.sysproxy_backup.as_ref()
-                && backup != &intent.target
-            {
-                bail!(
-                    "restore write intent target differs from sysproxy_backup; manual review required"
-                );
+            if intent.kind == WriteIntentKind::Restore {
+                match state.sysproxy_backup.as_ref() {
+                    Some(backup) if backup == &intent.target => {}
+                    _ => {
+                        bail!(
+                            "restore write intent requires sysproxy_backup equal to intent target; manual review required"
+                        );
+                    }
+                }
+                if let (Some(before), Some(applied)) =
+                    (intent.before.as_ref(), state.sysproxy_applied.as_ref())
+                    && before != applied
+                {
+                    bail!(
+                        "restore write intent before snapshot differs from sysproxy_applied; manual review required"
+                    );
+                }
             }
             let before = intent
                 .before
@@ -577,7 +587,9 @@ impl SysproxyManager {
 
         if state.sysproxy_refresh_pending {
             self.retry_pending_refresh(backend, &mut state)?;
-            return Ok(RecoveryOutcome::Clean);
+            if state.sysproxy_applied.is_none() && state.sysproxy_backup.is_none() {
+                return Ok(RecoveryOutcome::Clean);
+            }
         }
 
         let Some(applied) = state.sysproxy_applied.clone() else {
