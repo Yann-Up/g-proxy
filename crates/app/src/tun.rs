@@ -1,14 +1,15 @@
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use gpui_proxy_app_service::{
     AppErrorKind, AppSnapshot, CoreLifecycleState, HostKind, HostSwitchPhase, HostSwitchRecord,
     RecoverableErrorSnapshot, ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot,
 };
 use gpui_proxy_platform::privilege::{
-    ElevationError, elevate_runas, is_elevation_user_cancel, shell_error_description,
+    ElevationError, ServicePaths, is_elevation_user_cancel, quote_windows_args, sha256_file,
+    shell_error_description,
 };
 
 use crate::theme;
@@ -76,7 +77,7 @@ impl ElevatedServiceAction {
     }
 
     pub(crate) fn next_steps(self) -> String {
-        "下一步：确认后系统会弹出一次 Windows UAC 管理员授权提示；请点击「是」允许运行。安装器窗口关闭后，点击「刷新服务状态」核对结果。若点击「否」或关闭 UAC 窗口，界面会明确显示已取消，不会把取消当作成功。"
+        "下一步：确认后系统会弹出一次 Windows UAC 管理员授权提示；请点击「是」允许运行。安装器退出后界面会依据其退出码与前后版本/服务状态自动核对。若点击「否」或关闭 UAC 窗口，界面会明确显示已取消，不会把取消当作成功。"
             .to_owned()
     }
 }
@@ -135,29 +136,161 @@ pub(crate) fn validate_service_installer_exe(exe: &Path) -> Result<(), Elevation
 }
 
 pub(crate) trait ElevationLauncher: Send + Sync {
-    fn run(&self, request: &ServiceElevationRequest) -> Result<(), ElevationError>;
+    fn run(&self, request: &ServiceElevationRequest) -> Result<u32, ElevationError>;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BinaryHashes {
+    pub(crate) service_exe: Option<String>,
+    pub(crate) core_exe: Option<String>,
+}
+
+pub(crate) fn capture_service_binary_hashes() -> BinaryHashes {
+    let Ok(paths) = ServicePaths::discover() else {
+        return BinaryHashes::default();
+    };
+    BinaryHashes {
+        service_exe: sha256_file(&paths.service_exe).ok(),
+        core_exe: sha256_file(&paths.core_exe).ok(),
+    }
 }
 
 pub(crate) struct WindowsElevationLauncher;
 
 impl ElevationLauncher for WindowsElevationLauncher {
-    fn run(&self, request: &ServiceElevationRequest) -> Result<(), ElevationError> {
+    #[cfg(windows)]
+    fn run(&self, request: &ServiceElevationRequest) -> Result<u32, ElevationError> {
+        use std::{
+            mem, ptr,
+            time::{Duration, Instant},
+        };
+        use windows_sys::Win32::{
+            Foundation::{
+                CloseHandle, ERROR_CANCELLED, ERROR_TIMEOUT, GetLastError, HANDLE, WAIT_OBJECT_0,
+                WAIT_TIMEOUT,
+            },
+            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+            UI::{
+                Shell::{
+                    SE_ERR_ACCESSDENIED, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                    ShellExecuteExW,
+                },
+                WindowsAndMessaging::SW_SHOWNORMAL,
+            },
+        };
+
+        struct ProcessGuard(HANDLE);
+        impl Drop for ProcessGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+
+        fn wide_null(value: &str) -> Vec<u16> {
+            value.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
         validate_service_installer_exe(&request.exe)?;
         if !request.exe.is_file() {
             return Err(ElevationError::InvalidTarget(
                 "service installer executable was not found beside the application",
             ));
         }
-        elevate_runas(&request.exe, &request.args)
+        let exe_str = request.exe.to_str().ok_or(ElevationError::InvalidTarget(
+            "service installer path must be UTF-8",
+        ))?;
+        if exe_str.contains('\0') || exe_str.contains('"') {
+            return Err(ElevationError::InvalidTarget(
+                "service installer path contains NUL or quote",
+            ));
+        }
+        let params = quote_windows_args(request.args.iter().map(String::as_str))?;
+        let file_w = wide_null(exe_str);
+        let params_w = wide_null(&params);
+        let verb_w = wide_null("runas");
+
+        let mut info: SHELLEXECUTEINFOW = unsafe { mem::zeroed() };
+        info.cbSize = mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb_w.as_ptr();
+        info.lpFile = file_w.as_ptr();
+        info.lpParameters = if params.is_empty() {
+            ptr::null()
+        } else {
+            params_w.as_ptr()
+        };
+        info.nShow = SW_SHOWNORMAL;
+
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            let os_error = unsafe { GetLastError() };
+            let hinst = info.hInstApp as isize;
+            if os_error == ERROR_CANCELLED || hinst == SE_ERR_ACCESSDENIED as isize {
+                return Err(ElevationError::UserCancelled);
+            }
+            return Err(ElevationError::Failed {
+                shell_error: if (0..=32).contains(&hinst) {
+                    hinst as u32
+                } else {
+                    0
+                },
+                os_error,
+            });
+        }
+        if info.hProcess.is_null() {
+            return Err(ElevationError::Failed {
+                shell_error: 0,
+                os_error: 0,
+            });
+        }
+        let process = ProcessGuard(info.hProcess);
+        let started = Instant::now();
+        let max_wait = Duration::from_secs(30 * 60);
+        loop {
+            let rc = unsafe { WaitForSingleObject(process.0, 1000) };
+            if rc == WAIT_OBJECT_0 {
+                let mut exit_code = 0u32;
+                if unsafe { GetExitCodeProcess(process.0, &mut exit_code) } != 0 {
+                    return Ok(exit_code);
+                }
+                return Err(ElevationError::Failed {
+                    shell_error: 0,
+                    os_error: unsafe { GetLastError() },
+                });
+            }
+            if rc != WAIT_TIMEOUT {
+                return Err(ElevationError::Failed {
+                    shell_error: 0,
+                    os_error: unsafe { GetLastError() },
+                });
+            }
+            if started.elapsed() >= max_wait {
+                return Err(ElevationError::Failed {
+                    shell_error: 0,
+                    os_error: ERROR_TIMEOUT,
+                });
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn run(&self, _request: &ServiceElevationRequest) -> Result<u32, ElevationError> {
+        Err(ElevationError::InvalidTarget(
+            "service elevation is only supported on Windows",
+        ))
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ScriptedElevationLauncher {
-    queue: Mutex<VecDeque<Result<(), ElevationError>>>,
-    last: Result<(), ElevationError>,
-    calls: Mutex<Vec<ServiceElevationRequest>>,
+    queue: std::sync::Mutex<VecDeque<Result<u32, ElevationError>>>,
+    last: Result<u32, ElevationError>,
+    calls: std::sync::Mutex<Vec<ServiceElevationRequest>>,
 }
 
+#[cfg(test)]
 impl ScriptedElevationLauncher {
     pub(crate) fn from_script(script: &str) -> Result<Self, String> {
         let mut outcomes = VecDeque::new();
@@ -175,7 +308,15 @@ impl ScriptedElevationLauncher {
                 "invalid-target" => Err(ElevationError::InvalidTarget(
                     "simulated invalid installer target",
                 )),
-                "ok" => Ok(()),
+                "ok" => Ok(0),
+                other if other.starts_with("exit:") || other.starts_with("code:") => {
+                    let code_text = other.split_once(':').map(|(_, v)| v).unwrap_or("");
+                    let code = code_text
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid scripted installer exit code: {other}"))?;
+                    Ok(code)
+                }
                 other => return Err(format!("unknown elevation script token: {other}")),
             };
             outcomes.push_back(outcome);
@@ -185,25 +326,25 @@ impl ScriptedElevationLauncher {
             .cloned()
             .unwrap_or(Err(ElevationError::UserCancelled));
         Ok(Self {
-            queue: Mutex::new(outcomes),
+            queue: std::sync::Mutex::new(outcomes),
             last,
-            calls: Mutex::new(Vec::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn calls(&self) -> Vec<ServiceElevationRequest> {
         self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn take_outcome(&self) -> Result<(), ElevationError> {
+    fn take_outcome(&self) -> Result<u32, ElevationError> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.pop_front().unwrap_or_else(|| self.last.clone())
     }
 }
 
+#[cfg(test)]
 impl ElevationLauncher for ScriptedElevationLauncher {
-    fn run(&self, request: &ServiceElevationRequest) -> Result<(), ElevationError> {
+    fn run(&self, request: &ServiceElevationRequest) -> Result<u32, ElevationError> {
         self.calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -232,6 +373,39 @@ impl BannerTone {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceMaintenanceSnapshot {
+    pub(crate) installed: bool,
+    pub(crate) install_requirement: ServiceInstallRequirement,
+    pub(crate) core_version: Option<String>,
+    pub(crate) service_exe_sha256: Option<String>,
+    pub(crate) core_exe_sha256: Option<String>,
+}
+
+impl ServiceMaintenanceSnapshot {
+    pub(crate) fn capture(service: &ServiceSnapshot, core_version: Option<String>) -> Self {
+        Self {
+            installed: service.installed,
+            install_requirement: service.install_requirement,
+            core_version,
+            service_exe_sha256: None,
+            core_exe_sha256: None,
+        }
+    }
+
+    pub(crate) fn with_hashes(mut self, hashes: &BinaryHashes) -> Self {
+        self.service_exe_sha256 = hashes.service_exe.clone();
+        self.core_exe_sha256 = hashes.core_exe.clone();
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MaintenanceContext {
+    pub(crate) before: ServiceMaintenanceSnapshot,
+    pub(crate) after_hashes: BinaryHashes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ElevationUiState {
     Idle,
     Running(ElevatedServiceAction),
@@ -242,21 +416,130 @@ pub(crate) enum ElevationUiState {
         action: ElevatedServiceAction,
         detail: String,
     },
+    InstallerFailed {
+        action: ElevatedServiceAction,
+        exit_code: u32,
+    },
+    UnconfirmedOutcome {
+        action: ElevatedServiceAction,
+        detail: String,
+    },
     LaunchedPendingConfirmation {
         action: ElevatedServiceAction,
+        exit_code: u32,
+        context: MaintenanceContext,
     },
     ConfirmedInstalled {
         action: ElevatedServiceAction,
     },
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PostExitRefreshScheduler {
+    queued: bool,
+}
+
+impl PostExitRefreshScheduler {
+    pub(crate) fn installer_finished(&mut self, result: &Result<u32, ElevationError>) -> bool {
+        if matches!(result, Ok(0)) {
+            self.queued = true;
+            true
+        } else {
+            self.queued = false;
+            false
+        }
+    }
+
+    pub(crate) fn refresh_started(&mut self, query_seq: u64, launch_floor: u64) {
+        if query_seq > launch_floor {
+            self.queued = false;
+        }
+    }
+
+    pub(crate) fn after_refresh_completed(&mut self, elevation_needs_refresh: bool) -> bool {
+        if !elevation_needs_refresh {
+            self.queued = false;
+            return false;
+        }
+        self.queued
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.queued = false;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MaintenanceCheck {
+    Confirmed,
+    Pending,
+    Failed,
+    Unconfirmed(String),
+}
+
+pub(crate) fn evaluate_maintenance_check(
+    action: ElevatedServiceAction,
+    exit_code: u32,
+    before: &ServiceMaintenanceSnapshot,
+    service: Option<&ServiceSnapshot>,
+    core_version: Option<&str>,
+    after_hashes: &BinaryHashes,
+) -> MaintenanceCheck {
+    if exit_code != 0 {
+        return MaintenanceCheck::Failed;
+    }
+    let Some(svc) = service else {
+        return MaintenanceCheck::Pending;
+    };
+    if !svc.installed || svc.install_requirement != ServiceInstallRequirement::NotRequired {
+        return MaintenanceCheck::Pending;
+    }
+    if action == ElevatedServiceAction::Upgrade {
+        let version_changed = match (before.core_version.as_deref(), core_version) {
+            (Some(b), Some(a)) => b != a,
+            _ => false,
+        };
+        let service_bin_changed = match (
+            before.service_exe_sha256.as_deref(),
+            after_hashes.service_exe.as_deref(),
+        ) {
+            (Some(b), Some(a)) => b != a,
+            _ => false,
+        };
+        let core_bin_changed = match (
+            before.core_exe_sha256.as_deref(),
+            after_hashes.core_exe.as_deref(),
+        ) {
+            (Some(b), Some(a)) => b != a,
+            _ => false,
+        };
+        if !(version_changed || service_bin_changed || core_bin_changed) {
+            return MaintenanceCheck::Unconfirmed(format!(
+                "安装器退出码为 0 且服务当前已安装并就绪，但前后内核版本（{} → {}）与受保护二进制哈希均未确认变化。不会把未核实的升级误报为成功，请刷新服务状态复核。",
+                before.core_version.as_deref().unwrap_or("未知"),
+                core_version.unwrap_or("未知"),
+            ));
+        }
+    }
+    MaintenanceCheck::Confirmed
+}
+
 impl ElevationUiState {
     pub(crate) fn from_elevation_result(
         action: ElevatedServiceAction,
-        result: &Result<(), ElevationError>,
+        result: &Result<u32, ElevationError>,
+        context: &MaintenanceContext,
     ) -> Self {
         match result {
-            Ok(()) => Self::LaunchedPendingConfirmation { action },
+            Ok(exit_code) if *exit_code == 0 => Self::LaunchedPendingConfirmation {
+                action,
+                exit_code: *exit_code,
+                context: context.clone(),
+            },
+            Ok(exit_code) => Self::InstallerFailed {
+                action,
+                exit_code: *exit_code,
+            },
             Err(err) if is_elevation_user_cancel(err) => Self::UacCancelled { action },
             Err(err) => Self::LaunchFailed {
                 action,
@@ -278,7 +561,9 @@ impl ElevationUiState {
             Self::Running(action) => *action,
             Self::UacCancelled { action }
             | Self::LaunchFailed { action, .. }
-            | Self::LaunchedPendingConfirmation { action }
+            | Self::InstallerFailed { action, .. }
+            | Self::UnconfirmedOutcome { action, .. }
+            | Self::LaunchedPendingConfirmation { action, .. }
             | Self::ConfirmedInstalled { action } => *action,
         };
         let label = action.label();
@@ -305,17 +590,31 @@ impl ElevationUiState {
                 true,
                 false,
             ),
-            Self::LaunchedPendingConfirmation { .. } => (
-                BannerTone::Info,
-                format!("已启动{label}安装器进程，等待完成确认"),
-                format!("系统已拉起提权安装器进程，但这并不代表{label}已经完成。请完成 UAC 与安装器步骤后，点击「刷新服务状态」进行启动后的状态查询确认；只有查询确认服务已安装且安装要求满足才会显示成功。"),
+            Self::InstallerFailed { exit_code, .. } => (
+                BannerTone::Danger,
+                format!("{label}安装器退出码 {exit_code}（未成功完成）"),
+                format!("提权安装器进程已运行完毕，但返回非 0 退出码 {exit_code}。即使当前服务仍显示已安装，界面也不会把这次{label}判定为成功。可查看日志后重试或刷新服务状态。"),
                 true,
+                true,
+            ),
+            Self::UnconfirmedOutcome { detail, .. } => (
+                BannerTone::Warning,
+                format!("{label}结果尚未核实"),
+                detail.clone(),
+                true,
+                true,
+            ),
+            Self::LaunchedPendingConfirmation { exit_code, .. } => (
+                BannerTone::Info,
+                format!("{label}安装器已退出（退出码 {exit_code}），等待完成确认"),
+                "安装器进程已结束且退出码为 0，正在以其退出后的服务状态查询及前后版本/二进制哈希核对结果。核对通过前不会显示成功。".to_owned(),
+                false,
                 true,
             ),
             Self::ConfirmedInstalled { .. } => (
                 BannerTone::Success,
                 format!("服务状态已确认：{label}后核对完成"),
-                "已在提权安装器启动后重新查询服务状态，确认服务已安装且安装要求已满足。现在可以正常开关 TUN，日常切换不会弹出 UAC。".to_owned(),
+                "提权安装器退出码为 0，且其退出后的服务状态查询已确认安装要求满足（升级操作另已核对到版本或二进制变化）。现在可以正常开关 TUN，日常切换不会弹出 UAC。".to_owned(),
                 false,
                 true,
             ),
@@ -325,13 +624,17 @@ impl ElevationUiState {
             && !host_switch_unresolved
         {
             "你可以点击「重试」再次尝试，或点击「返回普通模式」继续使用普通本地模式。再次尝试时会重新弹出一次 UAC 授权提示，由你决定是否允许。".to_owned()
+        } else if matches!(self, Self::InstallerFailed { .. }) {
+            "排查建议：确认安装器未被安全软件拦截、目标二进制未被占用后点击「重试」；也可以先点击「刷新服务状态」查看当前服务实际状态。".to_owned()
+        } else if matches!(self, Self::UnconfirmedOutcome { .. }) {
+            "请确认目标安装包包含新版本组件；可点击「刷新服务状态」重新拉取最新版本与服务状态，或重试升级。".to_owned()
         } else if tone == BannerTone::Danger {
             format!(
                 "排查建议：确认应用目录下存在 {}，磁盘与权限未被限制后点击重试；也可以关闭提示后右键完整安装包以管理员身份运行。重试会重新请求一次 UAC 授权。",
                 DEFAULT_SERVICE_INSTALLER_EXE
             )
         } else if tone == BannerTone::Success {
-            "服务状态来自启动后的实时查询结果；如果界面状态未变化，可点击「刷新服务状态」再次同步。"
+            "服务状态与安装结果来自安装器退出后的实时核对；如需再次同步可点击「刷新服务状态」。"
                 .to_owned()
         } else if matches!(self, Self::UacCancelled { .. }) {
             "你可以点击「重试」再次尝试 UAC 授权。".to_owned()
@@ -363,11 +666,12 @@ impl ElevationUiState {
 
 pub(crate) fn apply_launcher_result_at_query_seq(
     action: ElevatedServiceAction,
-    result: &Result<(), ElevationError>,
+    result: &Result<u32, ElevationError>,
+    context: &MaintenanceContext,
     current_query_seq: u64,
     previous_floor_seq: u64,
 ) -> (ElevationUiState, u64) {
-    let next_state = ElevationUiState::from_elevation_result(action, result);
+    let next_state = ElevationUiState::from_elevation_result(action, result, context);
     let next_floor = if next_state.needs_post_launch_refresh() {
         current_query_seq
     } else {
@@ -381,23 +685,37 @@ pub(crate) fn confirm_elevation_after_status_refresh(
     query_seq: u64,
     launch_floor_seq: u64,
     service: Option<&ServiceSnapshot>,
+    core_version: Option<&str>,
 ) -> ElevationUiState {
     if query_seq <= launch_floor_seq || !state.needs_post_launch_refresh() {
         return state.clone();
     }
-    match service {
-        Some(snapshot_service)
-            if snapshot_service.installed
-                && snapshot_service.install_requirement
-                    == ServiceInstallRequirement::NotRequired =>
-        {
-            let action = match state {
-                ElevationUiState::LaunchedPendingConfirmation { action } => *action,
-                _ => unreachable!(),
-            };
-            ElevationUiState::ConfirmedInstalled { action }
-        }
-        _ => state.clone(),
+    let ElevationUiState::LaunchedPendingConfirmation {
+        action,
+        exit_code,
+        context,
+    } = state
+    else {
+        return state.clone();
+    };
+    match evaluate_maintenance_check(
+        *action,
+        *exit_code,
+        &context.before,
+        service,
+        core_version,
+        &context.after_hashes,
+    ) {
+        MaintenanceCheck::Confirmed => ElevationUiState::ConfirmedInstalled { action: *action },
+        MaintenanceCheck::Pending => state.clone(),
+        MaintenanceCheck::Failed => ElevationUiState::InstallerFailed {
+            action: *action,
+            exit_code: *exit_code,
+        },
+        MaintenanceCheck::Unconfirmed(detail) => ElevationUiState::UnconfirmedOutcome {
+            action: *action,
+            detail,
+        },
     }
 }
 
@@ -455,10 +773,16 @@ fn elevation_error_detail(err: &ElevationError) -> String {
         ElevationError::Failed {
             shell_error,
             os_error,
-        } => format!(
-            "调用 ShellExecuteW runas 失败：{}（SE_ERR={shell_error}，OS 错误码 {os_error}）。提权安装器未能启动。",
-            shell_error_description(*shell_error)
-        ),
+        } => {
+            if *shell_error == 0 && *os_error == windows_sys::Win32::Foundation::ERROR_TIMEOUT {
+                "等待提权安装器进程退出超时，未能确认安装结果。".to_owned()
+            } else {
+                format!(
+                    "调用 ShellExecuteExW runas 失败：{}（SE_ERR={shell_error}，OS 错误码 {os_error}）。提权安装器未能启动或未能取得退出码。",
+                    shell_error_description(*shell_error)
+                )
+            }
+        }
     }
 }
 
@@ -986,7 +1310,7 @@ pub(crate) fn tun_issue_presentation(
         reconnect_service: snapshot.service.installed
             && (service_issue || disconnected_on_service || has_host_switch)
             && (!busy.reconnect_service),
-        refresh_service: snapshot.service.installed && (!busy.refresh_service),
+        refresh_service: !busy.refresh_service,
         return_ordinary: !has_host_switch
             && (snapshot.active_host == HostKind::Service
                 || snapshot.tun.enabled

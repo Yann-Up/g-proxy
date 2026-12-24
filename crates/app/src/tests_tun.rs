@@ -109,9 +109,11 @@ fn base_snapshot() -> AppSnapshot {
         .with_service_installed(false)
         .with_service_pipe_name(unique_pipe_name("snap"));
     let actor = AppActor::spawn(&rt, opts).unwrap();
-    let snap = actor.snapshot();
+    let mut snap = actor.snapshot();
     let _ = rt.tokio_handle().block_on(actor.shutdown());
     drop(runtime);
+    snap.recoverable_error = None;
+    snap.service.recoverable_error = None;
     snap
 }
 
@@ -222,9 +224,17 @@ fn host_switch_phases_render_monotonic_progress_and_honest_labels() {
     assert_eq!(back.direction, "TUN 特权服务 → 普通本地");
 }
 
+fn empty_maintenance_context() -> tun::MaintenanceContext {
+    let svc = gpui_proxy_app_service::ServiceSnapshot::default();
+    tun::MaintenanceContext {
+        before: tun::ServiceMaintenanceSnapshot::capture(&svc, None),
+        after_hashes: tun::BinaryHashes::default(),
+    }
+}
+
 #[test]
 fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
-    let launcher = ScriptedElevationLauncher::from_script("cancel,ok,fail").unwrap();
+    let launcher = ScriptedElevationLauncher::from_script("cancel,ok,exit:9,fail").unwrap();
     let req = tun::build_service_elevation_request(
         ElevatedServiceAction::Install,
         Some("C:\\Program Files\\gpui-proxy\\gpui-proxy-service-setup.exe".into()),
@@ -235,9 +245,14 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
         PathBuf::from("C:\\Program Files\\gpui-proxy\\gpui-proxy-service-setup.exe")
     );
     assert_eq!(req.args, vec!["--install-service".to_owned()]);
+    let ctx = empty_maintenance_context();
 
     let r1 = launcher.run(&req);
-    let s1 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r1);
+    assert_eq!(
+        r1,
+        Err(gpui_proxy_platform::privilege::ElevationError::UserCancelled)
+    );
+    let s1 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r1, &ctx);
     let b1 = s1.banner(false).expect("cancel banner");
     assert_eq!(
         s1,
@@ -252,14 +267,17 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
     assert!(b1.next_step.contains("再次尝试") || b1.next_step.contains("你可以"));
 
     let r2 = launcher.run(&req);
-    let s2 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r2);
+    assert_eq!(r2, Ok(0));
+    let s2 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r2, &ctx);
     let b2 = s2.banner(false).unwrap();
-    assert_eq!(
+    assert!(matches!(
         s2,
         ElevationUiState::LaunchedPendingConfirmation {
-            action: ElevatedServiceAction::Install
+            action: ElevatedServiceAction::Install,
+            exit_code: 0,
+            ..
         }
-    );
+    ));
     assert_eq!(b2.tone, tun::BannerTone::Info);
     assert!(b2.title.contains("等待完成确认"));
     assert!(b2.can_refresh_service);
@@ -270,18 +288,20 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
         install_requirement: ServiceInstallRequirement::NotRequired,
         ..Default::default()
     };
-    let pre_launch = tun::confirm_elevation_after_status_refresh(&s2, 1, 1, Some(&installed_svc));
+    let pre_launch =
+        tun::confirm_elevation_after_status_refresh(&s2, 1, 1, Some(&installed_svc), None);
     assert_eq!(
         pre_launch, s2,
         "refresh started before launch must never confirm"
     );
-    let failed_post = tun::confirm_elevation_after_status_refresh(&s2, 2, 1, None);
+    let failed_post = tun::confirm_elevation_after_status_refresh(&s2, 2, 1, None, None);
     assert_eq!(
         failed_post, s2,
         "failed post-launch refresh must stay pending"
     );
 
-    let post_launch = tun::confirm_elevation_after_status_refresh(&s2, 2, 1, Some(&installed_svc));
+    let post_launch =
+        tun::confirm_elevation_after_status_refresh(&s2, 2, 1, Some(&installed_svc), None);
     let b3 = post_launch.banner(false).unwrap();
     assert_eq!(
         post_launch,
@@ -292,12 +312,28 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
     assert_eq!(b3.tone, tun::BannerTone::Success);
     assert!(b3.detail.contains("日常"));
 
+    let r_code = launcher.run(&req);
+    assert_eq!(r_code, Ok(9));
+    let s_code =
+        ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r_code, &ctx);
+    assert_eq!(
+        s_code,
+        ElevationUiState::InstallerFailed {
+            action: ElevatedServiceAction::Install,
+            exit_code: 9,
+        }
+    );
+    let b_code = s_code.banner(false).unwrap();
+    assert_eq!(b_code.tone, tun::BannerTone::Danger);
+    assert!(b_code.title.contains('9'));
+    assert!(!s_code.needs_post_launch_refresh());
+
     let r3 = launcher.run(&req);
-    let s4 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r3);
+    let s4 = ElevationUiState::from_elevation_result(ElevatedServiceAction::Install, &r3, &ctx);
     let b4 = s4.banner(false).unwrap();
     assert!(matches!(s4, ElevationUiState::LaunchFailed { .. }));
     assert_eq!(b4.tone, tun::BannerTone::Danger);
-    assert!(b4.detail.contains("ShellExecuteW") || b4.detail.contains("runas"));
+    assert!(b4.detail.contains("ShellExecuteExW") || b4.detail.contains("runas"));
     assert!(b4.detail.contains("SE_ERR=2"));
     assert!(b4.can_retry_elevation);
     assert!(b4.next_step.contains("排查建议"));
@@ -305,7 +341,7 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
 
     let r4 = launcher.run(&req);
     assert!(r4.is_err(), "queue exhausted repeats last scripted outcome");
-    assert_eq!(launcher.calls().len(), 4);
+    assert_eq!(launcher.calls().len(), 5);
     assert_eq!(launcher.calls()[0].exe, req.exe);
 }
 
@@ -322,42 +358,193 @@ fn repair_and_upgrade_launch_from_installed_stay_pending_until_post_launch_refre
             install_requirement: ServiceInstallRequirement::NotRequired,
             ..Default::default()
         };
-        let launched = ElevationUiState::from_elevation_result(action, &Ok(()));
+        let mut before =
+            tun::ServiceMaintenanceSnapshot::capture(&already_ready, Some("v1".into()));
+        before.service_exe_sha256 = Some("svc-v1".into());
+        before.core_exe_sha256 = Some("core-v1".into());
+        let context = tun::MaintenanceContext {
+            before,
+            after_hashes: tun::BinaryHashes {
+                service_exe: Some("svc-v1".into()),
+                core_exe: Some("core-v1".into()),
+            },
+        };
+        let launched = ElevationUiState::from_elevation_result(action, &Ok(0), &context);
         assert!(launched.needs_post_launch_refresh());
-        assert_eq!(
+        assert!(matches!(
             launched,
-            ElevationUiState::LaunchedPendingConfirmation { action }
-        );
+            ElevationUiState::LaunchedPendingConfirmation { .. }
+        ));
         assert!(
             launched
                 .banner(false)
                 .unwrap()
                 .title
-                .contains("等待完成确认"),
-            "Ok from launcher must show pending confirmation immediately, not success"
+                .contains("等待完成确认")
         );
         assert_eq!(launched.banner(false).unwrap().tone, tun::BannerTone::Info);
 
         assert_eq!(
-            tun::confirm_elevation_after_status_refresh(&launched, 5, 5, Some(&already_ready)),
+            tun::confirm_elevation_after_status_refresh(
+                &launched,
+                5,
+                5,
+                Some(&already_ready),
+                Some("v1"),
+            ),
             launched,
             "same-sequence pre-launch snapshot must not confirm {action:?}"
         );
         let mut files_incomplete = already_ready.clone();
         files_incomplete.install_requirement = ServiceInstallRequirement::FilesIncomplete;
         assert_eq!(
-            tun::confirm_elevation_after_status_refresh(&launched, 6, 5, Some(&files_incomplete)),
+            tun::confirm_elevation_after_status_refresh(
+                &launched,
+                6,
+                5,
+                Some(&files_incomplete),
+                Some("v1"),
+            ),
             launched
         );
         assert_eq!(
-            tun::confirm_elevation_after_status_refresh(&launched, 6, 5, None),
+            tun::confirm_elevation_after_status_refresh(&launched, 6, 5, None, None),
             launched
         );
-        let confirmed =
-            tun::confirm_elevation_after_status_refresh(&launched, 6, 5, Some(&already_ready));
-        assert_eq!(confirmed, ElevationUiState::ConfirmedInstalled { action });
+
+        let after_version = if action == ElevatedServiceAction::Upgrade {
+            Some("v2")
+        } else {
+            Some("v1")
+        };
+        let confirmed = tun::confirm_elevation_after_status_refresh(
+            &launched,
+            6,
+            5,
+            Some(&already_ready),
+            after_version,
+        );
+        if action == ElevatedServiceAction::Upgrade {
+            assert_eq!(
+                confirmed,
+                ElevationUiState::ConfirmedInstalled { action },
+                "version change after exit 0 confirms upgrade"
+            );
+        } else {
+            assert_eq!(confirmed, ElevationUiState::ConfirmedInstalled { action });
+        }
         assert!(!confirmed.needs_post_launch_refresh());
     }
+}
+
+#[test]
+fn nonzero_exit_and_unchanged_upgrade_never_report_false_success() {
+    let svc_ready = gpui_proxy_app_service::ServiceSnapshot {
+        installed: true,
+        install_required: false,
+        install_requirement: ServiceInstallRequirement::NotRequired,
+        ..Default::default()
+    };
+    let mut before = tun::ServiceMaintenanceSnapshot::capture(&svc_ready, Some("1.19.35".into()));
+    before.service_exe_sha256 = Some("svc-a".into());
+    before.core_exe_sha256 = Some("core-a".into());
+
+    assert_eq!(
+        tun::evaluate_maintenance_check(
+            ElevatedServiceAction::Repair,
+            1,
+            &before,
+            Some(&svc_ready),
+            Some("1.19.35"),
+            &tun::BinaryHashes {
+                service_exe: Some("svc-a".into()),
+                core_exe: Some("core-a".into()),
+            },
+        ),
+        tun::MaintenanceCheck::Failed,
+        "nonzero exit code fails even when service was already healthy before"
+    );
+
+    let unchanged_upgrade = tun::evaluate_maintenance_check(
+        ElevatedServiceAction::Upgrade,
+        0,
+        &before,
+        Some(&svc_ready),
+        Some("1.19.35"),
+        &tun::BinaryHashes {
+            service_exe: Some("svc-a".into()),
+            core_exe: Some("core-a".into()),
+        },
+    );
+    assert!(matches!(
+        unchanged_upgrade,
+        tun::MaintenanceCheck::Unconfirmed(_)
+    ));
+
+    let context = tun::MaintenanceContext {
+        before: before.clone(),
+        after_hashes: tun::BinaryHashes {
+            service_exe: Some("svc-a".into()),
+            core_exe: Some("core-a".into()),
+        },
+    };
+    let pending =
+        ElevationUiState::from_elevation_result(ElevatedServiceAction::Upgrade, &Ok(0), &context);
+    let unconfirmed = tun::confirm_elevation_after_status_refresh(
+        &pending,
+        10,
+        9,
+        Some(&svc_ready),
+        Some("1.19.35"),
+    );
+    assert!(matches!(
+        unconfirmed,
+        ElevationUiState::UnconfirmedOutcome { .. }
+    ));
+    assert_eq!(
+        unconfirmed.banner(false).unwrap().tone,
+        tun::BannerTone::Warning
+    );
+
+    let bin_changed = tun::MaintenanceContext {
+        before,
+        after_hashes: tun::BinaryHashes {
+            service_exe: Some("svc-b".into()),
+            core_exe: Some("core-a".into()),
+        },
+    };
+    assert_eq!(
+        tun::evaluate_maintenance_check(
+            ElevatedServiceAction::Upgrade,
+            0,
+            &bin_changed.before,
+            Some(&svc_ready),
+            Some("1.19.35"),
+            &bin_changed.after_hashes,
+        ),
+        tun::MaintenanceCheck::Confirmed,
+        "protected service binary hash change after exit 0 confirms upgrade"
+    );
+
+    let mut local_uninstalled = base_snapshot();
+    local_uninstalled.service.installed = false;
+    local_uninstalled.recoverable_error = Some(RecoverableErrorSnapshot {
+        kind: AppErrorKind::ServiceNotInstalled,
+        message: "TUN service is not installed".to_owned(),
+        recoverable: true,
+        target_host: Some(HostKind::Service),
+    });
+    let issue = tun::tun_issue_presentation(
+        &local_uninstalled,
+        None,
+        tun::IssueBusyState::default(),
+        false,
+    )
+    .unwrap();
+    assert!(
+        issue.refresh_service,
+        "refresh service status must be allowed even when service is not installed"
+    );
 }
 
 #[test]
@@ -696,16 +883,26 @@ fn refresh_started_during_running_cannot_confirm_after_launcher_ok() {
             "floor is not treated as post-launch before launcher Ok"
         );
 
+        let mut before =
+            tun::ServiceMaintenanceSnapshot::capture(&already_ready, Some("v1".into()));
+        before.service_exe_sha256 = Some("svc-a".into());
+        let ctx = tun::MaintenanceContext {
+            before,
+            after_hashes: tun::BinaryHashes {
+                service_exe: Some("svc-b".into()),
+                core_exe: None,
+            },
+        };
         let (pending, advanced_floor) =
-            tun::apply_launcher_result_at_query_seq(action, &Ok(()), query_seq, floor);
+            tun::apply_launcher_result_at_query_seq(action, &Ok(0), &ctx, query_seq, floor);
         floor = advanced_floor;
-        assert_eq!(
+        assert!(matches!(
             pending,
-            ElevationUiState::LaunchedPendingConfirmation { action }
-        );
+            ElevationUiState::LaunchedPendingConfirmation { action: a, exit_code: 0, .. } if a == action
+        ));
         assert_eq!(
             floor, refresh_started_while_running_seq,
-            "launcher-Ok must advance floor to current query seq before exposing pending"
+            "installer exit 0 must advance floor to current query seq before exposing pending"
         );
 
         let after_stale_refresh = tun::confirm_elevation_after_status_refresh(
@@ -713,10 +910,11 @@ fn refresh_started_during_running_cannot_confirm_after_launcher_ok() {
             refresh_started_while_running_seq,
             floor,
             Some(&already_ready),
+            None,
         );
         assert_eq!(
             after_stale_refresh, pending,
-            "refresh started during Running must not confirm {action:?} after launcher Ok"
+            "refresh started during Running must not confirm {action:?} after launcher exit"
         );
         assert_eq!(
             after_stale_refresh.banner(false).unwrap().tone,
@@ -730,6 +928,7 @@ fn refresh_started_during_running_cannot_confirm_after_launcher_ok() {
             genuine_post_launch_seq,
             floor,
             Some(&already_ready),
+            None,
         );
         assert_eq!(confirmed, ElevationUiState::ConfirmedInstalled { action });
         assert_eq!(
@@ -738,6 +937,7 @@ fn refresh_started_during_running_cannot_confirm_after_launcher_ok() {
                 refresh_started_while_running_seq,
                 floor,
                 Some(&already_ready),
+                None,
             ),
             confirmed,
             "late stale refresh completion must not disturb confirmed state"
@@ -766,6 +966,8 @@ fn elevation_ordinary_return_gated_during_unresolved_host_switch() {
         },
         ElevationUiState::LaunchedPendingConfirmation {
             action: ElevatedServiceAction::Upgrade,
+            exit_code: 0,
+            context: empty_maintenance_context(),
         },
     ];
     for state in states {
@@ -1113,4 +1315,133 @@ fn real_console_service_switch_ui_restart_reconnect_and_ordinary_return() {
     });
 
     drop(child_guard);
+}
+
+#[test]
+fn installer_exit_during_inflight_service_refresh_queues_fresh_post_exit_refresh() {
+    use gpui_proxy_app_service::ServiceSnapshot;
+
+    fn try_start_refresh(
+        query_seq: &mut u64,
+        floor: u64,
+        busy: &mut bool,
+        scheduler: &mut tun::PostExitRefreshScheduler,
+    ) -> bool {
+        if *busy {
+            return false;
+        }
+        *busy = true;
+        *query_seq += 1;
+        scheduler.refresh_started(*query_seq, floor);
+        true
+    }
+
+    for action in [
+        ElevatedServiceAction::Install,
+        ElevatedServiceAction::Repair,
+        ElevatedServiceAction::Upgrade,
+    ] {
+        let mut context = empty_maintenance_context();
+        context.before.core_version = Some("v1".to_owned());
+        context.after_hashes.core_exe = None;
+        context.before.service_exe_sha256 = Some("svc-before".to_owned());
+        context.after_hashes.service_exe = Some("svc-after".to_owned());
+
+        let ready_service = ServiceSnapshot {
+            installed: true,
+            install_required: false,
+            install_requirement: ServiceInstallRequirement::NotRequired,
+            ..Default::default()
+        };
+
+        for old_refresh_fails in [false, true] {
+            let mut query_seq = 0u64;
+            let mut floor = 0u64;
+            let mut refresh_busy = false;
+            let mut elevation_state: ElevationUiState;
+            let mut scheduler = tun::PostExitRefreshScheduler::default();
+
+            assert!(try_start_refresh(
+                &mut query_seq,
+                floor,
+                &mut refresh_busy,
+                &mut scheduler
+            ));
+            let inflight_query_seq = query_seq;
+            assert_eq!(inflight_query_seq, 1);
+
+            let (next_state, next_floor) =
+                tun::apply_launcher_result_at_query_seq(action, &Ok(0), &context, query_seq, floor);
+            elevation_state = next_state;
+            floor = next_floor;
+            assert_eq!(floor, inflight_query_seq);
+
+            let attempt_immediately = scheduler.installer_finished(&Ok(0));
+            assert!(attempt_immediately);
+            let started_immediately = if attempt_immediately {
+                try_start_refresh(&mut query_seq, floor, &mut refresh_busy, &mut scheduler)
+            } else {
+                false
+            };
+            assert!(
+                !started_immediately,
+                "in-flight manual refresh still holds busy slot at installer exit"
+            );
+
+            refresh_busy = false;
+            if !old_refresh_fails {
+                elevation_state = tun::confirm_elevation_after_status_refresh(
+                    &elevation_state,
+                    inflight_query_seq,
+                    floor,
+                    Some(&ready_service),
+                    Some("v2"),
+                );
+            }
+            assert!(
+                elevation_state.needs_post_launch_refresh(),
+                "stale pre-exit query_seq must not confirm elevation outcome"
+            );
+
+            let run_queued =
+                scheduler.after_refresh_completed(elevation_state.needs_post_launch_refresh());
+            assert!(
+                run_queued,
+                "post-exit refresh must be queued and started once in-flight refresh completes (old_refresh_fails={old_refresh_fails})"
+            );
+            assert!(try_start_refresh(
+                &mut query_seq,
+                floor,
+                &mut refresh_busy,
+                &mut scheduler
+            ));
+            let post_exit_query_seq = query_seq;
+            assert!(post_exit_query_seq > floor);
+
+            refresh_busy = false;
+            elevation_state = tun::confirm_elevation_after_status_refresh(
+                &elevation_state,
+                post_exit_query_seq,
+                floor,
+                Some(&ready_service),
+                Some("v2"),
+            );
+            assert_eq!(
+                elevation_state,
+                ElevationUiState::ConfirmedInstalled { action },
+                "fresh post-exit refresh with seq > floor confirms verified outcome"
+            );
+            assert!(
+                !scheduler.after_refresh_completed(elevation_state.needs_post_launch_refresh(),)
+            );
+            assert!(!refresh_busy);
+        }
+    }
+
+    let mut scheduler = tun::PostExitRefreshScheduler::default();
+    assert!(!scheduler.installer_finished(&Ok(7)));
+    assert!(!scheduler.after_refresh_completed(true));
+    assert!(scheduler.installer_finished(&Ok(0)));
+    scheduler.cancel();
+    assert!(!scheduler.after_refresh_completed(true));
 }

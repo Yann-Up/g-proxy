@@ -7,7 +7,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
-        LoadImageW, SW_HIDE, SW_SHOW, SendMessageW, ShowWindow, WM_SETICON,
+        LoadImageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, ShowWindow, WM_SETICON,
     },
 };
 
@@ -53,7 +53,13 @@ pub fn hide_to_tray(window: &mut Window) {
 
 pub fn show_and_activate(window: &mut Window) {
     if let Some(hwnd) = hwnd(window) {
-        unsafe { ShowWindow(hwnd, SW_SHOW) };
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+        }
     }
     window.activate_window();
 }

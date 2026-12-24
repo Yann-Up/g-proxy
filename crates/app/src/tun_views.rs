@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
 use gpui_kit::component::live_region::LiveRegion;
@@ -13,9 +11,9 @@ use gpui_proxy_app_service::{
 
 use crate::theme;
 use crate::tun::{
-    self, BannerTone, ElevatedServiceAction, ElevationLauncher, ElevationUiState,
-    SERVICE_INSTALLER_ENV, SERVICE_RECONNECT_BUSY_KEY, SERVICE_REFRESH_BUSY_KEY, TUN_BUSY_KEY,
-    TUN_STACK_BUSY_KEY, TUN_STACKS,
+    self, BannerTone, ElevatedServiceAction, ElevationUiState, SERVICE_INSTALLER_ENV,
+    SERVICE_RECONNECT_BUSY_KEY, SERVICE_REFRESH_BUSY_KEY, TUN_BUSY_KEY, TUN_STACK_BUSY_KEY,
+    TUN_STACKS,
 };
 use crate::ui::{AppView, card, pill, section_heading, setting_row};
 
@@ -27,10 +25,6 @@ pub(crate) enum GuideFocusTarget {
 }
 
 impl AppView {
-    pub(crate) fn set_elevation_launcher(&mut self, launcher: Arc<dyn ElevationLauncher>) {
-        self.elevation_launcher = launcher;
-    }
-
     pub(crate) fn apply_tun_snapshot_extras(
         &mut self,
         snapshot: &gpui_proxy_app_service::AppSnapshot,
@@ -67,6 +61,7 @@ impl AppView {
 
     pub(crate) fn handle_tun_escape(&mut self, cx: &mut Context<Self>) {
         if self.snapshot.deep_link.pending_import.is_some() {
+            self.dismiss_deep_link_import_action(cx);
             return;
         }
         if self.elevation_confirm.is_some() {
@@ -394,6 +389,8 @@ impl AppView {
         self.local_busy.insert(SERVICE_REFRESH_BUSY_KEY.to_owned());
         self.service_status_query_seq = self.service_status_query_seq.wrapping_add(1);
         let query_seq = self.service_status_query_seq;
+        self.post_exit_refresh
+            .refresh_started(query_seq, self.elevation_launch_query_floor);
         self.apply_status(
             "正在刷新特权服务安装与运行状态…".to_owned(),
             NotificationLevel::Info,
@@ -403,6 +400,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.refresh_service_status().await;
             let latest = actor.snapshot();
+            let core_version = latest.core.version.clone();
             let _ = this.update(cx, |this, cx| {
                 this.local_busy.remove(SERVICE_REFRESH_BUSY_KEY);
                 this.apply_snapshot(latest, cx);
@@ -414,20 +412,45 @@ impl AppView {
                             query_seq,
                             this.elevation_launch_query_floor,
                             Some(&service),
+                            core_version.as_deref(),
                         );
-                        let confirmed_now = prev_state != this.elevation_state;
+                        let confirmed_now = matches!(
+                            this.elevation_state,
+                            ElevationUiState::ConfirmedInstalled { .. }
+                        ) && prev_state != this.elevation_state;
                         let summary = tun::service_status_summary(&this.snapshot);
-                        let level = if confirmed_now || (service.installed && service.connected) {
-                            NotificationLevel::Success
-                        } else {
-                            NotificationLevel::Info
+                        let level = match &this.elevation_state {
+                            ElevationUiState::InstallerFailed { .. }
+                            | ElevationUiState::LaunchFailed { .. } => NotificationLevel::Error,
+                            ElevationUiState::UnconfirmedOutcome { .. } => {
+                                NotificationLevel::Warning
+                            }
+                            ElevationUiState::ConfirmedInstalled { .. } => {
+                                NotificationLevel::Success
+                            }
+                            _ if confirmed_now || (service.installed && service.connected) => {
+                                NotificationLevel::Success
+                            }
+                            _ => NotificationLevel::Info,
                         };
                         if confirmed_now {
                             this.apply_status(
-                                format!("提权后服务状态查询已确认：{summary}"),
+                                format!("提权后服务状态与版本/文件核对通过：{summary}"),
                                 level,
                                 cx,
                             );
+                        } else if matches!(
+                            this.elevation_state,
+                            ElevationUiState::InstallerFailed { .. }
+                                | ElevationUiState::UnconfirmedOutcome { .. }
+                        ) && prev_state != this.elevation_state
+                        {
+                            let detail = this
+                                .elevation_state
+                                .banner(false)
+                                .map(|b| b.title)
+                                .unwrap_or_else(|| summary.clone());
+                            this.apply_status(detail, level, cx);
                         } else {
                             this.apply_status(format!("服务状态已刷新：{summary}"), level, cx);
                         }
@@ -436,6 +459,12 @@ impl AppView {
                         let msg = format!("刷新服务状态失败：{}", err.message);
                         this.apply_status(msg, NotificationLevel::Error, cx);
                     }
+                }
+                if this
+                    .post_exit_refresh
+                    .after_refresh_completed(this.elevation_state.needs_post_launch_refresh())
+                {
+                    this.refresh_service_status_action(cx);
                 }
             });
         })
@@ -515,6 +544,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.service_guide_open = true;
+        self.post_exit_refresh.cancel();
         self.elevation_confirm = Some(action);
         self.apply_status(
             format!(
@@ -543,6 +573,7 @@ impl AppView {
             self.elevation_state,
             ElevationUiState::Running(_) | ElevationUiState::Idle
         ) {
+            self.post_exit_refresh.cancel();
             self.elevation_state = ElevationUiState::Idle;
             cx.notify();
         }
@@ -563,7 +594,7 @@ impl AppView {
         self.elevation_state = ElevationUiState::Running(action);
         self.apply_status(
             format!(
-                "正在通过 ShellExecuteW runas 请求 UAC 授权以{}（请在 Windows 对话框中选择）…",
+                "正在通过 ShellExecuteExW runas 请求 UAC 授权以{}（请在 Windows 对话框中选择）…",
                 action.label()
             ),
             NotificationLevel::Info,
@@ -581,28 +612,88 @@ impl AppView {
         );
         let launcher = self.elevation_launcher.clone();
         let exe_display = request.exe.display().to_string();
+        let before = tun::ServiceMaintenanceSnapshot::capture(
+            &self.snapshot.service,
+            self.snapshot.core.version.clone(),
+        );
+        let before_fallback = before.clone();
+
+        type InstallerOutcome = (
+            Result<u32, gpui_proxy_platform::privilege::ElevationError>,
+            tun::MaintenanceContext,
+        );
+        let (tx, rx) = async_channel::bounded::<InstallerOutcome>(1);
+        let worker = std::thread::Builder::new()
+            .name("service-installer-wait".to_owned())
+            .spawn(move || {
+                let before_hashes = tun::capture_service_binary_hashes();
+                let result = launcher.run(&request);
+                let after_hashes = if result.is_ok() {
+                    tun::capture_service_binary_hashes()
+                } else {
+                    tun::BinaryHashes::default()
+                };
+                let context = tun::MaintenanceContext {
+                    before: before.with_hashes(&before_hashes),
+                    after_hashes,
+                };
+                let _ = tx.send_blocking((result, context));
+            });
+        if let Err(err) = worker {
+            self.post_exit_refresh.cancel();
+            self.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
+            let msg = format!("{}安装器工作线程启动失败：{err}", action.label());
+            self.elevation_state = ElevationUiState::LaunchFailed {
+                action,
+                detail: msg.clone(),
+            };
+            self.apply_status(msg, NotificationLevel::Error, cx);
+            return;
+        }
+
         cx.spawn(async move |this, cx| {
-            let bg = cx.background_executor();
-            let result = bg.spawn(async move { launcher.run(&request) }).await;
+            let received = rx.recv().await;
             let _ = this.update(cx, |this, cx| {
                 this.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
+                let (result, context) = match received {
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        Err(gpui_proxy_platform::privilege::ElevationError::Failed {
+                            shell_error: 0,
+                            os_error: 0,
+                        }),
+                        tun::MaintenanceContext {
+                            before: before_fallback,
+                            after_hashes: tun::BinaryHashes::default(),
+                        },
+                    ),
+                };
                 let (next_state, next_floor) = tun::apply_launcher_result_at_query_seq(
                     action,
                     &result,
+                    &context,
                     this.service_status_query_seq,
                     this.elevation_launch_query_floor,
                 );
                 this.elevation_state = next_state;
                 this.elevation_launch_query_floor = next_floor;
+                let start_post_exit_check = this.post_exit_refresh.installer_finished(&result);
                 match &result {
-                    Ok(()) => {
-                        this.push_log("INFO", format!("提权安装器进程已拉起（{exe_display}），等待安装状态确认"));
+                    Ok(0) => {
+                        this.push_log("INFO", format!("提权安装器已退出（退出码 0，{exe_display}），开始核对服务状态与版本/文件变化"));
                         this.apply_status(
-                            format!("已启动{}安装器进程（不代表安装已完成）：完成安装器后点击「刷新服务状态」核对", action.label()),
+                            format!("{}安装器已正常退出（退出码 0），正在查询服务状态核对结果…", action.label()),
                             NotificationLevel::Info,
                             cx,
                         );
-                        this.schedule_elevation_followup_refresh(cx);
+                    }
+                    Ok(code) => {
+                        this.push_log("WARN", format!("提权{}安装器返回非零退出码 {code}", action.label()));
+                        this.apply_status(
+                            format!("{}安装器退出码为 {code}（非 0），本次{}未判定为成功。可查看日志后重试或刷新服务状态。", action.label(), action.label()),
+                            NotificationLevel::Error,
+                            cx,
+                        );
                     }
                     Err(err) if gpui_proxy_platform::privilege::is_elevation_user_cancel(err) => {
                         this.push_log("WARN", format!("{}被取消：用户取消 UAC，未执行提权操作", action.label()));
@@ -619,25 +710,12 @@ impl AppView {
                     }
                 }
                 cx.notify();
+                if start_post_exit_check {
+                    this.refresh_service_status_action(cx);
+                }
             });
         })
         .detach();
-    }
-
-    fn schedule_elevation_followup_refresh(&mut self, cx: &mut Context<Self>) {
-        for delay_secs in [3u64, 8, 15] {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(delay_secs))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.elevation_state.needs_post_launch_refresh() {
-                        this.refresh_service_status_action(cx);
-                    }
-                });
-            })
-            .detach();
-        }
     }
 
     pub(crate) fn render_header_tun_switch(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1221,7 +1299,7 @@ impl AppView {
                 div()
                     .text_xs()
                     .text_color(rgb(theme::MUTED_TEXT))
-                    .child("安装器目标：固定绝对路径 gpui-proxy-service-setup.exe（仅接受本机磁盘绝对 .exe 路径），通过 ShellExecuteW「runas」动词启动。按 Esc 可取消确认或收起本引导。"),
+                    .child("安装器目标：固定绝对路径 gpui-proxy-service-setup.exe（仅接受本机磁盘绝对 .exe 路径），通过 ShellExecuteExW「runas」动词启动并等待退出码。按 Esc 可取消确认或收起本引导。"),
             );
 
         if let Some(action) = self.elevation_confirm {
@@ -1629,7 +1707,8 @@ impl AppView {
                             .label("刷新服务状态")
                             .accessibility_label("在设置页刷新特权服务状态")
                             .accessibility_id("settings-refresh-service")
-                            .disabled(!self.snapshot.service.installed)
+                            .disabled(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
+                            .loading(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
                             .on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.refresh_service_status_action(cx)
