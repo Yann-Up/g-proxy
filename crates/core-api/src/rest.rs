@@ -64,6 +64,66 @@ pub fn rules_path() -> String {
     "/rules".to_string()
 }
 
+pub fn connections_path() -> String {
+    "/connections".to_string()
+}
+
+pub fn connection_path(id: &str) -> Result<String, ApiError> {
+    Ok(format!("/connections/{}", validated_segment(id)?))
+}
+
+pub fn proxy_providers_path() -> String {
+    "/providers/proxies".to_string()
+}
+
+pub fn proxy_provider_path(name: &str) -> Result<String, ApiError> {
+    Ok(format!("/providers/proxies/{}", validated_segment(name)?))
+}
+
+pub fn proxy_provider_healthcheck_path(name: &str) -> Result<String, ApiError> {
+    Ok(format!(
+        "/providers/proxies/{}/healthcheck",
+        validated_segment(name)?
+    ))
+}
+
+pub fn traffic_path() -> String {
+    "/traffic".to_string()
+}
+
+pub fn memory_path() -> String {
+    "/memory".to_string()
+}
+
+pub fn logs_path() -> String {
+    "/logs".to_string()
+}
+
+pub fn logs_query(level: Option<crate::types::LogLevel>) -> String {
+    match level {
+        Some(level) => {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("level", level.as_str())
+                .finish();
+            format!("?{query}")
+        }
+        None => String::new(),
+    }
+}
+
+pub fn websocket_url(base: &Url, path: &str, query: &str) -> Result<Url, ApiError> {
+    let mut url = endpoint_url(base, &format!("{path}{query}"))?;
+    url.set_scheme("ws")
+        .map_err(|_| ApiError::from(ApiErrorKind::InvalidControllerUrl))?;
+    if let Some(url::Host::Domain(domain)) = url.host()
+        && domain.eq_ignore_ascii_case("localhost")
+    {
+        url.set_host(Some("127.0.0.1"))
+            .map_err(|_| ApiError::from(ApiErrorKind::InvalidControllerUrl))?;
+    }
+    Ok(url)
+}
+
 pub fn select_proxy_path(group: &str) -> Result<String, ApiError> {
     Ok(format!("/proxies/{}", validated_segment(group)?))
 }
@@ -99,7 +159,12 @@ pub fn endpoint_url(base: &Url, path_and_query: &str) -> Result<Url, ApiError> {
 }
 
 pub fn validate_controller_base(url: &Url) -> Result<(), ApiError> {
-    if url.scheme() != "http" || url.query().is_some() || url.fragment().is_some() {
+    if url.scheme() != "http"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err(ApiErrorKind::InvalidControllerUrl.into());
     }
     let loopback = match url.host() {
@@ -184,6 +249,38 @@ mod tests {
         assert!(select_proxy_path("..").is_err());
         assert!(node_delay_path("..").is_err());
         assert!(group_delay_path(".").is_err());
+    }
+
+    #[test]
+    fn new_endpoint_paths_and_websocket_urls_are_encoded() {
+        assert_eq!(connections_path(), "/connections");
+        assert_eq!(proxy_providers_path(), "/providers/proxies");
+        assert_eq!(traffic_path(), "/traffic");
+        assert_eq!(memory_path(), "/memory");
+        assert_eq!(
+            logs_query(Some(crate::types::LogLevel::Info)),
+            "?level=info"
+        );
+        assert_eq!(logs_query(None), "");
+        let provider = proxy_provider_path("prov / + 香港").unwrap();
+        assert_eq!(
+            percent_decode_str(provider.strip_prefix("/providers/proxies/").unwrap())
+                .decode_utf8()
+                .unwrap(),
+            "prov / + 香港"
+        );
+        assert!(proxy_provider_healthcheck_path("..").is_err());
+        assert!(connection_path(".").is_err());
+        let ws = websocket_url(
+            &Url::parse("http://localhost:19090").unwrap(),
+            &logs_path(),
+            &logs_query(Some(crate::types::LogLevel::Debug)),
+        )
+        .unwrap();
+        assert_eq!(ws.scheme(), "ws");
+        assert_eq!(ws.host_str(), Some("127.0.0.1"));
+        assert_eq!(ws.path(), "/logs");
+        assert_eq!(ws.query(), Some("level=debug"));
     }
 
     #[test]
