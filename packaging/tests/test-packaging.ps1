@@ -599,7 +599,8 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
     Assert-True ($code.Contains('Software\Classes\clash\shell\open\command')) 'clash:// command registry path configured under HKCU Software\Classes'
     Assert-True ($code.Contains('WriteRegStr HKCU "${CLASH_COMMAND_KEY}" ""') -and $code.Contains('"%1"')) 'clash:// open command includes quoted exe and %1 placeholder'
     Assert-True ($code -match 'StrCpy \$OptRegisterClash \$\{BST_UNCHECKED\}') 'clash:// registration is optional and default unchecked per design 10.3'
-    Assert-True ($code.Contains('DeleteRegKey HKCU "${CLASH_KEY}"')) 'clash:// HKCU registration cleaned up on uninstall/uncheck'
+    Assert-True ($code.Contains('DeleteRegKey /ifempty HKCU "${CLASH_KEY}"')) 'clash:// HKCU registration cleaned up only via /ifempty'
+    Assert-True (-not $code.Contains('DeleteRegKey HKCU "${CLASH_KEY}"')) 'clash:// root key is never recursively/non-ifempty deleted'
     Assert-True ($code -notmatch '-InstallDir "\$INSTDIR"') 'raw $INSTDIR not used in -InstallDir (drive root trailing backslash would escape quote)'
     Assert-True ($code.Contains('-InstallDir "$InstDirArg"') -and $code.Contains('StrCpy ${DestVar} "${DestVar}\"')) 'CmdDirArg doubles trailing backslash before closing quote for drive root paths'
 
@@ -625,7 +626,14 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
 
     Assert-True ($code -match 'StrCpy \$UnDeleteUserData \$\{BST_UNCHECKED\}') 'user data preserved by default on uninstall'
     Assert-True ($code -match 'StrCpy \$UnRemoveAutoLaunch \$\{BST_CHECKED\}') 'auto-launch removal selected by default on uninstall'
-    Assert-True ($code -match '\$\{If\} \$UnDeleteUserData == \$\{BST_CHECKED\}\s*\$\{If\} \$AppHome == "\$APPDATA\\gpui-proxy"\s*RMDir /r "\$AppHome"') 'RMDir /r user data only when explicitly chosen and path verified'
+    Assert-True ($code -match '\$\{If\} \$UnDeleteUserData == \$\{BST_CHECKED\}\s*\$\{If\} \$AppHome == "\$APPDATA\\gpui-proxy"') 'user data deletion still gated by explicit opt-in and exact default AppHome path'
+    $appHomeIdx = $code.IndexOf('${If} $AppHome == "$APPDATA\gpui-proxy"')
+    $rmdirIdx = $code.IndexOf('RMDir /r "$AppHome"')
+    Assert-True ($appHomeIdx -ge 0 -and $rmdirIdx -gt $appHomeIdx) 'guarded AppHome RMDir /r located after exact-path check'
+    $appHomeBlock = $code.Substring($appHomeIdx, $rmdirIdx - $appHomeIdx)
+    Assert-True ($appHomeBlock.Contains('GetFileAttributesW(t "$AppHome") i .r0') -and $appHomeBlock.Contains('IntOp $1 $0 & 1024') -and $appHomeBlock.Contains('reparse point or NTFS junction')) 'AppHome reparse point/junction check precedes recursive deletion and logs refusal'
+    Assert-True ($code -notmatch 'GetFileAttributesW\(w |\.rR\d+') 'System::Call never uses WORD param w or invalid .rRn register target'
+    Assert-Equal 1 ([regex]::Matches($code, 'RMDir /r')).Count 'only a single guarded RMDir /r exists in NSIS script'
     Assert-True ($code -notmatch 'RMDir /r "\$INSTDIR"') 'never recursive-delete arbitrary INSTDIR on uninstall'
     $runDeleteMatches = [regex]::Matches($code, 'DeleteRegValue HKCU "\$\{RUN_KEY\}"')
     Assert-True ($runDeleteMatches.Count -gt 0) 'Run deletion exists'
@@ -1810,6 +1818,390 @@ if ($BuiltInstallerPath) {
         ) -TimeoutSec 60
         Assert-Equal 0 $r.ExitCode "VerifyOnly failed: $($r.StdOut) $($r.StdErr)"
         Assert-True ($r.StdOut -match 'PACKAGE_VERIFY_OK') 'PACKAGE_VERIFY_OK printed'
+    }
+}
+
+Invoke-TestCase 'ProcessControl: Get-PreviousInstallDirFromRegistry uses Software\gpui-proxy key + InstallDir value (mocked registry)' {
+    $procRaw = Get-Content -LiteralPath $procScript -Raw -Encoding UTF8
+    $tokens = $null; $perr = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($procRaw, [ref]$tokens, [ref]$perr)
+    Assert-Equal 0 $perr.Count 'process-control.ps1 parses cleanly'
+    $fnAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-PreviousInstallDirFromRegistry' }, $true) | Select-Object -First 1
+    Assert-True ($null -ne $fnAst) 'Get-PreviousInstallDirFromRegistry function found in AST'
+    $fnText = $fnAst.Extent.Text
+    Assert-True ($fnText.Contains("[Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\gpui-proxy', 'InstallDir', `$null)")) 'Registry::GetValue receives key HKEY_CURRENT_USER\Software\gpui-proxy and value InstallDir'
+    Assert-True (-not $fnText.Contains("HKEY_CURRENT_USER\Software\gpui-proxy\InstallDir")) 'InstallDir is never concatenated into the registry key path'
+    Assert-True ($procRaw.Contains('Get-NormalizedRootList @($InstallDir, $PreviousInstallDir, (Get-PreviousInstallDirFromRegistry))')) 'InstallRoots still includes PreviousInstallDir and registry InstallDir'
+
+    $mockBody = $fnText.Replace("[Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\gpui-proxy', 'InstallDir', `$null)", "Invoke-MockRegGetValue 'HKEY_CURRENT_USER\Software\gpui-proxy' 'InstallDir' `$null")
+    Assert-True ($mockBody -ne $fnText) 'mock call substitution applied to extracted function body'
+    & {
+        param($body)
+        $script:MockCalls = New-Object System.Collections.ArrayList
+        $script:MockReturn = 'D:\Previous Install Dir\gpui-proxy'
+        $script:MockThrow = $false
+        function Invoke-MockRegGetValue {
+            param($Key, $ValueName, $Default)
+            [void]$script:MockCalls.Add([pscustomobject]@{ Key = $Key; ValueName = $ValueName; Default = $Default })
+            if ($script:MockThrow) { throw 'simulated registry read error' }
+            return $script:MockReturn
+        }
+        Invoke-Expression $body
+
+        $got = Get-PreviousInstallDirFromRegistry
+        Assert-Equal 'D:\Previous Install Dir\gpui-proxy' $got 'returns mocked registry InstallDir string'
+        Assert-Equal 1 $script:MockCalls.Count 'mock registry called exactly once'
+        Assert-Equal 'HKEY_CURRENT_USER\Software\gpui-proxy' $script:MockCalls[0].Key 'first arg is registry key, not key\value'
+        Assert-Equal 'InstallDir' $script:MockCalls[0].ValueName 'second arg is InstallDir value name'
+        Assert-True ($null -eq $script:MockCalls[0].Default) 'third arg default is $null'
+
+        $script:MockReturn = $null
+        Assert-Equal '' (Get-PreviousInstallDirFromRegistry) 'null registry value returns empty string'
+        $script:MockReturn = 12345
+        Assert-Equal '' (Get-PreviousInstallDirFromRegistry) 'non-string registry value returns empty string'
+        $script:MockThrow = $true
+        Assert-Equal '' (Get-PreviousInstallDirFromRegistry) 'registry exception is caught and returns empty string'
+    } $mockBody
+}
+
+Invoke-TestCase 'ServiceUninstall: pre-elevation SID propagation, Windows argument quoting and TestMode guards' {
+    if (-not ('ArgParseNative' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ArgParseNative {
+    [DllImport("shell32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CommandLineToArgvW(string lpCmdLine, out int pNumArgs);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+    public static string[] Parse(string commandLine) {
+        int num = 0;
+        IntPtr ptr = CommandLineToArgvW(commandLine, out num);
+        if (ptr == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            string[] result = new string[num];
+            for (int i = 0; i < num; i++) {
+                IntPtr item = Marshal.ReadIntPtr(ptr, i * IntPtr.Size);
+                result[i] = Marshal.PtrToStringUni(item);
+            }
+            return result;
+        } finally {
+            LocalFree(ptr);
+        }
+    }
+}
+'@
+    }
+
+    $unRaw = Get-Content -LiteralPath $serviceUninstallScript -Raw -Encoding UTF8
+    $tokens = $null; $parseErrors = $null
+    $ast2 = [System.Management.Automation.Language.Parser]::ParseInput($unRaw, [ref]$tokens, [ref]$parseErrors)
+    Assert-Equal 0 $parseErrors.Count 'service-uninstall.ps1 parses cleanly'
+    $fnNames = @('Format-WindowsQuotedArg', 'Format-WindowsArgLine', 'Get-PreElevationUserSid')
+    $fnTexts = @{}
+    foreach ($fnName in $fnNames) {
+        $fAst = $ast2.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true) | Select-Object -First 1
+        Assert-True ($null -ne $fAst) "$fnName found in service-uninstall.ps1 AST"
+        $fnTexts[$fnName] = $fAst.Extent.Text
+    }
+
+    & {
+        param($quoteText, $lineText)
+        Invoke-Expression $quoteText
+        Invoke-Expression $lineText
+
+        $cases = @(
+            @('--install-service', '--authorized-user-sid', 'S-1-5-21-1000-2000-3000-1001'),
+            @('C:\Dir With Space\sub\', '--flag-with-spaces', 'value with spaces'),
+            @('D:\', 'C:\', 'C:\Dir With Space\\'),
+            @('a "quoted" value', '', 'trailing-backslash \')
+        )
+        foreach ($tc in $cases) {
+            $allArgs = @('setup.exe') + $tc
+            $line = Format-WindowsArgLine $allArgs
+            $parsed = [ArgParseNative]::Parse($line)
+            Assert-Equal ($tc.Count + 1) $parsed.Length "round-trip arg count for line: $line"
+            for ($i = 0; $i -lt $tc.Count; $i++) {
+                Assert-Equal $tc[$i] $parsed[$i + 1] "round-trip arg[$i] for line: $line"
+            }
+        }
+        Assert-Equal 'S-1-5-21-1000-2000-3000-1001' (Format-WindowsQuotedArg 'S-1-5-21-1000-2000-3000-1001') 'plain SID is not unnecessarily quoted'
+    } $fnTexts['Format-WindowsQuotedArg'] $fnTexts['Format-WindowsArgLine']
+
+    $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $rInstall = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeServiceSetup', '-TestMode', '-ServiceVerb', 'install') -TimeoutSec 60
+    Assert-Equal 0 $rInstall.ExitCode "TestMode InvokeServiceSetup install failed: $($rInstall.StdOut) $($rInstall.StdErr)"
+    Assert-True ($rInstall.StdOut -match 'SERVICE_SETUP_PLAN verb=--install-service') 'TestMode plan records --install-service verb'
+    Assert-True ($rInstall.StdOut.Contains("--authorized-user-sid $curSid")) "TestMode plan includes pre-elevation SID $curSid"
+
+    $rUpgrade = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeServiceSetup', '-TestMode', '-ServiceVerb', 'upgrade') -TimeoutSec 60
+    Assert-Equal 0 $rUpgrade.ExitCode $rUpgrade.StdErr
+    Assert-True ($rUpgrade.StdOut -match 'SERVICE_SETUP_PLAN verb=--upgrade-service') 'TestMode plan records --upgrade-service verb'
+
+    $rNoSid = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeServiceSetup', '-TestMode', '-SimulatedUserSid', '') -TimeoutSec 60
+    Assert-Equal 27 $rNoSid.ExitCode 'unresolvable pre-elevation SID fails with exit 27 before launch'
+    Assert-True ($rNoSid.StdErr -match 'PRE_ELEVATION_SID_RESOLVE_FAILED') 'SID resolution failure prints explicit error'
+    Assert-True ($rNoSid.StdOut -notmatch 'SERVICE_SETUP_PLAN') 'SID resolution failure never emits launch plan'
+
+    $rOutside = Invoke-ChildScript $serviceUninstallScript @('-Action', 'InvokeServiceSetup', '-InstallerPath', (Join-Path $script:TempRoot 'nope\gpui-proxy-service-setup.exe'), '-SimulatedUserSid', $curSid) -TimeoutSec 60
+    Assert-Equal 64 $rOutside.ExitCode 'SimulatedUserSid rejected outside TestMode (no UAC invoked)'
+
+    $setupIfAst = $ast2.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] }, $true) | Where-Object { $_.Extent.Text.StartsWith("if (`$Action -eq 'InvokeServiceSetup')") } | Select-Object -First 1
+    Assert-True ($null -ne $setupIfAst) 'InvokeServiceSetup branch AST located'
+    $setupBlock = $setupIfAst.Extent.Text
+    Assert-True ($setupBlock.Contains('Get-PreElevationUserSid')) 'InvokeServiceSetup resolves SID via Get-PreElevationUserSid'
+    Assert-True ($setupBlock.Contains('Format-WindowsArgLine')) 'InvokeServiceSetup formats arguments via Format-WindowsArgLine'
+    Assert-True ($setupBlock.Contains("'--authorized-user-sid'")) 'InvokeServiceSetup passes --authorized-user-sid flag'
+    Assert-True ($setupBlock.Contains('-ArgumentList $setupArgLine')) 'Start-Process receives pre-quoted $setupArgLine string'
+    $sidResolvePos = $setupBlock.IndexOf('Get-PreElevationUserSid')
+    $startProcPos = $setupBlock.IndexOf('Start-Process -FilePath $full')
+    Assert-True ($sidResolvePos -ge 0 -and $startProcPos -gt $sidResolvePos) 'pre-elevation SID resolved before Start-Process RunAs launch'
+}
+
+Invoke-TestCase 'NsisClashAndAppHome: static retention, non-recursive cleanup, and reparse safety invariants' {
+    $raw = Get-Content -LiteralPath $nsiScriptPath -Raw -Encoding UTF8
+    $codeLines = @($raw -split "`r?`n" | Where-Object { $_ -notmatch '^\s*(;|#)' })
+    $code = $codeLines -join "`n"
+
+    $macroStart = $code.IndexOf('!macro CleanOwnedClashRegistration')
+    $macroEnd = $code.IndexOf('!macroend', $macroStart)
+    Assert-True ($macroStart -ge 0 -and $macroEnd -gt $macroStart) 'CleanOwnedClashRegistration macro located'
+    $macro = $code.Substring($macroStart, $macroEnd - $macroStart)
+    Assert-True ($macro -notmatch 'DeleteRegKey(?!\s+/ifempty)') 'macro contains no DeleteRegKey without /ifempty'
+    Assert-True ($macro.Contains('DeleteRegValue HKCU "${CLASH_COMMAND_KEY}" ""')) 'owned command default value deleted'
+    Assert-True ($macro.Contains('DeleteRegValue HKCU "${CLASH_KEY}" "URL Protocol"')) 'owned URL Protocol value deleted'
+    Assert-True ($macro.Contains('DeleteRegValue HKCU "${CLASH_KEY}" ""')) 'owned default friendly name value deleted'
+    $kCommand = $macro.IndexOf('DeleteRegKey /ifempty HKCU "${CLASH_COMMAND_KEY}"')
+    $kOpen = $macro.IndexOf('DeleteRegKey /ifempty HKCU "${CLASH_OPEN_KEY}"')
+    $kShell = $macro.IndexOf('DeleteRegKey /ifempty HKCU "${CLASH_SHELL_KEY}"')
+    $kRoot = $macro.IndexOf('DeleteRegKey /ifempty HKCU "${CLASH_KEY}"')
+    Assert-True ($kCommand -ge 0 -and $kOpen -gt $kCommand -and $kShell -gt $kOpen -and $kRoot -gt $kShell) '/ifempty deletion order is command -> open -> shell -> clash'
+    Assert-True ($macro.Contains('${If} "${ExePath2}" != ""')) 'old exe candidate guarded non-empty'
+
+    $onInitStart = $code.IndexOf('Function .onInit')
+    $onInitEnd = $code.IndexOf('FunctionEnd', $onInitStart)
+    Assert-True ($onInitStart -ge 0 -and $onInitEnd -gt $onInitStart) '.onInit located'
+    $onInit = $code.Substring($onInitStart, $onInitEnd - $onInitStart)
+    $uncheckPos = $onInit.IndexOf('StrCpy $OptRegisterClash ${BST_UNCHECKED}')
+    $clashReadPos = $onInit.IndexOf('ReadRegStr $0 HKCU "${CLASH_COMMAND_KEY}" ""')
+    Assert-True ($uncheckPos -ge 0 -and $clashReadPos -gt $uncheckPos) 'OptRegisterClash defaults unchecked before owned command check'
+    Assert-True ($onInit.Contains('${If} $0 == ''"$AppExePath" "%1"''')) '.onInit checks exact current AppExePath command'
+    Assert-True ($onInit.Contains('${If} $0 == ''"$OldAppExePath" "%1"''')) '.onInit checks exact OldAppExePath command'
+    Assert-True ($onInit.Contains('StrCpy $OptRegisterClash ${BST_CHECKED}')) '.onInit sets OptRegisterClash checked on owned match'
+
+    Assert-True ($code.Contains('WriteRegStr HKCU "${CLASH_KEY}" "" "${CLASH_FRIENDLY_NAME}"') -and $code.Contains('!define CLASH_FRIENDLY_NAME "URL:clash subscription protocol"')) 'friendly name aligned to URL:clash subscription protocol'
+    Assert-True (-not $code.Contains('WriteRegStr HKCU "${APP_KEY}" "ClashProtocolRegistered"')) 'obsolete ClashProtocolRegistered write removed'
+    Assert-True ($code.Contains('DeleteRegValue HKCU "${APP_KEY}" "ClashProtocolRegistered"')) 'stale ClashProtocolRegistered value cleaned in owned APP_KEY'
+}
+
+function Invoke-MakensisForProbe([string]$Makensis, [string]$ScriptPath) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Makensis
+    $psi.Arguments = '/WX /V2 "' + $ScriptPath + '"'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        [void]$p.Start()
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(60000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "makensis probe compile timed out: $ScriptPath"
+        }
+        $p.WaitForExit()
+        return [pscustomobject]@{ ExitCode = [int]$p.ExitCode; Output = ($outTask.Result + "`n" + $errTask.Result) }
+    } finally {
+        $p.Dispose()
+    }
+}
+
+if ($resolvedMakensis) {
+    Invoke-TestCase 'NsisClash: compiled synthetic probes for mock cleanup and .onInit retention' {
+        $nsiRawLines = @(Get-Content -LiteralPath $nsiScriptPath -Encoding UTF8)
+        $probeDir = Join-Path $script:TempRoot 'nsis-clash-probes'
+        New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+
+        $defineLines = @($nsiRawLines | Where-Object { $_ -match '^!define CLASH_' })
+        $bStart = [Array]::FindIndex($nsiRawLines, [Predicate[string]]{ param($l) $l.Trim() -eq '!macro BuildFileInDir DirValue FileName DestVar' })
+        $bEnd = -1
+        for ($i = $bStart + 1; $i -lt $nsiRawLines.Count; $i++) { if ($nsiRawLines[$i].Trim() -eq '!macroend') { $bEnd = $i; break } }
+        $cStart = [Array]::FindIndex($nsiRawLines, [Predicate[string]]{ param($l) $l.Trim() -eq '!macro CleanOwnedClashRegistration ExePath1 ExePath2' })
+        $cEnd = -1
+        for ($i = $cStart + 1; $i -lt $nsiRawLines.Count; $i++) { if ($nsiRawLines[$i].Trim() -eq '!macroend') { $cEnd = $i; break } }
+        Assert-True ($bStart -ge 0 -and $bEnd -gt $bStart -and $cStart -gt $bEnd -and $cEnd -gt $cStart) 'macro boundaries located'
+        $buildMacroLines = $nsiRawLines[$bStart..$bEnd]
+
+        $tagMap = @{
+            'DeleteRegValue HKCU "${CLASH_COMMAND_KEY}" ""' = 'DEL_CMD'
+            'DeleteRegValue HKCU "${CLASH_KEY}" "URL Protocol"' = 'DEL_URLPROTO'
+            'DeleteRegValue HKCU "${CLASH_KEY}" ""' = 'DEL_NAME'
+            'DeleteRegKey /ifempty HKCU "${CLASH_COMMAND_KEY}"' = 'IFEMPTY_CMD'
+            'DeleteRegKey /ifempty HKCU "${CLASH_OPEN_KEY}"' = 'IFEMPTY_OPEN'
+            'DeleteRegKey /ifempty HKCU "${CLASH_SHELL_KEY}"' = 'IFEMPTY_SHELL'
+            'DeleteRegKey /ifempty HKCU "${CLASH_KEY}"' = 'IFEMPTY_ROOT'
+        }
+        $mockCleanLines = New-Object System.Collections.Generic.List[string]
+        $mockCleanLines.Add('!macro CleanOwnedClashRegistration ExePath1 ExePath2')
+        for ($i = $cStart + 1; $i -lt $cEnd; $i++) {
+            $t = $nsiRawLines[$i].Trim()
+            if ($t -eq 'ReadRegStr $0 HKCU "${CLASH_COMMAND_KEY}" ""') {
+                $mockCleanLines.Add('  StrCpy $0 $MockCommand')
+            } elseif ($tagMap.ContainsKey($t)) {
+                $mockCleanLines.Add('  !insertmacro MockRecord ' + $tagMap[$t])
+            } else {
+                $mockCleanLines.Add($nsiRawLines[$i])
+            }
+        }
+        $mockCleanLines.Add('!macroend')
+
+        $onStart = [Array]::FindIndex($nsiRawLines, [Predicate[string]]{ param($l) $l.Trim() -eq 'Function .onInit' })
+        $onEnd = -1
+        for ($i = $onStart + 1; $i -lt $nsiRawLines.Count; $i++) { if ($nsiRawLines[$i].Trim() -eq 'FunctionEnd') { $onEnd = $i; break } }
+        $clashBlock = New-Object System.Collections.Generic.List[string]
+        $collecting = $false
+        for ($i = $onStart + 1; $i -lt $onEnd; $i++) {
+            $t = $nsiRawLines[$i].Trim()
+            if ($t -eq 'StrCpy $OldAppExePath ""') { $collecting = $true }
+            if ($t.StartsWith('ReadRegStr $0 HKCU "${RUN_KEY}"')) { break }
+            if ($collecting) {
+                if ($t -eq 'ReadRegStr $0 HKCU "${CLASH_COMMAND_KEY}" ""') {
+                    $clashBlock.Add('  StrCpy $0 $MockClashCommand')
+                } else {
+                    $clashBlock.Add($nsiRawLines[$i])
+                }
+            }
+        }
+        Assert-True ($clashBlock.Count -gt 0) 'extracted .onInit clash retention block'
+
+        $dq = [string][char]34
+        $sq = [string][char]39
+        $oldExe = 'D:\Old Dir\gpui-proxy.exe'
+        $newExe = 'C:\New Dir\gpui-proxy.exe'
+        $oldCmd = $dq + $oldExe + $dq + ' ' + $dq + '%1' + $dq
+        $newCmd = $dq + $newExe + $dq + ' ' + $dq + '%1' + $dq
+        $foreignCmd = $dq + 'C:\foreign\foo.exe' + $dq + ' ' + $dq + '%1' + $dq
+        $expectedOps = 'DEL_CMD|DEL_URLPROTO|DEL_NAME|IFEMPTY_CMD|IFEMPTY_OPEN|IFEMPTY_SHELL|IFEMPTY_ROOT'
+
+        $probeResultPath = Join-Path $probeDir 'clash-result.txt'
+        $clashExe = Join-Path $probeDir 'clash-probe.exe'
+        $clashNsi = Join-Path $probeDir 'clash-probe.nsi'
+
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($h in @('Unicode true', 'RequestExecutionLevel user', '!include "LogicLib.nsh"', '!include "WinMessages.nsh"', ('OutFile "' + $clashExe + '"'), 'Var /GLOBAL MockCommand', 'Var /GLOBAL MockClashCommand', 'Var /GLOBAL MockOps', 'Var /GLOBAL OptRegisterClash', 'Var /GLOBAL OldInstDir', 'Var /GLOBAL AppExePath', 'Var /GLOBAL OldAppExePath', 'Var /GLOBAL R9Result')) {
+            $lines.Add($h)
+        }
+        $lines.AddRange([string[]]$defineLines)
+        foreach ($l in @('!macro MockRecord Tag', '  ${If} $MockOps == ""', '    StrCpy $MockOps "${Tag}"', '  ${Else}', '    StrCpy $MockOps "$MockOps|${Tag}"', '  ${EndIf}', '!macroend')) {
+            $lines.Add($l)
+        }
+        $lines.AddRange([string[]]$buildMacroLines)
+        $lines.AddRange([string[]]$mockCleanLines.ToArray())
+        $lines.Add('!macro RunOnInitClash')
+        $lines.Add('  StrCpy $OptRegisterClash ${BST_UNCHECKED}')
+        $lines.Add('  StrCpy $OldInstDir "D:\Old Dir"')
+        $lines.Add(('  StrCpy $AppExePath "' + $newExe + '"'))
+        $lines.AddRange([string[]]$clashBlock.ToArray())
+        $lines.Add('!macroend')
+        $lines.Add('Section "-Probe"')
+        $lines.Add('  StrCpy $R9Result 0')
+        $lines.Add('  StrCpy $MockOps ""')
+        $lines.Add('  StrCpy $MockCommand ' + $sq + $foreignCmd + $sq)
+        $lines.Add('  !insertmacro CleanOwnedClashRegistration "' + $newExe + '" "' + $oldExe + '"')
+        $lines.Add('  ${If} $MockOps != ""')
+        $lines.Add('    StrCpy $R9Result 11')
+        $lines.Add('  ${EndIf}')
+        $lines.Add('  ${If} $R9Result == 0')
+        $lines.Add('    StrCpy $MockOps ""')
+        $lines.Add('    StrCpy $MockCommand ' + $sq + $oldCmd + $sq)
+        $lines.Add('    !insertmacro CleanOwnedClashRegistration "' + $newExe + '" "' + $oldExe + '"')
+        $lines.Add('    ${If} $MockOps != "' + $expectedOps + '"')
+        $lines.Add('      StrCpy $R9Result 12')
+        $lines.Add('    ${EndIf}')
+        $lines.Add('  ${EndIf}')
+        $lines.Add('  ${If} $R9Result == 0')
+        $lines.Add('    StrCpy $MockClashCommand ' + $sq + $oldCmd + $sq)
+        $lines.Add('    !insertmacro RunOnInitClash')
+        $lines.Add('    ${If} $OptRegisterClash != ${BST_CHECKED}')
+        $lines.Add('      StrCpy $R9Result 21')
+        $lines.Add('    ${EndIf}')
+        $lines.Add('  ${EndIf}')
+        $lines.Add('  ${If} $R9Result == 0')
+        $lines.Add('    StrCpy $MockClashCommand ' + $sq + $newCmd + $sq)
+        $lines.Add('    !insertmacro RunOnInitClash')
+        $lines.Add('    ${If} $OptRegisterClash != ${BST_CHECKED}')
+        $lines.Add('      StrCpy $R9Result 22')
+        $lines.Add('    ${EndIf}')
+        $lines.Add('  ${EndIf}')
+        $lines.Add('  ${If} $R9Result == 0')
+        $lines.Add('    StrCpy $MockClashCommand ' + $sq + $foreignCmd + $sq)
+        $lines.Add('    !insertmacro RunOnInitClash')
+        $lines.Add('    ${If} $OptRegisterClash != ${BST_UNCHECKED}')
+        $lines.Add('      StrCpy $R9Result 23')
+        $lines.Add('    ${EndIf}')
+        $lines.Add('  ${EndIf}')
+        $lines.Add('  FileOpen $R8 "' + $probeResultPath + '" w')
+        $lines.Add('  FileWrite $R8 "code=$R9Result"')
+        $lines.Add('  FileClose $R8')
+        $lines.Add('  SetErrorLevel $R9Result')
+        $lines.Add('SectionEnd')
+
+        [IO.File]::WriteAllLines($clashNsi, $lines.ToArray(), (New-Object Text.UTF8Encoding($true)))
+        $mkOut = Invoke-MakensisForProbe $resolvedMakensis $clashNsi
+        Assert-Equal 0 $mkOut.ExitCode "makensis failed for clash probe: $($mkOut.Output)"
+        Assert-Equal 0 (Invoke-SilentSyntheticExe $clashExe) 'compiled clash cleanup/retention probe exit code'
+        Assert-Equal 'code=0' ([IO.File]::ReadAllText($probeResultPath)) 'all clash retention and mock cleanup cases passed'
+    }
+
+    Invoke-TestCase 'NsisAppHome: compiled reparse-point junction refusal and normal dir removal' {
+        $raw = Get-Content -LiteralPath $nsiScriptPath -Raw -Encoding UTF8
+        $dataIfIdx = $raw.LastIndexOf('${If} $UnDeleteUserData == ${BST_CHECKED}')
+        $secEndIdx = $raw.LastIndexOf('SectionEnd')
+        Assert-True ($dataIfIdx -ge 0 -and $secEndIdx -gt $dataIfIdx) 'user data deletion block located'
+        $dataBlock = $raw.Substring($dataIfIdx, $secEndIdx - $dataIfIdx).Trim().Replace('$APPDATA', '$ProbeAppData')
+        $dataLines = @($dataBlock -split "`r?`n")
+
+        $fxRoot = Join-Path $script:TempRoot 'apphome-junction-fx'
+        $externalTarget = Join-Path $fxRoot 'external-target'
+        New-Item -ItemType Directory -Force -Path $externalTarget | Out-Null
+        [IO.File]::WriteAllText((Join-Path $externalTarget 'sentinel.txt'), 'keep-me')
+        $appDataFake = Join-Path $fxRoot 'FakeRoaming'
+        New-Item -ItemType Directory -Force -Path $appDataFake | Out-Null
+        $appHomePath = Join-Path $appDataFake 'gpui-proxy'
+        New-Item -ItemType Junction -Path $appHomePath -Value $externalTarget | Out-Null
+
+        foreach ($mode in @('junction', 'normal')) {
+            if ($mode -eq 'normal') {
+                (Get-Item -LiteralPath $appHomePath -Force).Delete()
+                New-Item -ItemType Directory -Force -Path $appHomePath | Out-Null
+                [IO.File]::WriteAllText((Join-Path $appHomePath 'inner.txt'), 'delete-me')
+            }
+            $exe = Join-Path $fxRoot "probe-$mode.exe"
+            $nsi = Join-Path $fxRoot "probe-$mode.nsi"
+            $lines = New-Object System.Collections.Generic.List[string]
+            foreach ($l in @('Unicode true', 'RequestExecutionLevel user', '!include "LogicLib.nsh"', '!include "WinMessages.nsh"', ('OutFile "' + $exe + '"'), 'Var /GLOBAL AppHome', 'Var /GLOBAL UnDeleteUserData', 'Var /GLOBAL ProbeAppData', 'Section "-Probe"', ('  StrCpy $ProbeAppData "' + $appDataFake + '"'), '  StrCpy $AppHome "$ProbeAppData\gpui-proxy"', '  StrCpy $UnDeleteUserData ${BST_CHECKED}')) {
+                $lines.Add($l)
+            }
+            $lines.AddRange([string[]]$dataLines)
+            $lines.Add('SectionEnd')
+            [IO.File]::WriteAllLines($nsi, $lines.ToArray(), (New-Object Text.UTF8Encoding($true)))
+            $mkOut = Invoke-MakensisForProbe $resolvedMakensis $nsi
+            Assert-Equal 0 $mkOut.ExitCode "makensis failed for AppHome probe ${mode}: $($mkOut.Output)"
+            Assert-Equal 0 (Invoke-SilentSyntheticExe $exe) "AppHome probe $mode exit code"
+
+            if ($mode -eq 'junction') {
+                Assert-True (Test-Path -LiteralPath $appHomePath) 'junction link still exists after uninstall probe'
+                $attrAfter = (Get-Item -LiteralPath $appHomePath -Force).Attributes
+                Assert-True (($attrAfter -band [IO.FileAttributes]::ReparsePoint) -ne 0) 'junction still has ReparsePoint attribute'
+                Assert-Equal 'keep-me' ([IO.File]::ReadAllText((Join-Path $externalTarget 'sentinel.txt'))) 'external junction target file untouched by refused RMDir /r'
+            } else {
+                Assert-True (-not (Test-Path -LiteralPath $appHomePath)) 'normal AppHome directory removed when not a reparse point'
+                Assert-True (Test-Path -LiteralPath (Join-Path $externalTarget 'sentinel.txt')) 'external target still intact after normal dir removal'
+            }
+        }
     }
 }
 

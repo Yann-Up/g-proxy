@@ -606,11 +606,28 @@ impl AppView {
             format!("请求提权{}（目标安装器参数不含用户输入）", action.label()),
         );
 
-        let request = tun::build_service_elevation_request(
+        let request = match tun::build_service_elevation_request(
             action,
             std::env::var_os(SERVICE_INSTALLER_ENV),
             std::env::current_exe().ok().as_deref(),
-        );
+        ) {
+            Ok(req) => req,
+            Err(err) => {
+                self.post_exit_refresh.cancel();
+                self.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
+                let detail = format!(
+                    "无法解析当前非提权用户的 SID，已在弹出 UAC 前终止提权操作（{err}）。未启动安装器，服务状态未改变。"
+                );
+                self.push_log("ERROR", format!("{}未启动：{detail}", action.label()));
+                self.elevation_state = ElevationUiState::LaunchFailed {
+                    action,
+                    detail: detail.clone(),
+                };
+                self.apply_status(detail, NotificationLevel::Error, cx);
+                cx.notify();
+                return;
+            }
+        };
         let launcher = self.elevation_launcher.clone();
         let exe_display = request.exe.display().to_string();
         let before = tun::ServiceMaintenanceSnapshot::capture(
@@ -1339,6 +1356,21 @@ impl AppView {
                 std::env::var_os(SERVICE_INSTALLER_ENV),
                 std::env::current_exe().ok().as_deref(),
             );
+            let (preview_text, sid_resolved) = match &req_preview {
+                Ok(req) => (
+                    format!(
+                        "将执行（runas）：\"{}\" {}",
+                        req.exe.display(),
+                        req.args.join(" ")
+                    ),
+                    true,
+                ),
+                Err(_) => (
+                    "当前非提权用户 SID 解析失败：确认按钮已禁用，不会弹出 UAC 或启动安装器，避免将服务管道权限授予错误的用户。"
+                        .to_owned(),
+                    false,
+                ),
+            };
             panel = panel.child(
                 v_flex()
                     .id("elevation-confirm-subcard")
@@ -1374,11 +1406,7 @@ impl AppView {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::colors().muted_text))
-                            .child(format!(
-                                "将执行（runas）：\"{}\" {}",
-                                req_preview.exe.display(),
-                                req_preview.args.join(" ")
-                            )),
+                            .child(preview_text),
                     )
                     .child(
                         h_flex()
@@ -1396,7 +1424,7 @@ impl AppView {
                                         action.label()
                                     ))
                                     .accessibility_id("confirm-uac-elevation")
-                                    .disabled(busy_elevation)
+                                    .disabled(busy_elevation || !sid_resolved)
                                     .loading(busy_elevation)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.confirm_elevation_action(action, cx)

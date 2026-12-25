@@ -8,8 +8,8 @@ use gpui_proxy_app_service::{
     RecoverableErrorSnapshot, ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot,
 };
 use gpui_proxy_platform::privilege::{
-    ElevationError, ServicePaths, is_elevation_user_cancel, quote_windows_args, sha256_file,
-    shell_error_description,
+    ElevationError, ServicePaths, is_elevation_user_cancel, is_strict_sid_string,
+    quote_windows_args, sha256_file, shell_error_description,
 };
 
 use crate::theme;
@@ -58,8 +58,12 @@ impl ElevatedServiceAction {
         }
     }
 
-    pub(crate) fn args(self) -> Vec<String> {
-        vec![self.verb_arg().to_owned()]
+    pub(crate) fn args(self, user_sid: &str) -> Vec<String> {
+        vec![
+            self.verb_arg().to_owned(),
+            "--authorized-user-sid".to_owned(),
+            user_sid.to_owned(),
+        ]
     }
 
     pub(crate) const fn summary(self) -> &'static str {
@@ -110,12 +114,29 @@ pub(crate) fn build_service_elevation_request(
     action: ElevatedServiceAction,
     env_override: Option<OsString>,
     current_exe: Option<&Path>,
-) -> ServiceElevationRequest {
-    ServiceElevationRequest {
+) -> Result<ServiceElevationRequest, ElevationError> {
+    let sid = gpui_proxy_platform::current_user_sid().map_err(|_| {
+        ElevationError::InvalidArgument("无法解析当前非提权用户的 SID，未启动提权安装器")
+    })?;
+    build_service_elevation_request_with_sid(action, env_override, current_exe, &sid)
+}
+
+pub(crate) fn build_service_elevation_request_with_sid(
+    action: ElevatedServiceAction,
+    env_override: Option<OsString>,
+    current_exe: Option<&Path>,
+    user_sid: &str,
+) -> Result<ServiceElevationRequest, ElevationError> {
+    if !is_strict_sid_string(user_sid) {
+        return Err(ElevationError::InvalidArgument(
+            "当前用户 SID 格式无效，未启动提权安装器",
+        ));
+    }
+    Ok(ServiceElevationRequest {
         action,
         exe: resolve_service_installer_exe(env_override, current_exe),
-        args: action.args(),
-    }
+        args: action.args(user_sid),
+    })
 }
 
 pub(crate) fn validate_service_installer_exe(exe: &Path) -> Result<(), ElevationError> {

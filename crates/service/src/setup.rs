@@ -24,16 +24,22 @@ use serde_json::{Value, json};
 use service_ipc::redact::redact_log_line;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    GetLengthSid, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+    GetTokenInformation, IsValidSid, LookupAccountSidW, PSID, SID_NAME_USE, SidTypeUser,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_HANDLE,
@@ -74,7 +80,7 @@ options:
   --payload-dir <dir>           Directory containing gpui-proxy-service.exe (and mihomo.exe)
   --manifest-path <file>        service-manifest.json path (verified by SHA-256 and size when present)
   --core-source-dir <dir>       Additional directory searched for mihomo.exe
-  --authorized-user-sid <sid>   Strict numeric SID authorized to use the named pipe
+  --authorized-user-sid <sid>   User-account SID authorized to use the named pipe (non-user SIDs rejected)
   --result-path <file>          Write compact JSON result to this file as well as stdout
   --stop-timeout-sec <1..300>   SCM stop timeout (default 45)
   --start-timeout-sec <1..300>  SCM start timeout (default 45)
@@ -259,10 +265,9 @@ pub fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
     let action = action.ok_or_else(|| {
         format!("exactly one action verb is required (--install-service, --repair-service, --upgrade-service, --uninstall-service)\n{SETUP_USAGE}")
     })?;
-    if let Some(ref sid) = authorized_user_sid
-        && !is_strict_sid_string(sid)
-    {
-        return Err("--authorized-user-sid must be a strict numeric SID".to_string());
+    if let Some(ref sid) = authorized_user_sid {
+        validate_user_sid(sid)
+            .map_err(|e| format!("--authorized-user-sid is not a valid user SID: {e}"))?;
     }
     Ok(SetupOptions {
         action,
@@ -287,6 +292,289 @@ fn parse_range_u64(raw: &str, min: u64, max: u64) -> Result<u64, String> {
         return Err(format!("value {v} outside {min}..={max}"));
     }
     Ok(v)
+}
+
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: self.0 is a non-null, non-sentinel kernel handle owned by this guard and closed once here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct LocalFreeGuard(*mut std::ffi::c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 was allocated by a LocalAlloc-compatible Win32 API and is freed once here.
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+        }
+    }
+}
+
+fn psid_to_string(sid: PSID) -> Result<String, String> {
+    if sid.is_null() {
+        return Err("SID pointer is null".to_string());
+    }
+    let mut wide: windows_sys::core::PWSTR = ptr::null_mut();
+    // SAFETY: sid is non-null and wide points to a valid out-slot for the LocalAlloc'd SID string.
+    if unsafe { ConvertSidToStringSidW(sid, &mut wide) } == 0 || wide.is_null() {
+        return Err("ConvertSidToStringSidW failed".to_string());
+    }
+    let _guard = LocalFreeGuard(wide.cast::<std::ffi::c_void>());
+    let mut len = 0usize;
+    while len < 256 {
+        // SAFETY: wide points into a NUL-terminated string buffer bounded to at most 256 units.
+        if unsafe { *wide.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == 256 {
+        return Err("converted SID string exceeded 256 UTF-16 units".to_string());
+    }
+    // SAFETY: the bounded scan above confirmed len readable UTF-16 units before the NUL terminator.
+    let units = unsafe { std::slice::from_raw_parts(wide, len) };
+    String::from_utf16(units).map_err(|_| "SID string is not valid UTF-16".to_string())
+}
+
+fn sid_structure(psid: PSID) -> Result<(u64, Vec<u32>), String> {
+    if psid.is_null() {
+        return Err("SID pointer is null".to_string());
+    }
+    // SAFETY: psid is non-null; IsValidSid and GetLengthSid verify structure before any sub-authority pointer dereference, and each returned pointer is null-checked before reading.
+    unsafe {
+        if IsValidSid(psid) == 0 || GetLengthSid(psid) == 0 {
+            return Err("SID failed IsValidSid or has zero length".to_string());
+        }
+        let auth_ptr = GetSidIdentifierAuthority(psid);
+        if auth_ptr.is_null() {
+            return Err("GetSidIdentifierAuthority returned null".to_string());
+        }
+        let mut authority = 0u64;
+        for b in (*auth_ptr).Value {
+            authority = (authority << 8) | u64::from(b);
+        }
+        let count_ptr = GetSidSubAuthorityCount(psid);
+        if count_ptr.is_null() {
+            return Err("GetSidSubAuthorityCount returned null".to_string());
+        }
+        let count = usize::from(*count_ptr);
+        if count > 15 {
+            return Err(format!(
+                "SID sub-authority count {count} exceeds Windows maximum 15"
+            ));
+        }
+        let mut subs = Vec::with_capacity(count);
+        for i in 0..count {
+            let sub_ptr = GetSidSubAuthority(psid, i as u32);
+            if sub_ptr.is_null() {
+                return Err(format!("GetSidSubAuthority({i}) returned null"));
+            }
+            subs.push(*sub_ptr);
+        }
+        Ok((authority, subs))
+    }
+}
+
+fn is_offline_lookup_error(code: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_NETLOGON_NOT_STARTED, ERROR_NO_SUCH_DOMAIN, ERROR_NONE_MAPPED,
+        ERROR_TRUSTED_DOMAIN_FAILURE, ERROR_TRUSTED_RELATIONSHIP_FAILURE,
+    };
+    matches!(
+        code,
+        ERROR_NONE_MAPPED
+            | ERROR_NO_SUCH_DOMAIN
+            | ERROR_TRUSTED_DOMAIN_FAILURE
+            | ERROR_TRUSTED_RELATIONSHIP_FAILURE
+            | ERROR_NETLOGON_NOT_STARTED
+            | 1722
+    )
+}
+
+pub fn validate_user_sid(sid: &str) -> Result<(), String> {
+    if !is_strict_sid_string(sid) {
+        return Err("SID must be a non-empty strict numeric S-1-... string".to_string());
+    }
+    let wide = wide_null(sid);
+    let mut psid: PSID = ptr::null_mut();
+    // SAFETY: wide is a NUL-terminated UTF-16 string and &mut psid is a valid out-pointer for the allocated binary SID.
+    if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) } == 0 || psid.is_null() {
+        return Err(format!("ConvertStringSidToSidW failed for SID '{sid}'"));
+    }
+    let _guard = LocalFreeGuard(psid);
+    let (authority, subs) = sid_structure(psid)?;
+
+    let has_user_domain_shape = match authority {
+        5 => subs.len() >= 5 && subs.first().copied() == Some(21),
+        12 => subs.len() >= 5 && subs.first().copied() == Some(1),
+        _ => false,
+    };
+    if !has_user_domain_shape {
+        return Err(format!(
+            "SID '{sid}' is not a user-account authority/domain shape (authority {authority})"
+        ));
+    }
+
+    let mut name_cap = 256usize;
+    let mut domain_cap = 256usize;
+    for _ in 0..2 {
+        let mut name_buf = vec![0u16; name_cap];
+        let mut domain_buf = vec![0u16; domain_cap];
+        let mut cch_name = name_buf.len() as u32;
+        let mut cch_domain = domain_buf.len() as u32;
+        let mut use_type: SID_NAME_USE = 0;
+        // SAFETY: psid is a valid binary SID owned by _guard; buffers and their length pointers match allocated capacities.
+        let ok = unsafe {
+            LookupAccountSidW(
+                ptr::null(),
+                psid,
+                name_buf.as_mut_ptr(),
+                &mut cch_name,
+                domain_buf.as_mut_ptr(),
+                &mut cch_domain,
+                &mut use_type,
+            )
+        };
+        if ok != 0 {
+            if use_type == SidTypeUser {
+                return Ok(());
+            }
+            return Err(format!(
+                "SID '{sid}' resolves to account type {use_type}, not a user account"
+            ));
+        }
+        // SAFETY: GetLastError reads the thread-local error code immediately after LookupAccountSidW failed.
+        let err = unsafe { GetLastError() };
+        if err == 122 {
+            name_cap = (cch_name as usize).saturating_add(2).min(65_536);
+            domain_cap = (cch_domain as usize).saturating_add(2).min(65_536);
+            continue;
+        }
+        if is_offline_lookup_error(err) {
+            if authority == 12 {
+                return Ok(());
+            }
+            if let Some(&rid) = subs.last()
+                && ((500..512).contains(&rid) || rid > 553)
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "SID '{sid}' could not be resolved offline to a verified user RID shape (Win32 {err})"
+            ));
+        }
+        return Err(format!(
+            "SID '{sid}' is not resolvable to a user account (Win32 {err})"
+        ));
+    }
+    Err(format!(
+        "SID '{sid}' lookup failed due to insufficient buffer size"
+    ))
+}
+
+fn process_token_user_sid(pid: u32) -> Option<String> {
+    // SAFETY: OpenProcess with limited query access and inherit=false returns an owned handle managed by OwnedHandle.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() || process == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let process_guard = OwnedHandle(process);
+    let mut token = ptr::null_mut();
+    // SAFETY: process_guard.0 is a live process handle and &mut token receives an owned token handle managed by OwnedHandle.
+    if unsafe { OpenProcessToken(process_guard.0, TOKEN_QUERY, &mut token) } == 0 || token.is_null()
+    {
+        return None;
+    }
+    let token_guard = OwnedHandle(token);
+
+    let mut needed = 0u32;
+    // SAFETY: documented GetTokenInformation size query with null buffer and zero buffer length.
+    unsafe {
+        let _ = GetTokenInformation(token_guard.0, TokenUser, ptr::null_mut(), 0, &mut needed);
+    }
+    if (needed as usize) < size_of::<TOKEN_USER>() || needed > 1024 * 1024 {
+        return None;
+    }
+    let word_size = size_of::<usize>();
+    let capacity_bytes = (needed as usize).div_ceil(word_size) * word_size;
+    let mut buffer = vec![0usize; capacity_bytes / word_size];
+    let mut returned = 0u32;
+    // SAFETY: buffer has capacity_bytes bytes and usize word alignment sufficient for TOKEN_USER.
+    if unsafe {
+        GetTokenInformation(
+            token_guard.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            capacity_bytes as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return None;
+    }
+    if (returned as usize) < size_of::<TOKEN_USER>() || (returned as usize) > capacity_bytes {
+        return None;
+    }
+    // SAFETY: returned byte count covers the TOKEN_USER header and buffer is aligned for PSID pointer reads.
+    let sid = unsafe {
+        ptr::read(
+            (buffer.as_ptr() as *const u8)
+                .add(std::mem::offset_of!(TOKEN_USER, User.Sid))
+                .cast::<PSID>(),
+        )
+    };
+    psid_to_string(sid).ok()
+}
+
+fn active_console_explorer_sid() -> Option<String> {
+    // SAFETY: WTSGetActiveConsoleSessionId takes no arguments and returns a DWORD session id or 0xFFFFFFFF.
+    let active_session = unsafe { WTSGetActiveConsoleSessionId() };
+    if active_session == u32::MAX {
+        return None;
+    }
+    // SAFETY: CreateToolhelp32Snapshot with TH32CS_SNAPPROCESS returns an owned snapshot handle managed by OwnedHandle.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snap_guard = OwnedHandle(snap);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: snap_guard.0 is a live snapshot handle and entry.dwSize is initialized to size_of::<PROCESSENTRY32W>().
+    let mut ok = unsafe { Process32FirstW(snap_guard.0, &mut entry) };
+    while ok != 0 {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("explorer.exe") {
+            let mut session_id = u32::MAX;
+            // SAFETY: entry.th32ProcessID is a snapshot process id and &mut session_id is a valid out-pointer.
+            if unsafe { ProcessIdToSessionId(entry.th32ProcessID, &mut session_id) } != 0
+                && session_id == active_session
+                && let Some(sid_str) = process_token_user_sid(entry.th32ProcessID)
+                && validate_user_sid(&sid_str).is_ok()
+            {
+                return Some(sid_str);
+            }
+        }
+        // SAFETY: snap_guard.0 is a live snapshot handle and entry retains its valid dwSize across iterations.
+        ok = unsafe { Process32NextW(snap_guard.0, &mut entry) };
+    }
+    None
 }
 
 pub fn is_process_elevated() -> bool {
@@ -1131,13 +1419,13 @@ fn clean_redacted(s: &str) -> String {
 /// isolated `ServicePaths` root and mock `ScmBackend`.
 pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
     if let Some(ref sid) = opts.authorized_user_sid
-        && !is_strict_sid_string(sid)
+        && let Err(e) = validate_user_sid(sid)
     {
         return base_report(
             opts.action,
             EXIT_INVALID_ARGS,
             "failed",
-            "invalid authorized_user_sid: must be a strict numeric SID",
+            format!("invalid authorized_user_sid: {e}"),
             false,
             false,
         );
@@ -1417,38 +1705,65 @@ fn cleanup_temp_dir(path: &Path, install_dir: &Path) {
     }
 }
 
-fn resolve_authorized_sid(opts: &SetupOptions, ctx: &SetupContext<'_>) -> Result<String, String> {
+fn read_trusted_persisted_sid(ctx: &SetupContext<'_>) -> Option<String> {
+    if !ctx.paths.settings_file.is_file() {
+        return None;
+    }
+    (|| -> Result<String, String> {
+        verify_no_reparse_points(&ctx.paths.settings_file).map_err(|e| e.to_string())?;
+        assert_acl(
+            &ctx.paths.settings_file,
+            ProtectedAclPolicy::default(),
+            AclTarget::File,
+            ctx.strict_acl,
+        )?;
+        let cfg = ServiceConfigFile::load(&ctx.paths.settings_file).map_err(|e| e.to_string())?;
+        Ok(cfg.authorized_user_sid)
+    })()
+    .ok()
+}
+
+pub fn resolve_authorized_sid_from_sources<P, E, C>(
+    opts: &SetupOptions,
+    persisted: P,
+    explorer_owner: E,
+    current_user: C,
+) -> Result<String, String>
+where
+    P: FnOnce() -> Option<String>,
+    E: FnOnce() -> Option<String>,
+    C: FnOnce() -> Result<String, String>,
+{
     if let Some(ref sid) = opts.authorized_user_sid {
-        if !is_strict_sid_string(sid) {
-            return Err("authorized_user_sid must be a strict numeric SID".to_string());
-        }
+        validate_user_sid(sid)?;
         return Ok(sid.clone());
     }
     if matches!(opts.action, SetupAction::Repair | SetupAction::Upgrade)
-        && ctx.paths.settings_file.is_file()
+        && let Some(sid) = persisted()
+        && validate_user_sid(&sid).is_ok()
     {
-        let verified = (|| -> Result<String, String> {
-            verify_no_reparse_points(&ctx.paths.settings_file).map_err(|e| e.to_string())?;
-            assert_acl(
-                &ctx.paths.settings_file,
-                ProtectedAclPolicy::default(),
-                AclTarget::File,
-                ctx.strict_acl,
-            )?;
-            let cfg =
-                ServiceConfigFile::load(&ctx.paths.settings_file).map_err(|e| e.to_string())?;
-            Ok(cfg.authorized_user_sid)
-        })();
-        if let Ok(sid) = verified {
-            return Ok(sid);
-        }
+        return Ok(sid);
     }
-    let current = gpui_proxy_platform::current_user_sid()
-        .map_err(|e| format!("could not resolve authorized SID: {e}"))?;
-    if !is_strict_sid_string(&current) {
-        return Err(format!("resolved SID is not strict numeric SID: {current}"));
+    if let Some(sid) = explorer_owner()
+        && validate_user_sid(&sid).is_ok()
+    {
+        return Ok(sid);
     }
+    let current = current_user()?;
+    validate_user_sid(&current)?;
     Ok(current)
+}
+
+fn resolve_authorized_sid(opts: &SetupOptions, ctx: &SetupContext<'_>) -> Result<String, String> {
+    resolve_authorized_sid_from_sources(
+        opts,
+        || read_trusted_persisted_sid(ctx),
+        active_console_explorer_sid,
+        || {
+            gpui_proxy_platform::current_user_sid()
+                .map_err(|e| format!("could not resolve current user SID: {e}"))
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

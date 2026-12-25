@@ -840,3 +840,273 @@ fn remove_service_data_lock_failures_report_nonzero_and_per_path_truth() {
         assert!(!fx.paths.settings_file.exists());
     }
 }
+
+#[test]
+fn user_sid_validation_rejects_non_user_wellknown_and_malformed_sids() {
+    use service_host::setup::validate_user_sid;
+
+    let cur = gpui_proxy_platform::current_user_sid().expect("current user sid");
+    assert_eq!(
+        validate_user_sid(&cur),
+        Ok(()),
+        "current user SID must pass"
+    );
+
+    assert_eq!(
+        validate_user_sid(TEST_SID),
+        Ok(()),
+        "offline NT domain user-shaped SID must pass via offline-aware validation"
+    );
+
+    for bad in [
+        "",
+        "   ",
+        "not-a-sid",
+        "S-1-5-21",
+        "s-1-5-21-100-200-300-1001",
+        "S-1-5-21-1000-2000-3000-99999999999999999999",
+        "S-1-5-18",
+        "S-1-5-19",
+        "S-1-5-20",
+        "S-1-5-32-544",
+        "S-1-5-32-545",
+        "S-1-1-0",
+        "S-1-5-11",
+        "S-1-5-12",
+        "S-1-5-21-1000-2000-3000-513",
+        "S-1-5-80-123456-789012-345678-901234-567890",
+    ] {
+        assert!(
+            validate_user_sid(bad).is_err(),
+            "non-user/malformed SID must be rejected: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_args_and_run_setup_reject_non_user_explicit_sids_before_changes() {
+    for bad in ["S-1-5-18", "S-1-5-32-544", "", "garbage"] {
+        let args = vec![
+            "--install-service".to_string(),
+            "--authorized-user-sid".to_string(),
+            bad.to_string(),
+        ];
+        assert!(
+            parse_setup_args(&args).is_err(),
+            "CLI must reject non-user/empty explicit SID: {bad:?}"
+        );
+
+        let fx = Fixture::new();
+        let scm = MockScm::new();
+        let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        let mut opts = fx.opts(SetupAction::Install);
+        opts.authorized_user_sid = Some(bad.to_string());
+        let rep = run_setup(&opts, &ctx);
+        assert_eq!(
+            rep.exit_code,
+            EXIT_INVALID_ARGS,
+            "run_setup must reject explicit SID {bad:?} with EXIT_INVALID_ARGS: {}",
+            rep.json_compact()
+        );
+        assert!(!scm.inner.lock().unwrap().exists);
+        assert!(!fx.paths.service_exe.exists());
+        assert!(!fx.paths.settings_file.exists());
+    }
+
+    let cur = gpui_proxy_platform::current_user_sid().expect("current user sid");
+    let ok_args = vec![
+        "--install-service".to_string(),
+        "--authorized-user-sid".to_string(),
+        cur,
+    ];
+    assert!(parse_setup_args(&ok_args).is_ok());
+}
+
+#[test]
+fn authorized_sid_resolution_precedence_and_fallback_rules() {
+    use service_host::setup::resolve_authorized_sid_from_sources;
+    use std::cell::Cell;
+
+    let explicit_sid = "S-1-5-21-1000-2000-3000-1005";
+    let persisted_sid = "S-1-5-21-1000-2000-3000-2001";
+    let explorer_sid = "S-1-5-21-1000-2000-3000-3001";
+    let current_sid = gpui_proxy_platform::current_user_sid().expect("current user sid");
+
+    for action in [
+        SetupAction::Install,
+        SetupAction::Repair,
+        SetupAction::Upgrade,
+    ] {
+        let mut opts = SetupOptions {
+            action,
+            payload_dir: None,
+            manifest_path: None,
+            core_source_dir: None,
+            authorized_user_sid: Some(explicit_sid.to_string()),
+            result_path: None,
+            remove_service_data: false,
+            elevate: false,
+            stop_timeout_sec: 5,
+            start_timeout_sec: 5,
+            delete_timeout_sec: 5,
+        };
+
+        let calls = Cell::new(0usize);
+        let got = resolve_authorized_sid_from_sources(
+            &opts,
+            || {
+                calls.set(calls.get() + 1);
+                Some(persisted_sid.to_string())
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Some(explorer_sid.to_string())
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Ok(current_sid.clone())
+            },
+        )
+        .expect("explicit valid SID resolves");
+        assert_eq!(got, explicit_sid);
+        assert_eq!(
+            calls.get(),
+            0,
+            "explicit SID short-circuits all other sources"
+        );
+
+        opts.authorized_user_sid = Some("S-1-5-32-544".to_string());
+        let bad_explicit = resolve_authorized_sid_from_sources(
+            &opts,
+            || Some(persisted_sid.to_string()),
+            || Some(explorer_sid.to_string()),
+            || Ok(current_sid.clone()),
+        );
+        assert!(
+            bad_explicit.is_err(),
+            "invalid explicit SID must fail honestly instead of falling back to another user"
+        );
+
+        for persisted in [None, Some(persisted_sid.to_string())] {
+            opts.authorized_user_sid = None;
+            opts.action = SetupAction::Install;
+            let got_new_install = resolve_authorized_sid_from_sources(
+                &opts,
+                || persisted.clone(),
+                || Some(explorer_sid.to_string()),
+                || Ok(current_sid.clone()),
+            )
+            .expect("install resolves explorer owner SID");
+            assert_eq!(
+                got_new_install, explorer_sid,
+                "fresh Install ignores persisted SID and prefers active console explorer owner"
+            );
+        }
+
+        opts.action = SetupAction::Repair;
+        let persisted_calls = Cell::new(0usize);
+        let got_repair = resolve_authorized_sid_from_sources(
+            &opts,
+            || {
+                persisted_calls.set(persisted_calls.get() + 1);
+                Some(persisted_sid.to_string())
+            },
+            || Some(explorer_sid.to_string()),
+            || Ok(current_sid.clone()),
+        )
+        .expect("repair resolves persisted SID");
+        assert_eq!(
+            got_repair, persisted_sid,
+            "verified persisted SID keeps precedence over explorer/current for repair/upgrade"
+        );
+        assert_eq!(persisted_calls.get(), 1);
+
+        opts.action = SetupAction::Upgrade;
+        assert_eq!(
+            resolve_authorized_sid_from_sources(
+                &opts,
+                || Some(persisted_sid.to_string()),
+                || Some(explorer_sid.to_string()),
+                || Ok(current_sid.clone()),
+            )
+            .unwrap(),
+            persisted_sid
+        );
+
+        opts.action = SetupAction::Repair;
+        let explorer_calls = Cell::new(0usize);
+        let got_skipped_nonuser = resolve_authorized_sid_from_sources(
+            &opts,
+            || Some("S-1-5-18".to_string()),
+            || {
+                explorer_calls.set(explorer_calls.get() + 1);
+                Some(explorer_sid.to_string())
+            },
+            || Ok(current_sid.clone()),
+        )
+        .expect("non-user persisted SID skipped in favor of user SID");
+        assert_eq!(got_skipped_nonuser, explorer_sid);
+        assert_eq!(explorer_calls.get(), 1);
+    }
+
+    let mut install_opts = SetupOptions {
+        action: SetupAction::Install,
+        payload_dir: None,
+        manifest_path: None,
+        core_source_dir: None,
+        authorized_user_sid: None,
+        result_path: None,
+        remove_service_data: false,
+        elevate: false,
+        stop_timeout_sec: 5,
+        start_timeout_sec: 5,
+        delete_timeout_sec: 5,
+    };
+
+    assert_eq!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || None,
+            || Ok(current_sid.clone()),
+        )
+        .unwrap(),
+        current_sid,
+        "falls back to current_user_sid when explorer owner is unavailable"
+    );
+
+    assert_eq!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || Some("S-1-5-32-544".to_string()),
+            || Ok(current_sid.clone()),
+        )
+        .unwrap(),
+        current_sid,
+        "group SID from explorer source is rejected and current user SID is used"
+    );
+
+    assert!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || None,
+            || Err("simulated token query failure".to_string()),
+        )
+        .is_err(),
+        "current_user_sid failure must return Err honestly"
+    );
+
+    install_opts.authorized_user_sid = None;
+    assert!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || None,
+            || Ok("S-1-5-18".to_string()),
+        )
+        .is_err(),
+        "non-user fallback current SID is rejected rather than written to settings"
+    );
+}

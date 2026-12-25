@@ -89,7 +89,10 @@ InstallDirRegKey HKCU "Software\gpui-proxy" "InstallDir"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define RUN_VALUE_NAME "gpui-proxy"
 !define CLASH_KEY "Software\Classes\clash"
+!define CLASH_SHELL_KEY "Software\Classes\clash\shell"
+!define CLASH_OPEN_KEY "Software\Classes\clash\shell\open"
 !define CLASH_COMMAND_KEY "Software\Classes\clash\shell\open\command"
+!define CLASH_FRIENDLY_NAME "URL:clash subscription protocol"
 !define POWERSHELL_FLAGS "-NoProfile -NonInteractive -ExecutionPolicy Bypass"
 
 Var /GLOBAL OptAutoLaunch
@@ -147,13 +150,28 @@ Var /GLOBAL UnServiceInstaller
 !macroend
 
 !macro CleanOwnedClashRegistration ExePath1 ExePath2
+  StrCpy $R7 0
   ReadRegStr $0 HKCU "${CLASH_COMMAND_KEY}" ""
-  ${If} $0 == '"${ExePath1}" "%1"'
-    DeleteRegKey HKCU "${CLASH_KEY}"
-  ${ElseIf} "${ExePath2}" != ""
-    ${If} $0 == '"${ExePath2}" "%1"'
-      DeleteRegKey HKCU "${CLASH_KEY}"
+  ${If} "${ExePath1}" != ""
+    ${If} $0 == '"${ExePath1}" "%1"'
+      StrCpy $R7 1
     ${EndIf}
+  ${EndIf}
+  ${If} $R7 != 1
+    ${If} "${ExePath2}" != ""
+      ${If} $0 == '"${ExePath2}" "%1"'
+        StrCpy $R7 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ${If} $R7 == 1
+    DeleteRegValue HKCU "${CLASH_COMMAND_KEY}" ""
+    DeleteRegValue HKCU "${CLASH_KEY}" "URL Protocol"
+    DeleteRegValue HKCU "${CLASH_KEY}" ""
+    DeleteRegKey /ifempty HKCU "${CLASH_COMMAND_KEY}"
+    DeleteRegKey /ifempty HKCU "${CLASH_OPEN_KEY}"
+    DeleteRegKey /ifempty HKCU "${CLASH_SHELL_KEY}"
+    DeleteRegKey /ifempty HKCU "${CLASH_KEY}"
   ${EndIf}
 !macroend
 
@@ -192,6 +210,23 @@ Function .onInit
   StrCpy $OptUpgradeService ${BST_UNCHECKED}
   StrCpy $OldInstDir ""
   ReadRegStr $OldInstDir HKCU "${APP_KEY}" "InstallDir"
+  StrCpy $OldAppExePath ""
+  ${If} $OldInstDir != ""
+    !insertmacro BuildFileInDir "$OldInstDir" "gpui-proxy.exe" $OldAppExePath
+  ${EndIf}
+  ReadRegStr $0 HKCU "${CLASH_COMMAND_KEY}" ""
+  ${If} $AppExePath != ""
+    ${If} $0 == '"$AppExePath" "%1"'
+      StrCpy $OptRegisterClash ${BST_CHECKED}
+    ${EndIf}
+  ${EndIf}
+  ${If} $OptRegisterClash != ${BST_CHECKED}
+    ${If} $OldAppExePath != ""
+      ${If} $0 == '"$OldAppExePath" "%1"'
+        StrCpy $OptRegisterClash ${BST_CHECKED}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ReadRegStr $0 HKCU "${RUN_KEY}" "${RUN_VALUE_NAME}"
   ${If} $0 != ""
     StrCpy $OptAutoLaunch ${BST_CHECKED}
@@ -362,10 +397,9 @@ Section "-Prepare" SecPrepare
   ${EndIf}
 
   ${If} $OptRegisterClash == ${BST_CHECKED}
-    WriteRegStr HKCU "${CLASH_KEY}" "" "URL:gpui-proxy"
+    WriteRegStr HKCU "${CLASH_KEY}" "" "${CLASH_FRIENDLY_NAME}"
     WriteRegStr HKCU "${CLASH_KEY}" "URL Protocol" ""
     WriteRegStr HKCU "${CLASH_COMMAND_KEY}" "" '"$AppExePath" "%1"'
-    WriteRegStr HKCU "${APP_KEY}" "ClashProtocolRegistered" "1"
   ${Else}
     StrCpy $OldAppExePath ""
     ${If} $OldInstDir != ""
@@ -373,6 +407,7 @@ Section "-Prepare" SecPrepare
     ${EndIf}
     !insertmacro CleanOwnedClashRegistration "$AppExePath" "$OldAppExePath"
   ${EndIf}
+  DeleteRegValue HKCU "${APP_KEY}" "ClashProtocolRegistered"
 
   WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${APP_KEY}" "MihomoVersion" "${MIHOMO_VERSION}"
@@ -601,8 +636,22 @@ Section "Uninstall"
 
   ${If} $UnDeleteUserData == ${BST_CHECKED}
     ${If} $AppHome == "$APPDATA\gpui-proxy"
-      RMDir /r "$AppHome"
-      DetailPrint "Removed user data: $AppHome"
+      Push $0
+      Push $1
+      System::Call 'kernel32::GetFileAttributesW(t "$AppHome") i .r0'
+      ${If} $0 == -1
+        DetailPrint "User data path does not exist; nothing to remove: $AppHome"
+      ${Else}
+        IntOp $1 $0 & 1024
+        ${If} $1 != 0
+          DetailPrint "Refused to delete user data: $AppHome is a reparse point or NTFS junction"
+        ${Else}
+          RMDir /r "$AppHome"
+          DetailPrint "Removed user data: $AppHome"
+        ${EndIf}
+      ${EndIf}
+      Pop $1
+      Pop $0
     ${Else}
       DetailPrint "Skipped unexpected user data path: $AppHome"
     ${EndIf}
