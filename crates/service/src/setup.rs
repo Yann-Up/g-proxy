@@ -80,7 +80,7 @@ options:
   --payload-dir <dir>           Directory containing gpui-proxy-service.exe (and mihomo.exe)
   --manifest-path <file>        service-manifest.json path (verified by SHA-256 and size when present)
   --core-source-dir <dir>       Additional directory searched for mihomo.exe
-  --authorized-user-sid <sid>   User-account SID authorized to use the named pipe (non-user SIDs rejected)
+  --authorized-user-sid <sid>   Resolvable user-account SID for pipe ACL (LookupAccountSidW SidTypeUser verified)
   --result-path <file>          Write compact JSON result to this file as well as stdout
   --stop-timeout-sec <1..300>   SCM stop timeout (default 45)
   --start-timeout-sec <1..300>  SCM start timeout (default 45)
@@ -385,22 +385,9 @@ fn sid_structure(psid: PSID) -> Result<(u64, Vec<u32>), String> {
     }
 }
 
-fn is_offline_lookup_error(code: u32) -> bool {
-    use windows_sys::Win32::Foundation::{
-        ERROR_NETLOGON_NOT_STARTED, ERROR_NO_SUCH_DOMAIN, ERROR_NONE_MAPPED,
-        ERROR_TRUSTED_DOMAIN_FAILURE, ERROR_TRUSTED_RELATIONSHIP_FAILURE,
-    };
-    matches!(
-        code,
-        ERROR_NONE_MAPPED
-            | ERROR_NO_SUCH_DOMAIN
-            | ERROR_TRUSTED_DOMAIN_FAILURE
-            | ERROR_TRUSTED_RELATIONSHIP_FAILURE
-            | ERROR_NETLOGON_NOT_STARTED
-            | 1722
-    )
-}
-
+/// Validates an explicit/persisted string SID using positive account evidence: strict format,
+/// ConvertStringSidToSidW, IsValidSid and LookupAccountSidW == SidTypeUser. Any lookup failure
+/// (including ERROR_NONE_MAPPED) fails closed; cached accounts resolvable by LSA are accepted.
 pub fn validate_user_sid(sid: &str) -> Result<(), String> {
     if !is_strict_sid_string(sid) {
         return Err("SID must be a non-empty strict numeric S-1-... string".to_string());
@@ -412,18 +399,7 @@ pub fn validate_user_sid(sid: &str) -> Result<(), String> {
         return Err(format!("ConvertStringSidToSidW failed for SID '{sid}'"));
     }
     let _guard = LocalFreeGuard(psid);
-    let (authority, subs) = sid_structure(psid)?;
-
-    let has_user_domain_shape = match authority {
-        5 => subs.len() >= 5 && subs.first().copied() == Some(21),
-        12 => subs.len() >= 5 && subs.first().copied() == Some(1),
-        _ => false,
-    };
-    if !has_user_domain_shape {
-        return Err(format!(
-            "SID '{sid}' is not a user-account authority/domain shape (authority {authority})"
-        ));
-    }
+    let _ = sid_structure(psid)?;
 
     let mut name_cap = 256usize;
     let mut domain_cap = 256usize;
@@ -450,7 +426,7 @@ pub fn validate_user_sid(sid: &str) -> Result<(), String> {
                 return Ok(());
             }
             return Err(format!(
-                "SID '{sid}' resolves to account type {use_type}, not a user account"
+                "SID '{sid}' resolves to account type {use_type}, not a user account (SidTypeUser required)"
             ));
         }
         // SAFETY: GetLastError reads the thread-local error code immediately after LookupAccountSidW failed.
@@ -460,26 +436,45 @@ pub fn validate_user_sid(sid: &str) -> Result<(), String> {
             domain_cap = (cch_domain as usize).saturating_add(2).min(65_536);
             continue;
         }
-        if is_offline_lookup_error(err) {
-            if authority == 12 {
-                return Ok(());
-            }
-            if let Some(&rid) = subs.last()
-                && ((500..512).contains(&rid) || rid > 553)
-            {
-                return Ok(());
-            }
-            return Err(format!(
-                "SID '{sid}' could not be resolved offline to a verified user RID shape (Win32 {err})"
-            ));
-        }
         return Err(format!(
-            "SID '{sid}' is not resolvable to a user account (Win32 {err})"
+            "LookupAccountSidW failed for SID '{sid}' (Win32 {err}); refusing unverified SID without SidTypeUser evidence"
         ));
     }
     Err(format!(
         "SID '{sid}' lookup failed due to insufficient buffer size"
     ))
+}
+
+/// Validates a SID string read from a real Windows access token's TokenUser for offline token
+/// sources only (explorer.exe owner or current process token). Never use for explicit or persisted
+/// string inputs. Rejects SYSTEM/service/group/well-known SIDs and non-user SID shapes.
+pub fn validate_token_user_sid(sid: &str) -> Result<(), String> {
+    if !is_strict_sid_string(sid) {
+        return Err("token SID must be a non-empty strict numeric S-1-... string".to_string());
+    }
+    let wide = wide_null(sid);
+    let mut psid: PSID = ptr::null_mut();
+    // SAFETY: wide is a NUL-terminated UTF-16 string and &mut psid is a valid out-pointer for the allocated binary SID.
+    if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) } == 0 || psid.is_null() {
+        return Err(format!(
+            "ConvertStringSidToSidW failed for token SID '{sid}'"
+        ));
+    }
+    let _guard = LocalFreeGuard(psid);
+    let (authority, subs) = sid_structure(psid)?;
+
+    let is_user_token_shape = match authority {
+        5 => subs.len() == 5 && subs[0] == 21 && subs[4] >= 500 && !(512..=553).contains(&subs[4]),
+        12 => subs.len() == 5 && subs[0] == 1,
+        _ => false,
+    };
+    if is_user_token_shape {
+        Ok(())
+    } else {
+        Err(format!(
+            "token SID '{sid}' is not a user-account shape (authority {authority}, non-user/well-known/service/group rejected)"
+        ))
+    }
 }
 
 fn process_token_user_sid(pid: u32) -> Option<String> {
@@ -566,7 +561,7 @@ fn active_console_explorer_sid() -> Option<String> {
             if unsafe { ProcessIdToSessionId(entry.th32ProcessID, &mut session_id) } != 0
                 && session_id == active_session
                 && let Some(sid_str) = process_token_user_sid(entry.th32ProcessID)
-                && validate_user_sid(&sid_str).is_ok()
+                && validate_token_user_sid(&sid_str).is_ok()
             {
                 return Some(sid_str);
             }
@@ -1745,12 +1740,12 @@ where
         return Ok(sid);
     }
     if let Some(sid) = explorer_owner()
-        && validate_user_sid(&sid).is_ok()
+        && validate_token_user_sid(&sid).is_ok()
     {
         return Ok(sid);
     }
     let current = current_user()?;
-    validate_user_sid(&current)?;
+    validate_token_user_sid(&current)?;
     Ok(current)
 }
 
