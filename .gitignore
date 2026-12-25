@@ -3,4 +3,7 @@
 /resources/core/*.metadb
 /resources/core/*.dat
 /resources/core/*.mmdb
+/resources/core/geo-provenance.json
 /data/
+/.openidea/
+/.tower/

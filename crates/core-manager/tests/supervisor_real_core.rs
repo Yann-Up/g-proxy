@@ -15,10 +15,12 @@ use tokio::net::TcpListener as TokioTcpListener;
 use uuid::Uuid;
 
 fn workspace_core_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_CORE_PATH").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(p);
-        if path.exists() && path.is_absolute() {
-            return Some(path);
+    for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
+        if let Some(p) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -26,10 +28,7 @@ fn workspace_core_path() -> Option<PathBuf> {
         .nth(2)
         .expect("workspace root")
         .join("resources/core/mihomo.exe");
-    if candidate.exists() {
-        return Some(candidate);
-    }
-    None
+    candidate.is_file().then_some(candidate)
 }
 
 fn free_port() -> u16 {
@@ -804,10 +803,15 @@ async fn relative_home_loads_geoip_and_core_becomes_healthy() {
     let bundled_geoip_len = std::fs::metadata(&bundled_geoip).unwrap().len();
 
     let cwd = std::env::current_dir().unwrap();
-    let relative_home = PathBuf::from(format!(
-        "target/live-test/rel-geo-{}",
-        Uuid::new_v4().simple()
-    ));
+    let home_tempdir = tempfile::Builder::new()
+        .prefix("rel-geo-")
+        .tempdir_in(&cwd)
+        .unwrap();
+    let relative_home = home_tempdir
+        .path()
+        .strip_prefix(&cwd)
+        .expect("temp home is inside cwd")
+        .to_path_buf();
     let absolute_home = cwd.join(&relative_home);
     assert!(relative_home.is_relative());
     std::fs::create_dir_all(&absolute_home).unwrap();

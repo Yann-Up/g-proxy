@@ -2478,7 +2478,7 @@ impl AppView {
                                 .child(format!(
                                     "导入预览：候选 {candidate_count} 个节点 · 跳过 {skipped_count} 行{}",
                                     if candidate_count > 10 {
-                                        format!("（仅展示前 10 个）")
+                                        "（仅展示前 10 个）".to_string()
                                     } else {
                                         String::new()
                                     }

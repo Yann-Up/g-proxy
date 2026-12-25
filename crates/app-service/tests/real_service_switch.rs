@@ -2,7 +2,8 @@
 //! real local `CoreSupervisor` sidecar. Runs the in-process `ServiceHost` with `force_tun=false` so
 //! service configuration compilation, IPC idempotency and host lifecycle are real while Windows TUN
 //! adapter creation/routes and SCM installation/UAC are never invoked. System proxy uses an in-memory
-//! backend (never HKCU). Requires `mihomo.exe` from `GPUI_PROXY_TEST_CORE_PATH` or `resources/core`.
+//! backend (never HKCU). Requires `mihomo.exe` from `GPUI_PROXY_TEST_CORE`,
+//! `GPUI_PROXY_TEST_CORE_PATH` (compatibility alias), or `resources/core`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,10 +43,12 @@ impl ProxyBackend for InMemorySysproxy {
 }
 
 fn find_mihomo_exe() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_CORE_PATH").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(p);
-        if path.exists() {
-            return Some(path);
+    for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
+        if let Some(p) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     let local = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -53,11 +56,7 @@ fn find_mihomo_exe() -> Option<PathBuf> {
         .nth(2)
         .expect("workspace root")
         .join("resources/core/mihomo.exe");
-    if local.exists() {
-        return Some(local);
-    }
-    let main_checkout = PathBuf::from(r"D:\Work\g-proxy\resources\core\mihomo.exe");
-    main_checkout.exists().then_some(main_checkout)
+    local.is_file().then_some(local)
 }
 
 fn free_ports(n: usize) -> Vec<u16> {
@@ -332,7 +331,9 @@ async fn run_real_switch_scenario(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_mihomo_and_service_transport_switch_without_duplicate_process_or_secret_leak() {
     let Some(core_exe) = find_mihomo_exe() else {
-        eprintln!("skipping: mihomo.exe not found (set GPUI_PROXY_TEST_CORE_PATH)");
+        eprintln!(
+            "skipping: mihomo.exe not found (set GPUI_PROXY_TEST_CORE or GPUI_PROXY_TEST_CORE_PATH)"
+        );
         return;
     };
     let tmp = tempfile::tempdir().unwrap();

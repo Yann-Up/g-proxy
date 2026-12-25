@@ -14,11 +14,11 @@ Windows 10/11 (`x86_64-pc-windows-msvc`) 原生代理客户端 `gpui-proxy`：Ru
 | --- | --- | --- |
 | `crates/app` | `gpui-proxy` | GPUI 桌面 UI、托盘、主题（`theme-colors.json`）、单实例入口（`--exit`/`--show-window`）；**只通过 `AppActor` 交互，不直接持内核句柄或 secret** |
 | `crates/app-service` | `gpui-proxy-app-service` | 2-worker tokio runtime、唯一 `AppActor`（串行变更共享状态）、有界通道、Local ↔ Service 宿主切换、实时流 |
-| `crates/core-api` | `core_api` | mihomo REST/WS 客户端与 `LocalTransport` / `ServiceTransport` |
-| `crates/core-manager` | `core_manager` | 订阅/分享链接解析、YAML Merge、候选配置事务、原子写盘、普通模式 Supervisor + Win32 Job Object |
+| `crates/core-api` | `gpui-proxy-core-api`（lib `core_api`） | mihomo REST/WS 客户端与 `LocalTransport` / `ServiceTransport` |
+| `crates/core-manager` | `gpui-proxy-core-manager`（lib `core_manager`） | 订阅/分享链接解析、YAML Merge、候选配置事务、原子写盘、普通模式 Supervisor + Win32 Job Object |
 | `crates/platform` | `gpui-proxy-platform` | Windows 平台层（系统代理安全备份/恢复、自启、`clash://` 深链、单实例管道、提权/ACL/SCM） |
-| `crates/service` | `service_host` | P3 SYSTEM 服务（`gpui-proxy-service`）与原生提权安装器（`gpui-proxy-service-setup`），托管受保护目录与 TUN 内核 |
-| `crates/service-ipc` | `service_ipc` | UI ↔ Service 长度前缀 JSON 帧协议、幂等、严格反序列化与脱敏 |
+| `crates/service` | `gpui-proxy-service`（lib `service_host`） | P3 SYSTEM 服务（`gpui-proxy-service`）与原生提权安装器（`gpui-proxy-service-setup`），托管受保护目录与 TUN 内核 |
+| `crates/service-ipc` | `gpui-proxy-service-ipc`（lib `service_ipc`） | UI ↔ Service 长度前缀 JSON 帧协议、幂等、严格反序列化与脱敏 |
 | `scripts/` `packaging/` | PowerShell / NSIS | 内核校验下载（`fetch-core.ps1`）、NSIS 打包校验（`package.ps1`）、隔离测试（`packaging/tests/test-packaging.ps1`） |
 
 ## 3. 架构与安全红线
@@ -47,7 +47,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packagi
 ```
 
 - **宿主机保护**：未经用户明确许可，禁止运行会修改真实宿主机环境的 `--ignored` 测试（如 `live_registry`、`live_sysproxy` 会写真实 HKCU 注册表和系统代理），禁止执行真实安装/卸载器。
-- **运行隔离现状**：`GPUI_PROXY_HOME` 仅切换数据目录，生产/debug 二进制始终持有真实单实例锁并使用真实平台后端；单元/集成测试通过 `cfg(test)` 内存后端与 `GPUI_PROXY_TEST_CORE`（默认查找 `resources/core/mihomo.exe`）隔离。
+- **运行隔离现状**：`GPUI_PROXY_HOME` 仅切换数据目录，生产/debug 二进制始终持有真实单实例锁并使用真实平台后端；单元/集成测试通过 `cfg(test)` 内存后端与测试内核路径隔离。测试 `mihomo.exe` 按 `GPUI_PROXY_TEST_CORE` → `GPUI_PROXY_TEST_CORE_PATH`（向后兼容别名）→ 由 `CARGO_MANIFEST_DIR` 推导的 `<workspace>/resources/core/mihomo.exe` 顺序查找；`gpui-proxy-service.exe` 优先使用 Cargo 提供的 `CARGO_BIN_EXE_gpui-proxy-service` 或由测试 `current_exe()` 同级目录推导。
 - **内核资源**：`resources/core/` 中的二进制与 Geo 数据不进 git，须通过 `scripts/fetch-core.ps1` 做 SHA-256 校验获取。
 
 ## 5. 文档真源与按需查阅
