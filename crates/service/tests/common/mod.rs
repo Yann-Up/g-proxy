@@ -39,10 +39,12 @@ fn open_minimal_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient>
 use uuid::Uuid;
 
 pub fn workspace_core_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_CORE_PATH").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(p);
-        if path.exists() && path.is_absolute() {
-            return Some(path);
+    for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
+        if let Some(p) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -50,14 +52,7 @@ pub fn workspace_core_path() -> Option<PathBuf> {
         .parent()?
         .parent()?
         .join("resources/core/mihomo.exe");
-    if local.exists() {
-        return Some(local);
-    }
-    let main_checkout = PathBuf::from(r"D:\Work\g-proxy\resources\core\mihomo.exe");
-    if main_checkout.exists() {
-        return Some(main_checkout);
-    }
-    None
+    local.is_file().then_some(local)
 }
 
 pub fn test_sid() -> String {

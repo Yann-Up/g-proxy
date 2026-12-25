@@ -13,10 +13,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 fn workspace_core_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_CORE_PATH").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(p);
-        if path.is_file() {
-            return Some(path);
+    for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
+        if let Some(p) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(p);
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     let local = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -24,14 +26,7 @@ fn workspace_core_path() -> Option<PathBuf> {
         .nth(2)
         .expect("workspace root")
         .join("resources/core/mihomo.exe");
-    if local.is_file() {
-        return Some(local);
-    }
-    let main_checkout = PathBuf::from(r"D:\Work\g-proxy\resources\core\mihomo.exe");
-    if main_checkout.is_file() {
-        return Some(main_checkout);
-    }
-    None
+    local.is_file().then_some(local)
 }
 
 fn free_ports(n: usize) -> Vec<u16> {

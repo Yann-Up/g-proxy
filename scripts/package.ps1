@@ -359,15 +359,8 @@ function Invoke-CargoBuild([string[]]$CargoExtraArgs, [string]$ManifestPath, [st
 }
 
 function New-AppIcon([string]$RepoRoot, [string]$IcoPath) {
-    $candidates = @(
-        (Join-Path $RepoRoot 'crates\app\assets\gpui-proxy-logo.png'),
-        (Join-Path $RepoRoot 'generated-images\gpui-proxy-logo.png')
-    )
-    $pngPath = $null
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $pngPath = $candidate; break }
-    }
-    if ($null -eq $pngPath) { return $false }
+    $pngPath = Join-Path $RepoRoot 'crates\app\assets\gpui-proxy-logo.png'
+    if (-not (Test-Path -LiteralPath $pngPath -PathType Leaf)) { return $false }
 
     try {
         Add-Type -AssemblyName System.Drawing -ErrorAction Stop
