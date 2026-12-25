@@ -44,6 +44,52 @@ function Get-Sha256Hex([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Test-GeoFileFormat([string]$Path, [string]$FileName) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $len = (Get-Item -LiteralPath $Path -Force).Length
+    if ($len -lt 4096) { return $false }
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        if ($FileName -eq 'geosite.dat') {
+            $head = New-Object byte[] 8
+            $read = $stream.Read($head, 0, 8)
+            if ($read -lt 2 -or $head[0] -ne 0x0A) { return $false }
+            [int64]$fieldLen = 0
+            [int]$shift = 0
+            for ($i = 1; $i -lt $read; $i++) {
+                [int64]$b = [int64]$head[$i]
+                $fieldLen = $fieldLen -bor (($b -band 0x7F) -shl $shift)
+                $shift += 7
+                if (($b -band 0x80) -eq 0) {
+                    return ($fieldLen -gt 0 -and ($fieldLen + $i + 1) -le $len)
+                }
+                if ($shift -gt 35) { return $false }
+            }
+            return $false
+        }
+        $tailCount = [int][Math]::Min([int64]262144, $len)
+        [void]$stream.Seek($len - $tailCount, [System.IO.SeekOrigin]::Begin)
+        $tail = New-Object byte[] $tailCount
+        $offset = 0
+        while ($offset -lt $tailCount) {
+            $n = $stream.Read($tail, $offset, $tailCount - $offset)
+            if ($n -le 0) { break }
+            $offset += $n
+        }
+        $marker = [byte[]]@(0xAB, 0xCD, 0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
+        for ($i = 0; $i -le ($offset - $marker.Length); $i++) {
+            $match = $true
+            for ($j = 0; $j -lt $marker.Length; $j++) {
+                if ($tail[$i + $j] -ne $marker[$j]) { $match = $false; break }
+            }
+            if ($match) { return $true }
+        }
+        return $false
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 $script:ReleaseAssetCache = @{}
 
 function Get-ApiAssetUri([string]$BrowserUrl) {
@@ -196,6 +242,18 @@ try {
     }
 
     if (-not $SkipGeoData) {
+        $provenancePath = Join-Path $OutputDir 'geo-provenance.json'
+        $provenanceMap = @{}
+        if (Test-Path -LiteralPath $provenancePath -PathType Leaf) {
+            try {
+                $oldProv = Get-Content -LiteralPath $provenancePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($oldProv.sourceBaseUrl -eq $GeoBaseUrl -and $null -ne $oldProv.files) {
+                    foreach ($prop in $oldProv.files.PSObject.Properties) {
+                        $provenanceMap[$prop.Name] = $prop.Value
+                    }
+                }
+            } catch { }
+        }
         foreach ($fileName in $GeoFiles) {
             $target = Join-Path $OutputDir $fileName
             $assetUrl = "$GeoBaseUrl/$fileName"
@@ -218,8 +276,29 @@ try {
             if ($actualHash -ne $expectedHash) {
                 throw "SHA-256 mismatch for ${fileName}: expected $expectedHash, got $actualHash."
             }
+            if (-not (Test-GeoFileFormat -Path $tmpAsset -FileName $fileName)) {
+                throw "Geo format validation failed for ${fileName} ($assetUrl); refusing to install malformed or non-Geo content."
+            }
             Copy-Item -LiteralPath $tmpAsset -Destination $target -Force
+            $provenanceMap[$fileName] = [ordered]@{
+                sha256     = $actualHash
+                size       = [int64](Get-Item -LiteralPath $target).Length
+                url        = $assetUrl
+                verifiedBy = 'official-sha256sum'
+            }
         }
+        $provFiles = [ordered]@{}
+        foreach ($name in $GeoFiles) {
+            if ($provenanceMap.ContainsKey($name)) { $provFiles[$name] = $provenanceMap[$name] }
+        }
+        $provObj = [ordered]@{
+            schemaVersion = 1
+            sourceBaseUrl = $GeoBaseUrl
+            files         = $provFiles
+        }
+        $tmpProv = Join-Path $tempDir 'geo-provenance.json'
+        [System.IO.File]::WriteAllText($tmpProv, ($provObj | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+        Copy-Item -LiteralPath $tmpProv -Destination $provenancePath -Force
     }
 } finally {
     if (Test-Path -LiteralPath $tempDir) {
