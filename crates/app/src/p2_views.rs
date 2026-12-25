@@ -25,7 +25,7 @@ use crate::{
     theme,
     ui::{
         AppView, LogsViewMode, Page, PendingClose, card, core_path_editable, format_bytes,
-        label_caption, labeled_input, mode_label, pill, section_heading, stat_card,
+        label_caption, labeled_input, mode_label, pill, section_heading, stat_card_accent,
         stream_status_text, validate_subscription_url,
     },
 };
@@ -114,7 +114,7 @@ impl AppView {
     pub(crate) fn on_traffic_snapshot(&mut self, traffic: TrafficSnapshot, cx: &mut Context<Self>) {
         if !self.traffic_paused {
             self.traffic_display = traffic;
-            if self.page == Page::Connections {
+            if self.window_visible {
                 cx.notify();
             }
         }
@@ -504,7 +504,7 @@ impl AppView {
             h_flex()
                 .w_full()
                 .gap_4()
-                .child(stat_card(
+                .child(stat_card_accent(
                     "当前上传速率 ↑",
                     format_rate(stats.current_up),
                     format!(
@@ -512,8 +512,11 @@ impl AppView {
                         stats.up_trend,
                         format_rate(stats.avg_up)
                     ),
+                    IconName::ArrowUp,
+                    theme::ACCENT_BRIGHT,
+                    theme::ACCENT_SOFT,
                 ))
-                .child(stat_card(
+                .child(stat_card_accent(
                     "当前下载速率 ↓",
                     format_rate(stats.current_down),
                     format!(
@@ -521,13 +524,19 @@ impl AppView {
                         stats.down_trend,
                         format_rate(stats.avg_down)
                     ),
+                    IconName::ArrowDown,
+                    theme::CYAN,
+                    theme::CYAN_SOFT,
                 ))
-                .child(stat_card(
+                .child(stat_card_accent(
                     "活动连接数",
                     conns.total_count.to_string(),
                     format!("已加载 {loaded} 条 · 筛选后 {filtered} 条"),
+                    IconName::Activity,
+                    theme::VIOLET_BRIGHT,
+                    theme::VIOLET_SOFT,
                 ))
-                .child(stat_card(
+                .child(stat_card_accent(
                     "连接累计流量",
                     format_bytes(conns.upload_total.saturating_add(conns.download_total)),
                     format!(
@@ -535,6 +544,9 @@ impl AppView {
                         format_bytes(conns.upload_total),
                         format_bytes(conns.download_total)
                     ),
+                    IconName::Gauge,
+                    theme::WARNING,
+                    theme::WARNING_SOFT,
                 )),
         );
 
@@ -583,24 +595,18 @@ impl AppView {
                 .child(
                     h_flex()
                         .w_full()
-                        .items_end()
+                        .items_center()
                         .justify_between()
                         .gap_3()
                         .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .max_w(px(440.))
-                                .gap_1p5()
-                                .child(label_caption("过滤连接（域名、IP、进程、规则、出站链）"))
-                                .child(
-                                    Input::new(&self.conn_search_input)
-                                        .id("conn-search-input")
-                                        .aria_label("过滤连接")
-                                        .accessibility_id("conn-search-input")
-                                        .cleanable(true)
-                                        .h(px(38.)),
-                                ),
+                            div().flex_1().min_w_0().max_w(px(420.)).child(
+                                Input::new(&self.conn_search_input)
+                                    .id("conn-search-input")
+                                    .aria_label("过滤连接")
+                                    .accessibility_id("conn-search-input")
+                                    .cleanable(true)
+                                    .h(px(36.)),
+                            ),
                         )
                         .child(
                             h_flex()
@@ -948,12 +954,15 @@ impl AppView {
                             .border_b_1()
                             .border_color(rgb(theme::BORDER))
                             .bg(rgb(if is_selected {
-                                theme::ACCENT_SOFT
+                                theme::PRIMARY_SOFT
                             } else if position % 2 == 1 {
                                 theme::SURFACE_SUBTLE
                             } else {
                                 theme::SURFACE
                             }))
+                            .when(is_selected, |row| {
+                                row.border_l_2().border_color(rgb(theme::CYAN))
+                            })
                             .cursor_pointer()
                             .on_click(move |_, _, app| {
                                 let _ = row_weak.update(app, |this, cx| {
@@ -1015,7 +1024,8 @@ impl AppView {
                         .horizontal_scrollbar(&self.conn_h_scroll)
                         .child(
                             v_flex()
-                                .w(px(CONN_TABLE_WIDTH))
+                                .min_w(px(CONN_TABLE_WIDTH))
+                                .w_full()
                                 .flex_shrink_0()
                                 .child(header)
                                 .child(
@@ -1042,9 +1052,9 @@ impl AppView {
         let stats = traffic_stats(&samples);
         let max_y = chart_max_y(&samples);
         let focus_border = if self.traffic_focus.is_focused(window) {
-            theme::PRIMARY
+            theme::CYAN
         } else {
-            theme::BORDER
+            theme::BORDER_STRONG
         };
         let status_text = stream_status_text(&self.traffic_display.status);
         let stream_enabled = self.snapshot.streams.traffic.enabled;
@@ -1086,13 +1096,22 @@ impl AppView {
             },
             move |_bounds, prepared, window, _app| {
                 let (up_pts, down_pts, left, top, plot_w, plot_h) = prepared;
-                for fraction in [0.0_f32, 0.5, 1.0] {
+                for fraction in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
                     let y = px(top + plot_h * fraction);
                     let mut grid = PathBuilder::stroke(px(1.));
                     grid.move_to(point(px(left), y));
                     grid.line_to(point(px(left + plot_w), y));
                     if let Ok(path) = grid.build() {
-                        window.paint_path(path, rgb(theme::BORDER));
+                        window.paint_path(path, rgba(0x38bdf81c));
+                    }
+                }
+                for col in 1..6 {
+                    let x = px(left + plot_w * (col as f32 / 6.0));
+                    let mut grid = PathBuilder::stroke(px(1.));
+                    grid.move_to(point(x, px(top)));
+                    grid.line_to(point(x, px(top + plot_h)));
+                    if let Ok(path) = grid.build() {
+                        window.paint_path(path, rgba(0x38bdf812));
                     }
                 }
                 if up_pts.len() >= 2 {
@@ -1104,9 +1123,9 @@ impl AppView {
                     area.line_to(point(px(left + plot_w), px(top + plot_h)));
                     area.close();
                     if let Ok(path) = area.build() {
-                        window.paint_path(path, rgba(0x22c55e30));
+                        window.paint_path(path, rgba(0x10b98134));
                     }
-                    let mut line = PathBuilder::stroke(px(2.));
+                    let mut line = PathBuilder::stroke(px(2.2));
                     for (i, (x, y)) in up_pts.iter().enumerate() {
                         if i == 0 {
                             line.move_to(point(px(*x), px(*y)));
@@ -1115,7 +1134,7 @@ impl AppView {
                         }
                     }
                     if let Ok(path) = line.build() {
-                        window.paint_path(path, rgb(theme::ACCENT));
+                        window.paint_path(path, rgb(theme::ACCENT_BRIGHT));
                     }
                 }
                 if down_pts.len() >= 2 {
@@ -1127,9 +1146,9 @@ impl AppView {
                     area.line_to(point(px(left + plot_w), px(top + plot_h)));
                     area.close();
                     if let Ok(path) = area.build() {
-                        window.paint_path(path, rgba(0x3b82f624));
+                        window.paint_path(path, rgba(0x06b6d438));
                     }
-                    let mut line = PathBuilder::stroke(px(2.)).dash_array(&[px(6.), px(4.)]);
+                    let mut line = PathBuilder::stroke(px(2.2)).dash_array(&[px(6.), px(4.)]);
                     for (i, (x, y)) in down_pts.iter().enumerate() {
                         if i == 0 {
                             line.move_to(point(px(*x), px(*y)));
@@ -1138,7 +1157,7 @@ impl AppView {
                         }
                     }
                     if let Ok(path) = line.build() {
-                        window.paint_path(path, rgb(0x2563eb));
+                        window.paint_path(path, rgb(theme::CYAN));
                     }
                 }
                 let marker_indices: Vec<usize> = (0..up_pts.len())
@@ -1154,11 +1173,11 @@ impl AppView {
                         square.line_to(point(px(x - s), px(y + s)));
                         square.close();
                         if let Ok(path) = square.build() {
-                            window.paint_path(path, rgb(theme::ACCENT));
+                            window.paint_path(path, rgb(theme::ACCENT_BRIGHT));
                         }
                     }
                     if let Some((x, y)) = down_pts.get(i) {
-                        let s = 4.0_f32;
+                        let s = 4.2_f32;
                         let mut diamond = PathBuilder::fill();
                         diamond.move_to(point(px(*x), px(y - s)));
                         diamond.line_to(point(px(x + s), px(*y)));
@@ -1166,7 +1185,7 @@ impl AppView {
                         diamond.line_to(point(px(x - s), px(*y)));
                         diamond.close();
                         if let Ok(path) = diamond.build() {
-                            window.paint_path(path, rgb(0x2563eb));
+                            window.paint_path(path, rgb(theme::CYAN));
                         }
                     }
                 }
@@ -1192,10 +1211,7 @@ impl AppView {
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(section_heading(
-                        "实时流量趋势（60 样本面积/折线图）",
-                        "面积 + 实线方块/虚线菱形双通道编码 · 聚焦图表后按 P 或空格暂停/恢复",
-                    ))
+                    .child(section_heading("实时流量趋势", ""))
                     .child(
                         h_flex()
                             .items_center()
@@ -1261,45 +1277,27 @@ impl AppView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(pill("↑ 上传", theme::ACCENT_SOFT, theme::ACCENT_TEXT))
+                            .child(pill("■ 上传", theme::ACCENT_SOFT, theme::ACCENT_TEXT))
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_semibold()
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_lg()
+                                    .font_bold()
+                                    .text_color(rgb(theme::ACCENT_TEXT))
                                     .child(format_rate(stats.current_up)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED_TEXT))
-                                    .child(format!("趋势 {}", stats.up_trend)),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(pill("↓ 下载", 0xdbeafe, 0x1d4ed8))
+                            .child(pill("◆ 下载", theme::CYAN_SOFT, theme::CYAN_TEXT))
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_semibold()
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_lg()
+                                    .font_bold()
+                                    .text_color(rgb(theme::CYAN_TEXT))
                                     .child(format_rate(stats.current_down)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED_TEXT))
-                                    .child(format!("趋势 {}", stats.down_trend)),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED_TEXT))
-                            .child("图例：实线 + ■ 方块 = 上传；虚线 + ◆ 菱形 = 下载"),
                     ),
             )
             .child(
@@ -1312,11 +1310,11 @@ impl AppView {
                     .aria_label(summary_text.clone())
                     .aria_keyshortcuts("P Space Control+Shift+P")
                     .w_full()
-                    .h(px(180.))
-                    .rounded_lg()
+                    .h(px(196.))
+                    .rounded_xl()
                     .border_1()
                     .border_color(rgb(focus_border))
-                    .bg(rgb(theme::SURFACE_SUBTLE))
+                    .bg(rgb(theme::LOG_BACKGROUND))
                     .on_key_down(move |event: &KeyDownEvent, _, app| {
                         let key = event.keystroke.key.to_ascii_lowercase();
                         if !event.keystroke.modifiers.control
@@ -1411,8 +1409,13 @@ impl AppView {
             } else {
                 label.to_owned()
             };
+            let cell = if i == 2 {
+                div().flex_1().min_w(px(RULE_COL_WIDTHS[i]))
+            } else {
+                div().w(px(RULE_COL_WIDTHS[i])).flex_shrink_0()
+            };
             col_header = col_header.child(
-                div().w(px(RULE_COL_WIDTHS[i])).flex_shrink_0().child(
+                cell.child(
                     Button::new(("rule-sort-header", sort as usize))
                         .ghost()
                         .small()
@@ -1452,14 +1455,23 @@ impl AppView {
             .w_full()
             .min_w_0()
             .gap_4()
-            .child(section_heading(
-                "分流规则明细",
-                format!(
-                    "当前出站模式：{} · 真实 GET /rules 数据 · 共 {} 条规则",
-                    mode_label(self.snapshot.settings.mode),
-                    rules.total_count
+            .child(
+                h_flex().w_full().items_center().justify_between().child(
+                    h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(section_heading("分流规则", ""))
+                        .child(pill(
+                            format!(
+                                "{} 条 · {}模式",
+                                rules.total_count,
+                                mode_label(self.snapshot.settings.mode)
+                            ),
+                            theme::CYAN_SOFT,
+                            theme::CYAN_TEXT,
+                        )),
                 ),
-            ))
+            )
             .child(
                 card()
                     .v_flex()
@@ -1469,26 +1481,18 @@ impl AppView {
                     .child(
                         h_flex()
                             .w_full()
-                            .items_end()
+                            .items_center()
                             .justify_between()
                             .gap_3()
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .max_w(px(460.))
-                                    .gap_1p5()
-                                    .child(label_caption(
-                                        "过滤规则（类型、匹配内容、目标策略或序号）",
-                                    ))
-                                    .child(
-                                        Input::new(&self.rule_search_input)
-                                            .id("rule-search-input")
-                                            .aria_label("过滤规则")
-                                            .accessibility_id("rule-search-input")
-                                            .cleanable(true)
-                                            .h(px(38.)),
-                                    ),
+                                div().flex_1().min_w_0().max_w(px(440.)).child(
+                                    Input::new(&self.rule_search_input)
+                                        .id("rule-search-input")
+                                        .aria_label("过滤规则")
+                                        .accessibility_id("rule-search-input")
+                                        .cleanable(true)
+                                        .h(px(36.)),
+                                ),
                             )
                             .child(
                                 Button::new("refresh-rules")
@@ -1579,6 +1583,26 @@ impl AppView {
                         continue;
                     };
                     let pos_text = format!("#{}", rule_position(rule));
+                    let (type_bg, type_fg) = if rule.rule_type.to_ascii_uppercase().contains("IP")
+                        || rule.rule_type.to_ascii_uppercase().contains("GEO")
+                    {
+                        (theme::VIOLET_SOFT, theme::VIOLET_BRIGHT)
+                    } else if rule.rule_type.eq_ignore_ascii_case("MATCH")
+                        || rule.rule_type.eq_ignore_ascii_case("FINAL")
+                    {
+                        (theme::WARNING_SOFT, theme::WARNING)
+                    } else {
+                        (theme::CYAN_SOFT, theme::CYAN_TEXT)
+                    };
+                    let (proxy_bg, proxy_fg) = if rule.proxy.eq_ignore_ascii_case("DIRECT") {
+                        (theme::ACCENT_SOFT, theme::ACCENT_TEXT)
+                    } else if rule.proxy.to_ascii_uppercase().contains("REJECT")
+                        || rule.proxy.to_ascii_uppercase().contains("DROP")
+                    {
+                        (theme::DANGER_SOFT, theme::DANGER)
+                    } else {
+                        (theme::PRIMARY_SOFT, theme::CYAN_TEXT)
+                    };
                     let aria = format!(
                         "第 {} 条规则，类型 {}，匹配内容 {}，目标策略 {}",
                         rule_position(rule),
@@ -1602,10 +1626,39 @@ impl AppView {
                             } else {
                                 theme::SURFACE
                             }))
-                            .child(cell_text(pos_text, RULE_COL_WIDTHS[0]))
-                            .child(cell_text(rule.rule_type.clone(), RULE_COL_WIDTHS[1]))
-                            .child(cell_text(rule.payload.clone(), RULE_COL_WIDTHS[2]))
-                            .child(cell_text(rule.proxy.clone(), RULE_COL_WIDTHS[3])),
+                            .child(
+                                div()
+                                    .w(px(RULE_COL_WIDTHS[0]))
+                                    .flex_shrink_0()
+                                    .pr_2()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(rgb(theme::DIM_TEXT))
+                                    .child(pos_text),
+                            )
+                            .child(
+                                div()
+                                    .w(px(RULE_COL_WIDTHS[1]))
+                                    .flex_shrink_0()
+                                    .pr_2()
+                                    .child(pill(rule.rule_type.clone(), type_bg, type_fg)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(RULE_COL_WIDTHS[2]))
+                                    .pr_3()
+                                    .text_sm()
+                                    .text_color(rgb(theme::TEXT))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(rule.payload.clone()),
+                            )
+                            .child(div().w(px(RULE_COL_WIDTHS[3])).flex_shrink_0().child(pill(
+                                rule.proxy.clone(),
+                                proxy_bg,
+                                proxy_fg,
+                            ))),
                     );
                 }
                 items
@@ -1632,7 +1685,8 @@ impl AppView {
                         .horizontal_scrollbar(&self.rule_h_scroll)
                         .child(
                             v_flex()
-                                .w(px(RULE_TABLE_WIDTH))
+                                .min_w(px(RULE_TABLE_WIDTH))
+                                .w_full()
                                 .flex_shrink_0()
                                 .child(col_header)
                                 .child(
@@ -1661,11 +1715,7 @@ impl AppView {
                 } else {
                     "界面会话事件"
                 },
-                if self.logs_view_mode == LogsViewMode::Core {
-                    "来自 /logs WebSocket · 最多保留 2000 条 · 变更推送且仅可见时更新"
-                } else {
-                    "界面自身的操作与通知记录（已脱敏）"
-                },
+                "",
             ))
             .child(
                 h_flex()
@@ -1762,23 +1812,18 @@ impl AppView {
                 .child(
                     h_flex()
                         .w_full()
-                        .items_end()
+                        .items_center()
                         .justify_between()
                         .gap_3()
                         .child(
-                            v_flex()
-                                .w(px(340.))
-                                .flex_shrink_0()
-                                .gap_1p5()
-                                .child(label_caption("搜索日志正文"))
-                                .child(
-                                    Input::new(&self.log_search_input)
-                                        .id("log-search-input")
-                                        .aria_label("搜索内核日志")
-                                        .accessibility_id("log-search-input")
-                                        .cleanable(true)
-                                        .h(px(38.)),
-                                ),
+                            div().w(px(320.)).flex_shrink_0().child(
+                                Input::new(&self.log_search_input)
+                                    .id("log-search-input")
+                                    .aria_label("搜索内核日志")
+                                    .accessibility_id("log-search-input")
+                                    .cleanable(true)
+                                    .h(px(36.)),
+                            ),
                         )
                         .child(
                             h_flex()
@@ -1964,9 +2009,9 @@ impl AppView {
                     };
                     let tag = normalize_log_level(&entry.log_type);
                     let color = match tag {
-                        "DEBUG" => 0x93c5fd,
-                        "WARN" => 0xfacc15,
-                        "ERROR" => 0xf87171,
+                        "DEBUG" => theme::CYAN_TEXT,
+                        "WARN" => theme::WARNING,
+                        "ERROR" => theme::DANGER,
                         _ => theme::ACCENT_BRIGHT,
                     };
                     let seq = format!("#{}", entry.seq);
@@ -2020,46 +2065,95 @@ impl AppView {
         root = root.child(
             v_flex()
                 .w_full()
-                .h(px(LOG_TABLE_H))
+                .h(px(LOG_TABLE_H + 34.))
                 .rounded_xl()
+                .border_1()
+                .border_color(rgb(theme::BORDER_STRONG))
                 .bg(rgb(theme::LOG_BACKGROUND))
-                .p_2()
+                .shadow_lg()
                 .overflow_hidden()
-                .on_scroll(move |_event, _, app| {
-                    let _ = weak.update(app, |this, cx| {
-                        if this.log_follow {
-                            this.log_follow = false;
-                            cx.notify();
-                        }
-                    });
-                })
-                .when(self.log_filtered_cache.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .w_full()
-                            .py_8()
-                            .text_center()
-                            .text_sm()
-                            .text_color(rgb(theme::LOG_MUTED))
-                            .child(if logs_enabled {
-                                "当前筛选条件下暂无日志；产生内核事件后会实时追加。"
-                            } else {
-                                "日志流未启动或等待内核运行。内核启动后流会自动连接，也可点击「启动流」。"
-                            }),
-                    )
-                })
-                .when(!self.log_filtered_cache.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .id("core-logs-list-container")
-                            .role(Role::List)
-                            .aria_label("实时内核日志列表，最多 2000 条")
-                            .w_full()
-                            .h_full()
-                            .overflow_hidden()
-                            .child(list),
-                    )
-                }),
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .bg(rgb(theme::SURFACE_SUBTLE))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().size_2p5().rounded_full().bg(rgb(theme::DANGER)))
+                                .child(div().size_2p5().rounded_full().bg(rgb(theme::WARNING)))
+                                .child(
+                                    div()
+                                        .size_2p5()
+                                        .rounded_full()
+                                        .bg(rgb(theme::ACCENT_BRIGHT)),
+                                )
+                                .child(
+                                    div()
+                                        .pl_2()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(rgb(theme::MUTED_TEXT))
+                                        .child("MIHOMO LIVE CONSOLE"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::DIM_TEXT))
+                                .child(format!("{} 条可见", self.log_filtered_cache.len())),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p_2()
+                        .overflow_hidden()
+                        .on_scroll(move |_event, _, app| {
+                            let _ = weak.update(app, |this, cx| {
+                                if this.log_follow {
+                                    this.log_follow = false;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .when(self.log_filtered_cache.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .py_8()
+                                    .text_center()
+                                    .text_sm()
+                                    .text_color(rgb(theme::LOG_MUTED))
+                                    .child(if logs_enabled {
+                                        "当前筛选条件下暂无日志；产生内核事件后会实时追加。"
+                                    } else {
+                                        "日志流未启动或等待内核运行。内核启动后流会自动连接，也可点击「启动流」。"
+                                    }),
+                            )
+                        })
+                        .when(!self.log_filtered_cache.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .id("core-logs-list-container")
+                                    .role(Role::List)
+                                    .aria_label("实时内核日志列表，最多 2000 条")
+                                    .w_full()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(list),
+                            )
+                        }),
+                ),
         );
 
         root.into_any_element()
@@ -2270,133 +2364,121 @@ impl AppView {
         card()
             .v_flex()
             .w_full()
-            .gap_4()
+            .gap_3p5()
             .p_5()
-            .child(section_heading(
-                "批量导入节点分享链接",
-                "支持多行粘贴 ss://、vmess://、trojan://、vless://；预览只显示协议与节点名，不显示密码、UUID 或查询令牌。",
-            ))
-            .child(
-                Textarea::new(&self.links_input)
-                    .aria_label("多行分享链接输入")
-                    .accessibility_id("share-links-textarea")
-                    .disabled(importing)
-                    .h(px(132.)),
-            )
             .child(
                 h_flex()
                     .w_full()
-                    .items_end()
+                    .items_center()
                     .justify_between()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .w(px(280.))
-                            .gap_1p5()
-                            .child(label_caption("本地配置名称（可选）"))
-                            .child(
-                                Input::new(&self.links_name_input)
-                                    .id("share-links-name-input")
-                                    .aria_label("分享链接本地配置名称")
-                                    .accessibility_id("share-links-name-input")
-                                    .disabled(importing)
-                                    .h(px(40.)),
-                            ),
-                    )
+                    .child(section_heading("批量导入节点分享链接", ""))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(theme::TEXT))
-                                            .child("导入后立即启用"),
-                                    )
-                                    .child(
-                                        Switch::new("links-activate-switch")
-                                            .checked(self.activate_links)
-                                            .small()
-                                            .color(rgb(theme::ACCENT))
-                                            .disabled(importing)
-                                            .accessibility_label("分享链接导入后立即启用")
-                                            .on_click(cx.listener(|this, checked, _, cx| {
-                                                this.activate_links = *checked;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .child("导入后立即启用"),
                             )
                             .child(
-                                Button::new("import-share-links")
-                                    .primary()
-                                    .h_10()
-                                    .px_5()
-                                    .label(if importing {
-                                        "正在导入…"
-                                    } else {
-                                        "确认导入分享链接"
-                                    })
-                                    .icon(Icon::new(IconName::Plus).size_4())
-                                    .loading(importing)
-                                    .disabled(!can_import)
-                                    .accessibility_label(format!(
-                                        "确认导入 {candidate_count} 个分享链接节点"
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_local_links(cx);
+                                Switch::new("links-activate-switch")
+                                    .checked(self.activate_links)
+                                    .small()
+                                    .color(rgb(theme::PRIMARY))
+                                    .disabled(importing)
+                                    .accessibility_label("分享链接导入后立即启用")
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.activate_links = *checked;
+                                        cx.notify();
                                     })),
                             ),
                     ),
             )
             .child(
-                v_flex()
+                Textarea::new(&self.links_input)
+                    .aria_label("多行分享链接输入")
+                    .accessibility_id("share-links-textarea")
+                    .disabled(importing)
+                    .h(px(116.)),
+            )
+            .child(
+                h_flex()
                     .w_full()
-                    .gap_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::SURFACE_SUBTLE))
-                    .p_3()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
                     .child(
-                        div()
-                            .id("share-link-preview-summary")
-                        .role(Role::Label)
-                            .aria_label(format!("分享链接预览：候选 {candidate_count} 个，跳过 {skipped_count} 行"))
-                            .text_sm()
-                            .font_medium()
-                            .text_color(rgb(theme::TEXT))
-                            .child(format!(
-                                "导入预览：候选 {candidate_count} 个节点 · 跳过 {skipped_count} 行{}",
-                                if candidate_count > 10 {
-                                    format!("（下方列出前 10 个，其余 {} 个已折叠）", candidate_count - 10)
-                                } else {
-                                    String::new()
-                                }
-                            )),
+                        div().w(px(280.)).child(
+                            Input::new(&self.links_name_input)
+                                .id("share-links-name-input")
+                                .aria_label("分享链接本地配置名称")
+                                .accessibility_id("share-links-name-input")
+                                .disabled(importing)
+                                .h(px(38.)),
+                        ),
                     )
-                    .when(!preview_items.is_empty(), |col| {
-                        col.child(h_flex().w_full().gap_2().flex_wrap().children(preview_items))
-                    })
-                    .children(skip_items.into_iter().map(|text| {
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::WARNING))
-                            .child(format!("跳过说明：{text}"))
-                            .into_any_element()
-                    }))
-                    .when(candidate_count == 0 && skipped_count == 0, |col| {
-                        col.child(
+                    .child(
+                        Button::new("import-share-links")
+                            .primary()
+                            .h_10()
+                            .px_5()
+                            .label(if importing {
+                                "正在导入…"
+                            } else {
+                                "确认导入分享链接"
+                            })
+                            .icon(Icon::new(IconName::Plus).size_4())
+                            .loading(importing)
+                            .disabled(!can_import)
+                            .accessibility_label(format!(
+                                "确认导入 {candidate_count} 个分享链接节点"
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_local_links(cx);
+                            })),
+                    ),
+            )
+            .when(candidate_count > 0 || skipped_count > 0, |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .bg(rgb(theme::SURFACE_SUBTLE))
+                        .p_3()
+                        .child(
+                            div()
+                                .id("share-link-preview-summary")
+                                .role(Role::Label)
+                                .aria_label(format!("分享链接预览：候选 {candidate_count} 个，跳过 {skipped_count} 行"))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(rgb(theme::TEXT))
+                                .child(format!(
+                                    "导入预览：候选 {candidate_count} 个节点 · 跳过 {skipped_count} 行{}",
+                                    if candidate_count > 10 {
+                                        format!("（仅展示前 10 个）")
+                                    } else {
+                                        String::new()
+                                    }
+                                )),
+                        )
+                        .when(!preview_items.is_empty(), |col| {
+                            col.child(h_flex().w_full().gap_2().flex_wrap().children(preview_items))
+                        })
+                        .children(skip_items.into_iter().map(|text| {
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::MUTED_TEXT))
-                                .child("在上方粘贴多行链接后，此处实时显示解析预览；提交后由 actor 做权威解析与候选提交。"),
-                        )
-                    }),
-            )
+                                .text_color(rgb(theme::WARNING))
+                                .child(format!("跳过：{text}"))
+                                .into_any_element()
+                        })),
+                )
+            })
             .when_some(self.links_import_summary.clone(), |col, summary| {
                 col.child(
                     div()
@@ -2832,10 +2914,7 @@ impl AppView {
             .w_full()
             .gap_3()
             .p_5()
-            .child(section_heading(
-                "自定义内核路径（普通模式高级项）",
-                "优先于内置与自动查找路径；在内核已停止或异常退出（Crashed）时可修改或重置，修改后重建内核后端。",
-            ))
+            .child(section_heading("自定义内核路径", ""))
             .child(
                 h_flex()
                     .w_full()
@@ -2859,9 +2938,7 @@ impl AppView {
                                 "应用内核路径"
                             })
                             .loading(busy)
-                            .disabled(
-                                busy || !core_path_editable(self.snapshot.core.state),
-                            )
+                            .disabled(busy || !core_path_editable(self.snapshot.core.state))
                             .accessibility_label("应用自定义内核路径")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.apply_custom_core_path(false, cx);
@@ -2874,9 +2951,7 @@ impl AppView {
                             .h_10()
                             .px_4()
                             .label("恢复默认路径")
-                            .disabled(
-                                busy || !core_path_editable(self.snapshot.core.state),
-                            )
+                            .disabled(busy || !core_path_editable(self.snapshot.core.state))
                             .accessibility_label("清除自定义内核路径恢复默认")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.apply_custom_core_path(true, cx);
@@ -2925,10 +3000,7 @@ impl AppView {
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .child(section_heading(
-                        "安装器与内核资源状态",
-                        "检查安装器同步目录、内置资源路径与 Geo 数据文件（只读检查）",
-                    ))
+                    .child(section_heading("内核与 Geo 资源状态", ""))
                     .child(
                         Button::new("refresh-resource-status")
                             .secondary()
@@ -2951,8 +3023,23 @@ impl AppView {
                 h_flex()
                     .w_full()
                     .gap_3()
-                    .child(stat_card("内核来源", status.source_label, core_detail))
-                    .child(stat_card(
+                    .child(stat_card_accent(
+                        "内核来源",
+                        status.source_label,
+                        core_detail,
+                        IconName::Cpu,
+                        if status.core_exists {
+                            theme::CYAN
+                        } else {
+                            theme::DANGER
+                        },
+                        if status.core_exists {
+                            theme::CYAN_SOFT
+                        } else {
+                            theme::DANGER_SOFT
+                        },
+                    ))
+                    .child(stat_card_accent(
                         "GeoIP 数据库",
                         if status.geodata[0].present {
                             "已就绪"
@@ -2964,8 +3051,19 @@ impl AppView {
                         } else {
                             "geoip.metadb 未找到".to_owned()
                         },
+                        IconName::Globe,
+                        if status.geodata[0].present {
+                            theme::ACCENT_BRIGHT
+                        } else {
+                            theme::WARNING
+                        },
+                        if status.geodata[0].present {
+                            theme::ACCENT_SOFT
+                        } else {
+                            theme::WARNING_SOFT
+                        },
                     ))
-                    .child(stat_card(
+                    .child(stat_card_accent(
                         "GeoSite 数据库",
                         if status.geodata[1].present {
                             "已就绪"
@@ -2976,6 +3074,17 @@ impl AppView {
                             format_bytes(status.geodata[1].bytes)
                         } else {
                             "geosite.dat 未找到".to_owned()
+                        },
+                        IconName::HardDrive,
+                        if status.geodata[1].present {
+                            theme::VIOLET_BRIGHT
+                        } else {
+                            theme::WARNING
+                        },
+                        if status.geodata[1].present {
+                            theme::VIOLET_SOFT
+                        } else {
+                            theme::WARNING_SOFT
                         },
                     )),
             )
@@ -3220,7 +3329,7 @@ impl AppView {
             .left_0()
             .size_full()
             .occlude()
-            .bg(rgba(0x0f172a80))
+            .bg(rgba(0x020617b8))
             .flex()
             .items_center()
             .justify_center()
@@ -3244,8 +3353,9 @@ impl AppView {
                     .w(px(540.))
                     .gap_4()
                     .p_6()
-                    .bg(rgb(theme::SURFACE))
-                    .border_color(rgb(theme::PRIMARY))
+                    .bg(rgb(theme::SURFACE_ELEVATED))
+                    .border_color(rgb(theme::CYAN))
+                    .shadow_lg()
                     .child(section_heading(
                         "确认导入外部订阅？",
                         "外部深链或二次实例请求不会自动下载。请核对目标主机后确认或取消。",

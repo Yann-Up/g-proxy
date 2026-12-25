@@ -1,8 +1,9 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Selectable, Sizable};
+use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::{
@@ -721,15 +722,36 @@ impl AppView {
     pub(crate) fn render_header_tun_switch(&self, cx: &mut Context<Self>) -> AnyElement {
         let presentation =
             tun::tun_status_presentation(&self.snapshot, self.local_busy.contains(TUN_BUSY_KEY));
+        let active = presentation.switch_checked;
         h_flex()
             .items_center()
             .gap_2()
-            .child(div().text_sm().text_color(rgb(theme::TEXT)).child("TUN"))
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(if active { theme::VIOLET } else { theme::BORDER }))
+            .bg(rgb(if active {
+                theme::VIOLET_SOFT
+            } else {
+                theme::SURFACE
+            }))
+            .px_3()
+            .py_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(rgb(if active {
+                        theme::VIOLET_BRIGHT
+                    } else {
+                        theme::TEXT
+                    }))
+                    .child("TUN"),
+            )
             .child(
                 Switch::new("header-tun-switch")
                     .checked(presentation.switch_checked)
                     .small()
-                    .color(rgb(theme::ACCENT))
+                    .color(rgb(theme::VIOLET))
                     .disabled(presentation.switch_disabled)
                     .tooltip("TUN 与系统代理互斥 · 快捷键 Ctrl+Shift+T")
                     .accessibility_label(&presentation.accessibility_label)
@@ -1142,15 +1164,20 @@ impl AppView {
                 .child(
                     div()
                         .w_full()
-                        .h(px(6.))
+                        .h(px(7.))
                         .rounded_full()
-                        .bg(rgb(theme::SURFACE))
+                        .bg(rgb(theme::SURFACE_SUBTLE))
+                        .overflow_hidden()
                         .child(
                             div()
                                 .h_full()
                                 .w(relative(ratio.clamp(0.05, 1.0)))
                                 .rounded_full()
-                                .bg(rgb(theme::ACCENT)),
+                                .bg(linear_gradient(
+                                    90.,
+                                    linear_color_stop(rgb(theme::CYAN), 0.),
+                                    linear_color_stop(rgb(theme::VIOLET), 1.),
+                                )),
                         ),
                 )
                 .child(live_phase)
@@ -1406,7 +1433,15 @@ impl AppView {
         let service_refresh_busy = self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY)
             || self.snapshot.service.reconnecting;
 
-        let mut card_body = card().v_flex().w_full().p_5().gap_3();
+        let service_pill = if self.snapshot.service.installed && self.snapshot.service.connected {
+            ("服务已连接", theme::ACCENT_SOFT, theme::ACCENT_TEXT)
+        } else if self.snapshot.service.installed {
+            ("服务已安装", theme::CYAN_SOFT, theme::CYAN_TEXT)
+        } else {
+            ("服务未安装", theme::SURFACE_SUBTLE, theme::DIM_TEXT)
+        };
+
+        let mut card_body = card().v_flex().w_full().px_5().py_4().gap_3();
         card_body = card_body
             .child(
                 h_flex()
@@ -1415,38 +1450,88 @@ impl AppView {
                     .justify_between()
                     .gap_4()
                     .child(
-                        v_flex()
-                            .gap_1()
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_9()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(rgb(if presentation.switch_checked {
+                                        theme::VIOLET
+                                    } else {
+                                        theme::BORDER_STRONG
+                                    }))
+                                    .bg(rgb(if presentation.switch_checked {
+                                        theme::VIOLET_SOFT
+                                    } else {
+                                        theme::SURFACE_SUBTLE
+                                    }))
+                                    .child(
+                                        Icon::new(if presentation.switch_checked {
+                                            IconName::ShieldCheck
+                                        } else {
+                                            IconName::Shield
+                                        })
+                                        .size_4()
+                                        .text_color(rgb(
+                                            if presentation.switch_checked {
+                                                theme::VIOLET_BRIGHT
+                                            } else {
+                                                theme::CYAN
+                                            },
+                                        )),
+                                    ),
+                            )
                             .child(
                                 h_flex()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_lg()
+                                            .text_sm()
                                             .font_semibold()
                                             .text_color(rgb(theme::TEXT))
-                                            .child("TUN 模式与特权服务"),
+                                            .child("TUN 模式"),
                                     )
-                                    .child(pill(presentation.badge_text, badge_bg, badge_fg)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED_TEXT))
-                                    .child(presentation.detail.clone()),
+                                    .child(pill(presentation.badge_text, badge_bg, badge_fg))
+                                    .child(pill(service_pill.0, service_pill.1, service_pill.2)),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_sm().text_color(rgb(theme::TEXT)).child("TUN"))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(if presentation.switch_checked {
+                                theme::VIOLET
+                            } else {
+                                theme::BORDER
+                            }))
+                            .bg(rgb(if presentation.switch_checked {
+                                theme::VIOLET_SOFT
+                            } else {
+                                theme::SURFACE_SUBTLE
+                            }))
+                            .px_3()
+                            .py_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(rgb(theme::TEXT))
+                                    .child("TUN"),
+                            )
                             .child(
                                 Switch::new("tun-mode-switch")
                                     .checked(presentation.switch_checked)
                                     .small()
-                                    .color(rgb(theme::ACCENT))
+                                    .color(rgb(theme::VIOLET))
                                     .disabled(presentation.switch_disabled)
                                     .tooltip(
                                         if presentation.switch_disabled
@@ -1474,68 +1559,10 @@ impl AppView {
                         .px_3()
                         .py_2()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::MUTED_TEXT))
                         .child(hint),
                 )
             })
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(rgb(theme::TEXT))
-                                    .child(format!(
-                                        "TUN 协议栈：{}",
-                                        tun::tun_stack_label(&self.snapshot.tun.stack)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED_TEXT))
-                                    .child(tun::tun_stack_description(&self.snapshot.tun.stack)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .children(TUN_STACKS.into_iter().map(|stack| {
-                                let selected = self.snapshot.tun.stack == stack;
-                                let label = match stack {
-                                    "system" => "系统 (system)".to_owned(),
-                                    "gvisor" => "gvisor".to_owned(),
-                                    _ => "混合 (mixed)".to_owned(),
-                                };
-                                let button = Button::new(("tun-stack-option", stack_id(stack)))
-                                    .small()
-                                    .h_9()
-                                    .px_3()
-                                    .label(label)
-                                    .selected(selected)
-                                    .aria_selected(selected)
-                                    .accessibility_label(format!("设置 TUN 协议栈为 {stack}"))
-                                    .accessibility_id(format!("tun-stack-{stack}"))
-                                    .loading(self.tun_stack_pending.as_deref() == Some(stack))
-                                    .disabled(stack_busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_tun_stack_selection(stack, cx)
-                                    }));
-                                if selected {
-                                    button.primary()
-                                } else {
-                                    button.secondary()
-                                }
-                            })),
-                    ),
-            )
             .child(div().w_full().h(px(1.)).bg(rgb(theme::BORDER)))
             .child(
                 h_flex()
@@ -1544,43 +1571,71 @@ impl AppView {
                     .justify_between()
                     .gap_3()
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_medium()
-                                    .text_color(rgb(theme::TEXT))
-                                    .child(tun::service_status_summary(&self.snapshot)),
+                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .child("协议栈"),
                             )
-                            .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
-                                format!(
-                                    "安装要求：{} · 当前宿主：{} · 服务 TUN 标记：{}",
-                                    tun::service_install_requirement_label(
-                                        self.snapshot.service.install_requirement
-                                    ),
-                                    tun::host_kind_label(self.snapshot.active_host),
-                                    if self.snapshot.tun.active {
-                                        "已确认"
-                                    } else {
-                                        "未确认激活"
-                                    }
-                                ),
-                            )),
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .bg(rgb(theme::SURFACE_SUBTLE))
+                                    .p_1()
+                                    .children(TUN_STACKS.into_iter().map(|stack| {
+                                        let selected = self.snapshot.tun.stack == stack;
+                                        let label = match stack {
+                                            "system" => "系统".to_owned(),
+                                            "gvisor" => "gvisor".to_owned(),
+                                            _ => "混合".to_owned(),
+                                        };
+                                        let button =
+                                            Button::new(("tun-stack-option", stack_id(stack)))
+                                                .small()
+                                                .h_7()
+                                                .px_2p5()
+                                                .label(label)
+                                                .tooltip(tun::tun_stack_description(stack))
+                                                .selected(selected)
+                                                .aria_selected(selected)
+                                                .accessibility_label(format!(
+                                                    "设置 TUN 协议栈为 {stack}"
+                                                ))
+                                                .accessibility_id(format!("tun-stack-{stack}"))
+                                                .loading(
+                                                    self.tun_stack_pending.as_deref()
+                                                        == Some(stack),
+                                                )
+                                                .disabled(stack_busy)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_tun_stack_selection(stack, cx)
+                                                }));
+                                        if selected {
+                                            button.primary()
+                                        } else {
+                                            button.ghost()
+                                        }
+                                    })),
+                            ),
                     )
                     .child(
                         h_flex()
-                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
                                 Button::new("service-refresh-btn")
-                                    .outline()
+                                    .secondary()
                                     .small()
-                                    .h_9()
-                                    .label("刷新服务状态")
+                                    .h_8()
+                                    .label("刷新服务")
+                                    .tooltip(tun::service_status_summary(&self.snapshot))
                                     .accessibility_label("刷新特权服务状态")
                                     .accessibility_id("service-refresh-btn")
                                     .disabled(service_refresh_busy)
@@ -1593,8 +1648,8 @@ impl AppView {
                                 Button::new("service-reconnect-btn")
                                     .secondary()
                                     .small()
-                                    .h_9()
-                                    .label("重连服务")
+                                    .h_8()
+                                    .label("重连")
                                     .accessibility_label("重新连接特权服务")
                                     .accessibility_id("service-reconnect-btn")
                                     .disabled(
@@ -1609,12 +1664,13 @@ impl AppView {
                                 Button::new("open-service-guide-btn")
                                     .primary()
                                     .small()
-                                    .h_9()
+                                    .h_8()
                                     .label(if !self.snapshot.service.installed {
-                                        "安装特权服务（需 UAC）…"
+                                        "安装服务…"
                                     } else {
-                                        "安装 / 修复 / 升级（需 UAC）…"
+                                        "管理服务…"
                                     })
+                                    .tooltip(tun::retry_or_return_guidance(&self.snapshot))
                                     .accessibility_label("打开特权服务安装修复升级引导（需 UAC）")
                                     .accessibility_id("open-service-guide-btn")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1631,17 +1687,10 @@ impl AppView {
                 div()
                     .text_xs()
                     .text_color(rgb(theme::WARNING))
-                    .child(format!("服务最近报告错误（供排查）：{service_err}")),
+                    .child(format!("服务错误：{service_err}")),
             );
         }
-        card_body
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(theme::MUTED_TEXT))
-                    .child(tun::retry_or_return_guidance(&self.snapshot)),
-            )
-            .into_any_element()
+        card_body.into_any_element()
     }
 
     pub(crate) fn render_settings_tun_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1679,11 +1728,11 @@ impl AppView {
             .into_any_element(),
             setting_row(
                 "TUN 模式（特权服务）",
-                format!("{}。{}", presentation.headline, presentation.detail),
+                presentation.headline,
                 Switch::new("settings-tun-switch")
                     .checked(presentation.switch_checked)
                     .small()
-                    .color(rgb(theme::ACCENT))
+                    .color(rgb(theme::VIOLET))
                     .disabled(presentation.switch_disabled)
                     .accessibility_label("切换设置页 TUN 模式")
                     .accessibility_id("settings-tun-switch")
