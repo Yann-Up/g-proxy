@@ -15,7 +15,11 @@ use service_host::setup::{
     SetupFaultPoint, SetupOptions, parse_setup_args, run_setup,
 };
 
-const TEST_SID: &str = "S-1-5-21-1000-2000-3000-1005";
+const NONEXISTENT_DOMAIN_SID: &str = "S-1-5-21-1000-2000-3000-1005";
+
+fn test_sid() -> String {
+    gpui_proxy_platform::current_user_sid().expect("resolve real current user SID for tests")
+}
 
 struct MockState {
     exists: bool,
@@ -224,7 +228,7 @@ impl Fixture {
             payload_dir: Some(self.payload_dir.clone()),
             manifest_path: None,
             core_source_dir: None,
-            authorized_user_sid: Some(TEST_SID.to_string()),
+            authorized_user_sid: Some(test_sid()),
             result_path: None,
             remove_service_data: false,
             elevate: false,
@@ -245,7 +249,7 @@ fn seed_old_target_and_scm(fx: &Fixture, scm: &MockScm, running: bool) {
         &fx.paths.settings_file,
         serde_json::to_vec_pretty(&serde_json::json!({
             "version": 1,
-            "authorized_user_sid": "S-1-5-21-9999-8888-7777-5555",
+            "authorized_user_sid": test_sid(),
             "service_version": "0.0.1-old",
             "core_sha256": sha256_file(&fx.paths.core_exe).unwrap(),
         }))
@@ -331,7 +335,7 @@ fn install_writes_pinned_hash_settings_and_starts_scm() {
     );
     assert_eq!(
         settings.get("authorized_user_sid").and_then(|v| v.as_str()),
-        Some(TEST_SID)
+        Some(test_sid().as_str())
     );
     assert_eq!(settings.get("version").and_then(|v| v.as_u64()), Some(1));
 
@@ -839,4 +843,372 @@ fn remove_service_data_lock_failures_report_nonzero_and_per_path_truth() {
         assert!(!fx.paths.runtime_dir.exists());
         assert!(!fx.paths.settings_file.exists());
     }
+}
+
+#[test]
+fn string_sid_validation_requires_sidtypeuser_and_fails_closed_on_lookup_errors() {
+    use service_host::setup::validate_user_sid;
+
+    let cur = test_sid();
+    assert_eq!(
+        validate_user_sid(&cur),
+        Ok(()),
+        "real current user SID must pass positive LookupAccountSidW validation"
+    );
+
+    let mapped_err = validate_user_sid(NONEXISTENT_DOMAIN_SID)
+        .expect_err("nonexistent domain SID must fail closed on ERROR_NONE_MAPPED");
+    assert!(
+        mapped_err.contains("LookupAccountSidW") && mapped_err.contains("1332"),
+        "error explains LookupAccountSidW ERROR_NONE_MAPPED failure: {mapped_err}"
+    );
+
+    for bad in [
+        "",
+        "   ",
+        "not-a-sid",
+        "S-1-5-21",
+        "s-1-5-21-100-200-300-1001",
+        "S-1-5-21-1000-2000-3000-99999999999999999999",
+        "S-1-5-18",
+        "S-1-5-19",
+        "S-1-5-20",
+        "S-1-5-32-544",
+        "S-1-5-32-545",
+        "S-1-1-0",
+        "S-1-5-11",
+        "S-1-5-12",
+        "S-1-5-21-1000-2000-3000-513",
+        "S-1-5-80-123456-789012-345678-901234-567890",
+        "S-1-5-21-1000-2000-3000-10999",
+        "S-1-5-21-1000-2000-3000-1005-42",
+        "S-1-5-21-1000-2000-3000",
+        "S-1-12-2-1000-2000-3000-1005",
+        "S-1-12-1-1000-2000-3000-1005",
+    ] {
+        assert!(
+            validate_user_sid(bad).is_err(),
+            "string SID must fail closed without positive SidTypeUser evidence: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn token_source_sid_contract_supports_offline_users_and_rejects_non_user_sids() {
+    use service_host::setup::{validate_token_user_sid, validate_user_sid};
+
+    let cur = test_sid();
+    assert_eq!(validate_token_user_sid(&cur), Ok(()));
+    assert!(
+        validate_token_user_sid(NONEXISTENT_DOMAIN_SID).is_ok(),
+        "token-derived offline user SID shape allowed for token sources"
+    );
+    assert!(
+        validate_user_sid(NONEXISTENT_DOMAIN_SID).is_err(),
+        "token-source trust must never extend to explicit/persisted strings"
+    );
+
+    for bad in [
+        "",
+        "not-a-sid",
+        "S-1-5-18",
+        "S-1-5-19",
+        "S-1-5-20",
+        "S-1-5-32-544",
+        "S-1-5-32-545",
+        "S-1-1-0",
+        "S-1-5-11",
+        "S-1-5-80-123456-789012-345678-901234-567890",
+        "S-1-5-21-1000-2000-3000-512",
+        "S-1-5-21-1000-2000-3000-513",
+        "S-1-5-21-1000-2000-3000-100",
+        "S-1-5-21-1000-2000-3000",
+        "S-1-5-21-1000-2000-3000-1005-42",
+        "S-1-12-2-1000-2000-3000-1005",
+    ] {
+        assert!(
+            validate_token_user_sid(bad).is_err(),
+            "token-source validator must reject non-user/well-known/group/service shape: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_args_and_run_setup_reject_non_user_or_unmapped_explicit_sids_before_changes() {
+    for bad in [
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "",
+        "garbage",
+        NONEXISTENT_DOMAIN_SID,
+        "S-1-5-21-1000-2000-3000-10999",
+        "S-1-5-21-1000-2000-3000-1005-42",
+        "S-1-12-2-1000-2000-3000-1005",
+    ] {
+        let args = vec![
+            "--install-service".to_string(),
+            "--authorized-user-sid".to_string(),
+            bad.to_string(),
+        ];
+        assert!(
+            parse_setup_args(&args).is_err(),
+            "CLI must reject non-user/unmapped explicit SID: {bad:?}"
+        );
+
+        let fx = Fixture::new();
+        let scm = MockScm::new();
+        let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        let mut opts = fx.opts(SetupAction::Install);
+        opts.authorized_user_sid = Some(bad.to_string());
+        let rep = run_setup(&opts, &ctx);
+        assert_eq!(
+            rep.exit_code,
+            EXIT_INVALID_ARGS,
+            "run_setup must reject explicit SID {bad:?} with EXIT_INVALID_ARGS: {}",
+            rep.json_compact()
+        );
+        assert!(!scm.inner.lock().unwrap().exists);
+        assert!(!fx.paths.service_exe.exists());
+        assert!(!fx.paths.settings_file.exists());
+    }
+
+    let cur = test_sid();
+    let ok_args = vec![
+        "--install-service".to_string(),
+        "--authorized-user-sid".to_string(),
+        cur,
+    ];
+    assert!(parse_setup_args(&ok_args).is_ok());
+}
+
+#[test]
+fn authorized_sid_resolution_precedence_and_source_aware_fallback_rules() {
+    use service_host::setup::{resolve_authorized_sid_from_sources, validate_token_user_sid};
+    use std::cell::Cell;
+
+    let real_user_sid = test_sid();
+    let explorer_token_sid = "S-1-5-21-1000-2000-3000-3001";
+    let fallback_token_sid = "S-1-5-21-1000-2000-3000-3002";
+    assert_eq!(validate_token_user_sid(explorer_token_sid), Ok(()));
+    assert_eq!(validate_token_user_sid(fallback_token_sid), Ok(()));
+
+    for action in [
+        SetupAction::Install,
+        SetupAction::Repair,
+        SetupAction::Upgrade,
+    ] {
+        let mut opts = SetupOptions {
+            action,
+            payload_dir: None,
+            manifest_path: None,
+            core_source_dir: None,
+            authorized_user_sid: Some(real_user_sid.clone()),
+            result_path: None,
+            remove_service_data: false,
+            elevate: false,
+            stop_timeout_sec: 5,
+            start_timeout_sec: 5,
+            delete_timeout_sec: 5,
+        };
+
+        let calls = Cell::new(0usize);
+        let got = resolve_authorized_sid_from_sources(
+            &opts,
+            || {
+                calls.set(calls.get() + 1);
+                Some(real_user_sid.clone())
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Some(explorer_token_sid.to_string())
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Ok(fallback_token_sid.to_string())
+            },
+        )
+        .expect("explicit real user SID resolves");
+        assert_eq!(got, real_user_sid);
+        assert_eq!(
+            calls.get(),
+            0,
+            "explicit SID short-circuits all other sources"
+        );
+
+        for bad_explicit in [
+            "S-1-5-32-544".to_string(),
+            NONEXISTENT_DOMAIN_SID.to_string(),
+            "S-1-5-21-1000-2000-3000-1005-42".to_string(),
+            "S-1-12-2-1000-2000-3000-1005".to_string(),
+        ] {
+            opts.authorized_user_sid = Some(bad_explicit.clone());
+            let fallback_calls = Cell::new(0usize);
+            let bad_explicit_res = resolve_authorized_sid_from_sources(
+                &opts,
+                || {
+                    fallback_calls.set(fallback_calls.get() + 1);
+                    Some(real_user_sid.clone())
+                },
+                || {
+                    fallback_calls.set(fallback_calls.get() + 1);
+                    Some(explorer_token_sid.to_string())
+                },
+                || {
+                    fallback_calls.set(fallback_calls.get() + 1);
+                    Ok(real_user_sid.clone())
+                },
+            );
+            assert!(
+                bad_explicit_res.is_err(),
+                "invalid explicit string {bad_explicit} must fail without borrowing token/explorer trust"
+            );
+            assert_eq!(fallback_calls.get(), 0);
+        }
+
+        for persisted in [None, Some(real_user_sid.clone())] {
+            opts.authorized_user_sid = None;
+            opts.action = SetupAction::Install;
+            let got_new_install = resolve_authorized_sid_from_sources(
+                &opts,
+                || persisted.clone(),
+                || Some(explorer_token_sid.to_string()),
+                || Ok(fallback_token_sid.to_string()),
+            )
+            .expect("install resolves explorer token owner SID");
+            assert_eq!(
+                got_new_install, explorer_token_sid,
+                "fresh Install ignores persisted SID and prefers active console explorer owner"
+            );
+        }
+
+        opts.action = SetupAction::Repair;
+        let persisted_calls = Cell::new(0usize);
+        let got_repair = resolve_authorized_sid_from_sources(
+            &opts,
+            || {
+                persisted_calls.set(persisted_calls.get() + 1);
+                Some(real_user_sid.clone())
+            },
+            || Some(explorer_token_sid.to_string()),
+            || Ok(fallback_token_sid.to_string()),
+        )
+        .expect("repair resolves persisted SID");
+        assert_eq!(
+            got_repair, real_user_sid,
+            "verified persisted SID keeps precedence over explorer/current for repair/upgrade"
+        );
+        assert_eq!(persisted_calls.get(), 1);
+
+        opts.action = SetupAction::Upgrade;
+        assert_eq!(
+            resolve_authorized_sid_from_sources(
+                &opts,
+                || Some(real_user_sid.clone()),
+                || Some(explorer_token_sid.to_string()),
+                || Ok(fallback_token_sid.to_string()),
+            )
+            .unwrap(),
+            real_user_sid
+        );
+
+        opts.action = SetupAction::Repair;
+        for bad_persisted in ["S-1-5-18".to_string(), NONEXISTENT_DOMAIN_SID.to_string()] {
+            let explorer_calls = Cell::new(0usize);
+            let got_skipped_bad = resolve_authorized_sid_from_sources(
+                &opts,
+                || Some(bad_persisted.clone()),
+                || {
+                    explorer_calls.set(explorer_calls.get() + 1);
+                    Some(explorer_token_sid.to_string())
+                },
+                || Ok(fallback_token_sid.to_string()),
+            )
+            .expect("non-user/unmapped persisted string skipped in favor of token user SID");
+            assert_eq!(got_skipped_bad, explorer_token_sid);
+            assert_eq!(explorer_calls.get(), 1);
+        }
+    }
+
+    let install_opts = SetupOptions {
+        action: SetupAction::Install,
+        payload_dir: None,
+        manifest_path: None,
+        core_source_dir: None,
+        authorized_user_sid: None,
+        result_path: None,
+        remove_service_data: false,
+        elevate: false,
+        stop_timeout_sec: 5,
+        start_timeout_sec: 5,
+        delete_timeout_sec: 5,
+    };
+
+    assert_eq!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || None,
+            || Ok(real_user_sid.clone()),
+        )
+        .unwrap(),
+        real_user_sid,
+        "falls back to current_user_sid token when explorer owner is unavailable"
+    );
+
+    assert_eq!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || Some("S-1-5-32-544".to_string()),
+            || Ok(real_user_sid.clone()),
+        )
+        .unwrap(),
+        real_user_sid,
+        "group SID from explorer token source is rejected and current user token SID is used"
+    );
+
+    assert_eq!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || None,
+            || Ok(explorer_token_sid.to_string()),
+        )
+        .unwrap(),
+        explorer_token_sid,
+        "offline user-shaped current token SID is accepted for token-source fallback"
+    );
+
+    assert!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || None,
+            || Err("simulated token query failure".to_string()),
+        )
+        .is_err(),
+        "current_user_sid failure must return Err honestly"
+    );
+
+    assert!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || None,
+            || Ok("S-1-5-18".to_string()),
+        )
+        .is_err(),
+        "SYSTEM current token SID is rejected rather than written to settings"
+    );
+
+    assert!(
+        resolve_authorized_sid_from_sources(
+            &install_opts,
+            || None,
+            || None,
+            || Ok("S-1-5-21-1000-2000-3000-1005-42".to_string()),
+        )
+        .is_err(),
+        "extra-subauthority current token SID is rejected"
+    );
 }

@@ -9,13 +9,16 @@ QueryService performs a read-only SCM query for gpui-proxy-service (via QuerySer
   exit 4 = service binary path resolves under InstallDir/CoreDir (unsafe user-writable location).
 
 InvokeServiceSetup optionally launches an elevated install/upgrade verb for NSIS opt-in setup.
+It resolves the pre-elevation user's SID first and passes --authorized-user-sid <SID> with
+CommandLineToArgvW-safe quoting so an Over-The-Shoulder (OTS) admin logon never replaces the user.
 InvokeUninstall launches sibling gpui-proxy-service-setup.exe --uninstall-service via
 Start-Process -Verb RunAs -Wait and verifies both the child exit code and actual SCM removal:
   exit 0    = child exited 0 AND service confirmed absent in SCM
   exit 1223 = UAC elevation cancelled (distinct; service still installed, NOT a complete uninstall)
   exit 25   = elevation launch failed for another reason
   exit 26   = elevated process ran but failed or service is still present in SCM
-  exit 64   = invalid installer path (no UAC prompt was invoked)
+  exit 27   = pre-elevation user SID could not be resolved (no UAC prompt was invoked)
+  exit 64   = invalid installer path or test-only parameter outside -TestMode (no UAC prompt was invoked)
 
 Never deletes files itself and never claims a complete uninstall when the service remains installed.
 #>
@@ -31,7 +34,8 @@ param(
     [ValidateRange(0, 65535)][int]$SimulatedChildExit = 0,
     [ValidateSet('', 'true', 'false')][string]$SimulatedServiceAfter = '',
     [string]$SimulatedBinaryPath = $null,
-    [switch]$SimulatedConfigQueryFail
+    [switch]$SimulatedConfigQueryFail,
+    [string]$SimulatedUserSid = $null
 )
 
 $ErrorActionPreference = 'Stop'
@@ -214,6 +218,48 @@ function Test-UacCancelException($ErrorRecord) {
     return $false
 }
 
+function Format-WindowsQuotedArg([string]$Value) {
+    if ($null -eq $Value) { return '""' }
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $ch = $Value[$i]
+        if ($ch -eq '\') {
+            $backslashes++
+            continue
+        }
+        if ($ch -eq '"') {
+            [void]$sb.Append(('\' * ($backslashes * 2 + 1)))
+            [void]$sb.Append('"')
+        } else {
+            if ($backslashes -gt 0) { [void]$sb.Append(('\' * $backslashes)) }
+            [void]$sb.Append($ch)
+        }
+        $backslashes = 0
+    }
+    if ($backslashes -gt 0) { [void]$sb.Append(('\' * ($backslashes * 2))) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Format-WindowsArgLine([string[]]$ArgumentList) {
+    return (($ArgumentList | ForEach-Object { Format-WindowsQuotedArg ([string]$_) }) -join ' ')
+}
+
+function Get-PreElevationUserSid {
+    try {
+        $raw = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+        $sidObj = New-Object System.Security.Principal.SecurityIdentifier($raw)
+        if ($null -eq $sidObj -or [string]::IsNullOrWhiteSpace($sidObj.Value)) { return $null }
+        return [string]$sidObj.Value
+    } catch {
+        return $null
+    }
+}
+
 function Test-PathUnderDirectory([string]$Candidate, [string]$Root) {
     if ([string]::IsNullOrWhiteSpace($Candidate) -or [string]::IsNullOrWhiteSpace($Root)) { return $false }
     try {
@@ -224,7 +270,7 @@ function Test-PathUnderDirectory([string]$Candidate, [string]$Root) {
     } catch { return $false }
 }
 
-if (-not $TestMode -and ($SimulatedLaunchError -ne 0 -or $SimulatedChildExit -ne 0 -or $SimulatedServiceAfter -ne '' -or $SimulatedConfigQueryFail -or $PSBoundParameters.ContainsKey('SimulatedBinaryPath'))) {
+if (-not $TestMode -and ($SimulatedLaunchError -ne 0 -or $SimulatedChildExit -ne 0 -or $SimulatedServiceAfter -ne '' -or $SimulatedConfigQueryFail -or $PSBoundParameters.ContainsKey('SimulatedBinaryPath') -or $PSBoundParameters.ContainsKey('SimulatedUserSid'))) {
     [Console]::Error.WriteLine('Simulated parameters are only valid in -TestMode.')
     exit 64
 }
@@ -255,6 +301,19 @@ if ($Action -eq 'QueryService') {
 }
 
 if ($Action -eq 'InvokeServiceSetup') {
+    $userSid = Get-PreElevationUserSid
+    if ($TestMode -and $PSBoundParameters.ContainsKey('SimulatedUserSid')) {
+        $userSid = $SimulatedUserSid
+    }
+    if ([string]::IsNullOrWhiteSpace($userSid)) {
+        [Console]::Error.WriteLine('PRE_ELEVATION_SID_RESOLVE_FAILED refusing to launch service setup without --authorized-user-sid.')
+        exit 27
+    }
+    $verbFlag = if ($ServiceVerb -eq 'install') { '--install-service' } else { '--upgrade-service' }
+    $setupArgLine = Format-WindowsArgLine @($verbFlag, '--authorized-user-sid', $userSid)
+    if ($TestMode) {
+        [Console]::Out.WriteLine("SERVICE_SETUP_PLAN verb=$verbFlag userSid=$userSid argsLine=$setupArgLine")
+    }
     if (-not $TestMode) {
         if ([string]::IsNullOrWhiteSpace($InstallerPath) -or -not [IO.Path]::IsPathRooted($InstallerPath)) {
             [Console]::Error.WriteLine('InstallerPath must be an absolute path to gpui-proxy-service-setup.exe.')
@@ -273,8 +332,7 @@ if ($Action -eq 'InvokeServiceSetup') {
             if ($SimulatedLaunchError -ne 0) { throw (New-Object System.ComponentModel.Win32Exception($SimulatedLaunchError)) }
             $childExit = $SimulatedChildExit
         } else {
-            $verbFlag = if ($ServiceVerb -eq 'install') { '--install-service' } else { '--upgrade-service' }
-            $p = Start-Process -FilePath $full -ArgumentList @($verbFlag) -Verb RunAs -Wait -PassThru -ErrorAction Stop
+            $p = Start-Process -FilePath $full -ArgumentList $setupArgLine -Verb RunAs -Wait -PassThru -ErrorAction Stop
             $childExit = [int]$p.ExitCode
         }
     } catch {

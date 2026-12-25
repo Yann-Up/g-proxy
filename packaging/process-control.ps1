@@ -96,7 +96,7 @@ function Get-NormalizedRootList([string[]]$Paths) {
 
 function Get-PreviousInstallDirFromRegistry {
     try {
-        $val = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\gpui-proxy\InstallDir', '', $null)
+        $val = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\gpui-proxy', 'InstallDir', $null)
         if ($val -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$val)) { return [string]$val }
     } catch { }
     return ''

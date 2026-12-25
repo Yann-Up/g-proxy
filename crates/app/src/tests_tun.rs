@@ -239,12 +239,21 @@ fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
         ElevatedServiceAction::Install,
         Some("C:\\Program Files\\gpui-proxy\\gpui-proxy-service-setup.exe".into()),
         None,
-    );
+    )
+    .expect("build elevation request with resolved current user SID");
     assert_eq!(
         req.exe,
         PathBuf::from("C:\\Program Files\\gpui-proxy\\gpui-proxy-service-setup.exe")
     );
-    assert_eq!(req.args, vec!["--install-service".to_owned()]);
+    let current_sid = gpui_proxy_platform::current_user_sid().expect("current user sid");
+    assert_eq!(
+        req.args,
+        vec![
+            "--install-service".to_owned(),
+            "--authorized-user-sid".to_owned(),
+            current_sid,
+        ]
+    );
     let ctx = empty_maintenance_context();
 
     let r1 = launcher.run(&req);
@@ -548,6 +557,76 @@ fn nonzero_exit_and_unchanged_upgrade_never_report_false_success() {
 }
 
 #[test]
+fn ots_elevation_request_passes_current_user_sid_and_fails_honestly_without_sid() {
+    let current_sid =
+        gpui_proxy_platform::current_user_sid().expect("resolve current non-elevated user SID");
+    assert!(current_sid.starts_with("S-1-5-"));
+    assert_ne!(
+        current_sid, "S-1-5-18",
+        "never substitute SYSTEM/elevated admin"
+    );
+
+    for action in ElevatedServiceAction::ALL {
+        let req = tun::build_service_elevation_request(
+            action,
+            Some(r"C:\Install Dir With Space\gpui-proxy-service-setup.exe".into()),
+            None,
+        )
+        .expect("build OTS elevation request");
+        assert_eq!(
+            req.args,
+            vec![
+                action.verb_arg().to_owned(),
+                "--authorized-user-sid".to_owned(),
+                current_sid.clone(),
+            ]
+        );
+        let quoted =
+            gpui_proxy_platform::privilege::quote_windows_args(req.args.iter().map(String::as_str))
+                .expect("quote elevation args");
+        assert_eq!(
+            quoted,
+            format!("{} --authorized-user-sid {current_sid}", action.verb_arg())
+        );
+
+        let explicit_sid = "S-1-5-21-1000-2000-3000-1005";
+        let explicit_req = tun::build_service_elevation_request_with_sid(
+            action,
+            None,
+            Some(Path::new(r"D:\Apps\gpui-proxy\gpui-proxy.exe")),
+            explicit_sid,
+        )
+        .expect("build request with explicit pre-elevation SID");
+        assert_eq!(
+            explicit_req.args,
+            vec![
+                action.verb_arg().to_owned(),
+                "--authorized-user-sid".to_owned(),
+                explicit_sid.to_owned(),
+            ]
+        );
+
+        for bad_sid in ["", "   ", "not-a-sid", "S-1-5-21-x"] {
+            assert!(
+                tun::build_service_elevation_request_with_sid(action, None, None, bad_sid).is_err(),
+                "malformed SID must fail before launching: {bad_sid:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_core_paths_have_no_hardcoded_developer_fallbacks() {
+    let source = include_str!("tests_tun.rs");
+    assert!(
+        !source.contains(concat!(r"D:\Work", r"\g-proxy")),
+        "tests_tun.rs must not embed developer machine absolute paths"
+    );
+    assert!(source.contains("GPUI_PROXY_TEST_CORE"));
+    assert!(source.contains("GPUI_PROXY_TEST_CORE_PATH"));
+}
+
+#[test]
 fn installer_resolution_and_validation_boundaries() {
     let cwd = PathBuf::from("D:\\Tools\\app\\gpui-proxy.exe");
     assert_eq!(
@@ -571,19 +650,25 @@ fn installer_resolution_and_validation_boundaries() {
         "--upgrade-service"
     );
     assert!(matches!(
-        WindowsElevationLauncher.run(&tun::build_service_elevation_request(
-            ElevatedServiceAction::Repair,
-            Some("relative-setup.exe".into()),
-            None,
-        )),
+        WindowsElevationLauncher.run(
+            &tun::build_service_elevation_request(
+                ElevatedServiceAction::Repair,
+                Some("relative-setup.exe".into()),
+                None,
+            )
+            .expect("build repair elevation request"),
+        ),
         Err(ElevationError::InvalidTarget(_))
     ));
     assert!(matches!(
-        WindowsElevationLauncher.run(&tun::build_service_elevation_request(
-            ElevatedServiceAction::Upgrade,
-            Some(r"D:\nonexistent-m24-test-dir\missing-setup.exe".into()),
-            None,
-        )),
+        WindowsElevationLauncher.run(
+            &tun::build_service_elevation_request(
+                ElevatedServiceAction::Upgrade,
+                Some(r"D:\nonexistent-m24-test-dir\missing-setup.exe".into()),
+                None,
+            )
+            .expect("build upgrade elevation request"),
+        ),
         Err(ElevationError::InvalidTarget(_))
     ));
 }
@@ -1102,34 +1187,31 @@ fn unreachable_service_switch_failure_stays_persistent_until_safe_return_or_dism
 
 fn find_console_service_exe() -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_SERVICE").map(PathBuf::from) {
+    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_SERVICE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         candidates.push(p);
     }
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/gpui-proxy-service.exe"),
     );
-    candidates.push(PathBuf::from(
-        r"D:\Work\g-proxy\target\debug\gpui-proxy-service.exe",
-    ));
     candidates.into_iter().find(|p| p.exists())
 }
 
 fn find_mihomo_exe() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
-        if let Some(p) = std::env::var_os(var).map(PathBuf::from) {
+        if let Some(p) = std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             candidates.push(p);
         }
     }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("workspace root")
-            .join("resources/core/mihomo.exe"),
-    );
-    candidates.push(PathBuf::from(r"D:\Work\g-proxy\resources\core\mihomo.exe"));
-    candidates.into_iter().find(|p| p.exists())
+    candidates
+        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe"));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 #[test]
