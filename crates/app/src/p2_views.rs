@@ -64,7 +64,7 @@ fn cell_text(text: String, width: f32) -> Div {
         .flex_shrink_0()
         .pr_2()
         .text_sm()
-        .text_color(rgb(theme::TEXT))
+        .text_color(rgb(theme::colors().text))
         .whitespace_nowrap()
         .text_ellipsis()
         .child(text)
@@ -77,7 +77,7 @@ fn header_cell(label: String, width: f32) -> Div {
         .pr_2()
         .text_xs()
         .font_semibold()
-        .text_color(rgb(theme::MUTED_TEXT))
+        .text_color(rgb(theme::colors().muted_text))
         .whitespace_nowrap()
         .child(label)
 }
@@ -513,8 +513,8 @@ impl AppView {
                         format_rate(stats.avg_up)
                     ),
                     IconName::ArrowUp,
-                    theme::ACCENT_BRIGHT,
-                    theme::ACCENT_SOFT,
+                    theme::colors().accent_bright,
+                    theme::colors().accent_soft,
                 ))
                 .child(stat_card_accent(
                     "当前下载速率 ↓",
@@ -525,16 +525,16 @@ impl AppView {
                         format_rate(stats.avg_down)
                     ),
                     IconName::ArrowDown,
-                    theme::CYAN,
-                    theme::CYAN_SOFT,
+                    theme::colors().cyan,
+                    theme::colors().cyan_soft,
                 ))
                 .child(stat_card_accent(
                     "活动连接数",
                     conns.total_count.to_string(),
                     format!("已加载 {loaded} 条 · 筛选后 {filtered} 条"),
                     IconName::Activity,
-                    theme::VIOLET_BRIGHT,
-                    theme::VIOLET_SOFT,
+                    theme::colors().violet_bright,
+                    theme::colors().violet_soft,
                 ))
                 .child(stat_card_accent(
                     "连接累计流量",
@@ -545,8 +545,8 @@ impl AppView {
                         format_bytes(conns.download_total)
                     ),
                     IconName::Gauge,
-                    theme::WARNING,
-                    theme::WARNING_SOFT,
+                    theme::colors().warning,
+                    theme::colors().warning_soft,
                 )),
         );
 
@@ -646,26 +646,29 @@ impl AppView {
                                 .child(pill(
                                     polling_label,
                                     if self.snapshot.visibility.connection_polling {
-                                        theme::ACCENT_SOFT
+                                        theme::colors().accent_soft
                                     } else {
-                                        theme::HOVER
+                                        theme::colors().hover
                                     },
                                     if self.snapshot.visibility.connection_polling {
-                                        theme::ACCENT_TEXT
+                                        theme::colors().accent_text
                                     } else {
-                                        theme::MUTED_TEXT
+                                        theme::colors().muted_text
                                     },
                                 ))
-                                .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
-                                    if self.window_visible {
-                                        format!(
-                                            "窗口可见 · 显示 {} / {} 个匹配项",
-                                            filtered, loaded
-                                        )
-                                    } else {
-                                        format!("窗口隐藏 · 已停止轮询 · 显示 {filtered} 项")
-                                    },
-                                )),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::colors().muted_text))
+                                        .child(if self.window_visible {
+                                            format!(
+                                                "窗口可见 · 显示 {} / {} 个匹配项",
+                                                filtered, loaded
+                                            )
+                                        } else {
+                                            format!("窗口隐藏 · 已停止轮询 · 显示 {filtered} 项")
+                                        }),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -710,11 +713,11 @@ impl AppView {
                         div()
                             .w_full()
                             .rounded_lg()
-                            .bg(rgb(theme::DANGER_SOFT))
+                            .bg(rgb(theme::colors().danger_soft))
                             .px_3()
                             .py_2()
                             .text_xs()
-                            .text_color(rgb(theme::DANGER))
+                            .text_color(rgb(theme::colors().danger))
                             .child(format!("控制器连接查询提示：{err}")),
                     )
                 })
@@ -722,7 +725,7 @@ impl AppView {
                     col.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::WARNING))
+                            .text_color(rgb(theme::colors().warning))
                             .child(format!(
                                 "连接快照已按上限截断，仅展示前 {} 条（总计 {} 条）",
                                 loaded, conns.total_count
@@ -763,14 +766,14 @@ impl AppView {
                     .justify_between()
                     .px_4()
                     .py_3()
-                    .bg(rgb(theme::WARNING_SOFT))
+                    .bg(rgb(theme::colors().warning_soft))
                     .border_b_1()
-                    .border_color(rgb(theme::WARNING))
+                    .border_color(rgb(theme::colors().warning))
                     .child(
                         div()
                             .text_sm()
                             .font_medium()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::colors().text))
                             .child(prompt_text),
                     )
                     .child(
@@ -831,9 +834,9 @@ impl AppView {
             .items_center()
             .h(px(38.))
             .px_3()
-            .bg(rgb(theme::SURFACE_SUBTLE))
+            .bg(rgb(theme::colors().surface_subtle))
             .border_b_1()
-            .border_color(rgb(theme::BORDER));
+            .border_color(rgb(theme::colors().border));
         let sort_cols: [(ConnectionSort, &str); 7] = [
             (ConnectionSort::Target, "目标地址"),
             (ConnectionSort::Network, "网络"),
@@ -878,7 +881,7 @@ impl AppView {
                     .justify_center()
                     .px_6()
                     .text_sm()
-                    .text_color(rgb(theme::MUTED_TEXT))
+                    .text_color(rgb(theme::colors().muted_text))
                     .child(empty_text),
             );
             return card_el.into_any_element();
@@ -952,16 +955,16 @@ impl AppView {
                             .px_3()
                             .items_center()
                             .border_b_1()
-                            .border_color(rgb(theme::BORDER))
+                            .border_color(rgb(theme::colors().border))
                             .bg(rgb(if is_selected {
-                                theme::PRIMARY_SOFT
+                                theme::colors().primary_soft
                             } else if position % 2 == 1 {
-                                theme::SURFACE_SUBTLE
+                                theme::colors().surface_subtle
                             } else {
-                                theme::SURFACE
+                                theme::colors().surface
                             }))
                             .when(is_selected, |row| {
-                                row.border_l_2().border_color(rgb(theme::CYAN))
+                                row.border_l_2().border_color(rgb(theme::colors().cyan))
                             })
                             .cursor_pointer()
                             .on_click(move |_, _, app| {
@@ -1052,9 +1055,9 @@ impl AppView {
         let stats = traffic_stats(&samples);
         let max_y = chart_max_y(&samples);
         let focus_border = if self.traffic_focus.is_focused(window) {
-            theme::CYAN
+            theme::colors().cyan
         } else {
-            theme::BORDER_STRONG
+            theme::colors().border_strong
         };
         let status_text = stream_status_text(&self.traffic_display.status);
         let stream_enabled = self.snapshot.streams.traffic.enabled;
@@ -1102,7 +1105,7 @@ impl AppView {
                     grid.move_to(point(px(left), y));
                     grid.line_to(point(px(left + plot_w), y));
                     if let Ok(path) = grid.build() {
-                        window.paint_path(path, rgba(0x38bdf81c));
+                        window.paint_path(path, rgba(theme::colors().traffic_fill_primary));
                     }
                 }
                 for col in 1..6 {
@@ -1111,7 +1114,7 @@ impl AppView {
                     grid.move_to(point(x, px(top)));
                     grid.line_to(point(x, px(top + plot_h)));
                     if let Ok(path) = grid.build() {
-                        window.paint_path(path, rgba(0x38bdf812));
+                        window.paint_path(path, rgba(theme::colors().traffic_fill_secondary));
                     }
                 }
                 if up_pts.len() >= 2 {
@@ -1123,7 +1126,7 @@ impl AppView {
                     area.line_to(point(px(left + plot_w), px(top + plot_h)));
                     area.close();
                     if let Ok(path) = area.build() {
-                        window.paint_path(path, rgba(0x10b98134));
+                        window.paint_path(path, rgba(theme::colors().traffic_fill_accent));
                     }
                     let mut line = PathBuilder::stroke(px(2.2));
                     for (i, (x, y)) in up_pts.iter().enumerate() {
@@ -1134,7 +1137,7 @@ impl AppView {
                         }
                     }
                     if let Ok(path) = line.build() {
-                        window.paint_path(path, rgb(theme::ACCENT_BRIGHT));
+                        window.paint_path(path, rgb(theme::colors().accent_bright));
                     }
                 }
                 if down_pts.len() >= 2 {
@@ -1146,7 +1149,7 @@ impl AppView {
                     area.line_to(point(px(left + plot_w), px(top + plot_h)));
                     area.close();
                     if let Ok(path) = area.build() {
-                        window.paint_path(path, rgba(0x06b6d438));
+                        window.paint_path(path, rgba(theme::colors().traffic_fill_cyan));
                     }
                     let mut line = PathBuilder::stroke(px(2.2)).dash_array(&[px(6.), px(4.)]);
                     for (i, (x, y)) in down_pts.iter().enumerate() {
@@ -1157,7 +1160,7 @@ impl AppView {
                         }
                     }
                     if let Ok(path) = line.build() {
-                        window.paint_path(path, rgb(theme::CYAN));
+                        window.paint_path(path, rgb(theme::colors().cyan));
                     }
                 }
                 let marker_indices: Vec<usize> = (0..up_pts.len())
@@ -1173,7 +1176,7 @@ impl AppView {
                         square.line_to(point(px(x - s), px(y + s)));
                         square.close();
                         if let Ok(path) = square.build() {
-                            window.paint_path(path, rgb(theme::ACCENT_BRIGHT));
+                            window.paint_path(path, rgb(theme::colors().accent_bright));
                         }
                     }
                     if let Some((x, y)) = down_pts.get(i) {
@@ -1185,7 +1188,7 @@ impl AppView {
                         diamond.line_to(point(px(x - s), px(*y)));
                         diamond.close();
                         if let Ok(path) = diamond.build() {
-                            window.paint_path(path, rgb(theme::CYAN));
+                            window.paint_path(path, rgb(theme::colors().cyan));
                         }
                     }
                 }
@@ -1222,17 +1225,17 @@ impl AppView {
                                     self.traffic_display.status,
                                     StreamConnectionStatus::Connected
                                 ) {
-                                    theme::ACCENT_SOFT
+                                    theme::colors().accent_soft
                                 } else {
-                                    theme::HOVER
+                                    theme::colors().hover
                                 },
                                 if matches!(
                                     self.traffic_display.status,
                                     StreamConnectionStatus::Connected
                                 ) {
-                                    theme::ACCENT_TEXT
+                                    theme::colors().accent_text
                                 } else {
-                                    theme::MUTED_TEXT
+                                    theme::colors().muted_text
                                 },
                             ))
                             .child(
@@ -1277,12 +1280,16 @@ impl AppView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(pill("■ 上传", theme::ACCENT_SOFT, theme::ACCENT_TEXT))
+                            .child(pill(
+                                "■ 上传",
+                                theme::colors().accent_soft,
+                                theme::colors().accent_text,
+                            ))
                             .child(
                                 div()
                                     .text_lg()
                                     .font_bold()
-                                    .text_color(rgb(theme::ACCENT_TEXT))
+                                    .text_color(rgb(theme::colors().accent_text))
                                     .child(format_rate(stats.current_up)),
                             ),
                     )
@@ -1290,12 +1297,16 @@ impl AppView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(pill("◆ 下载", theme::CYAN_SOFT, theme::CYAN_TEXT))
+                            .child(pill(
+                                "◆ 下载",
+                                theme::colors().cyan_soft,
+                                theme::colors().cyan_text,
+                            ))
                             .child(
                                 div()
                                     .text_lg()
                                     .font_bold()
-                                    .text_color(rgb(theme::CYAN_TEXT))
+                                    .text_color(rgb(theme::colors().cyan_text))
                                     .child(format_rate(stats.current_down)),
                             ),
                     ),
@@ -1314,7 +1325,7 @@ impl AppView {
                     .rounded_xl()
                     .border_1()
                     .border_color(rgb(focus_border))
-                    .bg(rgb(theme::LOG_BACKGROUND))
+                    .bg(rgb(theme::colors().log_background))
                     .on_key_down(move |event: &KeyDownEvent, _, app| {
                         let key = event.keystroke.key.to_ascii_lowercase();
                         if !event.keystroke.modifiers.control
@@ -1333,7 +1344,7 @@ impl AppView {
                     .aria_label(summary_text)
                     .w_full()
                     .text_xs()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::colors().text))
                     .child(format!(
                         "{} · 样本 {}/{} · 10点均值 ↑ {} / ↓ {} · 峰值 ↑ {} / ↓ {}",
                         if self.traffic_paused {
@@ -1400,9 +1411,9 @@ impl AppView {
             .items_center()
             .h(px(38.))
             .px_4()
-            .bg(rgb(theme::SURFACE_SUBTLE))
+            .bg(rgb(theme::colors().surface_subtle))
             .border_b_1()
-            .border_color(rgb(theme::BORDER));
+            .border_color(rgb(theme::colors().border));
         for (i, (sort, label)) in sort_cols.into_iter().enumerate() {
             let text = if self.rule_sort == sort {
                 format!("{label} {}", if self.rule_sort_asc { "↑" } else { "↓" })
@@ -1467,8 +1478,8 @@ impl AppView {
                                 rules.total_count,
                                 mode_label(self.snapshot.settings.mode)
                             ),
-                            theme::CYAN_SOFT,
-                            theme::CYAN_TEXT,
+                            theme::colors().cyan_soft,
+                            theme::colors().cyan_text,
                         )),
                 ),
             )
@@ -1519,15 +1530,21 @@ impl AppView {
                             .justify_between()
                             .gap_3()
                             .child(sort_bar)
-                            .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
-                                format!("显示 {filtered} / {} 条匹配规则", rules.rules.len()),
-                            )),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child(format!(
+                                        "显示 {filtered} / {} 条匹配规则",
+                                        rules.rules.len()
+                                    )),
+                            ),
                     )
                     .when(rules.truncated, |col| {
                         col.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::WARNING))
+                                .text_color(rgb(theme::colors().warning))
                                 .child(format!("规则快照已截断至前 {} 条", rules.rules.len())),
                         )
                     })
@@ -1535,11 +1552,11 @@ impl AppView {
                         col.child(
                             div()
                                 .rounded_lg()
-                                .bg(rgb(theme::DANGER_SOFT))
+                                .bg(rgb(theme::colors().danger_soft))
                                 .px_3()
                                 .py_2()
                                 .text_xs()
-                                .text_color(rgb(theme::DANGER))
+                                .text_color(rgb(theme::colors().danger))
                                 .child(format!("规则查询错误：{err}")),
                         )
                     }),
@@ -1562,7 +1579,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .text_sm()
-                    .text_color(rgb(theme::MUTED_TEXT))
+                    .text_color(rgb(theme::colors().muted_text))
                     .child(msg),
             );
             return root.child(table).into_any_element();
@@ -1586,22 +1603,22 @@ impl AppView {
                     let (type_bg, type_fg) = if rule.rule_type.to_ascii_uppercase().contains("IP")
                         || rule.rule_type.to_ascii_uppercase().contains("GEO")
                     {
-                        (theme::VIOLET_SOFT, theme::VIOLET_BRIGHT)
+                        (theme::colors().violet_soft, theme::colors().violet_bright)
                     } else if rule.rule_type.eq_ignore_ascii_case("MATCH")
                         || rule.rule_type.eq_ignore_ascii_case("FINAL")
                     {
-                        (theme::WARNING_SOFT, theme::WARNING)
+                        (theme::colors().warning_soft, theme::colors().warning)
                     } else {
-                        (theme::CYAN_SOFT, theme::CYAN_TEXT)
+                        (theme::colors().cyan_soft, theme::colors().cyan_text)
                     };
                     let (proxy_bg, proxy_fg) = if rule.proxy.eq_ignore_ascii_case("DIRECT") {
-                        (theme::ACCENT_SOFT, theme::ACCENT_TEXT)
+                        (theme::colors().accent_soft, theme::colors().accent_text)
                     } else if rule.proxy.to_ascii_uppercase().contains("REJECT")
                         || rule.proxy.to_ascii_uppercase().contains("DROP")
                     {
-                        (theme::DANGER_SOFT, theme::DANGER)
+                        (theme::colors().danger_soft, theme::colors().danger)
                     } else {
-                        (theme::PRIMARY_SOFT, theme::CYAN_TEXT)
+                        (theme::colors().primary_soft, theme::colors().cyan_text)
                     };
                     let aria = format!(
                         "第 {} 条规则，类型 {}，匹配内容 {}，目标策略 {}",
@@ -1620,11 +1637,11 @@ impl AppView {
                             .px_4()
                             .items_center()
                             .border_b_1()
-                            .border_color(rgb(theme::BORDER))
+                            .border_color(rgb(theme::colors().border))
                             .bg(rgb(if position % 2 == 1 {
-                                theme::SURFACE_SUBTLE
+                                theme::colors().surface_subtle
                             } else {
-                                theme::SURFACE
+                                theme::colors().surface
                             }))
                             .child(
                                 div()
@@ -1633,7 +1650,7 @@ impl AppView {
                                     .pr_2()
                                     .text_xs()
                                     .font_medium()
-                                    .text_color(rgb(theme::DIM_TEXT))
+                                    .text_color(rgb(theme::colors().dim_text))
                                     .child(pos_text),
                             )
                             .child(
@@ -1649,7 +1666,7 @@ impl AppView {
                                     .min_w(px(RULE_COL_WIDTHS[2]))
                                     .pr_3()
                                     .text_sm()
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::colors().text))
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .child(rule.payload.clone()),
@@ -1839,14 +1856,14 @@ impl AppView {
                                 .child(pill(
                                     format!("流：{status_text}"),
                                     if matches!(self.log_display.status, StreamConnectionStatus::Connected) {
-                                        theme::ACCENT_SOFT
+                                        theme::colors().accent_soft
                                     } else {
-                                        theme::HOVER
+                                        theme::colors().hover
                                     },
                                     if matches!(self.log_display.status, StreamConnectionStatus::Connected) {
-                                        theme::ACCENT_TEXT
+                                        theme::colors().accent_text
                                     } else {
-                                        theme::MUTED_TEXT
+                                        theme::colors().muted_text
                                     },
                                 ))
                                 .child(
@@ -1920,7 +1937,7 @@ impl AppView {
                                     Switch::new("log-follow-switch")
                                         .checked(self.log_follow)
                                         .small()
-                                        .color(rgb(theme::ACCENT))
+                                        .color(rgb(theme::colors().accent))
                                         .label("自动跟随最新")
                                         .accessibility_label("自动跟随最新日志")
                                         .on_click(cx.listener(|this, checked, _, cx| {
@@ -1948,7 +1965,7 @@ impl AppView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::MUTED_TEXT))
+                                .text_color(rgb(theme::colors().muted_text))
                                 .child(if self.log_paused {
                                     "已暂停显示（最新日志在后台缓冲，恢复后追平）"
                                 } else if self.log_follow {
@@ -1968,12 +1985,12 @@ impl AppView {
                             ))
                             .w_full()
                             .rounded_lg()
-                            .bg(rgb(theme::WARNING_SOFT))
+                            .bg(rgb(theme::colors().warning_soft))
                             .px_3()
                             .py_2()
                             .text_xs()
                             .font_medium()
-                            .text_color(rgb(theme::WARNING))
+                            .text_color(rgb(theme::colors().warning))
                             .child(format!(
                                 "⚠ 丢弃指示：共有 {dropped} 条日志未进入或已退出显示缓冲（淘汰最旧 {}，通道丢弃 {}）",
                                 self.log_display.evicted_oldest, self.log_display.dropped_frames
@@ -1984,7 +2001,7 @@ impl AppView {
                     div()
                         .w_full()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED_TEXT))
+                        .text_color(rgb(theme::colors().muted_text))
                         .child(log_drop_stats_text(
                             &self.log_display,
                             self.log_filtered_cache.len(),
@@ -2009,10 +2026,10 @@ impl AppView {
                     };
                     let tag = normalize_log_level(&entry.log_type);
                     let color = match tag {
-                        "DEBUG" => theme::CYAN_TEXT,
-                        "WARN" => theme::WARNING,
-                        "ERROR" => theme::DANGER,
-                        _ => theme::ACCENT_BRIGHT,
+                        "DEBUG" => theme::colors().cyan_text,
+                        "WARN" => theme::colors().warning,
+                        "ERROR" => theme::colors().danger,
+                        _ => theme::colors().accent_bright,
                     };
                     let seq = format!("#{}", entry.seq);
                     let payload = entry.payload.clone();
@@ -2031,7 +2048,7 @@ impl AppView {
                                     .w(px(64.))
                                     .flex_shrink_0()
                                     .text_xs()
-                                    .text_color(rgb(theme::LOG_MUTED))
+                                    .text_color(rgb(theme::colors().log_muted))
                                     .child(seq),
                             )
                             .child(
@@ -2048,7 +2065,7 @@ impl AppView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_xs()
-                                    .text_color(rgb(0xe5e7eb))
+                                    .text_color(rgb(theme::colors().table_text))
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .child(payload),
@@ -2068,8 +2085,8 @@ impl AppView {
                 .h(px(LOG_TABLE_H + 34.))
                 .rounded_xl()
                 .border_1()
-                .border_color(rgb(theme::BORDER_STRONG))
-                .bg(rgb(theme::LOG_BACKGROUND))
+                .border_color(rgb(theme::colors().border_strong))
+                .bg(rgb(theme::colors().log_background))
                 .shadow_lg()
                 .overflow_hidden()
                 .child(
@@ -2080,34 +2097,34 @@ impl AppView {
                         .items_center()
                         .justify_between()
                         .px_4()
-                        .bg(rgb(theme::SURFACE_SUBTLE))
+                        .bg(rgb(theme::colors().surface_subtle))
                         .border_b_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::colors().border))
                         .child(
                             h_flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().size_2p5().rounded_full().bg(rgb(theme::DANGER)))
-                                .child(div().size_2p5().rounded_full().bg(rgb(theme::WARNING)))
+                                .child(div().size_2p5().rounded_full().bg(rgb(theme::colors().danger)))
+                                .child(div().size_2p5().rounded_full().bg(rgb(theme::colors().warning)))
                                 .child(
                                     div()
                                         .size_2p5()
                                         .rounded_full()
-                                        .bg(rgb(theme::ACCENT_BRIGHT)),
+                                        .bg(rgb(theme::colors().accent_bright)),
                                 )
                                 .child(
                                     div()
                                         .pl_2()
                                         .text_xs()
                                         .font_semibold()
-                                        .text_color(rgb(theme::MUTED_TEXT))
+                                        .text_color(rgb(theme::colors().muted_text))
                                         .child("MIHOMO LIVE CONSOLE"),
                                 ),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::DIM_TEXT))
+                                .text_color(rgb(theme::colors().dim_text))
                                 .child(format!("{} 条可见", self.log_filtered_cache.len())),
                         ),
                 )
@@ -2133,7 +2150,7 @@ impl AppView {
                                     .py_8()
                                     .text_center()
                                     .text_sm()
-                                    .text_color(rgb(theme::LOG_MUTED))
+                                    .text_color(rgb(theme::colors().log_muted))
                                     .child(if logs_enabled {
                                         "当前筛选条件下暂无日志；产生内核事件后会实时追加。"
                                     } else {
@@ -2180,7 +2197,7 @@ impl AppView {
                     div()
                         .text_sm()
                         .font_medium()
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::colors().text))
                         .child(format!(
                             "界面会话事件：显示 {} / {} 条",
                             filtered.len(),
@@ -2228,7 +2245,7 @@ impl AppView {
             card_el = card_el.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(theme::MUTED_TEXT))
+                    .text_color(rgb(theme::colors().muted_text))
                     .py_6()
                     .child("当前筛选条件下暂无界面事件记录"),
             );
@@ -2240,14 +2257,14 @@ impl AppView {
                         .items_start()
                         .gap_4()
                         .border_b_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(rgb(theme::colors().border))
                         .py_1()
                         .text_sm()
                         .child(
                             div()
                                 .w(px(72.))
                                 .flex_shrink_0()
-                                .text_color(rgb(theme::MUTED_TEXT))
+                                .text_color(rgb(theme::colors().muted_text))
                                 .child(entry.stamp.clone()),
                         )
                         .child(
@@ -2256,9 +2273,9 @@ impl AppView {
                                 .flex_shrink_0()
                                 .font_medium()
                                 .text_color(rgb(match entry.level {
-                                    "WARN" => theme::WARNING,
-                                    "ERROR" => theme::DANGER,
-                                    _ => theme::ACCENT_TEXT,
+                                    "WARN" => theme::colors().warning,
+                                    "ERROR" => theme::colors().danger,
+                                    _ => theme::colors().accent_text,
                                 }))
                                 .child(entry.level),
                         )
@@ -2266,7 +2283,7 @@ impl AppView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::colors().text))
                                 .child(entry.message.clone()),
                         ),
                 );
@@ -2348,8 +2365,8 @@ impl AppView {
             .map(|item| {
                 pill(
                     format!("#{} {} · {}", item.line, item.scheme, item.display_name),
-                    theme::SURFACE_SUBTLE,
-                    theme::TEXT,
+                    theme::colors().surface_subtle,
+                    theme::colors().text,
                 )
                 .into_any_element()
             })
@@ -2379,14 +2396,14 @@ impl AppView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .text_color(rgb(theme::colors().muted_text))
                                     .child("导入后立即启用"),
                             )
                             .child(
                                 Switch::new("links-activate-switch")
                                     .checked(self.activate_links)
                                     .small()
-                                    .color(rgb(theme::PRIMARY))
+                                    .color(rgb(theme::colors().primary))
                                     .disabled(importing)
                                     .accessibility_label("分享链接导入后立即启用")
                                     .on_click(cx.listener(|this, checked, _, cx| {
@@ -2447,8 +2464,8 @@ impl AppView {
                         .gap_2()
                         .rounded_lg()
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
-                        .bg(rgb(theme::SURFACE_SUBTLE))
+                        .border_color(rgb(theme::colors().border))
+                        .bg(rgb(theme::colors().surface_subtle))
                         .p_3()
                         .child(
                             div()
@@ -2457,7 +2474,7 @@ impl AppView {
                                 .aria_label(format!("分享链接预览：候选 {candidate_count} 个，跳过 {skipped_count} 行"))
                                 .text_xs()
                                 .font_medium()
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::colors().text))
                                 .child(format!(
                                     "导入预览：候选 {candidate_count} 个节点 · 跳过 {skipped_count} 行{}",
                                     if candidate_count > 10 {
@@ -2473,7 +2490,7 @@ impl AppView {
                         .children(skip_items.into_iter().map(|text| {
                             div()
                                 .text_xs()
-                                .text_color(rgb(theme::WARNING))
+                                .text_color(rgb(theme::colors().warning))
                                 .child(format!("跳过：{text}"))
                                 .into_any_element()
                         })),
@@ -2485,7 +2502,7 @@ impl AppView {
                         .id("share-link-import-summary")
                         .text_xs()
                         .font_medium()
-                        .text_color(rgb(theme::ACCENT_TEXT))
+                        .text_color(rgb(theme::colors().accent_text))
                         .child(summary),
                 )
             })
@@ -2494,11 +2511,11 @@ impl AppView {
                     div()
                         .id("share-links-inline-error")
                         .rounded_lg()
-                        .bg(rgb(theme::DANGER_SOFT))
+                        .bg(rgb(theme::colors().danger_soft))
                         .px_3()
                         .py_2()
                         .text_sm()
-                        .text_color(rgb(theme::DANGER))
+                        .text_color(rgb(theme::colors().danger))
                         .child(error),
                 )
             })
@@ -2625,22 +2642,27 @@ impl AppView {
             .w_full()
             .gap_2()
             .rounded_lg()
-            .bg(rgb(theme::SURFACE_SUBTLE))
+            .bg(rgb(theme::colors().surface_subtle))
             .p_3()
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().text_color(rgb(theme::TEXT)).child(format!(
-                        "单订阅自动更新 · 当前 {} 小时",
-                        current_interval.unwrap_or(24)
-                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::colors().text))
+                            .child(format!(
+                                "单订阅自动更新 · 当前 {} 小时",
+                                current_interval.unwrap_or(24)
+                            )),
+                    )
                     .child(
                         Switch::new(format!("profile-auto-update-{profile_id}"))
                             .checked(profile.auto_update)
                             .small()
-                            .color(rgb(theme::ACCENT))
+                            .color(rgb(theme::colors().accent))
                             .disabled(auto_busy)
                             .accessibility_label(format!("切换订阅 {profile_name} 自动更新"))
                             .on_click({
@@ -2659,7 +2681,7 @@ impl AppView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED_TEXT))
+                            .text_color(rgb(theme::colors().muted_text))
                             .child("自定义间隔"),
                     )
                     .child(h_flex().gap_1().children(interval_buttons)),
@@ -2958,22 +2980,25 @@ impl AppView {
                             })),
                     ),
             )
-            .child(div().text_xs().text_color(rgb(theme::MUTED_TEXT)).child(
-                match &self.snapshot.settings.custom_core_path {
-                    Some(path) => format!("当前持久化自定义路径：{}", path.display()),
-                    None => "当前未设置自定义路径，按默认顺序自动查找内核".to_owned(),
-                },
-            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::colors().muted_text))
+                    .child(match &self.snapshot.settings.custom_core_path {
+                        Some(path) => format!("当前持久化自定义路径：{}", path.display()),
+                        None => "当前未设置自定义路径，按默认顺序自动查找内核".to_owned(),
+                    }),
+            )
             .when_some(self.custom_core_error.clone(), |col, err| {
                 col.child(
                     div()
                         .id("custom-core-inline-error")
                         .rounded_lg()
-                        .bg(rgb(theme::DANGER_SOFT))
+                        .bg(rgb(theme::colors().danger_soft))
                         .px_3()
                         .py_2()
                         .text_xs()
-                        .text_color(rgb(theme::DANGER))
+                        .text_color(rgb(theme::colors().danger))
                         .child(err),
                 )
             })
@@ -3029,14 +3054,14 @@ impl AppView {
                         core_detail,
                         IconName::Cpu,
                         if status.core_exists {
-                            theme::CYAN
+                            theme::colors().cyan
                         } else {
-                            theme::DANGER
+                            theme::colors().danger
                         },
                         if status.core_exists {
-                            theme::CYAN_SOFT
+                            theme::colors().cyan_soft
                         } else {
-                            theme::DANGER_SOFT
+                            theme::colors().danger_soft
                         },
                     ))
                     .child(stat_card_accent(
@@ -3053,14 +3078,14 @@ impl AppView {
                         },
                         IconName::Globe,
                         if status.geodata[0].present {
-                            theme::ACCENT_BRIGHT
+                            theme::colors().accent_bright
                         } else {
-                            theme::WARNING
+                            theme::colors().warning
                         },
                         if status.geodata[0].present {
-                            theme::ACCENT_SOFT
+                            theme::colors().accent_soft
                         } else {
-                            theme::WARNING_SOFT
+                            theme::colors().warning_soft
                         },
                     ))
                     .child(stat_card_accent(
@@ -3077,14 +3102,14 @@ impl AppView {
                         },
                         IconName::HardDrive,
                         if status.geodata[1].present {
-                            theme::VIOLET_BRIGHT
+                            theme::colors().violet_bright
                         } else {
-                            theme::WARNING
+                            theme::colors().warning
                         },
                         if status.geodata[1].present {
-                            theme::VIOLET_SOFT
+                            theme::colors().violet_soft
                         } else {
-                            theme::WARNING_SOFT
+                            theme::colors().warning_soft
                         },
                     )),
             )
@@ -3092,7 +3117,7 @@ impl AppView {
                 div()
                     .w_full()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED_TEXT))
+                    .text_color(rgb(theme::colors().muted_text))
                     .child(format!(
                         "当前内核文件：{} · 应用数据目录：{}",
                         status.resolved_core.display(),
@@ -3329,7 +3354,7 @@ impl AppView {
             .left_0()
             .size_full()
             .occlude()
-            .bg(rgba(0x020617b8))
+            .bg(rgba(theme::colors().modal_backdrop))
             .flex()
             .items_center()
             .justify_center()
@@ -3353,8 +3378,8 @@ impl AppView {
                     .w(px(540.))
                     .gap_4()
                     .p_6()
-                    .bg(rgb(theme::SURFACE_ELEVATED))
-                    .border_color(rgb(theme::CYAN))
+                    .bg(rgb(theme::colors().surface_elevated))
+                    .border_color(rgb(theme::colors().cyan))
                     .shadow_lg()
                     .child(section_heading(
                         "确认导入外部订阅？",
@@ -3365,7 +3390,7 @@ impl AppView {
                             .w_full()
                             .gap_1p5()
                             .rounded_lg()
-                            .bg(rgb(theme::SURFACE_SUBTLE))
+                            .bg(rgb(theme::colors().surface_subtle))
                             .p_3()
                             .child(label_caption("目标地址（已脱敏）"))
                             .child(
@@ -3373,13 +3398,13 @@ impl AppView {
                                     .id("deep-link-url-display")
                                     .text_sm()
                                     .font_medium()
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::colors().text))
                                     .child(prompt.url_display.clone()),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .text_color(rgb(theme::colors().muted_text))
                                     .child("路径、查询参数与令牌不会展示或写入界面日志"),
                             ),
                     )
@@ -3405,14 +3430,14 @@ impl AppView {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::colors().text))
                                     .child("导入后立即启用"),
                             )
                             .child(
                                 Switch::new("deep-link-activate-switch")
                                     .checked(self.deep_link_activate)
                                     .small()
-                                    .color(rgb(theme::ACCENT))
+                                    .color(rgb(theme::colors().accent))
                                     .disabled(self.deep_link_busy)
                                     .accessibility_label("确认导入后立即启用订阅")
                                     .on_click(cx.listener(|this, checked, _, cx| {
@@ -3426,11 +3451,11 @@ impl AppView {
                             div()
                                 .id("deep-link-error-text")
                                 .rounded_lg()
-                                .bg(rgb(theme::DANGER_SOFT))
+                                .bg(rgb(theme::colors().danger_soft))
                                 .px_3()
                                 .py_2()
                                 .text_sm()
-                                .text_color(rgb(theme::DANGER))
+                                .text_color(rgb(theme::colors().danger))
                                 .child(error),
                         )
                     })

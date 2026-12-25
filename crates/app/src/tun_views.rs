@@ -728,11 +728,15 @@ impl AppView {
             .gap_2()
             .rounded_full()
             .border_1()
-            .border_color(rgb(if active { theme::VIOLET } else { theme::BORDER }))
-            .bg(rgb(if active {
-                theme::VIOLET_SOFT
+            .border_color(rgb(if active {
+                theme::colors().violet
             } else {
-                theme::SURFACE
+                theme::colors().border
+            }))
+            .bg(rgb(if active {
+                theme::colors().violet_soft
+            } else {
+                theme::colors().surface
             }))
             .px_3()
             .py_1p5()
@@ -741,9 +745,9 @@ impl AppView {
                     .text_xs()
                     .font_medium()
                     .text_color(rgb(if active {
-                        theme::VIOLET_BRIGHT
+                        theme::colors().violet_bright
                     } else {
-                        theme::TEXT
+                        theme::colors().text
                     }))
                     .child("TUN"),
             )
@@ -751,7 +755,7 @@ impl AppView {
                 Switch::new("header-tun-switch")
                     .checked(presentation.switch_checked)
                     .small()
-                    .color(rgb(theme::VIOLET))
+                    .color(rgb(theme::colors().violet))
                     .disabled(presentation.switch_disabled)
                     .tooltip("TUN 与系统代理互斥 · 快捷键 Ctrl+Shift+T")
                     .accessibility_label(&presentation.accessibility_label)
@@ -772,14 +776,14 @@ impl AppView {
         )?;
         let (bg, fg) = issue.tone.colors();
         let border_color = if issue.tone == BannerTone::Danger {
-            theme::DANGER
+            theme::colors().danger
         } else {
-            theme::WARNING
+            theme::colors().warning
         };
         let live = {
             let r = LiveRegion::new("tun-issue-message-live", issue.message.clone())
                 .text_sm()
-                .text_color(rgb(theme::TEXT));
+                .text_color(rgb(theme::colors().text));
             if issue.tone == BannerTone::Danger {
                 r.assertive()
             } else {
@@ -886,7 +890,7 @@ impl AppView {
                                     div()
                                         .text_sm()
                                         .font_semibold()
-                                        .text_color(rgb(theme::TEXT))
+                                        .text_color(rgb(theme::colors().text))
                                         .child(issue.title.clone()),
                                 ),
                         )
@@ -901,7 +905,7 @@ impl AppView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::colors().text))
                         .child(issue.safety_text.clone()),
                 )
                 .child(actions)
@@ -915,19 +919,19 @@ impl AppView {
             .banner(self.snapshot.host_switch.is_some())?;
         let (bg, fg) = banner.tone.colors();
         let border = if banner.tone == BannerTone::Danger {
-            theme::DANGER
+            theme::colors().danger
         } else if banner.tone == BannerTone::Success {
-            theme::ACCENT
+            theme::colors().accent
         } else if banner.tone == BannerTone::Warning {
-            theme::WARNING
+            theme::colors().warning
         } else {
-            theme::HERO_BORDER
+            theme::colors().hero_border
         };
         let live_title = {
             let r = LiveRegion::new("elevation-banner-live", banner.title.clone())
                 .text_sm()
                 .font_semibold()
-                .text_color(rgb(theme::TEXT));
+                .text_color(rgb(theme::colors().text));
             if matches!(banner.tone, BannerTone::Danger | BannerTone::Warning) {
                 r.assertive()
             } else {
@@ -1034,13 +1038,13 @@ impl AppView {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::colors().text))
                         .child(banner.detail.clone()),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED_TEXT))
+                        .text_color(rgb(theme::colors().muted_text))
                         .child(banner.next_step.clone()),
                 )
                 .child(row)
@@ -1061,19 +1065,19 @@ impl AppView {
                 .w_full()
                 .gap_3()
                 .p_4()
-                .border_color(rgb(theme::PRIMARY))
-                .bg(rgb(theme::ACCENT_SOFT))
+                .border_color(rgb(theme::colors().primary))
+                .bg(rgb(theme::colors().accent_soft))
                 .child(
                     div()
                         .text_sm()
                         .font_semibold()
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::colors().text))
                         .child("开启 TUN 前确认：将关闭当前系统代理并切换宿主"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::TEXT))
+                        .text_color(rgb(theme::colors().text))
                         .child("TUN 与系统代理互斥。确认后将先把系统代理安全关闭并持久化关闭标志，然后停止普通内核、在特权服务中提交 TUN 配置。目标提交成功前不会显示 TUN 已启用；日常跨宿主切换无需 UAC。"),
                 )
                 .child(
@@ -1113,7 +1117,7 @@ impl AppView {
         let live_phase = LiveRegion::new("tun-host-switch-phase-live", progress.phase_text.clone())
             .text_sm()
             .font_medium()
-            .text_color(rgb(theme::ACCENT_TEXT));
+            .text_color(rgb(theme::colors().accent_text));
         let ratio = progress.fraction_num as f32 / progress.fraction_den as f32;
         let steps = ["准备候选", "停旧宿主", "启新提交", "切换通道"];
         Some(
@@ -1125,8 +1129,8 @@ impl AppView {
                 .gap_3()
                 .rounded_xl()
                 .border_1()
-                .border_color(rgb(theme::HERO_BORDER))
-                .bg(rgb(theme::HERO))
+                .border_color(rgb(theme::colors().hero_border))
+                .bg(rgb(theme::colors().hero))
                 .px_5()
                 .py_4()
                 .child(
@@ -1139,7 +1143,7 @@ impl AppView {
                             div()
                                 .text_sm()
                                 .font_semibold()
-                                .text_color(rgb(theme::TEXT))
+                                .text_color(rgb(theme::colors().text))
                                 .child(if stalled {
                                     "TUN 宿主切换未完成 · 待对账或回滚".to_owned()
                                 } else {
@@ -1148,14 +1152,14 @@ impl AppView {
                         )
                         .child(pill(
                             progress.badge_text.clone(),
-                            theme::SURFACE,
-                            theme::ACCENT_TEXT,
+                            theme::colors().surface,
+                            theme::colors().accent_text,
                         )),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED_TEXT))
+                        .text_color(rgb(theme::colors().muted_text))
                         .child(format!(
                             "{} · {}（{}）",
                             progress.direction, progress.step_label, record.operation_id
@@ -1166,7 +1170,7 @@ impl AppView {
                         .w_full()
                         .h(px(7.))
                         .rounded_full()
-                        .bg(rgb(theme::SURFACE_SUBTLE))
+                        .bg(rgb(theme::colors().surface_subtle))
                         .overflow_hidden()
                         .child(
                             div()
@@ -1175,8 +1179,8 @@ impl AppView {
                                 .rounded_full()
                                 .bg(linear_gradient(
                                     90.,
-                                    linear_color_stop(rgb(theme::CYAN), 0.),
-                                    linear_color_stop(rgb(theme::VIOLET), 1.),
+                                    linear_color_stop(rgb(theme::colors().cyan), 0.),
+                                    linear_color_stop(rgb(theme::colors().violet), 1.),
                                 )),
                         ),
                 )
@@ -1194,14 +1198,14 @@ impl AppView {
                                 .py_1()
                                 .rounded_lg()
                                 .bg(rgb(if active {
-                                    theme::ACCENT_SOFT
+                                    theme::colors().accent_soft
                                 } else {
-                                    theme::SURFACE_SUBTLE
+                                    theme::colors().surface_subtle
                                 }))
                                 .text_color(rgb(if active {
-                                    theme::ACCENT_TEXT
+                                    theme::colors().accent_text
                                 } else {
-                                    theme::MUTED_TEXT
+                                    theme::colors().muted_text
                                 }))
                                 .child(format!("{}. {}", i + 1, label))
                                 .into_any_element()
@@ -1210,7 +1214,7 @@ impl AppView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED_TEXT))
+                        .text_color(rgb(theme::colors().muted_text))
                         .child(format!(
                             "{} TUN 开关与系统代理开关在切换期间已暂时锁定，避免并发冲突。",
                             progress.prev_sysproxy_text
@@ -1268,8 +1272,8 @@ impl AppView {
             .w_full()
             .gap_3()
             .p_5()
-            .border_color(rgb(theme::PRIMARY))
-            .bg(rgb(theme::SURFACE));
+            .border_color(rgb(theme::colors().primary))
+            .bg(rgb(theme::colors().surface));
 
         panel = panel.child(
             h_flex()
@@ -1325,7 +1329,7 @@ impl AppView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::MUTED_TEXT))
+                    .text_color(rgb(theme::colors().muted_text))
                     .child("安装器目标：固定绝对路径 gpui-proxy-service-setup.exe（仅接受本机磁盘绝对 .exe 路径），通过 ShellExecuteExW「runas」动词启动并等待退出码。按 Esc 可取消确认或收起本引导。"),
             );
 
@@ -1342,8 +1346,8 @@ impl AppView {
                     .gap_2()
                     .rounded_lg()
                     .border_1()
-                    .border_color(rgb(theme::HERO_BORDER))
-                    .bg(rgb(theme::SURFACE_SUBTLE))
+                    .border_color(rgb(theme::colors().hero_border))
+                    .bg(rgb(theme::colors().surface_subtle))
                     .p_4()
                     .role(Role::AlertDialog)
                     .aria_label(format!("确认提权{}对话框", action.label()))
@@ -1351,25 +1355,25 @@ impl AppView {
                         div()
                             .text_sm()
                             .font_semibold()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::colors().text))
                             .child(format!("确认{}？", action.label())),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::colors().text))
                             .child(action.summary()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::TEXT))
+                            .text_color(rgb(theme::colors().text))
                             .child(action.next_steps()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(theme::MUTED_TEXT))
+                            .text_color(rgb(theme::colors().muted_text))
                             .child(format!(
                                 "将执行（runas）：\"{}\" {}",
                                 req_preview.exe.display(),
@@ -1421,10 +1425,10 @@ impl AppView {
             tun::tun_status_presentation(&self.snapshot, self.local_busy.contains(TUN_BUSY_KEY));
         let (_, badge_fg) = presentation.tone.colors();
         let badge_bg = match presentation.tone {
-            BannerTone::Info => theme::HOVER,
-            BannerTone::Success => theme::ACCENT_SOFT,
-            BannerTone::Warning => theme::WARNING_SOFT,
-            BannerTone::Danger => theme::DANGER_SOFT,
+            BannerTone::Info => theme::colors().hover,
+            BannerTone::Success => theme::colors().accent_soft,
+            BannerTone::Warning => theme::colors().warning_soft,
+            BannerTone::Danger => theme::colors().danger_soft,
         };
         let stack_busy = self.local_busy.contains(TUN_STACK_BUSY_KEY)
             || self.local_busy.contains(TUN_BUSY_KEY)
@@ -1434,11 +1438,23 @@ impl AppView {
             || self.snapshot.service.reconnecting;
 
         let service_pill = if self.snapshot.service.installed && self.snapshot.service.connected {
-            ("服务已连接", theme::ACCENT_SOFT, theme::ACCENT_TEXT)
+            (
+                "服务已连接",
+                theme::colors().accent_soft,
+                theme::colors().accent_text,
+            )
         } else if self.snapshot.service.installed {
-            ("服务已安装", theme::CYAN_SOFT, theme::CYAN_TEXT)
+            (
+                "服务已安装",
+                theme::colors().cyan_soft,
+                theme::colors().cyan_text,
+            )
         } else {
-            ("服务未安装", theme::SURFACE_SUBTLE, theme::DIM_TEXT)
+            (
+                "服务未安装",
+                theme::colors().surface_subtle,
+                theme::colors().dim_text,
+            )
         };
 
         let mut card_body = card().v_flex().w_full().px_5().py_4().gap_3();
@@ -1462,14 +1478,14 @@ impl AppView {
                                     .rounded_xl()
                                     .border_1()
                                     .border_color(rgb(if presentation.switch_checked {
-                                        theme::VIOLET
+                                        theme::colors().violet
                                     } else {
-                                        theme::BORDER_STRONG
+                                        theme::colors().border_strong
                                     }))
                                     .bg(rgb(if presentation.switch_checked {
-                                        theme::VIOLET_SOFT
+                                        theme::colors().violet_soft
                                     } else {
-                                        theme::SURFACE_SUBTLE
+                                        theme::colors().surface_subtle
                                     }))
                                     .child(
                                         Icon::new(if presentation.switch_checked {
@@ -1480,9 +1496,9 @@ impl AppView {
                                         .size_4()
                                         .text_color(rgb(
                                             if presentation.switch_checked {
-                                                theme::VIOLET_BRIGHT
+                                                theme::colors().violet_bright
                                             } else {
-                                                theme::CYAN
+                                                theme::colors().cyan
                                             },
                                         )),
                                     ),
@@ -1495,7 +1511,7 @@ impl AppView {
                                         div()
                                             .text_sm()
                                             .font_semibold()
-                                            .text_color(rgb(theme::TEXT))
+                                            .text_color(rgb(theme::colors().text))
                                             .child("TUN 模式"),
                                     )
                                     .child(pill(presentation.badge_text, badge_bg, badge_fg))
@@ -1509,14 +1525,14 @@ impl AppView {
                             .rounded_full()
                             .border_1()
                             .border_color(rgb(if presentation.switch_checked {
-                                theme::VIOLET
+                                theme::colors().violet
                             } else {
-                                theme::BORDER
+                                theme::colors().border
                             }))
                             .bg(rgb(if presentation.switch_checked {
-                                theme::VIOLET_SOFT
+                                theme::colors().violet_soft
                             } else {
-                                theme::SURFACE_SUBTLE
+                                theme::colors().surface_subtle
                             }))
                             .px_3()
                             .py_1p5()
@@ -1524,14 +1540,14 @@ impl AppView {
                                 div()
                                     .text_xs()
                                     .font_medium()
-                                    .text_color(rgb(theme::TEXT))
+                                    .text_color(rgb(theme::colors().text))
                                     .child("TUN"),
                             )
                             .child(
                                 Switch::new("tun-mode-switch")
                                     .checked(presentation.switch_checked)
                                     .small()
-                                    .color(rgb(theme::VIOLET))
+                                    .color(rgb(theme::colors().violet))
                                     .disabled(presentation.switch_disabled)
                                     .tooltip(
                                         if presentation.switch_disabled
@@ -1555,15 +1571,15 @@ impl AppView {
                     div()
                         .w_full()
                         .rounded_lg()
-                        .bg(rgb(theme::SURFACE_SUBTLE))
+                        .bg(rgb(theme::colors().surface_subtle))
                         .px_3()
                         .py_2()
                         .text_xs()
-                        .text_color(rgb(theme::MUTED_TEXT))
+                        .text_color(rgb(theme::colors().muted_text))
                         .child(hint),
                 )
             })
-            .child(div().w_full().h(px(1.)).bg(rgb(theme::BORDER)))
+            .child(div().w_full().h(px(1.)).bg(rgb(theme::colors().border)))
             .child(
                 h_flex()
                     .w_full()
@@ -1578,7 +1594,7 @@ impl AppView {
                                 div()
                                     .text_xs()
                                     .font_medium()
-                                    .text_color(rgb(theme::MUTED_TEXT))
+                                    .text_color(rgb(theme::colors().muted_text))
                                     .child("协议栈"),
                             )
                             .child(
@@ -1586,8 +1602,8 @@ impl AppView {
                                     .gap_1()
                                     .rounded_lg()
                                     .border_1()
-                                    .border_color(rgb(theme::BORDER))
-                                    .bg(rgb(theme::SURFACE_SUBTLE))
+                                    .border_color(rgb(theme::colors().border))
+                                    .bg(rgb(theme::colors().surface_subtle))
                                     .p_1()
                                     .children(TUN_STACKS.into_iter().map(|stack| {
                                         let selected = self.snapshot.tun.stack == stack;
@@ -1686,7 +1702,7 @@ impl AppView {
             card_body = card_body.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(theme::WARNING))
+                    .text_color(rgb(theme::colors().warning))
                     .child(format!("服务错误：{service_err}")),
             );
         }
@@ -1710,7 +1726,7 @@ impl AppView {
                 Switch::new("settings-system-proxy")
                     .checked(self.snapshot.system_proxy.enabled)
                     .small()
-                    .color(rgb(theme::ACCENT))
+                    .color(rgb(theme::colors().accent))
                     .disabled(sysproxy_disabled)
                     .accessibility_label(
                         if sysproxy_disabled && tun::sysproxy_blocked_by_tun(&self.snapshot) {
@@ -1732,7 +1748,7 @@ impl AppView {
                 Switch::new("settings-tun-switch")
                     .checked(presentation.switch_checked)
                     .small()
-                    .color(rgb(theme::VIOLET))
+                    .color(rgb(theme::colors().violet))
                     .disabled(presentation.switch_disabled)
                     .accessibility_label("切换设置页 TUN 模式")
                     .accessibility_id("settings-tun-switch")

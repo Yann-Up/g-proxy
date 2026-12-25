@@ -13,6 +13,7 @@
 //!    # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!    let runtime = AppRuntime::new(2)?;
 //!    let mut opts = AppActorOptions::default();
+//!    opts.auto_start_core_after_recovery = true;
 //!    if let Ok(home) = std::env::var("GPUI_PROXY_HOME") {
 //!        opts.paths = Some(AppPaths::new(home));
 //!    }
@@ -230,6 +231,7 @@ pub use snapshot::{
 
 #[derive(Debug)]
 pub enum UiEvent {
+    ReloadTheme,
     BackgroundCompleted(String),
     HideWindow,
     ShowWindow,

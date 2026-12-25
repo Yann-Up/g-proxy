@@ -161,6 +161,7 @@ fn main() -> Result<()> {
     let runtime = AppRuntime::new(2)?;
     let runtime_handle = runtime.handle();
     let mut actor_options = AppActorOptions::default();
+    actor_options.auto_start_core_after_recovery = true;
     if let Some(home) = home_override {
         actor_options.paths = Some(AppPaths::new(home));
     }
@@ -224,21 +225,17 @@ fn main() -> Result<()> {
     let exit_done = Arc::new(AtomicBool::new(false));
     let shutdown_actor = actor.clone();
     let pipe_async_rx_for_view = pipe_async_rx.clone();
+    let initial_theme_colors = theme::load_initial_colors(&theme::colors_path());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            theme::configure(cx);
+            theme::configure(initial_theme_colors, cx);
+            theme::watch_colors(events_tx.clone());
             cx.set_quit_mode(QuitMode::Explicit);
             cx.bind_keys([
                 KeyBinding::new("ctrl-q", ui::QuitApp, None),
-                KeyBinding::new("ctrl-1", ui::NavProxies, None),
-                KeyBinding::new("ctrl-2", ui::NavConnections, None),
-                KeyBinding::new("ctrl-3", ui::NavProfiles, None),
-                KeyBinding::new("ctrl-4", ui::NavRules, None),
-                KeyBinding::new("ctrl-5", ui::NavLogs, None),
-                KeyBinding::new("ctrl-6", ui::NavSettings, None),
                 KeyBinding::new("ctrl-shift-p", ui::ToggleTrafficPause, None),
                 KeyBinding::new("ctrl-shift-t", ui::ToggleTun, None),
             ]);
@@ -286,43 +283,6 @@ fn main() -> Result<()> {
                 });
                 cx.on_action({
                     let weak = view.downgrade();
-                    move |_: &ui::NavProxies, app| {
-                        let _ = weak.update(app, |view, cx| view.navigate(ui::Page::Proxies, cx));
-                    }
-                });
-                cx.on_action({
-                    let weak = view.downgrade();
-                    move |_: &ui::NavConnections, app| {
-                        let _ =
-                            weak.update(app, |view, cx| view.navigate(ui::Page::Connections, cx));
-                    }
-                });
-                cx.on_action({
-                    let weak = view.downgrade();
-                    move |_: &ui::NavProfiles, app| {
-                        let _ = weak.update(app, |view, cx| view.navigate(ui::Page::Profiles, cx));
-                    }
-                });
-                cx.on_action({
-                    let weak = view.downgrade();
-                    move |_: &ui::NavRules, app| {
-                        let _ = weak.update(app, |view, cx| view.navigate(ui::Page::Rules, cx));
-                    }
-                });
-                cx.on_action({
-                    let weak = view.downgrade();
-                    move |_: &ui::NavLogs, app| {
-                        let _ = weak.update(app, |view, cx| view.navigate(ui::Page::Logs, cx));
-                    }
-                });
-                cx.on_action({
-                    let weak = view.downgrade();
-                    move |_: &ui::NavSettings, app| {
-                        let _ = weak.update(app, |view, cx| view.navigate(ui::Page::Settings, cx));
-                    }
-                });
-                cx.on_action({
-                    let weak = view.downgrade();
                     move |_: &ui::ToggleTrafficPause, app| {
                         let _ = weak.update(app, |view, cx| view.toggle_traffic_paused(cx));
                     }
@@ -358,6 +318,28 @@ fn main() -> Result<()> {
                 cx.spawn(async move |cx| {
                     while let Ok(event) = events_rx.recv().await {
                         let result = match event {
+                            UiEvent::ReloadTheme => view_weak_events
+                                .update(cx, |view, cx| match theme::apply_pending_reload(cx) {
+                                    Ok(true) => {
+                                        tracing::info!("theme colors hot reloaded");
+                                        view.on_theme_reloaded(cx);
+                                        view.apply_status(
+                                            "主题颜色已热重载".to_string(),
+                                            gpui_proxy_app_service::NotificationLevel::Success,
+                                            cx,
+                                        );
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "theme hot reload failed");
+                                        view.apply_status(
+                                            format!("主题颜色热重载失败：{err}"),
+                                            gpui_proxy_app_service::NotificationLevel::Warning,
+                                            cx,
+                                        );
+                                    }
+                                })
+                                .map(|_| ()),
                             UiEvent::BackgroundCompleted(message) => view_weak_events
                                 .update(cx, |view, cx| view.set_status(message, cx))
                                 .map(|_| ()),

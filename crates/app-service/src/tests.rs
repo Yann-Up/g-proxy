@@ -1472,6 +1472,74 @@ async fn startup_recovery_restores_only_owned_proxy_and_reports_external_changes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_auto_start_launches_stopped_local_core_after_recovery() {
+    let env = make_env(original_proxy_snapshot(), false);
+    let runtime = rt();
+    let mut opts = actor_options(&env);
+    opts.auto_start_core_after_recovery = true;
+    let handle = AppActor::spawn(&runtime.handle(), opts).unwrap();
+
+    let report = handle.recover_startup().await.unwrap();
+
+    assert!(report.core_running);
+    assert!(matches!(report.core, CoreRecoveryStatus::NotNeeded));
+    assert_eq!(handle.snapshot().core.state, CoreLifecycleState::Running);
+    let candidates = env.core.shared.lock().unwrap().candidate_modes.clone();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].1, None);
+    assert_eq!(candidates[0].2, None);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_auto_start_does_not_duplicate_running_core() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let mut opts = actor_options(&env);
+    opts.auto_start_core_after_recovery = true;
+    let handle = AppActor::spawn(&runtime.handle(), opts).unwrap();
+
+    let report = handle.recover_startup().await.unwrap();
+
+    assert!(report.core_running);
+    assert!(env.core.shared.lock().unwrap().candidate_modes.is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_auto_start_failure_is_reported_and_manual_start_retries() {
+    let env = make_env(original_proxy_snapshot(), false);
+    env.core
+        .shared
+        .lock()
+        .unwrap()
+        .apply_queue
+        .push_back(Err(SupervisorError::StartupFailed {
+            attempts: 1,
+            detail: "injected automatic start failure".to_string(),
+        }));
+    let runtime = rt();
+    let mut opts = actor_options(&env);
+    opts.auto_start_core_after_recovery = true;
+    let handle = AppActor::spawn(&runtime.handle(), opts).unwrap();
+
+    let report = handle.recover_startup().await.unwrap();
+
+    assert!(!report.core_running);
+    let CoreRecoveryStatus::Failed(err) = report.core else {
+        panic!("automatic start failure must be reported");
+    };
+    assert_eq!(err.kind, AppErrorKind::CoreLifecycle);
+    assert!(err.message.contains("injected automatic start failure"));
+    assert_ne!(handle.snapshot().core.state, CoreLifecycleState::Running);
+
+    let status = handle.start_core().await.expect("manual start retries");
+    assert!(status.is_running());
+    assert_eq!(env.core.shared.lock().unwrap().candidate_modes.len(), 2);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_completes_all_commands_and_restores_owned_sysproxy() {
     let env = make_env(original_proxy_snapshot(), true);
     let runtime = rt();

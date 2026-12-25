@@ -362,12 +362,12 @@ pub(crate) enum BannerTone {
 }
 
 impl BannerTone {
-    pub(crate) const fn colors(self) -> (u32, u32) {
+    pub(crate) fn colors(self) -> (u32, u32) {
         match self {
-            Self::Info => (theme::HOVER, theme::MUTED_TEXT),
-            Self::Success => (theme::ACCENT_SOFT, theme::ACCENT_TEXT),
-            Self::Warning => (theme::WARNING_SOFT, theme::WARNING),
-            Self::Danger => (theme::DANGER_SOFT, theme::DANGER),
+            Self::Info => (theme::colors().hover, theme::colors().muted_text),
+            Self::Success => (theme::colors().accent_soft, theme::colors().accent_text),
+            Self::Warning => (theme::colors().warning_soft, theme::colors().warning),
+            Self::Danger => (theme::colors().danger_soft, theme::colors().danger),
         }
     }
 }

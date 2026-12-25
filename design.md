@@ -305,7 +305,7 @@ rules:
 
 - 默认请求端口为 `mixed-port = 7890`、`controller_port = 19090`。端口分为“用户请求值”和“本次实际值”；只有新内核健康检查通过后才提交实际值并更新系统代理，避免启动失败却提前持久化不可用端口。
 - 启动前的 `TcpListener::bind` 只用于筛选候选端口，释放监听后仍存在竞态。以内核实际绑定和就绪结果为准：绑定失败时由同一 actor 选择下一个候选并重试，最多 20 个；重试使用新的 `core_generation`，旧进程必须 kill + wait。
-- 普通模式 UI 启动时先恢复上次异常状态。Job 负责终止本程序创建的普通内核；Job 分配失败即视为启动失败。发现端口被未知进程占用时只选择新候选并提示，不因回环 API 可访问或端口与历史记录相同就杀进程。
+- 普通模式 UI 启动时先恢复上次异常状态，并在宿主归属明确、恢复未失败且内核未运行时，自动使用已提交 active 或 DIRECT-only bootstrap 启动内核。自动启动失败后保留错误状态，由用户手动启动或重启；已在运行的实例不重复拉起。Job 负责终止本程序创建的普通内核；Job 分配失败即视为启动失败。发现端口被未知进程占用时只选择新候选并提示，不因回环 API 可访问或端口与历史记录相同就杀进程。
 - 服务模式启动时先查询服务 `status`。若服务已有健康内核，返回其 `core_generation`、`active_config_generation` 和实际端口并直接重连；禁止因为回环端口被占用而递增端口或再拉一个内核。
 - 普通模式首次启动生成 32 字节随机 hex 存入 `settings.json`，后续本地 HTTP/WS 使用 `Authorization: Bearer <local_secret>`。服务模式 secret 由服务生成并独占，UI 只能通过受控 IPC 使用控制面。
 
@@ -785,6 +785,10 @@ gpui-proxy/
 - **Git Bash 的** `link.exe` **陷阱（实测踩坑）**：Git for Windows 的 `/usr/bin/link.exe` 是 GNU coreutils 的“创建硬链接”命令，**不是 MSVC 链接器**！在 Git Bash 里直接 `cargo run` 可能报链接错误。**请统一在 PowerShell / CMD（或 x64 Native Tools Command Prompt）中执行** `cargo build` **/** `cargo run`。若必须在 Git Bash 编译，确保 MSVC `...\VC\Tools\MSVC\<ver>\bin\Hostx64\x64` 在 PATH 中排在 `/usr/bin` 之前。
 
 - **Windows SDK 与 rustc 链接**：确认 `where.exe link`（PowerShell 中）返回的是 MSVC 的 `link.exe` 或当前环境能找到 VS 自带 `link.exe`（rustc 会通过注册表/Visual Studio 探测自动找到 MSVC `link.exe`，即使命令行 PATH 里没加——前提是没有 GNU `link.exe` 抢先）。rustc msvc 工具链自带自动查找 Visual Studio 的能力。
+
+### 13.3 样式开发热更新
+
+在 PowerShell 运行 `scripts/dev-watch.ps1`。脚本使用 `cargo-watch` 监听 Rust 与 Cargo 文件并自动重新编译、重启应用，缺少工具时会先执行 `cargo install cargo-watch --locked`。`crates/app/theme-colors.json` 被排除在进程重启监听之外，由 debug 应用每 500ms 检查文件变化；合法修改直接更新主题与页面颜色，非法文件保留上一版并显示错误。JSON 支持 `#RRGGBB`、`#RRGGBBAA` 与 `0x` 前缀，未列出的 token 使用内置默认值，可用 `GPUI_PROXY_THEME_PATH` 指定其他颜色文件。Release 默认读取 exe 同目录的 `theme-colors.json`，不存在或无效时使用嵌入的默认配色，且不启动文件监听。
 
 ---
 

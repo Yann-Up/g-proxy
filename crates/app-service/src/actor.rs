@@ -102,6 +102,7 @@ pub struct AppActorOptions {
     pub command_capacity: usize,
     pub event_capacity: usize,
     pub auto_recover_on_start: bool,
+    pub auto_start_core_after_recovery: bool,
     pub max_connections_snapshot: usize,
     pub max_rules_snapshot: usize,
     pub connection_poll_interval: Duration,
@@ -141,6 +142,7 @@ impl Default for AppActorOptions {
             command_capacity: DEFAULT_COMMAND_CAPACITY,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             auto_recover_on_start: false,
+            auto_start_core_after_recovery: false,
             max_connections_snapshot: DEFAULT_MAX_CONNECTIONS,
             max_rules_snapshot: DEFAULT_MAX_RULES,
             connection_poll_interval: DEFAULT_POLL_INTERVAL,
@@ -182,6 +184,10 @@ impl fmt::Debug for AppActorOptions {
             .field("command_capacity", &self.command_capacity)
             .field("event_capacity", &self.event_capacity)
             .field("auto_recover_on_start", &self.auto_recover_on_start)
+            .field(
+                "auto_start_core_after_recovery",
+                &self.auto_start_core_after_recovery,
+            )
             .field(
                 "has_sysproxy_backend_override",
                 &self.sysproxy_backend.is_some(),
@@ -2298,7 +2304,7 @@ impl ActorState {
                 &self.settings.controller_secret,
             )
         })?;
-        let core_recovery = if state.pending.is_some() {
+        let mut core_recovery = if state.pending.is_some() {
             if self.core.is_none() {
                 let err = self.core_init_error.clone().unwrap_or_else(|| {
                     AppError::new(
@@ -2351,6 +2357,28 @@ impl ActorState {
         } else {
             CoreRecoveryStatus::NotNeeded
         };
+
+        if self.options.auto_start_core_after_recovery
+            && self.active_host == HostKind::Local
+            && matches!(&core_recovery, CoreRecoveryStatus::NotNeeded)
+            && !self.snapshot.core.is_running()
+        {
+            let result = match self.allocate_persisted_op_seq() {
+                Ok(op_seq) => self.start_local_core_inner(op_seq).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result {
+                self.push_notification(
+                    NotificationLevel::Error,
+                    format!("内核自动启动失败，请手动重启：{}", err.message),
+                    Some(err.kind),
+                    None,
+                    None,
+                    None,
+                );
+                core_recovery = CoreRecoveryStatus::Failed(err);
+            }
+        }
 
         self.refresh_profiles_snapshot()?;
         self.refresh_core_snapshot();
@@ -2750,6 +2778,37 @@ enum CandidateTarget {
 }
 
 impl ActorState {
+    async fn start_local_core_inner(
+        &mut self,
+        op_seq: u64,
+    ) -> Result<CoreStatusSnapshot, AppError> {
+        self.ensure_local_start_allowed().await?;
+        self.ensure_core_backend()?;
+        if self
+            .core
+            .as_ref()
+            .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }))
+        {
+            self.refresh_core_snapshot();
+            return Ok(self.snapshot.core.clone());
+        }
+        let settings_snap = self
+            .settings_store
+            .load()
+            .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?
+            .core_settings_snapshot();
+        let input = self.candidate_input(
+            CandidateTarget::ActiveProfileOrBootstrap,
+            settings_snap,
+            op_seq,
+        )?;
+        let status = self.apply_candidate(input).await?;
+        Ok(CoreStatusSnapshot::from_core_status(
+            &status,
+            &self.settings.controller_secret,
+        ))
+    }
+
     async fn execute_command(
         &mut self,
         command: &AppCommand,
@@ -2808,32 +2867,10 @@ impl ActorState {
                     .await
                     .map(CommandOutcome::CoreStatus)
             }
-            AppCommand::StartCore => {
-                self.ensure_local_start_allowed().await?;
-                self.ensure_core_backend()?;
-                if self
-                    .core
-                    .as_ref()
-                    .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }))
-                {
-                    self.refresh_core_snapshot();
-                    return Ok(CommandOutcome::CoreStatus(self.snapshot.core.clone()));
-                }
-                let settings_snap = self
-                    .settings_store
-                    .load()
-                    .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?
-                    .core_settings_snapshot();
-                let input = self.candidate_input(
-                    CandidateTarget::ActiveProfileOrBootstrap,
-                    settings_snap,
-                    op_seq,
-                )?;
-                let status = self.apply_candidate(input).await?;
-                Ok(CommandOutcome::CoreStatus(
-                    CoreStatusSnapshot::from_core_status(&status, &self.settings.controller_secret),
-                ))
-            }
+            AppCommand::StartCore => self
+                .start_local_core_inner(op_seq)
+                .await
+                .map(CommandOutcome::CoreStatus),
             AppCommand::StopCore => self.stop_core_inner().await.map(CommandOutcome::CoreStatus),
             AppCommand::RestartCore => {
                 self.ensure_core_backend()?;

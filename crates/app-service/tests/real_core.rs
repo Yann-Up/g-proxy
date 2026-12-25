@@ -170,6 +170,8 @@ fn real_core_end_to_end_opt_in() {
             .with_paths(paths.clone())
             .with_core_path(&core_exe)
             .with_sysproxy_backend(sysproxy.clone());
+        options.auto_start_core_after_recovery = true;
+        options.download_options.allow_private_addresses = true;
         options.supervisor_options = Some({
             let mut s = core_manager::supervisor::SupervisorOptions::new(
                 core_exe.clone(),
@@ -182,7 +184,8 @@ fn real_core_end_to_end_opt_in() {
         let handle = AppActor::spawn(&rt_handle_inner, options).expect("actor spawn");
 
         let recovery = handle.recover_startup().await.expect("startup recovery");
-        assert!(!recovery.core_running);
+        assert!(recovery.core_running);
+        assert_eq!(handle.snapshot().core.state, CoreLifecycleState::Running);
 
         let sub_url = format!("http://127.0.0.1:{sub_port}/sub?token=local-test-token");
         let added = handle

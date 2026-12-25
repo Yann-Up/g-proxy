@@ -1,0 +1,56 @@
+# AGENTS.md
+
+Windows 10/11 (`x86_64-pc-windows-msvc`) 原生代理客户端 `gpui-proxy`：Rust 2024 + `gpui-kit = "=1.1.0"`（内部绑定 `gpui = "=0.3.0"`）+ mihomo sidecar（v1.19.35）。
+
+## 1. 环境与工具链约束
+
+- 工具链固定为 `1.100.1`（见 `rust-toolchain.toml`）；锁定 `Cargo.lock`，除非明确要求，不升级 `gpui-kit`/`gpui` 或新增依赖，检查与测试默认加 `--locked`。
+- **必须在 PowerShell / CMD 中执行 `cargo`**，不要在 Git Bash 中直接编译（避免 GNU `link.exe` 覆盖 MSVC `link.exe`）。
+- 保留根 `Cargo.toml` 中 `[profile.dev.package.gpui*]` 的 `opt-level = 3` 与默认 `panic = "unwind"`。
+
+## 2. Workspace 模块边界
+
+| 目录 | Package / Lib | 职责与边界 |
+| --- | --- | --- |
+| `crates/app` | `gpui-proxy` | GPUI 桌面 UI、托盘、主题（`theme-colors.json`）、单实例入口（`--exit`/`--show-window`）；**只通过 `AppActor` 交互，不直接持内核句柄或 secret** |
+| `crates/app-service` | `gpui-proxy-app-service` | 2-worker tokio runtime、唯一 `AppActor`（串行变更共享状态）、有界通道、Local ↔ Service 宿主切换、实时流 |
+| `crates/core-api` | `core_api` | mihomo REST/WS 客户端与 `LocalTransport` / `ServiceTransport` |
+| `crates/core-manager` | `core_manager` | 订阅/分享链接解析、YAML Merge、候选配置事务、原子写盘、普通模式 Supervisor + Win32 Job Object |
+| `crates/platform` | `gpui-proxy-platform` | Windows 平台层（系统代理安全备份/恢复、自启、`clash://` 深链、单实例管道、提权/ACL/SCM） |
+| `crates/service` | `service_host` | P3 SYSTEM 服务（`gpui-proxy-service`）与原生提权安装器（`gpui-proxy-service-setup`），托管受保护目录与 TUN 内核 |
+| `crates/service-ipc` | `service_ipc` | UI ↔ Service 长度前缀 JSON 帧协议、幂等、严格反序列化与脱敏 |
+| `scripts/` `packaging/` | PowerShell / NSIS | 内核校验下载（`fetch-core.ps1`）、NSIS 打包校验（`package.ps1`）、隔离测试（`packaging/tests/test-packaging.ps1`） |
+
+## 3. 架构与安全红线
+
+- **线程与状态**：UI 线程绝不执行阻塞 I/O、网络或同步 UAC；共享状态变更全部经 `AppActor` 串行提交。
+- **有界与代次隔离**：channel、日志缓冲、连接快照必须有界；异步结果与内核事件必须校验 `core_generation`（节点切换校验 `selection_seq`），丢弃过期消息。
+- **控制面与网络**：`external-controller` 仅绑 `127.0.0.1:<port>`，控制面 `reqwest` 固定 `.no_proxy()`；订阅下载保留大小/深度上限与 SSRF 防护。
+- **特权与服务边界**：服务模式内核 secret 绝不下发 UI；SYSTEM 服务仅从管理员受保护目录运行，拒绝用户可写路径/任意路径与重解析点（ReparsePoint），不操作用户 HKCU。
+- **互斥与状态诚实**：TUN 与系统代理严格互斥；TUN 开关仅在 `host_switch` 达到 `Committed` 后才显示激活；`ShellExecuteW("runas")` 成功仅表示拉起进程，绝不视为安装完成，须以服务状态回读为准。
+- **配置与原子落盘**：YAML 统一使用 `serde_norway`（非 `serde_yaml`）；落盘必须同目录临时文件 flush 后原子替换；候选配置验证失败不得破坏当前 active 版本。
+- **敏感信息脱敏**：日志、错误文案、`Debug` 输出及 UI 预览严禁泄露 `Authorization`、secret、节点密码/UUID 或订阅 URL 的 query/凭据路径。
+- **跨平台隔离（预留 macOS）**：当前仅构建与交付 Windows，不提前实现 macOS/Linux 逻辑；但系统代理、自启、深链、提权、服务/IPC 等平台实现必须收敛在 `crates/platform`、`crates/service` 或独立平台边界模块（如 `core-manager/src/job.rs`、`app/src/window.rs`）内并通过 trait 抽象，禁止将 `windows-sys`、注册表/SCM 细节或反斜杠路径硬编码扩散到 `app-service`、`core-api`、`service-ipc` 及业务/UI 公共逻辑。
+- **UI 约定**：界面文案与无障碍标签（`accessibility_label`）使用中文；配色调整优先改 `crates/app/theme-colors.json`。
+
+## 4. 常用验证命令与宿主机保护
+
+```powershell
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo clippy -p <pkg> --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+# crates/app 并发测试偶发竞争时：
+cargo test -p gpui-proxy --locked -- --test-threads=1
+# 打包脚本隔离测试（仅写临时目录）：
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packaging.ps1
+```
+
+- **宿主机保护**：未经用户明确许可，禁止运行会修改真实宿主机环境的 `--ignored` 测试（如 `live_registry`、`live_sysproxy` 会写真实 HKCU 注册表和系统代理），禁止执行真实安装/卸载器。
+- **运行隔离现状**：`GPUI_PROXY_HOME` 仅切换数据目录，生产/debug 二进制始终持有真实单实例锁并使用真实平台后端；单元/集成测试通过 `cfg(test)` 内存后端与 `GPUI_PROXY_TEST_CORE`（默认查找 `resources/core/mihomo.exe`）隔离。
+- **内核资源**：`resources/core/` 中的二进制与 Geo 数据不进 git，须通过 `scripts/fetch-core.ps1` 做 SHA-256 校验获取。
+
+## 5. 文档真源与按需查阅
+
+- **代码优先于历史文档**：不要在任务开始时通读 `design.md`（~91 KB）或 `crates/app/VERIFICATION.md`（~71 KB），二者部分早期章节已过时。
+- 仅在涉及对应深度规格时局部查阅 `design.md`：订阅/YAML Merge/候选事务（§5）、本地 JSON 存储格式（§8）、Windows 系统代理与 TUN 特权服务契约（§10）。
