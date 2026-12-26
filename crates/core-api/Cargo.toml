@@ -10,6 +10,7 @@ name = "core_api"
 [dependencies]
 async-channel.workspace = true
 futures-util.workspace = true
+gpui-proxy-platform = { path = "../platform" }
 percent-encoding.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -23,7 +24,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-gpui-proxy-platform = { path = "../platform" }
 gpui-proxy-service = { path = "../service" }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "net", "io-util"] }

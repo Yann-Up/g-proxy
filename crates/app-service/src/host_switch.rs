@@ -1,44 +1,12 @@
 use std::fmt;
 
-use core_manager::merge::{
-    MAX_SEMANTIC_CANDIDATE_BYTES, deep_merge, generate_semantic_candidate, parse_yaml_mapping,
-    validate_static_config,
-};
 use core_manager::settings::CoreSettingsSnapshot;
-use core_manager::subscription::ParseLimits;
 use core_manager::supervisor::CandidateInput;
+use core_manager::transaction::CommittedMetadataHost;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
-use serde_norway::{Mapping, Value};
 
 use crate::error::{AppError, AppErrorKind};
-
-pub const TUN_DEFAULT_YAML: &str = r#"tun:
-  enable: true
-  stack: mixed
-  device: gpui-proxy-tun
-  auto-route: true
-  auto-detect-interface: true
-  dns-hijack:
-    - any:53
-  strict-route: false
-"#;
-
-pub const DNS_DEFAULT_YAML: &str = r#"dns:
-  enable: true
-  ipv6: false
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  fake-ip-filter:
-    - '*.lan'
-    - '*.local'
-    - localhost.ptlogin2.qq.com
-  nameserver:
-    - 223.5.5.5
-    - 119.29.29.29
-  proxy-server-nameserver:
-    - https://223.5.5.5/dns-query
-"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -148,28 +116,33 @@ pub(crate) fn parse_host_switch(
     }
 }
 
+impl From<HostKind> for CommittedMetadataHost {
+    fn from(value: HostKind) -> Self {
+        match value {
+            HostKind::Local => Self::Local,
+            HostKind::Service => Self::Service,
+        }
+    }
+}
+
 pub(crate) fn tun_enabled_setting(settings: &core_manager::settings::AppSettings) -> bool {
-    settings
-        .extra
-        .get("tun_enabled")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false)
+    settings.tun_enabled
 }
 
 pub(crate) fn tun_stack_setting(settings: &core_manager::settings::AppSettings) -> String {
-    settings
-        .extra
-        .get("tun_stack")
-        .and_then(JsonValue::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("mixed")
-        .to_string()
+    let stack = settings.tun_stack.as_str();
+    if stack.trim().is_empty() {
+        "mixed".to_string()
+    } else {
+        stack.to_string()
+    }
 }
 
 pub(crate) fn set_tun_enabled_setting(
     settings: &mut core_manager::settings::AppSettings,
     enabled: bool,
 ) {
+    settings.tun_enabled = enabled;
     settings
         .extra
         .insert("tun_enabled".to_string(), JsonValue::Bool(enabled));
@@ -191,112 +164,8 @@ pub(crate) fn generate_forward_semantic_candidate(
     target: HostKind,
     tun_stack: &str,
 ) -> Result<String, AppError> {
-    let (base_yaml, _, _) = generate_semantic_candidate(
-        input.source_yaml.as_deref(),
-        input.merge_yaml.as_deref(),
-        &input.settings,
-        &ParseLimits::default(),
-    )
-    .map_err(|err| AppError::new(AppErrorKind::CoreConfigRejected, err.to_string()))?;
-
-    if target == HostKind::Local {
-        return Ok(base_yaml);
-    }
-
-    let mut root: Mapping = parse_yaml_mapping(&base_yaml, "semantic", &ParseLimits::default())
-        .map_err(|err| AppError::new(AppErrorKind::CoreConfigRejected, err.to_string()))?
-        .as_mapping()
-        .cloned()
-        .ok_or_else(|| {
-            AppError::new(
-                AppErrorKind::CoreConfigRejected,
-                "semantic candidate is not a mapping",
-            )
-        })?;
-
-    let tun_defaults_doc: Value = serde_norway::from_str(TUN_DEFAULT_YAML)
-        .map_err(|e| AppError::new(AppErrorKind::CoreConfigRejected, e.to_string()))?;
-    let dns_defaults_doc: Value = serde_norway::from_str(DNS_DEFAULT_YAML)
-        .map_err(|e| AppError::new(AppErrorKind::CoreConfigRejected, e.to_string()))?;
-    let tun_key = Value::String("tun".to_string());
-    let dns_key = Value::String("dns".to_string());
-
-    let incoming_tun = match root.get(&tun_key) {
-        None | Some(Value::Null) => Value::Mapping(Mapping::new()),
-        Some(v @ Value::Mapping(_)) => v.clone(),
-        Some(_) => {
-            return Err(AppError::new(
-                AppErrorKind::CoreConfigRejected,
-                "tun must be a mapping",
-            ));
-        }
-    };
-    let mut tun_map = deep_merge(
-        tun_defaults_doc
-            .get("tun")
-            .unwrap_or(&Value::Mapping(Mapping::new())),
-        &incoming_tun,
-    )
-    .as_mapping()
-    .cloned()
-    .unwrap_or_default();
-    tun_map.insert(Value::String("enable".to_string()), Value::Bool(true));
-    let stack = if tun_stack.trim().is_empty() {
-        "mixed"
-    } else {
-        tun_stack
-    };
-    tun_map.insert(
-        Value::String("stack".to_string()),
-        Value::String(stack.to_string()),
-    );
-    let hijack_empty = tun_map
-        .get(Value::String("dns-hijack".to_string()))
-        .and_then(Value::as_sequence)
-        .map(|seq| seq.is_empty())
-        .unwrap_or(true);
-    if hijack_empty {
-        tun_map.insert(
-            Value::String("dns-hijack".to_string()),
-            Value::Sequence(vec![Value::String("any:53".to_string())]),
-        );
-    }
-
-    let incoming_dns = match root.get(&dns_key) {
-        None | Some(Value::Null) => Value::Mapping(Mapping::new()),
-        Some(v @ Value::Mapping(_)) => v.clone(),
-        Some(_) => {
-            return Err(AppError::new(
-                AppErrorKind::CoreConfigRejected,
-                "dns must be a mapping",
-            ));
-        }
-    };
-    let mut dns_map = deep_merge(
-        dns_defaults_doc
-            .get("dns")
-            .unwrap_or(&Value::Mapping(Mapping::new())),
-        &incoming_dns,
-    )
-    .as_mapping()
-    .cloned()
-    .unwrap_or_default();
-    dns_map.insert(Value::String("enable".to_string()), Value::Bool(true));
-
-    root.insert(tun_key, Value::Mapping(tun_map));
-    root.insert(dns_key, Value::Mapping(dns_map));
-    let value = Value::Mapping(root);
-    validate_static_config(&value)
-        .map_err(|err| AppError::new(AppErrorKind::CoreConfigRejected, err.to_string()))?;
-    let yaml = serde_norway::to_string(&value)
-        .map_err(|err| AppError::new(AppErrorKind::CoreConfigRejected, err.to_string()))?;
-    if yaml.len() > MAX_SEMANTIC_CANDIDATE_BYTES {
-        return Err(AppError::new(
-            AppErrorKind::CoreConfigRejected,
-            "service semantic candidate exceeds 5 MiB limit",
-        ));
-    }
-    Ok(yaml)
+    core_manager::merge::generate_forward_semantic_candidate(input, target.into(), tun_stack)
+        .map_err(|err| AppError::new(AppErrorKind::CoreConfigRejected, err.to_string()))
 }
 
 pub(crate) fn to_service_core_snapshot(

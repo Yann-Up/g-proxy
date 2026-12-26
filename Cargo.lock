@@ -2951,7 +2951,6 @@ dependencies = [
  "gpui-proxy-service-ipc",
  "serde",
  "serde_json",
- "serde_norway",
  "tempfile",
  "tokio",
  "tracing",

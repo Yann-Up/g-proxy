@@ -1,8 +1,6 @@
 use super::*;
 use core_manager::settings::CoreSettingsSnapshot as LocalCoreSettingsSnapshot;
-use gpui_proxy_platform::privilege::{
-    ScmBackend, ServiceState as ScmServiceState, WindowsScmBackend,
-};
+use gpui_proxy_platform::privilege::ServiceState as ScmServiceState;
 
 const SERVICE_DISCONNECT_ERROR_KINDS: [AppErrorKind; 4] = [
     AppErrorKind::ServiceUnavailable,
@@ -293,11 +291,7 @@ impl ActorState {
     }
 
     fn service_keep_running_on_exit(&self) -> bool {
-        self.settings
-            .extra
-            .get("service_keep_running_on_ui_exit")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
+        self.settings.service_keep_running_on_ui_exit
     }
 
     fn ensure_service_client(&mut self) -> Result<Arc<dyn ServiceClient>, AppError> {
@@ -323,7 +317,8 @@ impl ActorState {
             return false;
         }
         matches!(
-            gpui_proxy_platform::privilege::service_status(),
+            self.service_manager
+                .query_status(gpui_proxy_platform::privilege::SERVICE_NAME),
             Ok(None)
                 | Ok(Some(gpui_proxy_platform::privilege::ServiceStatusInfo {
                     state: ScmServiceState::Stopped,
@@ -338,7 +333,9 @@ impl ActorState {
         } else if self.injected_service_client {
             self.service_installed = true;
         } else {
-            self.service_installed = gpui_proxy_platform::privilege::service_status()
+            self.service_installed = self
+                .service_manager
+                .query_status(gpui_proxy_platform::privilege::SERVICE_NAME)
                 .ok()
                 .flatten()
                 .is_some();
@@ -414,14 +411,19 @@ impl ActorState {
         if self.injected_service_client || self.options.service_installed_override.is_some() {
             return;
         }
-        let Ok(Some(info)) = gpui_proxy_platform::privilege::service_status() else {
+        let Ok(Some(info)) = self
+            .service_manager
+            .query_status(gpui_proxy_platform::privilege::SERVICE_NAME)
+        else {
             return;
         };
         if info.state != ScmServiceState::Stopped {
             return;
         }
-        let scm = WindowsScmBackend;
-        if let Err(err) = scm.start_service(gpui_proxy_platform::privilege::SERVICE_NAME) {
+        if let Err(err) = self
+            .service_manager
+            .start_service(gpui_proxy_platform::privilege::SERVICE_NAME)
+        {
             tracing::warn!(error = %err, "SCM start_service for gpui-proxy-service failed");
         }
     }
@@ -1542,14 +1544,15 @@ impl ActorState {
                 op_seq,
             )?;
             let stack = tun_stack_setting(&latest_settings);
-            let _semantic = generate_forward_semantic_candidate(&input, HostKind::Service, &stack)?;
+            let semantic_yaml =
+                generate_forward_semantic_candidate(&input, HostKind::Service, &stack)?;
             forward.input = Some(input.clone());
 
             self.stop_local_for_switch().await?;
             self.set_switch_phase(HostSwitchPhase::OldStopped)?;
 
             let st = self
-                .start_service_target_for_switch(record, op_seq, input)
+                .start_service_target_for_switch(record, op_seq, input, semantic_yaml)
                 .await?;
             self.set_switch_phase(HostSwitchPhase::Committed)?;
 
@@ -1599,7 +1602,6 @@ impl ActorState {
                 settings_snap,
                 op_seq,
             )?;
-            let _ = generate_forward_semantic_candidate(&input, HostKind::Local, "mixed")?;
             if self.settings.system_proxy_enabled {
                 self.close_system_proxy_for_switch().await?;
             }
@@ -1648,13 +1650,9 @@ impl ActorState {
         record: &HostSwitchRecord,
         op_seq: u64,
         input: CandidateInput,
+        semantic_yaml: String,
     ) -> Result<ServiceStatus, AppError> {
         let client = self.ensure_service_client()?;
-        let semantic_yaml = generate_forward_semantic_candidate(
-            &input,
-            HostKind::Service,
-            &tun_stack_setting(&self.settings),
-        )?;
         let command = StartCoreCommand {
             operation_id: Uuid::parse_str(&record.operation_id).map_err(|_| {
                 AppError::new(AppErrorKind::HostSwitchFailed, "invalid host switch UUID")
@@ -2469,6 +2467,7 @@ impl ActorState {
             .settings_store
             .load()
             .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
+        settings.tun_stack = stack.to_string();
         settings
             .extra
             .insert("tun_stack".to_string(), Value::String(stack.to_string()));

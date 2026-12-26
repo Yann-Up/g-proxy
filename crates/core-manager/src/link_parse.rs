@@ -92,6 +92,93 @@ pub fn extract_scheme(line: &str) -> Option<String> {
         .map(|(s, _)| s.to_ascii_lowercase())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareLinkPreviewItem {
+    pub line: usize,
+    pub scheme: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareLinkSkipItem {
+    pub line: usize,
+    pub scheme: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShareLinkPreview {
+    pub items: Vec<ShareLinkPreviewItem>,
+    pub skipped: Vec<ShareLinkSkipItem>,
+}
+
+/// Lightweight, bounded share-link preview using the real share-link parser so supported
+/// transports and skip reasons match import semantics without YAML generation.
+pub fn preview_share_links(text: &str) -> ShareLinkPreview {
+    let max_bytes = crate::subscription::ParseLimits::default().max_input_bytes;
+    let bounded_text = if text.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+
+    let mut preview = ShareLinkPreview::default();
+    let mut used_names = HashSet::new();
+    for (idx, raw_line) in bounded_text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let scheme = extract_scheme(line);
+        match parse_single_link(line) {
+            Ok(mapping) => {
+                let scheme_label = scheme.unwrap_or_else(|| {
+                    mapping
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("proxy")
+                        .to_string()
+                });
+                let fallback = format!("{} 节点 {line_no}", scheme_label.to_ascii_uppercase());
+                let display_name =
+                    preview_display_name(mapping.get("name").and_then(Value::as_str), fallback);
+                let display_name = dedup_name(&display_name, &mut used_names);
+                preview.items.push(ShareLinkPreviewItem {
+                    line: line_no,
+                    scheme: scheme_label,
+                    display_name,
+                });
+            }
+            Err(reason) => {
+                preview.skipped.push(ShareLinkSkipItem {
+                    line: line_no,
+                    scheme: scheme.unwrap_or_else(|| "—".to_string()),
+                    reason,
+                });
+            }
+        }
+    }
+    preview
+}
+
+fn preview_display_name(raw: Option<&str>, fallback: String) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    let safe: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && *c != '@')
+        .take(48)
+        .collect();
+    if safe.is_empty() { fallback } else { safe }
+}
+
 pub fn parse_share_links(text: &str) -> ShareLinkBatch {
     let mut proxies = Vec::new();
     let mut skipped = Vec::new();
@@ -1344,5 +1431,35 @@ mod tests {
                 "marker {m} leaked in assertion failure: {failure_msg}"
             );
         }
+    }
+
+    #[test]
+    fn preview_share_links_matches_real_parser_and_redacts() {
+        let secret_pw = "preview-secret-password-123";
+        let text = format!(
+            "trojan://{secret_pw}@t.example.com:443#My%40Node\nnot-a-link\nvmess://{}\n",
+            base64::engine::general_purpose::STANDARD.encode(b"{\"ps\":\"VM1\",\"add\":\"v.example.com\",\"port\":443,\"id\":\"11111111-1111-1111-1111-111111111111\"}")
+        );
+        let preview = preview_share_links(&text);
+        assert_eq!(preview.items.len(), 2);
+        assert_eq!(preview.items[0].scheme, "trojan");
+        assert_eq!(preview.items[0].display_name, "MyNode");
+        assert_eq!(preview.items[0].line, 1);
+        assert_eq!(preview.items[1].scheme, "vmess");
+        assert_eq!(preview.items[1].display_name, "VM1");
+        assert_eq!(preview.skipped.len(), 1);
+        assert_eq!(preview.skipped[0].line, 2);
+
+        let bad_plugin = preview_share_links(
+            "ss://YWVzLTEyOC1nY206cGFzc3dvcmQtdG9wLXNlY3JldA==@s.example.com:8388/?plugin=evil%20%40name",
+        );
+        assert!(bad_plugin.items.is_empty());
+        let rendered = format!("{bad_plugin:?}");
+        assert!(!rendered.contains("passwd-top-secret"));
+        assert!(!rendered.contains("evil name"));
+
+        let batch = parse_share_links(&text);
+        assert_eq!(preview.items.len(), batch.imported_count());
+        assert_eq!(preview.skipped.len(), batch.skipped_count());
     }
 }
