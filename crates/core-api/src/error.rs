@@ -780,4 +780,85 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round9_escaped_initial_in_helpers_and_logentry_debug() {
+        for (input, secret) in [
+            (
+                r#"{"ctx":"prefix \u0062earer FirstEscBearerSecret suffixKeep","keep":42}"#,
+                "FirstEscBearerSecret",
+            ),
+            (
+                r#"{"ctx":"prefix \u0042earer FirstEscUpperBearerSecret suffixKeep","keep":42}"#,
+                "FirstEscUpperBearerSecret",
+            ),
+            (
+                r#"{"ctx":"prefix \u0062\u0065\u0061\u0072\u0065\u0072 AllEscBearerSecret suffixKeep","keep":42}"#,
+                "AllEscBearerSecret",
+            ),
+        ] {
+            for out in [
+                redact_text(input, &[], 8192),
+                bounded_summary(input.as_bytes(), 8192, &[]),
+            ] {
+                assert!(!out.contains(secret), "{out}");
+                assert!(out.contains("suffixKeep"));
+                let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(v["keep"], serde_json::json!(42));
+            }
+            let entry = crate::LogEntry {
+                log_type: "info".to_string(),
+                payload: input.to_string(),
+            };
+            let dbg = format!("{entry:?}");
+            assert!(
+                !dbg.contains(secret),
+                "LogEntry Debug leaked {secret}: {dbg}"
+            );
+        }
+
+        for sp in [
+            r"\u0062earer",
+            r"b\u0065arer",
+            r"\u0062\u0065\u0061\u0072\u0065\u0072",
+        ] {
+            let inner =
+                format!(r#"{{"ctx":"log {sp}\tCoreEscInitSecret words suffixKeep","keep":42}}"#);
+            let mut doc = inner;
+            for depth in 1..=6usize {
+                doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                for out in [
+                    redact_text(&doc, &[], 32768),
+                    bounded_summary(doc.as_bytes(), 32768, &[]),
+                ] {
+                    assert!(
+                        !out.contains("CoreEscInitSecret"),
+                        "depth {depth} leak: {out}"
+                    );
+                    assert!(out.contains("suffixKeep"));
+                    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                    assert_eq!(v["keep"], serde_json::json!(42));
+                }
+            }
+
+            let tok1 = format!(r#"{{"ctx":"trailing {sp}\u00a0","keep":42}}"#);
+            let mut tdoc = tok1;
+            for depth in 1..=6usize {
+                if depth > 1 {
+                    tdoc = serde_json::json!({"ctx": tdoc, "keep": 42}).to_string();
+                }
+                assert_eq!(redact_text(&tdoc, &[], 16384), tdoc);
+                assert_eq!(bounded_summary(tdoc.as_bytes(), 16384, &[]), tdoc);
+            }
+        }
+
+        for raw_u in [r"\u0062 ", r"\\u0062 ", r"\u0042be"] {
+            let input = format!(r#"{{"ctx":"{}","keep":42}}"#, raw_u.repeat(8_000));
+            assert_eq!(redact_text(&input, &[], input.len() + 64), input);
+            assert_eq!(
+                bounded_summary(input.as_bytes(), input.len() + 64, &[]),
+                input
+            );
+        }
+    }
 }

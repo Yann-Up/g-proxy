@@ -784,7 +784,7 @@ fn auth_value_end(text: &str, start: usize) -> Option<usize> {
     Some(end.max(scheme_end))
 }
 
-const MAX_STREAM_LEVEL: usize = 5;
+const MAX_STREAM_LEVEL: usize = 7;
 
 #[derive(Clone, Copy)]
 struct UItem {
@@ -813,8 +813,8 @@ struct LayerReader<'a> {
     base_pos: usize,
     in_json: bool,
     in_str: bool,
-    pb: [[UItem; 12]; 7],
-    pb_len: [usize; 7],
+    pb: [[UItem; 12]; 10],
+    pb_len: [usize; 10],
 }
 
 impl<'a> LayerReader<'a> {
@@ -823,10 +823,17 @@ impl<'a> LayerReader<'a> {
             text,
             base_pos: start,
             in_json,
-            in_str: in_json && inside_json_string(text, start),
-            pb: [[ZERO_ITEM; 12]; 7],
-            pb_len: [0; 7],
+            in_str: in_json,
+            pb: [[ZERO_ITEM; 12]; 10],
+            pb_len: [0; 10],
         }
+    }
+
+    fn reset(&mut self, start: usize, in_json: bool) {
+        self.base_pos = start;
+        self.in_json = in_json;
+        self.in_str = in_json;
+        self.pb_len = [0; 10];
     }
 
     fn base_item(&mut self) -> Option<UItem> {
@@ -858,14 +865,14 @@ impl<'a> LayerReader<'a> {
     }
 
     fn push_back(&mut self, level: usize, item: UItem) {
-        if level < 7 && self.pb_len[level] < 12 {
+        if level < 10 && self.pb_len[level] < 12 {
             self.pb[level][self.pb_len[level]] = item;
             self.pb_len[level] += 1;
         }
     }
 
     fn pull(&mut self, level: usize) -> Option<UItem> {
-        if level >= 7 {
+        if level >= 10 {
             return None;
         }
         if self.pb_len[level] > 0 {
@@ -991,6 +998,12 @@ impl<'a> StreamScan<'a> {
             level,
             peeked: None,
         }
+    }
+
+    fn reset(&mut self, start: usize, in_json: bool, level: usize) {
+        self.r.reset(start, in_json);
+        self.level = level;
+        self.peeked = None;
     }
 
     fn peek(&mut self) -> Option<UItem> {
@@ -1135,27 +1148,67 @@ fn cheap_bearer_prefix(text: &str, pos: usize, in_json: bool) -> bool {
             .get(pos..pos + 6)
             .is_some_and(|s| s.eq_ignore_ascii_case("bearer"));
     }
-    let Some(&b1) = bytes.get(pos + 1) else {
-        return false;
-    };
-    if !(b1 == b'e' || b1 == b'E' || b1 == b'\\') {
-        return false;
-    }
-    for (offset, &expected) in b"arer".iter().enumerate() {
-        let Some(&b) = bytes.get(pos + 2 + offset) else {
+    if bytes.get(pos).is_some_and(|b| *b == b'b' || *b == b'B') {
+        let Some(&b1) = bytes.get(pos + 1) else {
             return false;
         };
-        if b == b'\\' {
-            return true;
-        }
-        if b.to_ascii_lowercase() != expected {
+        if !(b1 == b'e' || b1 == b'E' || b1 == b'\\') {
             return false;
         }
+    }
+
+    let Some(u1) = raw_unit(text, pos, true) else {
+        return false;
+    };
+    if u1.ch == '\\' {
+        let mut q = pos;
+        while bytes.get(q) == Some(&b'\\') && q - pos < 64 {
+            q += 1;
+        }
+        if q > pos
+            && bytes.get(q) == Some(&b'u')
+            && let Some(code) = hex4(bytes, q + 1)
+            && (code == 0x62 || code == 0x42)
+        {
+            return true;
+        }
+        return false;
+    }
+    if u1.ch != 'b' && u1.ch != 'B' {
+        return false;
+    }
+
+    let Some(u2) = raw_unit(text, u1.end, true) else {
+        return false;
+    };
+    if u2.ch == '\\' {
+        return true;
+    }
+    if u2.ch != 'e' && u2.ch != 'E' {
+        return false;
+    }
+    let mut p = u2.end;
+    for &expected in b"arer" {
+        let Some(u) = raw_unit(text, p, true) else {
+            return false;
+        };
+        if u.ch == '\\' {
+            return true;
+        }
+        if !u.ch.eq_ignore_ascii_case(&char::from(expected)) {
+            return false;
+        }
+        p = u.end;
     }
     true
 }
 
-fn try_standalone_bearer_match(text: &str, pos: usize, in_json: bool) -> Option<(usize, usize)> {
+fn try_standalone_bearer_match(
+    text: &str,
+    pos: usize,
+    in_json: bool,
+    scan: &mut StreamScan<'_>,
+) -> Option<(usize, usize)> {
     if !cheap_bearer_prefix(text, pos, in_json) {
         return None;
     }
@@ -1163,7 +1216,7 @@ fn try_standalone_bearer_match(text: &str, pos: usize, in_json: bool) -> Option<
     let max_level = if in_json { MAX_STREAM_LEVEL } else { 0 };
 
     for level in 0..=max_level {
-        let mut scan = StreamScan::new(text, pos, in_json, level);
+        scan.reset(pos, in_json, level);
         let mut matched = true;
         let mut last_end = pos;
         for expected in NEEDLE {
@@ -1187,12 +1240,11 @@ fn try_standalone_bearer_match(text: &str, pos: usize, in_json: bool) -> Option<
             }
             return None;
         }
-        let _ = last_end;
 
         for deeper in level..=max_level {
-            let mut token_scan = StreamScan::new(text, last_end, in_json, deeper);
-            token_scan.skip_hspace();
-            let u0 = token_scan.peek()?;
+            scan.reset(last_end, in_json, deeper);
+            scan.skip_hspace();
+            let u0 = scan.peek()?;
             if is_line_break(u0.ch)
                 || matches!(u0.ch, ',' | '&' | ';')
                 || is_outer_close_delim(in_json, u0.ch)
@@ -1200,39 +1252,39 @@ fn try_standalone_bearer_match(text: &str, pos: usize, in_json: bool) -> Option<
                 return None;
             }
             if u0.ch == '"' || u0.ch == '\'' {
-                let mut probe = StreamScan::new(text, u0.start, in_json, deeper);
-                probe.next();
-                if probe.is_structural_quote_tail() {
+                scan.next();
+                if scan.is_structural_quote_tail() {
                     return None;
                 }
-                return Some((u0.start, token_scan.quoted_token_end(u0.start)));
+                scan.reset(u0.start, in_json, deeper);
+                return Some((u0.start, scan.quoted_token_end(u0.start)));
             }
             if u0.ch == '\\' {
                 if deeper < max_level {
                     continue;
                 }
-                return Some((u0.start, token_scan.fail_closed_hard(u0.start)));
+                return Some((u0.start, scan.fail_closed_hard(u0.start)));
             }
             let token_start = u0.start;
-            let (end_t, clean) = token_scan.unquoted_clean();
+            let (end_t, clean) = scan.unquoted_clean();
             if !clean {
                 if deeper < max_level {
                     continue;
                 }
-                return Some((token_start, token_scan.fail_closed_hard(token_start)));
+                return Some((token_start, scan.fail_closed_hard(token_start)));
             }
-            token_scan.skip_hspace();
-            let Some(ua) = token_scan.peek() else {
+            scan.skip_hspace();
+            let Some(ua) = scan.peek() else {
                 return Some((token_start, end_t));
             };
             if is_line_break(ua.ch) || is_outer_close_delim(in_json, ua.ch) {
                 return Some((token_start, end_t));
             }
             if ua.ch == ',' {
-                let end = if !in_json || comma_is_outer_boundary(text, in_json, token_scan.pos()) {
+                let end = if !in_json || comma_is_outer_boundary(text, in_json, scan.pos()) {
                     end_t
                 } else {
-                    token_scan.fail_closed_hard(token_start)
+                    scan.fail_closed_hard(token_start)
                 };
                 return Some((token_start, end));
             }
@@ -1249,6 +1301,7 @@ fn redact_bearer_tokens(text: &str) -> String {
     let mut pos = 0usize;
     let mut in_json = false;
     let mut prev_char: Option<char> = None;
+    let mut scan = StreamScan::new(text, 0, false, 0);
 
     while pos < text.len() {
         let Some(u) = raw_unit(text, pos, in_json) else {
@@ -1261,12 +1314,12 @@ fn redact_bearer_tokens(text: &str) -> String {
             in_json = false;
         }
 
-        let is_candidate = (u.ch == 'b' || u.ch == 'B')
+        let is_candidate = (matches!(u.ch, 'b' | 'B') || (u.ch == '\\' && prev_char != Some('\\')))
             && prev_char.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
 
         if is_candidate
             && let Some((token_start_raw, end_raw)) =
-                try_standalone_bearer_match(text, u.start, in_json)
+                try_standalone_bearer_match(text, u.start, in_json, &mut scan)
             && end_raw > token_start_raw
         {
             out.push_str(&text[cursor..token_start_raw]);
@@ -2638,6 +2691,97 @@ mod tests {
                 );
                 assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
             }
+        }
+    }
+
+    #[test]
+    fn round9_escaped_initial_bearer_spellings_and_nested_idempotency() {
+        for (input, secret) in [
+            (
+                r#"{"ctx":"prefix \u0062earer FirstEscBearerSecret suffixKeep","keep":42}"#,
+                "FirstEscBearerSecret",
+            ),
+            (
+                r#"{"ctx":"prefix \u0042earer FirstEscUpperBearerSecret suffixKeep","keep":42}"#,
+                "FirstEscUpperBearerSecret",
+            ),
+            (
+                r#"{"ctx":"prefix \u0062\u0065\u0061\u0072\u0065\u0072 AllEscBearerSecret suffixKeep","keep":42}"#,
+                "AllEscBearerSecret",
+            ),
+        ] {
+            let out = redact_text(input, &[], 8192);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("suffixKeep"), "{out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["keep"], serde_json::json!(42));
+        }
+
+        let spellings = [
+            r"\u0062earer",
+            r"\u0042earer",
+            r"\u0062\u0065\u0061\u0072\u0065\u0072",
+            r"b\u0065arer",
+            r"\u0062e\u0061rer",
+            "bearer",
+        ];
+        for sp in spellings {
+            for w in [r"\t", r"\u00a0", r"\u2003"] {
+                for tok in [
+                    "EscInitPlainSecret99",
+                    r#"\"EscInitQuotedAlpha99 wordsBeta99\""#,
+                ] {
+                    let inner = format!(r#"{{"ctx":"log {sp}{w}{tok} suffixKeep","keep":42}}"#);
+                    let mut doc = inner;
+                    for depth in 1..=6usize {
+                        doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                        let out = redact_text(&doc, &[], 32768);
+                        assert!(
+                            !out.contains("EscInitPlainSecret99"),
+                            "depth {depth} sp {sp} leak: {out}"
+                        );
+                        assert!(
+                            !out.contains("EscInitQuotedAlpha99") && !out.contains("wordsBeta99"),
+                            "depth {depth} quoted leak: {out}"
+                        );
+                        assert!(
+                            out.contains("suffixKeep"),
+                            "depth {depth} lost suffix: {out}"
+                        );
+                        let v: serde_json::Value = serde_json::from_str(&out)
+                            .unwrap_or_else(|e| panic!("depth {depth} bad JSON {out}: {e}"));
+                        assert_eq!(v["keep"], serde_json::json!(42));
+                    }
+                }
+            }
+        }
+
+        for sp in [r"\u0062earer", r"\u0042earer"] {
+            for w in [" ", r"\t", r"\u00a0", r"\u2003"] {
+                let doc1 = format!(r#"{{"ctx":"trailing {sp}{w}","keep":42}}"#);
+                assert!(serde_json::from_str::<serde_json::Value>(&doc1).is_ok());
+                let mut doc = doc1;
+                for depth in 1..=6usize {
+                    if depth > 1 {
+                        doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                    }
+                    let out = redact_text(&doc, &[], 16384);
+                    assert_eq!(
+                        out, doc,
+                        "tokenless escaped-initial altered at depth {depth}"
+                    );
+                    assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+                }
+            }
+        }
+
+        for raw_unit_text in [r"\u0062 ", r"\\u0062 ", r"\u0042be", r"\u0062,next"] {
+            let input = format!(r#"{{"ctx":"{}","keep":42}}"#, raw_unit_text.repeat(8_000));
+            let out = redact_text(&input, &[], input.len() + 64);
+            assert_eq!(
+                out, input,
+                "non-matching escaped-b unit altered: {raw_unit_text}"
+            );
         }
     }
 }
