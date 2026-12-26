@@ -88,6 +88,8 @@ fn pid_alive(pid: u32) -> bool {
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // SAFETY: OpenProcess with limited query access returns an owned process handle (or null, checked
+    // below); code points to a valid stack u32, and handle is closed exactly once with CloseHandle.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {

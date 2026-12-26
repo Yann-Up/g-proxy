@@ -102,6 +102,8 @@ fn spawn_log_pids(paths: &AppPaths) -> Vec<u32> {
 fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    // SAFETY: OpenProcess(SYNCHRONIZE = 0x0010_0000, inherit=false) returns an owned process handle
+    // or null (checked below); WaitForSingleObject only borrows it and CloseHandle closes it once.
     unsafe {
         let h = OpenProcess(0x0010_0000, 0, pid);
         if h.is_null() {
@@ -122,6 +124,8 @@ fn process_alive(_pid: u32) -> bool {
 fn terminate_pid(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY: OpenProcess(PROCESS_TERMINATE, inherit=false) returns an owned handle or null (checked);
+    // TerminateProcess only borrows h and CloseHandle closes that exact handle once on non-null paths.
     unsafe {
         let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if !h.is_null() {

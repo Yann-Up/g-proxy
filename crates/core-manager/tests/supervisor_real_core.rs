@@ -110,6 +110,8 @@ async fn spawn_local_204_server() -> (u16, tokio::task::JoinHandle<()>) {
 fn process_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    // SAFETY: OpenProcess(SYNCHRONIZE = 0x0010_0000, inherit=false) returns an owned process handle
+    // or null (checked below); WaitForSingleObject only borrows it and CloseHandle closes it once.
     unsafe {
         let h = OpenProcess(0x0010_0000, 0, pid);
         if h.is_null() {
@@ -130,6 +132,8 @@ fn process_alive(_pid: u32) -> bool {
 fn terminate_pid(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY: OpenProcess(PROCESS_TERMINATE, inherit=false) returns an owned handle or null (checked);
+    // TerminateProcess only borrows h and CloseHandle closes that exact handle once on non-null paths.
     unsafe {
         let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if !h.is_null() {
@@ -818,6 +822,8 @@ async fn relative_home_loads_geoip_and_core_becomes_healthy() {
     let canonical_home = std::fs::canonicalize(&absolute_home).unwrap();
 
     let previous_home_env = std::env::var_os(GPUI_PROXY_HOME_ENV);
+    // SAFETY: key is a fixed ASCII literal and relative_home is a canonical temp subpath with no NUL;
+    // previous_home_env is saved above and restored on both the early-error and normal exit paths.
     unsafe {
         std::env::set_var(GPUI_PROXY_HOME_ENV, &relative_home);
     }
@@ -828,6 +834,8 @@ async fn relative_home_loads_geoip_and_core_becomes_healthy() {
     let supervisor = match CoreSupervisor::new(paths.clone(), opts) {
         Ok(s) => s,
         Err(e) => {
+            // SAFETY: restores the exact previous OsString value (or removes the key) for a fixed
+            // ASCII environment variable after supervisor construction failed before spawning work.
             unsafe {
                 match &previous_home_env {
                     Some(v) => std::env::set_var(GPUI_PROXY_HOME_ENV, v),
@@ -894,6 +902,8 @@ async fn relative_home_loads_geoip_and_core_becomes_healthy() {
     let joined = body.await;
     let _ = supervisor.stop().await;
     let _ = supervisor.shutdown().await;
+    // SAFETY: restores the exact previous OsString value (or removes the key) for a fixed ASCII
+    // environment variable after supervisor stop/shutdown and body task completion above.
     unsafe {
         match &previous_home_env {
             Some(v) => std::env::set_var(GPUI_PROXY_HOME_ENV, v),

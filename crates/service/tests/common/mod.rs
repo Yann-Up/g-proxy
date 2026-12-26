@@ -20,6 +20,9 @@ fn open_minimal_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient>
     const ACCESS_ALLOWED_USER_PIPE_MASK: u32 = 0x0012_0083;
     const SECURITY_IDENTIFICATION_SQOS: u32 = 0x0003_0000;
     let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: wide is NUL-terminated and alive for the call; CreateFileW returns a fresh owned handle
+    // (null/INVALID rejected) whose exclusive ownership transfers once to NamedPipeClient, which then
+    // owns closing it (h is never closed manually on this path).
     unsafe {
         let h = CreateFileW(
             wide.as_ptr(),
@@ -333,6 +336,8 @@ pub fn process_is_running(pid: u32) -> bool {
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    // SAFETY: OpenProcess with limited query access returns an owned handle or null (checked); code
+    // points to a valid stack u32 and CloseHandle closes h exactly once before return.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {

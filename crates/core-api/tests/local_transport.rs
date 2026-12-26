@@ -576,6 +576,8 @@ async fn no_proxy_prevents_http_proxy_env_hijack() {
     }
     impl Drop for EnvRestore {
         fn drop(&mut self) {
+            // SAFETY: values are previously captured OsString values for fixed ASCII keys with no
+            // embedded NUL; restores the original environment values before the test process exits.
             unsafe {
                 match &self.http_proxy {
                     Some(v) => std::env::set_var("HTTP_PROXY", v),
@@ -592,6 +594,8 @@ async fn no_proxy_prevents_http_proxy_env_hijack() {
         http_proxy: std::env::var_os("HTTP_PROXY"),
         lower: std::env::var_os("http_proxy"),
     };
+    // SAFETY: keys are fixed ASCII literals and values are loopback URLs containing no NUL bytes;
+    // prior values were captured in _restore, whose Drop restores them after this test finishes.
     unsafe {
         std::env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{proxy_port}"));
         std::env::set_var("http_proxy", format!("http://127.0.0.1:{proxy_port}"));

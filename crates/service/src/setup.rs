@@ -24,13 +24,16 @@ use gpui_proxy_platform::privilege::{
     service_runtime_dacl_sddl, sha256_file, validate_absolute_disk_path,
     validate_ancestor_chain_by_handle, verify_no_reparse_points,
 };
+use gpui_proxy_platform::windows::{
+    HandleGuard, LocalFreeGuard, ScHandleGuard,
+    atomic_replace_file as platform_atomic_replace_file, final_path_for_handle, wide_null,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use service_ipc::redact::redact_log_line;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_CANCELLED, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
-    LocalFree, WAIT_OBJECT_0,
+    ERROR_CANCELLED, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -41,10 +44,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-    FILE_SHARE_READ, GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    VOLUME_NAME_DOS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -53,8 +54,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
 };
 use windows_sys::Win32::System::Services::{
-    ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_HANDLE,
-    SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG, SERVICE_NO_CHANGE, SERVICE_WIN32_OWN_PROCESS,
+    ChangeServiceConfigW, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+    SERVICE_NO_CHANGE, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
@@ -308,32 +309,6 @@ fn parse_range_u64(raw: &str, min: u64, max: u64) -> Result<u64, String> {
     Ok(v)
 }
 
-struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-            // SAFETY: self.0 is a non-null, non-sentinel kernel handle owned by this guard and closed once here.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-struct LocalFreeGuard(*mut std::ffi::c_void);
-
-impl Drop for LocalFreeGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: self.0 was allocated by a LocalAlloc-compatible Win32 API and is freed once here.
-            unsafe {
-                let _ = LocalFree(self.0);
-            }
-        }
-    }
-}
-
 fn psid_to_string(sid: PSID) -> Result<String, String> {
     if sid.is_null() {
         return Err("SID pointer is null".to_string());
@@ -343,7 +318,9 @@ fn psid_to_string(sid: PSID) -> Result<String, String> {
     if unsafe { ConvertSidToStringSidW(sid, &mut wide) } == 0 || wide.is_null() {
         return Err("ConvertSidToStringSidW failed".to_string());
     }
-    let _guard = LocalFreeGuard(wide.cast::<std::ffi::c_void>());
+    // SAFETY: ConvertSidToStringSidW succeeded and returned a fresh LocalAlloc UTF-16 string pointer
+    // in wide; LocalFreeGuard owns it exclusively and frees it once with LocalFree on scope exit.
+    let _guard = unsafe { LocalFreeGuard::from_raw_handle(wide.cast()) };
     let mut len = 0usize;
     while len < 256 {
         // SAFETY: wide points into a NUL-terminated string buffer bounded to at most 256 units.
@@ -406,13 +383,15 @@ pub fn validate_user_sid(sid: &str) -> Result<(), String> {
     if !is_strict_sid_string(sid) {
         return Err("SID must be a non-empty strict numeric S-1-... string".to_string());
     }
-    let wide = wide_null(sid);
+    let wide = wide_null(sid).map_err(|e| format!("encode SID as UTF-16 failed: {e}"))?;
     let mut psid: PSID = ptr::null_mut();
     // SAFETY: wide is a NUL-terminated UTF-16 string and &mut psid is a valid out-pointer for the allocated binary SID.
     if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) } == 0 || psid.is_null() {
         return Err(format!("ConvertStringSidToSidW failed for SID '{sid}'"));
     }
-    let _guard = LocalFreeGuard(psid);
+    // SAFETY: ConvertStringSidToSidW returned a fresh LocalAlloc binary SID in non-null psid owned
+    // solely by this guard until LocalFree on drop; borrowed by sid_structure below.
+    let _guard = unsafe { LocalFreeGuard::from_raw_handle(psid) };
     let _ = sid_structure(psid)?;
 
     let mut name_cap = 256usize;
@@ -466,7 +445,7 @@ pub fn validate_token_user_sid(sid: &str) -> Result<(), String> {
     if !is_strict_sid_string(sid) {
         return Err("token SID must be a non-empty strict numeric S-1-... string".to_string());
     }
-    let wide = wide_null(sid);
+    let wide = wide_null(sid).map_err(|e| format!("encode token SID as UTF-16 failed: {e}"))?;
     let mut psid: PSID = ptr::null_mut();
     // SAFETY: wide is a NUL-terminated UTF-16 string and &mut psid is a valid out-pointer for the allocated binary SID.
     if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) } == 0 || psid.is_null() {
@@ -474,7 +453,9 @@ pub fn validate_token_user_sid(sid: &str) -> Result<(), String> {
             "ConvertStringSidToSidW failed for token SID '{sid}'"
         ));
     }
-    let _guard = LocalFreeGuard(psid);
+    // SAFETY: ConvertStringSidToSidW returned a fresh LocalAlloc binary SID in non-null psid owned
+    // solely by this guard until LocalFree on drop; borrowed by sid_structure below.
+    let _guard = unsafe { LocalFreeGuard::from_raw_handle(psid) };
     let (authority, subs) = sid_structure(psid)?;
 
     let is_user_token_shape = match authority {
@@ -492,24 +473,34 @@ pub fn validate_token_user_sid(sid: &str) -> Result<(), String> {
 }
 
 fn process_token_user_sid(pid: u32) -> Option<String> {
-    // SAFETY: OpenProcess with limited query access and inherit=false returns an owned handle managed by OwnedHandle.
+    // SAFETY: OpenProcess with limited query access and inherit=false returns an owned handle or sentinel.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() || process == INVALID_HANDLE_VALUE {
         return None;
     }
-    let process_guard = OwnedHandle(process);
+    // SAFETY: process is a fresh non-null, non-sentinel process handle exclusively owned by this guard.
+    let process_guard = unsafe { HandleGuard::from_raw_handle(process) };
     let mut token = ptr::null_mut();
-    // SAFETY: process_guard.0 is a live process handle and &mut token receives an owned token handle managed by OwnedHandle.
-    if unsafe { OpenProcessToken(process_guard.0, TOKEN_QUERY, &mut token) } == 0 || token.is_null()
+    // SAFETY: process_guard.as_raw() is a live process handle and &mut token receives an owned token handle.
+    if unsafe { OpenProcessToken(process_guard.as_raw(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
     {
         return None;
     }
-    let token_guard = OwnedHandle(token);
+    // SAFETY: OpenProcessToken succeeded with non-null token; token is a fresh kernel token handle
+    // exclusively transferred to this guard and closed once via CloseHandle on drop.
+    let token_guard = unsafe { HandleGuard::from_raw_handle(token) };
 
     let mut needed = 0u32;
-    // SAFETY: documented GetTokenInformation size query with null buffer and zero buffer length.
+    // SAFETY: documented GetTokenInformation size query with null buffer and zero buffer length on a live token handle.
     unsafe {
-        let _ = GetTokenInformation(token_guard.0, TokenUser, ptr::null_mut(), 0, &mut needed);
+        let _ = GetTokenInformation(
+            token_guard.as_raw(),
+            TokenUser,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        );
     }
     if (needed as usize) < size_of::<TOKEN_USER>() || needed > 1024 * 1024 {
         return None;
@@ -518,10 +509,11 @@ fn process_token_user_sid(pid: u32) -> Option<String> {
     let capacity_bytes = (needed as usize).div_ceil(word_size) * word_size;
     let mut buffer = vec![0usize; capacity_bytes / word_size];
     let mut returned = 0u32;
-    // SAFETY: buffer has capacity_bytes bytes and usize word alignment sufficient for TOKEN_USER.
+    // SAFETY: buffer has capacity_bytes bytes and usize word alignment sufficient for TOKEN_USER;
+    // token_guard.as_raw() is a live borrowed token handle kept open for the call.
     if unsafe {
         GetTokenInformation(
-            token_guard.0,
+            token_guard.as_raw(),
             TokenUser,
             buffer.as_mut_ptr().cast(),
             capacity_bytes as u32,
@@ -551,18 +543,19 @@ fn active_console_explorer_sid() -> Option<String> {
     if active_session == u32::MAX {
         return None;
     }
-    // SAFETY: CreateToolhelp32Snapshot with TH32CS_SNAPPROCESS returns an owned snapshot handle managed by OwnedHandle.
+    // SAFETY: CreateToolhelp32Snapshot with TH32CS_SNAPPROCESS returns an owned snapshot handle.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap.is_null() || snap == INVALID_HANDLE_VALUE {
         return None;
     }
-    let snap_guard = OwnedHandle(snap);
+    // SAFETY: snap is a fresh non-null, non-sentinel snapshot handle exclusively owned by this guard.
+    let snap_guard = unsafe { HandleGuard::from_raw_handle(snap) };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    // SAFETY: snap_guard.0 is a live snapshot handle and entry.dwSize is initialized to size_of::<PROCESSENTRY32W>().
-    let mut ok = unsafe { Process32FirstW(snap_guard.0, &mut entry) };
+    // SAFETY: snap_guard.as_raw() is a live snapshot handle and entry.dwSize is initialized to size_of::<PROCESSENTRY32W>().
+    let mut ok = unsafe { Process32FirstW(snap_guard.as_raw(), &mut entry) };
     while ok != 0 {
         let len = entry
             .szExeFile
@@ -580,30 +573,38 @@ fn active_console_explorer_sid() -> Option<String> {
                 return Some(sid_str);
             }
         }
-        // SAFETY: snap_guard.0 is a live snapshot handle and entry retains its valid dwSize across iterations.
-        ok = unsafe { Process32NextW(snap_guard.0, &mut entry) };
+        // SAFETY: snap_guard.as_raw() is a live snapshot handle and entry retains its valid dwSize across iterations.
+        ok = unsafe { Process32NextW(snap_guard.as_raw(), &mut entry) };
     }
     None
 }
 
 pub fn is_process_elevated() -> bool {
-    unsafe {
-        let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut len = 0u32;
-        let ok = GetTokenInformation(
-            token,
+    let mut token = ptr::null_mut();
+    // SAFETY: GetCurrentProcess() is a process pseudo-handle borrowed only for OpenProcessToken; on
+    // success token receives a fresh owned access-token handle (null checked).
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return false;
+    }
+    // SAFETY: token is a non-null owned token handle from OpenProcessToken, exclusively transferred
+    // to this guard and closed once with CloseHandle on scope exit (no manual CloseHandle needed).
+    let token_guard = unsafe { HandleGuard::from_raw_handle(token) };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut len = 0u32;
+    // SAFETY: token_guard.as_raw() is a live token handle kept open by token_guard; elevation and len
+    // point to stack storage of size_of::<TOKEN_ELEVATION>() bytes matching the buffer length passed.
+    let ok = unsafe {
+        GetTokenInformation(
+            token_guard.as_raw(),
             TokenElevation,
             (&mut elevation as *mut TOKEN_ELEVATION).cast(),
             size_of::<TOKEN_ELEVATION>() as u32,
             &mut len,
-        );
-        CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
-    }
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
 }
 
 /// Runs `gpui-proxy-service-setup.exe` self-elevation via ShellExecuteExW `runas` and waits for the
@@ -624,46 +625,52 @@ pub fn elevate_self_and_wait(args: &[String]) -> u32 {
         Ok(s) => s,
         Err(_) => return EXIT_INVALID_ARGS,
     };
-    let exe_w = wide_null(&exe.to_string_lossy());
-    let params_w = wide_null(&params);
-    let verb_w = wide_null("runas");
+    let (Ok(exe_w), Ok(params_w), Ok(verb_w)) = (
+        wide_null(exe.as_os_str()),
+        wide_null(&params),
+        wide_null("runas"),
+    ) else {
+        return EXIT_ELEVATION_LAUNCH_FAILED;
+    };
 
-    unsafe {
-        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
-        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
-        info.lpVerb = verb_w.as_ptr();
-        info.lpFile = exe_w.as_ptr();
-        info.lpParameters = if params.is_empty() {
-            ptr::null()
-        } else {
-            params_w.as_ptr()
-        };
-        info.nShow = 1; // SW_SHOWNORMAL
-        // SAFETY: info is a zeroed SHELLEXECUTEINFOW with cbSize initialized, pointing to live
-        // NUL-terminated UTF-16 strings (verb, exe, params) that outlive the call, and
-        // SEE_MASK_NOCLOSEPROCESS ensures info.hProcess is valid on success and closed below.
-        if ShellExecuteExW(&mut info) == 0 {
-            let code = GetLastError();
-            return shell_execute_launch_error_code(code);
-        }
-        if info.hProcess.is_null() || info.hProcess == INVALID_HANDLE_VALUE {
-            return EXIT_ELEVATION_LAUNCH_FAILED;
-        }
-        let waited = WaitForSingleObject(info.hProcess, u32::MAX);
-        let mut exit_code: u32 = EXIT_FAILED;
-        let got = GetExitCodeProcess(info.hProcess, &mut exit_code) != 0;
-        CloseHandle(info.hProcess);
-        if waited != WAIT_OBJECT_0 || !got {
-            EXIT_FAILED
-        } else {
-            exit_code
-        }
+    // SAFETY: `info` is valid writable stack storage for ShellExecuteExW input/output fields; it is
+    // zeroed with cbSize and input fields initialized to pointers to live NUL-terminated buffers
+    // below that outlive the synchronous call while ShellExecuteExW writes hInstApp/hProcess etc.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb_w.as_ptr();
+    info.lpFile = exe_w.as_ptr();
+    info.lpParameters = if params.is_empty() {
+        ptr::null()
+    } else {
+        params_w.as_ptr()
+    };
+    info.nShow = 1; // SW_SHOWNORMAL
+    // SAFETY: info is initialized as above with buffers outliving the synchronous call; SEE_MASK_NOCLOSEPROCESS
+    // guarantees hProcess is returned as an owned handle on success (wrapped in HandleGuard below).
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        // SAFETY: ShellExecuteExW just failed on this thread; GetLastError reads thread-local error.
+        let code = unsafe { GetLastError() };
+        return shell_execute_launch_error_code(code);
     }
-}
-
-fn wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    if info.hProcess.is_null() || info.hProcess == INVALID_HANDLE_VALUE {
+        return EXIT_ELEVATION_LAUNCH_FAILED;
+    }
+    // SAFETY: ShellExecuteExW succeeded with SEE_MASK_NOCLOSEPROCESS and a non-null/non-sentinel
+    // hProcess; exclusive ownership transfers to this guard (closed once on drop).
+    let process_guard = unsafe { HandleGuard::from_raw_handle(info.hProcess) };
+    // SAFETY: process_guard holds a live process handle with SYNCHRONIZE|QUERY_LIMITED rights from
+    // ShellExecuteExW; WaitForSingleObject borrows it and exit_code is a valid stack u32 out-pointer.
+    let waited = unsafe { WaitForSingleObject(process_guard.as_raw(), u32::MAX) };
+    let mut exit_code: u32 = EXIT_FAILED;
+    // SAFETY: process_guard.as_raw() is a live process handle and exit_code is a writable stack u32.
+    let got = unsafe { GetExitCodeProcess(process_guard.as_raw(), &mut exit_code) } != 0;
+    if waited != WAIT_OBJECT_0 || !got {
+        EXIT_FAILED
+    } else {
+        exit_code
+    }
 }
 
 fn clean_verbatim(p: PathBuf) -> PathBuf {
@@ -803,18 +810,6 @@ fn is_trusted_prior_binary_value(value: &str, expected_exe: &Path) -> bool {
     }
 }
 
-struct ScHandleGuard(SC_HANDLE);
-
-impl Drop for ScHandleGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                let _ = CloseServiceHandle(self.0);
-            }
-        }
-    }
-}
-
 fn win32_change_binary_path(binary_path_quoted: &str) -> Result<(), u32> {
     if !binary_path_quoted.starts_with('"') || !binary_path_quoted.ends_with('"') {
         return Err(87);
@@ -831,22 +826,37 @@ fn win32_restore_prior_binary_path(prior: &str) -> Result<(), u32> {
 }
 
 fn win32_change_binary_path_raw(binary_path_value: &str) -> Result<(), u32> {
-    let service_name_w = wide_null(SERVICE_NAME);
-    let bin_w = wide_null(binary_path_value);
-    // SAFETY: all strings are NUL-terminated and alive for the block; SC handles are closed once by ScHandleGuard RAII.
-    unsafe {
-        let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
-        if scm.is_null() {
-            return Err(GetLastError());
-        }
-        let scm_guard = ScHandleGuard(scm);
-        let svc = OpenServiceW(scm_guard.0, service_name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
-        if svc.is_null() {
-            return Err(GetLastError());
-        }
-        let svc_guard = ScHandleGuard(svc);
-        if ChangeServiceConfigW(
-            svc_guard.0,
+    let service_name_w = wide_null(SERVICE_NAME).map_err(|_| 87u32)?;
+    let bin_w = wide_null(binary_path_value).map_err(|_| 87u32)?;
+    // SAFETY: null database/machine names with SC_MANAGER_CONNECT open the local SCM and return an
+    // owned SC_HANDLE on non-null; ScHandleGuard closes it once with CloseServiceHandle on drop.
+    let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        // SAFETY: OpenSCManagerW just failed on this thread; GetLastError is thread-local.
+        return Err(unsafe { GetLastError() });
+    }
+    // SAFETY: scm is a fresh non-null SC_HANDLE exclusively owned by this guard.
+    let scm_guard = unsafe { ScHandleGuard::from_raw_handle(scm) };
+    // SAFETY: scm_guard.as_raw() is a live borrowed SCM handle; service_name_w is NUL-terminated and
+    // alive for the call; returned SC_HANDLE (if non-null) is a fresh owned service handle.
+    let svc = unsafe {
+        OpenServiceW(
+            scm_guard.as_raw(),
+            service_name_w.as_ptr(),
+            SERVICE_CHANGE_CONFIG,
+        )
+    };
+    if svc.is_null() {
+        // SAFETY: OpenServiceW just failed on this thread; GetLastError is thread-local.
+        return Err(unsafe { GetLastError() });
+    }
+    // SAFETY: svc is a fresh non-null SC_HANDLE exclusively owned by this guard (closed once on drop).
+    let svc_guard = unsafe { ScHandleGuard::from_raw_handle(svc) };
+    // SAFETY: svc_guard.as_raw() is a live service handle with SERVICE_CHANGE_CONFIG access; bin_w is
+    // NUL-terminated and alive for the call; other pointers use SERVICE_NO_CHANGE/null per contract.
+    if unsafe {
+        ChangeServiceConfigW(
+            svc_guard.as_raw(),
             SERVICE_NO_CHANGE,
             SERVICE_NO_CHANGE,
             SERVICE_NO_CHANGE,
@@ -857,29 +867,46 @@ fn win32_change_binary_path_raw(binary_path_value: &str) -> Result<(), u32> {
             ptr::null(),
             ptr::null(),
             ptr::null(),
-        ) == 0
-        {
-            return Err(GetLastError());
-        }
-        Ok(())
+        )
+    } == 0
+    {
+        // SAFETY: ChangeServiceConfigW just failed on this thread; GetLastError is thread-local.
+        return Err(unsafe { GetLastError() });
     }
+    Ok(())
 }
 
 fn win32_change_start_type(start_type: u32) -> Result<(), u32> {
-    let service_name_w = wide_null(SERVICE_NAME);
-    unsafe {
-        let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
-        if scm.is_null() {
-            return Err(GetLastError());
-        }
-        let scm_guard = ScHandleGuard(scm);
-        let svc = OpenServiceW(scm_guard.0, service_name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
-        if svc.is_null() {
-            return Err(GetLastError());
-        }
-        let svc_guard = ScHandleGuard(svc);
-        if ChangeServiceConfigW(
-            svc_guard.0,
+    let service_name_w = wide_null(SERVICE_NAME).map_err(|_| 87u32)?;
+    // SAFETY: null machine/database names with SC_MANAGER_CONNECT return a fresh owned SCM handle on
+    // non-null; ownership transfers to ScHandleGuard below.
+    let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        // SAFETY: OpenSCManagerW just failed on this thread; GetLastError is thread-local.
+        return Err(unsafe { GetLastError() });
+    }
+    // SAFETY: scm is a fresh non-null SC_HANDLE exclusively owned by this guard.
+    let scm_guard = unsafe { ScHandleGuard::from_raw_handle(scm) };
+    // SAFETY: scm_guard.as_raw() is a live borrowed SCM handle; service_name_w is NUL-terminated and
+    // alive for the call; returned SC_HANDLE (if non-null) is a fresh owned service handle.
+    let svc = unsafe {
+        OpenServiceW(
+            scm_guard.as_raw(),
+            service_name_w.as_ptr(),
+            SERVICE_CHANGE_CONFIG,
+        )
+    };
+    if svc.is_null() {
+        // SAFETY: OpenServiceW just failed on this thread; GetLastError is thread-local.
+        return Err(unsafe { GetLastError() });
+    }
+    // SAFETY: svc is a fresh non-null SC_HANDLE exclusively owned by this guard (closed once on drop).
+    let svc_guard = unsafe { ScHandleGuard::from_raw_handle(svc) };
+    // SAFETY: svc_guard.as_raw() is a live service handle with SERVICE_CHANGE_CONFIG access; start_type
+    // is a Win32 start type and null/service-no-change pointers follow ChangeServiceConfigW contract.
+    if unsafe {
+        ChangeServiceConfigW(
+            svc_guard.as_raw(),
             SERVICE_NO_CHANGE,
             start_type,
             SERVICE_NO_CHANGE,
@@ -890,12 +917,13 @@ fn win32_change_start_type(start_type: u32) -> Result<(), u32> {
             ptr::null(),
             ptr::null(),
             ptr::null(),
-        ) == 0
-        {
-            return Err(GetLastError());
-        }
-        Ok(())
+        )
+    } == 0
+    {
+        // SAFETY: ChangeServiceConfigW just failed on this thread; GetLastError is thread-local.
+        return Err(unsafe { GetLastError() });
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -980,7 +1008,8 @@ pub fn validate_result_path(path: &Path) -> Result<(), String> {
         }
     }
 
-    let wide = wide_null(&path.to_string_lossy());
+    let wide = wide_null(path.as_os_str())
+        .map_err(|e| format!("result path contains embedded NUL: {e}"))?;
     // SAFETY: wide is a valid NUL-terminated path string; GetFileAttributesW never follows symlinks
     // to write and only returns metadata attributes.
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
@@ -1039,34 +1068,25 @@ fn verify_result_handle(
     path: &Path,
     handle: std::os::windows::io::RawHandle,
 ) -> Result<(), String> {
-    // SAFETY: handle is a live, open file handle owned by the caller and valid for this block;
-    // info and buf pointers refer to valid stack/Vec storage of matching sizes.
-    unsafe {
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(handle, &mut info) == 0 {
-            return Err(format!(
-                "GetFileInformationByHandle failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return Err("result handle is a reparse point or directory".to_string());
-        }
-        let mut buf = vec![0u16; 1024];
-        let len = GetFinalPathNameByHandleW(
-            handle,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
-        );
-        if len == 0 || len as usize >= buf.len() {
-            return Err("GetFinalPathNameByHandleW failed for result handle".to_string());
-        }
-        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
-        let clean = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
-        if clean.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(clean), path) {
-            return Err(format!("result handle final path mismatch: {clean}"));
-        }
+    // SAFETY: zeroed BY_HANDLE_FILE_INFORMATION is valid output storage once filled by Win32.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: handle is a live, open file handle owned by the caller and kept open across this call;
+    // info points to writable stack storage of matching size. Ownership is not taken.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(format!(
+            "GetFileInformationByHandle failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err("result handle is a reparse point or directory".to_string());
+    }
+    // SAFETY: handle is a live open file handle owned by the caller and kept open for this call;
+    // final_path_for_handle only borrows it and returns an owned normalized DOS path string.
+    let clean = unsafe { final_path_for_handle(handle) }
+        .map_err(|e| format!("GetFinalPathNameByHandleW failed for result handle: {e}"))?;
+    if clean.starts_with(r"\\") || !paths_lexically_equal(Path::new(&clean), path) {
+        return Err(format!("result handle final path mismatch: {clean}"));
     }
     Ok(())
 }
@@ -1110,7 +1130,8 @@ where
         active: true,
     };
 
-    let wide_tmp = wide_null(&tmp_path.to_string_lossy());
+    let wide_tmp = wide_null(tmp_path.as_os_str())
+        .map_err(|e| format!("result temp path contains embedded NUL: {e}"))?;
     // SAFETY: wide_tmp is NUL-terminated; CREATE_NEW with FILE_FLAG_OPEN_REPARSE_POINT atomically
     // creates a brand-new regular file and fails if any object/link already exists. Sharing excludes
     // FILE_SHARE_WRITE and FILE_SHARE_DELETE so no other writer can modify or delete temp in flight.
@@ -1434,17 +1455,19 @@ fn resolve_payload(opts: &SetupOptions, ctx: &SetupContext<'_>) -> Result<Resolv
 }
 
 struct SetupMutex {
-    handle: *mut std::ffi::c_void,
+    guard: HandleGuard,
     held: bool,
 }
 
 impl Drop for SetupMutex {
     fn drop(&mut self) {
-        unsafe {
-            if self.held {
-                let _ = ReleaseMutex(self.handle);
+        if self.held {
+            // SAFETY: held is true only when this thread acquired ownership via WaitForSingleObject
+            // (or abandoned acquisition); guard keeps the live mutex handle open until after release,
+            // and HandleGuard closes the handle once after Drop returns.
+            unsafe {
+                let _ = ReleaseMutex(self.guard.as_raw());
             }
-            CloseHandle(self.handle);
         }
     }
 }
@@ -1457,7 +1480,7 @@ fn acquire_setup_mutex(install_dir_root: &Path, timeout_ms: u32) -> Result<Setup
             .as_bytes(),
     );
     let name = format!("Global\\gpui-proxy-service-setup-{}", &hash[..16]);
-    let name_w = wide_null(&name);
+    let name_w = wide_null(&name).map_err(|e| format!("encode setup mutex name failed: {e}"))?;
     // Restrict the global setup mutex to SYSTEM and Administrators so non-admin local processes
     // cannot open, wait on or prematurely release the installer critical-section mutex.
     let sddl = format!("D:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMINISTRATORS_SID})");
@@ -1468,28 +1491,29 @@ fn acquire_setup_mutex(install_dir_root: &Path, timeout_ms: u32) -> Result<Setup
         lpSecurityDescriptor: sd.as_ptr(),
         bInheritHandle: 0,
     };
-    unsafe {
-        // SAFETY: sa points to a valid LocalSecurityDescriptor SD kept alive for the CreateMutexW
-        // call; handle returned is owned and closed in SetupMutex::Drop on every path below.
-        let handle = CreateMutexW(&sa, 0, name_w.as_ptr());
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "CreateMutexW failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        let wait = WaitForSingleObject(handle, timeout_ms);
-        if wait == WAIT_OBJECT_0 || wait == 0x80 {
-            Ok(SetupMutex { handle, held: true })
+    // SAFETY: sa points to a valid LocalSecurityDescriptor SD kept alive for the CreateMutexW call
+    // and name_w is NUL-terminated; returned handle (if valid) is fresh and owned by this thread.
+    let handle = unsafe { CreateMutexW(&sa, 0, name_w.as_ptr()) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "CreateMutexW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: handle is a fresh non-null, non-sentinel mutex handle exclusively owned by this guard,
+    // which closes it once on drop (including all error paths below without manual CloseHandle).
+    let guard = unsafe { HandleGuard::from_raw_handle(handle) };
+    // SAFETY: guard holds a live mutex handle on the calling thread; WaitForSingleObject only borrows it.
+    let wait = unsafe { WaitForSingleObject(guard.as_raw(), timeout_ms) };
+    if wait == WAIT_OBJECT_0 || wait == 0x80 {
+        Ok(SetupMutex { guard, held: true })
+    } else {
+        let msg = if wait == 0x102 {
+            "timed out waiting for another service-setup instance to finish".to_string()
         } else {
-            let msg = if wait == 0x102 {
-                "timed out waiting for another service-setup instance to finish".to_string()
-            } else {
-                format!("setup mutex wait failed (status 0x{wait:x})")
-            };
-            CloseHandle(handle);
-            Err(msg)
-        }
+            format!("setup mutex wait failed (status 0x{wait:x})")
+        };
+        Err(msg)
     }
 }
 
@@ -1617,68 +1641,79 @@ fn wait_target_core_exit(ctx: &SetupContext<'_>, timeout_sec: u64) -> bool {
 }
 
 fn is_core_process_running(expected_path: &Path) -> bool {
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut found = false;
-        let mut ok = Process32FirstW(snap, &mut entry);
-        while ok != 0 {
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if name.eq_ignore_ascii_case("mihomo.exe") {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                if !h.is_null() && h != INVALID_HANDLE_VALUE {
-                    let mut buf = vec![0u16; 1024];
-                    let mut size = buf.len() as u32;
-                    if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size) != 0 {
-                        let p = String::from_utf16_lossy(&buf[..size as usize]);
-                        if paths_lexically_equal(Path::new(&p), expected_path) {
-                            found = true;
-                        }
-                    }
-                    CloseHandle(h);
+    // SAFETY: CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) returns a fresh owned snapshot handle or
+    // INVALID_HANDLE_VALUE (checked below) that is transferred to HandleGuard once.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    // SAFETY: snap is a fresh non-null, non-sentinel snapshot handle exclusively owned by this guard.
+    let snap_guard = unsafe { HandleGuard::from_raw_handle(snap) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = false;
+    // SAFETY: snap_guard holds a live snapshot handle and entry.dwSize is set to size_of::<PROCESSENTRY32W>();
+    // entry points to writable stack storage that outlives each call.
+    let mut ok = unsafe { Process32FirstW(snap_guard.as_raw(), &mut entry) };
+    while ok != 0 {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        if name.eq_ignore_ascii_case("mihomo.exe") {
+            // SAFETY: OpenProcess with limited query access and inherit=false returns a fresh owned
+            // handle or null/INVALID (checked) whose exclusive ownership transfers to HandleGuard.
+            let h =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                // SAFETY: h is a non-null, non-sentinel owned process handle from OpenProcess above.
+                let proc_guard = unsafe { HandleGuard::from_raw_handle(h) };
+                if let Some(p) = query_process_image_path(proc_guard.as_raw())
+                    && paths_lexically_equal(Path::new(&p), expected_path)
+                {
+                    found = true;
                 }
             }
-            if found {
-                break;
-            }
-            ok = Process32NextW(snap, &mut entry);
         }
-        CloseHandle(snap);
-        found
+        if found {
+            break;
+        }
+        // SAFETY: snap_guard holds a live snapshot handle and entry retains valid dwSize each iteration.
+        ok = unsafe { Process32NextW(snap_guard.as_raw(), &mut entry) };
+    }
+    found
+}
+
+fn query_process_image_path(process: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    let mut capacity = 1024usize;
+    loop {
+        let mut buf = vec![0u16; capacity];
+        let mut size = buf.len() as u32;
+        // SAFETY: process is a live open process handle borrowed from HandleGuard and kept open by
+        // the caller; buf is a valid writable u16 buffer of size units and size is a stack out-u32.
+        if unsafe { QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size) } != 0 {
+            return (size as usize <= buf.len())
+                .then(|| String::from_utf16_lossy(&buf[..size as usize]));
+        }
+        if capacity >= 32 * 1024 {
+            return None;
+        }
+        capacity *= 2;
     }
 }
 
 fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
-    let src_w = wide_null(&src.to_string_lossy());
-    let dst_w = wide_null(&dst.to_string_lossy());
-    unsafe {
-        if MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        ) == 0
-        {
-            Err(format!(
-                "MoveFileExW({} -> {}) failed: {}",
-                src.display(),
-                dst.display(),
-                std::io::Error::last_os_error()
-            ))
-        } else {
-            Ok(())
-        }
-    }
+    platform_atomic_replace_file(src, dst).map_err(|e| {
+        format!(
+            "MoveFileExW({} -> {}) failed: {e}",
+            src.display(),
+            dst.display()
+        )
+    })
 }
 
 fn ensure_dir_pinned_chain(dir: &Path) -> Result<(), String> {

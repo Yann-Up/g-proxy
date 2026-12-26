@@ -636,6 +636,8 @@ struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
 impl Drop for EnvRestore {
     fn drop(&mut self) {
         for (key, value) in self.0.drain(..) {
+            // SAFETY: keys are fixed ASCII literals saved from the environment and value is either
+            // a previously stored OsString or None; ENV_LOCK is held for the test's lifetime.
             unsafe {
                 match value {
                     Some(v) => std::env::set_var(key, v),
@@ -682,6 +684,8 @@ async fn websocket_ignores_environment_proxy_settings() {
     let saved = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
     let restore = EnvRestore(saved);
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    // SAFETY: ENV_LOCK is held by _guard across all mutations in this process's proxy tests; keys are
+    // fixed ASCII literals and values contain no NUL; EnvRestore restores prior values on drop.
     unsafe {
         for key in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
             std::env::set_var(key, &proxy_url);

@@ -1063,6 +1063,9 @@ fn write_windows_typed_value(
     }
     let data_len = u32::try_from(bytes.len())?;
 
+    // SAFETY: subkey_w, name_w and bytes are NUL-terminated/live buffers outliving the block; handle
+    // receives a registry key handle from RegOpenKeyExW with KEY_SET_VALUE access, and that exact
+    // handle is closed once via RegCloseKey after RegSetValueExW (never reused after close).
     unsafe {
         let mut handle: *mut c_void = std::ptr::null_mut();
         let open_rc = RegOpenKeyExW(

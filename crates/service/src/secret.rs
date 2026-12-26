@@ -8,13 +8,16 @@ use gpui_proxy_platform::privilege::{
     AclTarget, apply_protected_acl_by_handle, evaluate_protected_acl, paths_lexically_equal,
     read_file_handle_acl, service_runtime_dacl_sddl,
 };
+use gpui_proxy_platform::windows::{
+    HandleGuard, atomic_replace_file, final_path_for_handle, wide_null,
+};
 use rand::RngCore;
 use rand::rngs::OsRng;
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS,
+    GetFileInformationByHandle, OPEN_EXISTING,
 };
 
 use crate::config::service_runtime_acl_policy;
@@ -28,14 +31,16 @@ impl ServiceSecret {
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
         OsRng.fill_bytes(&mut bytes);
-        Self(hex_lower(&bytes))
+        let out = hex_lower(&bytes);
+        zero_slice(&mut bytes);
+        Self(out)
     }
 
     pub fn load_or_create(path: &Path, apply_acl: bool) -> Result<Self, HostError> {
         match read_secret_via_pinned_handle(path, apply_acl) {
             Ok(raw) => {
                 return parse_secret_hex(
-                    &raw,
+                    raw.as_str(),
                     "protected service secret file is malformed; refusing to rotate silently",
                 );
             }
@@ -56,7 +61,7 @@ impl ServiceSecret {
                         },
                         PinnedSecretError::Host(h) => h,
                     })?;
-                parse_secret_hex(&raw, "raced secret file malformed")
+                parse_secret_hex(raw.as_str(), "raced secret file malformed")
             }
         }
     }
@@ -70,24 +75,29 @@ impl ServiceSecret {
         apply_acl: bool,
     ) -> Result<(), HostError> {
         match read_secret_via_pinned_handle(target_path, apply_acl) {
-            Ok(_) => {
+            Ok(existing) => {
                 // A verified control/secret already exists: clean up any residual legacy copy from
                 // an interrupted prior migration without following links.
+                drop(existing);
                 return remove_residual_legacy_secret(legacy_path);
             }
             Err(PinnedSecretError::NotFound) => {}
             Err(PinnedSecretError::Host(e)) => return Err(e),
         }
-        let raw = match read_secret_via_pinned_handle(legacy_path, apply_acl) {
-            Ok(raw) => raw,
-            Err(PinnedSecretError::NotFound) => return Ok(()),
-            Err(PinnedSecretError::Host(e)) => return Err(e),
-        };
-        let legacy_secret = parse_secret_hex(&raw, "legacy secret file is malformed")?;
+        let legacy_secret = {
+            let raw = match read_secret_via_pinned_handle(legacy_path, apply_acl) {
+                Ok(raw) => raw,
+                Err(PinnedSecretError::NotFound) => return Ok(()),
+                Err(PinnedSecretError::Host(e)) => return Err(e),
+            };
+            parse_secret_hex(raw.as_str(), "legacy secret file is malformed")
+        }?;
         persist_secret_bytes(target_path, &legacy_secret, apply_acl)?;
-        let persisted =
-            read_secret_via_pinned_handle(target_path, apply_acl).map_err(pinned_err_to_host)?;
-        let persisted_secret = parse_secret_hex(&persisted, "migrated secret malformed")?;
+        let persisted_secret = {
+            let persisted = read_secret_via_pinned_handle(target_path, apply_acl)
+                .map_err(pinned_err_to_host)?;
+            parse_secret_hex(persisted.as_str(), "migrated secret malformed")
+        }?;
         if persisted_secret.as_str() != legacy_secret.as_str() {
             return Err(HostError::State(
                 "migrated control secret does not match legacy secret".to_string(),
@@ -152,16 +162,17 @@ fn pinned_err_to_host(err: PinnedSecretError) -> HostError {
 fn read_secret_via_pinned_handle(
     path: &Path,
     enforce_acl: bool,
-) -> Result<String, PinnedSecretError> {
-    let wide: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer alive for the call; on success `handle`
-    // is owned and either closed on every early return or transferred once via `from_raw_handle`.
-    unsafe {
-        let handle = CreateFileW(
+) -> Result<ZeroizingString, PinnedSecretError> {
+    let wide = wide_null(path.as_os_str()).map_err(|e| {
+        PinnedSecretError::Host(HostError::ProtectedPath {
+            path: path.to_path_buf(),
+            detail: format!("encode secret path as UTF-16 failed: {e}"),
+        })
+    })?;
+    // SAFETY: `wide` is NUL-terminated and alive for the call; CreateFileW returns a fresh owned
+    // handle (or null/INVALID on failure) with no ownership aliasing.
+    let handle = unsafe {
+        CreateFileW(
             wide.as_ptr(),
             GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -169,112 +180,105 @@ fn read_secret_via_pinned_handle(
             OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
-        );
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return Err(if code == 2 || code == 3 {
-                PinnedSecretError::NotFound
-            } else {
-                PinnedSecretError::Host(HostError::ProtectedPath {
-                    path: path.to_path_buf(),
-                    detail: format!("open secret pinned handle failed (Win32 {code})"),
-                })
-            });
-        }
-
-        let check_result = (|| {
-            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-            if GetFileInformationByHandle(handle, &mut info) == 0 {
-                return Err("GetFileInformationByHandle failed".to_string());
-            }
-            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err("secret file is a reparse point".to_string());
-            }
-            if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                return Err("secret path is a directory".to_string());
-            }
-            if enforce_acl {
-                let snapshot = read_file_handle_acl(handle)
-                    .map_err(|e| format!("read secret handle ACL failed: {e}"))?;
-                evaluate_protected_acl(&snapshot, service_runtime_acl_policy(), AclTarget::File)
-                    .map_err(|e| format!("secret handle ACL policy rejected: {e}"))?;
-            }
-            let mut buf = vec![0u16; 1024];
-            let len = GetFinalPathNameByHandleW(
-                handle,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                VOLUME_NAME_DOS,
-            );
-            if len == 0 || len as usize >= buf.len() {
-                return Err("GetFinalPathNameByHandleW failed".to_string());
-            }
-            let resolved = String::from_utf16_lossy(&buf[..len as usize]);
-            let resolved_clean = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
-            if !paths_lexically_equal(Path::new(resolved_clean), path) {
-                return Err(format!(
-                    "secret final handle path mismatch: resolved {resolved_clean}"
-                ));
-            }
-            Ok(())
-        })();
-
-        if let Err(detail) = check_result {
-            CloseHandle(handle);
-            return Err(PinnedSecretError::Host(HostError::ProtectedPath {
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(if code == 2 || code == 3 {
+            PinnedSecretError::NotFound
+        } else {
+            PinnedSecretError::Host(HostError::ProtectedPath {
                 path: path.to_path_buf(),
-                detail,
-            }));
-        }
-
-        // Transfer handle ownership to File so it is closed exactly once after reading.
-        let file = std::fs::File::from_raw_handle(handle);
-        let mut raw = String::new();
-        file.take(MAX_SECRET_FILE_BYTES)
-            .read_to_string(&mut raw)
-            .map_err(|e| {
-                PinnedSecretError::Host(HostError::ProtectedPath {
-                    path: path.to_path_buf(),
-                    detail: format!("read secret from verified handle: {e}"),
-                })
-            })?;
-        Ok(raw)
+                detail: format!("open secret pinned handle failed (Win32 {code})"),
+            })
+        });
     }
+    // SAFETY: handle is a fresh, non-null, non-sentinel file handle exclusively owned by us and
+    // transferred into exactly one HandleGuard (closed once on drop).
+    let guard = unsafe { HandleGuard::from_raw_handle(handle) };
+    let raw_handle = guard.as_raw();
+
+    let check_result = (|| {
+        // SAFETY: zeroed BY_HANDLE_FILE_INFORMATION is fully overwritten by GetFileInformationByHandle
+        // on success; raw_handle is a live open file handle borrowed from guard for this block.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: raw_handle is live and info points to valid writable stack storage of matching size.
+        if unsafe { GetFileInformationByHandle(raw_handle, &mut info) } == 0 {
+            return Err("GetFileInformationByHandle failed".to_string());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("secret file is a reparse point".to_string());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err("secret path is a directory".to_string());
+        }
+        if enforce_acl {
+            // SAFETY: raw_handle is a live open file handle with READ_CONTROL access, borrowed read-only.
+            let snapshot = unsafe { read_file_handle_acl(raw_handle) }
+                .map_err(|e| format!("read secret handle ACL failed: {e}"))?;
+            evaluate_protected_acl(&snapshot, service_runtime_acl_policy(), AclTarget::File)
+                .map_err(|e| format!("secret handle ACL policy rejected: {e}"))?;
+        }
+        // SAFETY: raw_handle is a live open file/directory handle borrowed from guard and kept open
+        // by guard for the duration of the call; final_path_for_handle only borrows it.
+        let resolved_clean = unsafe { final_path_for_handle(raw_handle) }
+            .map_err(|e| format!("GetFinalPathNameByHandleW failed: {e}"))?;
+        if !paths_lexically_equal(Path::new(&resolved_clean), path) {
+            return Err(format!(
+                "secret final handle path mismatch: resolved {resolved_clean}"
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(detail) = check_result {
+        return Err(PinnedSecretError::Host(HostError::ProtectedPath {
+            path: path.to_path_buf(),
+            detail,
+        }));
+    }
+
+    // Transfer handle ownership from guard into File so it is closed exactly once after reading.
+    let file = {
+        // SAFETY: guard.into_raw() moves ownership out without closing; File becomes sole owner.
+        unsafe { std::fs::File::from_raw_handle(guard.into_raw()) }
+    };
+    let mut bytes = ZeroizingBytes::new();
+    read_bytes_limited(file, &mut bytes).map_err(|e| {
+        PinnedSecretError::Host(HostError::ProtectedPath {
+            path: path.to_path_buf(),
+            detail: format!("read secret from verified handle: {e}"),
+        })
+    })?;
+    decode_secret_utf8(bytes).map_err(|detail| {
+        PinnedSecretError::Host(HostError::ProtectedPath {
+            path: path.to_path_buf(),
+            detail,
+        })
+    })
+}
+
+fn read_bytes_limited<R: Read>(reader: R, out: &mut ZeroizingBytes) -> std::io::Result<()> {
+    reader
+        .take(MAX_SECRET_FILE_BYTES)
+        .read_to_end(&mut out.value)
+        .map(|_| ())
+}
+
+fn decode_secret_utf8(bytes: ZeroizingBytes) -> Result<ZeroizingString, String> {
+    // On invalid UTF-8, bytes drops here on early return and wipes every initialized byte read;
+    // the error string is static and never embeds secret content.
+    let text = std::str::from_utf8(bytes.as_slice())
+        .map_err(|_| "secret file is not valid UTF-8".to_string())?;
+    // Both buffers wipe on drop: `bytes` on scope exit below, returned ZeroizingString on its Drop.
+    Ok(ZeroizingString::from_str(text))
 }
 
 fn move_file_replace(src: &Path, dst: &Path) -> Result<(), HostError> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    let src_w: Vec<u16> = src
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst_w: Vec<u16> = dst
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 buffers alive for the call.
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(HostError::ProtectedPath {
-            path: PathBuf::from(dst),
-            detail: format!(
-                "atomic secret persist failed: {}",
-                std::io::Error::last_os_error()
-            ),
-        })
-    } else {
-        Ok(())
-    }
+    atomic_replace_file(src, dst).map_err(|e| HostError::ProtectedPath {
+        path: PathBuf::from(dst),
+        detail: format!("atomic secret persist failed: {e}"),
+    })
 }
 
 fn parse_secret_hex(raw: &str, malformed_msg: &str) -> Result<ServiceSecret, HostError> {
@@ -324,7 +328,7 @@ fn persist_secret_bytes(
         }
         move_file_replace(&tmp, path)?;
         if apply_acl {
-            read_secret_via_pinned_handle(path, true).map_err(pinned_err_to_host)?;
+            drop(read_secret_via_pinned_handle(path, true).map_err(pinned_err_to_host)?);
         }
         Ok(())
     })();
@@ -332,6 +336,91 @@ fn persist_secret_bytes(
         let _ = std::fs::remove_file(&tmp);
     }
     write_result
+}
+
+fn zero_slice(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: b is an exclusive mutable reference into live slice storage; volatile write ensures
+        // the compiler cannot elide zeroization before the backing allocation is freed.
+        unsafe { ptr::write_volatile(b, 0) };
+    }
+}
+
+fn zero_string(s: &mut String) {
+    // SAFETY: s is exclusively borrowed via &mut self/caller and zero bytes are valid UTF-8, so the
+    // String length and UTF-8 invariant remain valid.
+    zero_slice(unsafe { s.as_mut_vec() });
+}
+
+impl Drop for ServiceSecret {
+    fn drop(&mut self) {
+        zero_string(&mut self.0);
+    }
+}
+
+// Owns a raw secret byte buffer and always wipes every initialized byte (the whole Vec length) on
+// Drop, so error paths never rely on UTF-8-adjusted lengths. Never Clone and never exposes ownership
+// extraction, so moving the wrapper cannot leave an unzeroized copy behind.
+struct ZeroizingBytes {
+    value: Vec<u8>,
+    #[cfg(test)]
+    drop_probe: Option<std::rc::Rc<std::cell::RefCell<Vec<u8>>>>,
+}
+
+impl ZeroizingBytes {
+    fn new() -> Self {
+        Self {
+            value: Vec::new(),
+            #[cfg(test)]
+            drop_probe: None,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.value
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zero_slice(self.value.as_mut_slice());
+        #[cfg(test)]
+        if let Some(probe) = &self.drop_probe {
+            probe.borrow_mut().extend_from_slice(self.value.as_slice());
+        }
+    }
+}
+
+// Owns a validated UTF-8 secret string and always wipes its bytes on Drop. Never Clone and never
+// exposes ownership extraction, so moving the wrapper cannot leave an unzeroized copy behind.
+struct ZeroizingString {
+    value: String,
+    #[cfg(test)]
+    drop_probe: Option<std::rc::Rc<std::cell::RefCell<Vec<u8>>>>,
+}
+
+impl ZeroizingString {
+    fn from_str(text: &str) -> Self {
+        Self {
+            value: text.to_owned(),
+            #[cfg(test)]
+            drop_probe: None,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.value
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        zero_string(&mut self.value);
+        #[cfg(test)]
+        if let Some(probe) = &self.drop_probe {
+            probe.borrow_mut().extend_from_slice(self.value.as_bytes());
+        }
+    }
 }
 
 impl fmt::Debug for ServiceSecret {
@@ -381,6 +470,191 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("reparse") || err.contains("pinned"), "{err}");
+    }
+
+    #[test]
+    fn secret_zeroization_overwrites_bytes_in_place() {
+        let mut raw = String::from("0123456789abcdef0123456789abcdef");
+        let ptr_before = raw.as_ptr();
+        zero_string(&mut raw);
+        assert_eq!(raw.len(), 32);
+        assert_eq!(raw.as_ptr(), ptr_before);
+        assert!(raw.bytes().all(|b| b == 0));
+        assert!(std::str::from_utf8(raw.as_bytes()).is_ok());
+
+        let mut buf = [0xABu8; 16];
+        zero_slice(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+
+        let secret = ServiceSecret::generate();
+        assert_eq!(secret.as_str().len(), 64);
+        drop(secret);
+    }
+
+    fn assert_probe_all_zero(
+        probe: &std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        expected_len: usize,
+    ) {
+        let bytes = probe.borrow();
+        assert_eq!(bytes.len(), expected_len, "expected one zeroized drop");
+        assert!(bytes.iter().all(|&b| b == 0), "buffer was not zeroed");
+    }
+
+    struct PartialFailReader {
+        chunk: &'static [u8],
+        sent: bool,
+    }
+
+    impl Read for PartialFailReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.sent {
+                return Err(std::io::Error::other("injected mid-read failure"));
+            }
+            self.sent = true;
+            buf[..self.chunk.len()].copy_from_slice(self.chunk);
+            Ok(self.chunk.len())
+        }
+    }
+
+    #[test]
+    fn zeroizing_wrapper_erases_success_discard_and_move_paths() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let byte_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let string_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut z = {
+            let mut bytes = ZeroizingBytes {
+                value: Vec::new(),
+                drop_probe: Some(byte_probe.clone()),
+            };
+            read_bytes_limited(hex.as_bytes(), &mut bytes).unwrap();
+            decode_secret_utf8(bytes).unwrap()
+        };
+        assert_eq!(z.as_str(), hex);
+        z.drop_probe = Some(string_probe.clone());
+        let moved = z;
+        drop(moved);
+        assert_probe_all_zero(&byte_probe, hex.len());
+        assert_probe_all_zero(&string_probe, hex.len());
+
+        let discard_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let read_result: Result<ZeroizingString, ()> = Ok(ZeroizingString {
+            value: hex.to_string(),
+            drop_probe: Some(discard_probe.clone()),
+        });
+        match read_result {
+            Ok(existing) => drop(existing),
+            Err(_) => panic!("expected successful read"),
+        }
+        assert_probe_all_zero(&discard_probe, hex.len());
+    }
+
+    #[test]
+    fn zeroizing_wrapper_erases_partial_reads_on_error_and_early_return() {
+        const PARTIAL: &str = "0123456789abcdef0123456789";
+
+        let byte_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut bytes = ZeroizingBytes {
+            value: Vec::new(),
+            drop_probe: Some(byte_probe.clone()),
+        };
+        let res = read_bytes_limited(
+            PartialFailReader {
+                chunk: PARTIAL.as_bytes(),
+                sent: false,
+            },
+            &mut bytes,
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            bytes.as_slice(),
+            PARTIAL.as_bytes(),
+            "partial secret bytes present before drop"
+        );
+        drop(bytes);
+        assert_probe_all_zero(&byte_probe, PARTIAL.len());
+
+        let early_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let early: Result<(), ()> = (|| {
+            let mut bytes = ZeroizingBytes {
+                value: Vec::new(),
+                drop_probe: Some(early_probe.clone()),
+            };
+            read_bytes_limited(
+                PartialFailReader {
+                    chunk: PARTIAL.as_bytes(),
+                    sent: false,
+                },
+                &mut bytes,
+            )
+            .map_err(|_| ())?;
+            Ok(())
+        })();
+        assert!(early.is_err());
+        assert_probe_all_zero(&early_probe, PARTIAL.len());
+
+        let parse_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let parse_result = {
+            let mut z = decode_secret_utf8(ZeroizingBytes {
+                value: b"not-hex-secret".to_vec(),
+                drop_probe: None,
+            })
+            .unwrap();
+            z.drop_probe = Some(parse_probe.clone());
+            parse_secret_hex(z.as_str(), "malformed")
+        };
+        assert!(parse_result.is_err());
+        assert_probe_all_zero(&parse_probe, "not-hex-secret".len());
+    }
+
+    #[test]
+    fn invalid_utf8_byte_buffer_wipes_all_initialized_bytes() {
+        let input = b"0123456789abcdef\xff\xfe";
+        let byte_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut bytes = ZeroizingBytes {
+            value: Vec::with_capacity(50),
+            drop_probe: Some(byte_probe.clone()),
+        };
+        read_bytes_limited(&input[..], &mut bytes).unwrap();
+        assert_eq!(bytes.as_slice(), input);
+        assert_eq!(bytes.value.len(), 18);
+        assert!(
+            bytes.value.capacity() >= 50,
+            "capacity stays allocated past original String-style length reset"
+        );
+        let decoded = decode_secret_utf8(bytes);
+        let err = match decoded {
+            Err(err) => err,
+            Ok(_) => panic!("expected invalid UTF-8 rejection"),
+        };
+        assert_eq!(err, "secret file is not valid UTF-8");
+        assert!(!err.contains("0123456789abcdef"));
+        assert_probe_all_zero(&byte_probe, input.len());
+
+        let drop_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        {
+            let mut raw = ZeroizingBytes {
+                value: Vec::with_capacity(50),
+                drop_probe: Some(drop_probe.clone()),
+            };
+            read_bytes_limited(&input[..], &mut raw).unwrap();
+        }
+        assert_probe_all_zero(&drop_probe, input.len());
+    }
+
+    #[test]
+    fn pinned_read_invalid_utf8_error_returns_err_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("secret");
+        std::fs::write(&path, b"0123456789abcdef\xff\xfe").unwrap();
+        match read_secret_via_pinned_handle(&path, false) {
+            Err(PinnedSecretError::Host(err)) => {
+                let msg = err.to_string();
+                assert!(msg.contains("not valid UTF-8"), "{msg}");
+                assert!(!msg.contains("0123456789abcdef"), "{msg}");
+            }
+            Err(_) => panic!("expected Host error"),
+            Ok(_) => panic!("expected invalid UTF-8 rejection"),
+        }
     }
 
     #[test]
