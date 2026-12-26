@@ -40,11 +40,11 @@ use windows_sys::Win32::Security::{
     TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, VOLUME_NAME_DOS,
+    FILE_SHARE_READ, GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -700,6 +700,7 @@ pub struct SetupContext<'a> {
     pub core_process_running: Option<CoreProcessProbe>,
     pub update_start_type: Option<StartTypeUpdater>,
     pub update_binary_path: Option<BinaryPathUpdater>,
+    pub restore_binary_path: Option<BinaryPathUpdater>,
 }
 
 impl<'a> SetupContext<'a> {
@@ -715,6 +716,7 @@ impl<'a> SetupContext<'a> {
             core_process_running: None,
             update_start_type: None,
             update_binary_path: None,
+            restore_binary_path: None,
         }
     }
 
@@ -730,6 +732,7 @@ impl<'a> SetupContext<'a> {
             core_process_running: None,
             update_start_type: None,
             update_binary_path: None,
+            restore_binary_path: None,
         }
     }
 
@@ -748,6 +751,11 @@ impl<'a> SetupContext<'a> {
     }
 
     fn set_binary_path_quoted(&self, binary_path_quoted: &str) -> Result<(), String> {
+        if !binary_path_quoted.starts_with('"') || !binary_path_quoted.ends_with('"') {
+            return Err(format!(
+                "new SCM binary path must be quoted (got '{binary_path_quoted}')"
+            ));
+        }
         if let Some(cb) = &self.update_binary_path {
             cb(binary_path_quoted)
                 .map_err(|code| format!("update SCM binary path failed (Win32 {code})"))
@@ -757,6 +765,41 @@ impl<'a> SetupContext<'a> {
         } else {
             Err("non-strict setup context has no update_binary_path handler".to_string())
         }
+    }
+
+    /// Restores the exact prior SCM binary_path captured in a verified pre-transaction snapshot.
+    /// Only accepts a value that still resolves to this fixed service executable (quoted or unquoted,
+    /// with no extra arguments), bypassing the NEW-registration quote guard so an original unquoted
+    /// registration can be restored verbatim.
+    fn restore_binary_path_prior(&self, prior: &str, expected_exe: &Path) -> Result<(), String> {
+        if !is_trusted_prior_binary_value(prior, expected_exe) {
+            return Err(format!(
+                "refusing to restore unverified prior SCM binary path '{prior}'"
+            ));
+        }
+        if let Some(cb) = &self.restore_binary_path {
+            cb(prior).map_err(|code| format!("restore prior SCM binary path failed (Win32 {code})"))
+        } else if self.strict_acl {
+            win32_restore_prior_binary_path(prior).map_err(|code| {
+                format!("ChangeServiceConfigW restore binary path failed (Win32 {code})")
+            })
+        } else {
+            Err("non-strict setup context has no restore_binary_path handler".to_string())
+        }
+    }
+}
+
+fn is_trusted_prior_binary_value(value: &str, expected_exe: &Path) -> bool {
+    if value.is_empty() || value.contains('\0') {
+        return false;
+    }
+    if value.starts_with('"') {
+        value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .is_some_and(|inner| paths_lexically_equal(Path::new(inner), expected_exe))
+    } else {
+        !value.contains('"') && paths_lexically_equal(Path::new(value), expected_exe)
     }
 }
 
@@ -776,8 +819,20 @@ fn win32_change_binary_path(binary_path_quoted: &str) -> Result<(), u32> {
     if !binary_path_quoted.starts_with('"') || !binary_path_quoted.ends_with('"') {
         return Err(87);
     }
+    win32_change_binary_path_raw(binary_path_quoted)
+}
+
+fn win32_restore_prior_binary_path(prior: &str) -> Result<(), u32> {
+    if prior.is_empty() || prior.contains(['\0', '\r', '\n']) || prior.len() > 32_768 {
+        return Err(87);
+    }
+    // No surrounding-quote requirement here: before_cfg.binary_path may legitimately be unquoted.
+    win32_change_binary_path_raw(prior)
+}
+
+fn win32_change_binary_path_raw(binary_path_value: &str) -> Result<(), u32> {
     let service_name_w = wide_null(SERVICE_NAME);
-    let bin_w = wide_null(binary_path_quoted);
+    let bin_w = wide_null(binary_path_value);
     // SAFETY: all strings are NUL-terminated and alive for the block; SC handles are closed once by ScHandleGuard RAII.
     unsafe {
         let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
@@ -878,7 +933,9 @@ fn shell_execute_launch_error_code(code: u32) -> u32 {
 }
 
 fn is_path_at_or_under(path: &Path, root: &Path) -> bool {
-    paths_lexically_equal(path, root) || path_is_strictly_inside(path, root)
+    let p = normalized_path_key(path);
+    let r = normalized_path_key(root);
+    (!r.is_empty() && p == r) || path_is_strictly_inside(path, root)
 }
 
 /// Validates `--result-path` without writing anything: absolute local disk path, outside Windows,
@@ -955,9 +1012,77 @@ pub fn validate_result_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes JSON via a pinned `FILE_FLAG_OPEN_REPARSE_POINT` handle and verifies reparse attributes and
-/// `GetFinalPathNameByHandleW` before truncating or writing a single byte. Never follows links.
+/// RAII cleanup for a same-directory result temp file: removes the temp path on any failure
+/// before atomic replacement, while never touching the destination file.
+struct ResultTempCleanup {
+    path: PathBuf,
+    active: bool,
+}
+
+impl Drop for ResultTempCleanup {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultWriteStage {
+    OpenedTemp,
+    WroteTemp,
+    SyncedTemp,
+    BeforeReplace,
+}
+
+fn verify_result_handle(
+    path: &Path,
+    handle: std::os::windows::io::RawHandle,
+) -> Result<(), String> {
+    // SAFETY: handle is a live, open file handle owned by the caller and valid for this block;
+    // info and buf pointers refer to valid stack/Vec storage of matching sizes.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
+            return Err(format!(
+                "GetFileInformationByHandle failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err("result handle is a reparse point or directory".to_string());
+        }
+        let mut buf = vec![0u16; 1024];
+        let len = GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
+        );
+        if len == 0 || len as usize >= buf.len() {
+            return Err("GetFinalPathNameByHandleW failed for result handle".to_string());
+        }
+        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+        let clean = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
+        if clean.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(clean), path) {
+            return Err(format!("result handle final path mismatch: {clean}"));
+        }
+    }
+    Ok(())
+}
+
+/// Writes result JSON through an exclusive, same-directory pinned temp file, flushes/syncs and
+/// verifies content/size/final path on pinned handles, then atomically replaces the destination and
+/// re-verifies the final non-reparse object. Any failure before atomic replace preserves the prior
+/// destination bytes intact and deletes the temp file (no partial/destructive overwrite).
 pub fn write_result_json_pinned(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_result_json_inner(path, bytes, |_, _| Ok(()))
+}
+
+fn write_result_json_inner<F>(path: &Path, bytes: &[u8], mut on_stage: F) -> Result<(), String>
+where
+    F: FnMut(ResultWriteStage, &Path) -> Result<(), String>,
+{
     validate_result_path(path)?;
     let parent = path
         .parent()
@@ -978,61 +1103,89 @@ pub fn write_result_json_pinned(path: &Path, bytes: &[u8]) -> Result<(), String>
         }
     }
 
-    let wide = wide_null(&path.to_string_lossy());
-    // SAFETY: wide is NUL-terminated; OPEN_ALWAYS with FILE_FLAG_OPEN_REPARSE_POINT opens the file
-    // object itself (never following a pre-planted symlink), and File takes RAII ownership once.
+    let tmp_path = parent.join(format!(".result-tmp-{}.tmp", Uuid::new_v4().simple()));
+    // Declared before `file` so drop order closes the File handle before removing the temp path.
+    let mut tmp_guard = ResultTempCleanup {
+        path: tmp_path.clone(),
+        active: true,
+    };
+
+    let wide_tmp = wide_null(&tmp_path.to_string_lossy());
+    // SAFETY: wide_tmp is NUL-terminated; CREATE_NEW with FILE_FLAG_OPEN_REPARSE_POINT atomically
+    // creates a brand-new regular file and fails if any object/link already exists. Sharing excludes
+    // FILE_SHARE_WRITE and FILE_SHARE_DELETE so no other writer can modify or delete temp in flight.
+    // File takes single RAII ownership of the returned handle.
     let raw = unsafe {
         CreateFileW(
-            wide.as_ptr(),
-            GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            wide_tmp.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
             ptr::null(),
-            OPEN_ALWAYS,
+            CREATE_NEW,
             FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
         )
     };
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return Err(format!(
-            "CreateFileW(result) failed: {}",
+            "CreateFileW(result temp) failed: {}",
             std::io::Error::last_os_error()
         ));
     }
     // SAFETY: raw is a non-null, non-sentinel owned handle transferred exactly once to File.
     let mut file = unsafe { std::fs::File::from_raw_handle(raw) };
-    // SAFETY: file.as_raw_handle() is a live handle owned by file for the entire block; pointers point to valid stack buffers.
-    unsafe {
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0 {
-            return Err(format!(
-                "GetFileInformationByHandle failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return Err("result file handle is a reparse point or directory".to_string());
-        }
-        let mut buf = vec![0u16; 1024];
-        let len = GetFinalPathNameByHandleW(
-            file.as_raw_handle(),
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
-        );
-        if len == 0 || len as usize >= buf.len() {
-            return Err("GetFinalPathNameByHandleW failed for result file".to_string());
-        }
-        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
-        let clean = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
-        if clean.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(clean), path) {
-            return Err(format!("result file final path mismatch: {clean}"));
-        }
-    }
-    file.set_len(0)
-        .and_then(|_| file.seek(SeekFrom::Start(0)).map(|_| ()))
-        .and_then(|_| file.write_all(bytes))
+    verify_result_handle(&tmp_path, file.as_raw_handle())?;
+    on_stage(ResultWriteStage::OpenedTemp, &tmp_path)?;
+
+    file.write_all(bytes)
+        .map_err(|e| format!("write result temp: {e}"))?;
+    on_stage(ResultWriteStage::WroteTemp, &tmp_path)?;
+
+    file.flush()
         .and_then(|_| file.sync_all())
-        .map_err(|e| format!("write pinned result file: {e}"))?;
+        .map_err(|e| format!("flush/sync result temp: {e}"))?;
+    on_stage(ResultWriteStage::SyncedTemp, &tmp_path)?;
+
+    // Verify size, non-reparse attributes and final path on the exact pinned write handle, then read
+    // back through that same handle to confirm the synced content matches byte-for-byte.
+    verify_result_handle(&tmp_path, file.as_raw_handle())?;
+    let expected_len = u64::try_from(bytes.len()).map_err(|e| e.to_string())?;
+    let actual_len = file
+        .metadata()
+        .map_err(|e| format!("stat result temp handle: {e}"))?
+        .len();
+    if actual_len != expected_len {
+        return Err(format!(
+            "result temp size mismatch after sync: expected {expected_len}, got {actual_len}"
+        ));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek result temp: {e}"))?;
+    let mut read_back = Vec::with_capacity(bytes.len());
+    file.read_to_end(&mut read_back)
+        .map_err(|e| format!("read back result temp: {e}"))?;
+    if read_back != bytes {
+        return Err("result temp content mismatch after sync".to_string());
+    }
+    drop(file);
+
+    on_stage(ResultWriteStage::BeforeReplace, &tmp_path)?;
+    atomic_replace_file(&tmp_path, path)?;
+    tmp_guard.active = false;
+
+    // Re-open final destination through a pinned FILE_FLAG_OPEN_REPARSE_POINT handle (never follows
+    // links) and verify handle final path and exact bytes of the replaced object.
+    let final_pinned = open_pinned_file(path, GENERIC_READ)
+        .map_err(|e| format!("pin replaced result file: {e}"))?;
+    let mut final_file = final_pinned.into_file();
+    verify_result_handle(path, final_file.as_raw_handle())?;
+    let mut final_bytes = Vec::with_capacity(bytes.len());
+    final_file
+        .read_to_end(&mut final_bytes)
+        .map_err(|e| format!("read back replaced result file: {e}"))?;
+    if final_bytes != bytes {
+        return Err("replaced result file content mismatch".to_string());
+    }
     drop(pinned_dirs);
     Ok(())
 }
@@ -1676,12 +1829,21 @@ fn assert_acl(
         .map_err(|e| format!("ACL policy {}: {e}", path.display()))
 }
 
+fn normalized_path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 fn path_is_strictly_inside(child: &Path, parent: &Path) -> bool {
-    let c = child.to_string_lossy().to_ascii_lowercase();
-    let p = parent.to_string_lossy().to_ascii_lowercase();
-    let p_trim = p.trim_end_matches('\\');
-    let prefix = format!("{p_trim}\\");
-    c.starts_with(&prefix) && c.len() > prefix.len()
+    let c = normalized_path_key(child);
+    let p = normalized_path_key(parent);
+    if p.is_empty() {
+        return false;
+    }
+    c.strip_prefix(&p)
+        .is_some_and(|rest| rest.starts_with('\\') && rest.len() > 1)
 }
 
 #[derive(Clone, Default)]
@@ -2620,10 +2782,17 @@ fn restore_previous_state(
                 }
             }
             Ok(Some(cur)) => {
-                if cur.binary_path != before_cfg.binary_path
-                    && let Err(e) = ctx.set_binary_path_quoted(&before_cfg.binary_path)
-                {
-                    errors.push(format!("restore prior binary_path failed: {e}"));
+                if cur.binary_path != before_cfg.binary_path {
+                    if before_cfg.service_type != SERVICE_WIN32_OWN_PROCESS {
+                        errors.push(
+                            "prior SCM service_type is not OWN_PROCESS; refusing binary_path restore"
+                                .to_string(),
+                        );
+                    } else if let Err(e) = ctx
+                        .restore_binary_path_prior(&before_cfg.binary_path, &ctx.paths.service_exe)
+                    {
+                        errors.push(format!("restore prior binary_path failed: {e}"));
+                    }
                 }
                 let cur_after = query_service_config_opt(ctx.backend).ok().flatten();
                 let cur_binary = cur_after
@@ -2998,5 +3167,154 @@ mod tests {
         );
         let joined = quote_windows_args(stripped.iter().map(String::as_str)).unwrap();
         assert!(!joined.contains("--elevate"));
+    }
+}
+
+#[cfg(test)]
+mod r2_tests {
+    use super::*;
+
+    #[test]
+    fn containment_normalizes_forward_slash_case_and_prefix_similar_siblings() {
+        let win = Path::new(r"C:\Windows");
+        assert!(path_is_strictly_inside(
+            Path::new("C:/Windows/System32/x.json"),
+            win
+        ));
+        assert!(path_is_strictly_inside(
+            Path::new("c:/wInDoWs//sYsTeM32/sub\\x.json"),
+            Path::new("c:/WINDOWS")
+        ));
+        assert!(is_path_at_or_under(Path::new("C:/Windows"), win));
+        assert!(!path_is_strictly_inside(Path::new("C:/Windows"), win));
+
+        // Prefix-similar directory names and legal sibling directories must NOT match.
+        assert!(!path_is_strictly_inside(
+            Path::new(r"C:\WindowsExtra\result.json"),
+            win
+        ));
+        assert!(!path_is_strictly_inside(
+            Path::new("C:/Windows-Backup/result.json"),
+            win
+        ));
+        assert!(!is_path_at_or_under(
+            Path::new("C:/Program Files Backup/result.json"),
+            Path::new(r"C:\Program Files")
+        ));
+
+        let pd = Path::new(r"C:\ProgramData\gpui-proxy");
+        assert!(is_path_at_or_under(
+            Path::new("c:/programdata/GPUI-PROXY/service/out.json"),
+            pd
+        ));
+        assert!(!is_path_at_or_under(
+            Path::new("c:/programdata/gpui-proxy-other/out.json"),
+            pd
+        ));
+    }
+
+    #[test]
+    fn trusted_prior_binary_value_guard_only_accepts_fixed_service_path() {
+        let exe = Path::new(r"C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe");
+        assert!(is_trusted_prior_binary_value(
+            r"C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe",
+            exe
+        ));
+        assert!(is_trusted_prior_binary_value(
+            r#""C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe""#,
+            exe
+        ));
+        assert!(!is_trusted_prior_binary_value(r"C:\evil\other.exe", exe));
+        assert!(!is_trusted_prior_binary_value(
+            r"C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe --extra-arg",
+            exe
+        ));
+        assert!(!is_trusted_prior_binary_value("", exe));
+        assert!(!is_trusted_prior_binary_value(
+            r"C:\Program Files\gpui-proxy\service\other.exe",
+            exe
+        ));
+    }
+
+    #[test]
+    fn result_atomic_overwrite_blocks_temp_writer_and_preserves_prior_on_all_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("result.json");
+        let prior_bytes = b"{\"prior\":\"intact-report\"}";
+        fs::write(&dst, prior_bytes).unwrap();
+        let new_bytes = b"{\"next\":\"complete-new-report-body\"}";
+
+        // Concurrent writer must NOT be able to open the in-flight temp file for writing, and a
+        // concurrent writer touching destination during temp staging still ends up atomically
+        // replaced by our complete report (never a mixed or partially written file).
+        let seen_tmp = std::cell::RefCell::new(PathBuf::new());
+        write_result_json_inner(&dst, new_bytes, |stage, tmp_path| {
+            if stage == ResultWriteStage::OpenedTemp {
+                *seen_tmp.borrow_mut() = tmp_path.to_path_buf();
+                let open_write = fs::OpenOptions::new().write(true).open(tmp_path);
+                assert!(
+                    open_write.is_err(),
+                    "in-flight result temp must deny shared write opens"
+                );
+                // Simulate a concurrent writer modifying destination mid-staging.
+                fs::write(&dst, b"{\"concurrent\":\"partial\"}").unwrap();
+                assert_eq!(
+                    fs::read(&dst).unwrap(),
+                    b"{\"concurrent\":\"partial\"}",
+                    "prior/old report is untouched until atomic replace"
+                );
+            }
+            Ok(())
+        })
+        .expect("atomic result write succeeds");
+        assert_eq!(fs::read(&dst).unwrap(), new_bytes);
+        assert!(
+            !seen_tmp.borrow().is_file(),
+            "temp file must be gone after atomic replace"
+        );
+        let names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["result.json".to_string()]);
+
+        // Failure injection at open/write/sync/before-replace boundaries must preserve the exact
+        // prior report bytes and leave zero temporary files behind.
+        for fail_at in [
+            ResultWriteStage::OpenedTemp,
+            ResultWriteStage::WroteTemp,
+            ResultWriteStage::SyncedTemp,
+            ResultWriteStage::BeforeReplace,
+        ] {
+            let dst2 = tmp.path().join(format!("result-{fail_at:?}.json"));
+            fs::write(&dst2, prior_bytes).unwrap();
+            let err = write_result_json_inner(&dst2, new_bytes, |stage, _tmp| {
+                if stage == fail_at {
+                    return Err(format!("injected failure at {stage:?}"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(
+                err.contains(&format!("injected failure at {fail_at:?}")),
+                "expected failure at exact stage {fail_at:?}, got: {err}"
+            );
+            assert_eq!(
+                fs::read(&dst2).unwrap(),
+                prior_bytes,
+                "prior report must stay byte-identical on {fail_at:?} failure"
+            );
+            let parent_entries: Vec<String> = fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with(".result-tmp-"))
+                .collect();
+            assert!(
+                parent_entries.is_empty(),
+                "temp leftovers after {fail_at:?} failure: {parent_entries:?}"
+            );
+        }
     }
 }
