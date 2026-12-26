@@ -1039,22 +1039,20 @@ impl<'a> StreamScan<'a> {
     }
 
     fn is_structural_quote_tail(&mut self) -> bool {
-        self.skip_hspace();
-        let Some(u) = self.peek() else {
-            return true;
-        };
-        if is_line_break(u.ch) || matches!(u.ch, ',' | ':' | '}' | ']') {
-            return true;
-        }
-        if u.ch == '"' || u.ch == '\'' {
-            self.next();
+        loop {
             self.skip_hspace();
-            return match self.peek() {
-                None => true,
-                Some(n2) => is_line_break(n2.ch) || matches!(n2.ch, ',' | ':' | '}' | ']'),
+            let Some(u) = self.peek() else {
+                return true;
             };
+            if is_line_break(u.ch) || matches!(u.ch, ',' | ':' | '}' | ']') {
+                return true;
+            }
+            if u.ch == '"' || u.ch == '\'' {
+                self.next();
+                continue;
+            }
+            return false;
         }
-        false
     }
 
     fn quoted_end(&mut self) -> (usize, bool) {
@@ -1161,18 +1159,7 @@ fn cheap_bearer_prefix(text: &str, pos: usize, in_json: bool) -> bool {
         return false;
     };
     if u1.ch == '\\' {
-        let mut q = pos;
-        while bytes.get(q) == Some(&b'\\') && q - pos < 64 {
-            q += 1;
-        }
-        if q > pos
-            && bytes.get(q) == Some(&b'u')
-            && let Some(code) = hex4(bytes, q + 1)
-            && (code == 0x62 || code == 0x42)
-        {
-            return true;
-        }
-        return false;
+        return true;
     }
     if u1.ch != 'b' && u1.ch != 'B' {
         return false;
@@ -1291,6 +1278,21 @@ fn try_standalone_bearer_match(
             return Some((token_start, end_t));
         }
         return None;
+    }
+
+    if in_json {
+        let bytes = text.as_bytes();
+        let mut run_end = pos;
+        while bytes.get(run_end) == Some(&b'\\') && run_end - pos <= 128 {
+            run_end += 1;
+        }
+        if run_end - pos > 64 {
+            let mut end_scan = StreamScan::new(text, pos, in_json, 0);
+            let end = end_scan.fail_closed_hard(pos).max(pos);
+            if end > pos {
+                return Some((pos, end));
+            }
+        }
     }
     None
 }
@@ -2781,6 +2783,153 @@ mod tests {
             assert_eq!(
                 out, input,
                 "non-matching escaped-b unit altered: {raw_unit_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn round10_unicode_backslash_and_128_run_supported_boundaries() {
+        for (input, secret) in [
+            (
+                r#"{"ctx":"prefix \u005cu0062earer UnicodeSlashSecret suffixKeep","keep":42}"#,
+                "UnicodeSlashSecret",
+            ),
+            (
+                r#"{"ctx":"prefix \u005Cu0062earer UpperUnicodeSlashSecret suffixKeep","keep":42}"#,
+                "UpperUnicodeSlashSecret",
+            ),
+            (
+                r#"{"ctx":"prefix \u005C\u0042earer MixedUnicodeSlashBearerSecret suffixKeep","keep":42}"#,
+                "MixedUnicodeSlashBearerSecret",
+            ),
+        ] {
+            let out = redact_text(input, &[], 8192);
+            assert!(!out.contains(secret), "{input} leaked {secret}: {out}");
+            assert!(out.contains("suffixKeep"), "{out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["keep"], serde_json::json!(42));
+            assert_eq!(redact_text(&out, &[], 8192), out);
+        }
+
+        for doc1 in [
+            r#"{"ctx":"log \u005cu0062earer UnicodeChainSecretA words suffixKeep","keep":42}"#,
+            r#"{"ctx":"log \u005c\u00750062earer UnicodeChainSecretB words suffixKeep","keep":42}"#,
+        ] {
+            let out1 = redact_text(doc1, &[], 8192);
+            for bad in ["UnicodeChainSecretA", "UnicodeChainSecretB"] {
+                assert!(!out1.contains(bad), "chain leaked {bad}: {out1}");
+            }
+            assert!(out1.contains("suffixKeep"));
+            assert!(serde_json::from_str::<serde_json::Value>(&out1).is_ok());
+        }
+
+        // Exact 7 JSON wraps (8 decoding layers incl base JSON) around a \u0062-escaped Bearer header (128 raw backslashes before 'u'):
+        // base inner string content holds literal characters backslash + u0062... then wrap 8 JSON encodings:
+        for base in [
+            "prefix \\u0062earer\\tLayerEightSecretToken suffixKeep",
+            "prefix \\u0062earer\\t\"LayerEightQuotedSecret words\" suffixKeep",
+        ] {
+            let mut enc = base.to_string();
+            for _ in 0..7 {
+                enc = serde_json::to_string(&enc).unwrap();
+            }
+            // Verify raw backslash count right before 'u0062' equals 128:
+            let u_rel = enc.find("u0062").expect("u0062 substring present");
+            let bs_count = enc[..u_rel]
+                .chars()
+                .rev()
+                .take_while(|c| *c == '\\')
+                .count();
+            assert_eq!(bs_count, 128, "expected 128 backslashes, got {bs_count}");
+            let input = format!("{{\"ctx\":{enc},\"keep\":42}}");
+            let out = redact_text(&input, &[], 2_000_000);
+            assert!(
+                !out.contains("LayerEightSecretToken") && !out.contains("LayerEightQuotedSecret"),
+                "8-layer leaked: {out}"
+            );
+            assert!(
+                !out.contains("words") || out.contains("suffixKeep"),
+                "tail lost"
+            );
+            let v: serde_json::Value =
+                serde_json::from_str(&out).unwrap_or_else(|e| panic!("bad outer JSON: {e}"));
+            assert_eq!(v["keep"], serde_json::json!(42));
+            assert!(
+                v["ctx"].as_str().unwrap_or("").contains("suffixKeep"),
+                "suffix lost"
+            );
+        }
+
+        // Tokenless corresponding forms byte-for-byte unchanged across supported depths:
+        for base in ["trailing \\u0062earer\\u00a0", "trailing \\u0062earer "] {
+            let mut enc = serde_json::to_string(base).unwrap();
+            for layer in 1..=7usize {
+                if layer > 1 {
+                    enc = serde_json::to_string(&enc).unwrap();
+                }
+                let input = format!("{{\"ctx\":{enc},\"keep\":42}}");
+                let out = redact_text(&input, &[], 2_000_000);
+                assert_eq!(out, input, "tokenless changed at layer {layer}");
+                serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|e| {
+                    panic!(
+                        "layer {layer} bad JSON: {e} in={} out={}",
+                        input.len(),
+                        out.len()
+                    )
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn round10_invalid_and_incomplete_escapes_safe_and_redacted() {
+        for input in [
+            r#"{"ctx":"prefix \u0062earer \\u00zzInvalidEscSecret suffixKeep","keep":42}"#,
+            r#"{"ctx":"prefix \u0062earer \\u00IncompleteEscSecret suffixKeep","keep":42}"#,
+            r#"{"ctx":"prefix Bearer trailingBackslash\\","keep":42}"#,
+            r#"{"ctx":"prefix \u005cu0062earer \\u123UnterminatedEscSec","keep":42}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(input).is_ok(),
+                "fixture: {input}"
+            );
+            let out = redact_text(input, &[], 16384);
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+                "invalid output JSON: {out}"
+            );
+            for bad in [
+                "InvalidEscSecret",
+                "IncompleteEscSecret",
+                "UnterminatedEscSec",
+            ] {
+                assert!(!out.contains(bad), "{bad} leaked in {out}");
+            }
+        }
+
+        let run300 = "\\".repeat(300);
+        let inner = format!("prefix {run300}u0062earer DeepBeyondSecretToken");
+        let input = format!(
+            "{{\"ctx\":{},\"keep\":42}}",
+            serde_json::to_string(&inner).unwrap()
+        );
+        let out = redact_text(&input, &[], 100_000);
+        assert!(
+            !out.contains("DeepBeyondSecretToken"),
+            "beyond-depth token leaked: {out}"
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+    }
+
+    #[test]
+    fn round10_nonmatch_encoded_backslash_loads_unchanged() {
+        for raw_unit_text in [r"\u005c ", r"\u005cabc", r"\u005cu005c", r"\u0062\u005c "] {
+            let inner = format!("prefix {}", raw_unit_text.repeat(4_000));
+            let input = serde_json::json!({"ctx": inner, "keep": 42}).to_string();
+            let out = redact_text(&input, &[], input.len() * 2 + 64);
+            assert_eq!(
+                out, input,
+                "non-matching encoded backslash load altered: {raw_unit_text}"
             );
         }
     }

@@ -861,4 +861,84 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn round10_unicode_backslash_in_helpers_logentry_and_tokenless() {
+        for (input, secret) in [
+            (
+                r#"{"ctx":"prefix \u005cu0062earer UnicodeSlashSecret suffixKeep","keep":42}"#,
+                "UnicodeSlashSecret",
+            ),
+            (
+                r#"{"ctx":"prefix \u005Cu0062earer UpperUnicodeSlashSecret suffixKeep","keep":42}"#,
+                "UpperUnicodeSlashSecret",
+            ),
+        ] {
+            for out in [
+                redact_text(input, &[], 8192),
+                bounded_summary(input.as_bytes(), 8192, &[]),
+            ] {
+                assert!(!out.contains(secret), "{out}");
+                assert!(out.contains("suffixKeep"));
+                let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(v["keep"], serde_json::json!(42));
+            }
+            let entry = crate::LogEntry {
+                log_type: "info".to_string(),
+                payload: input.to_string(),
+            };
+            let dbg = format!("{entry:?}");
+            assert!(
+                !dbg.contains(secret),
+                "LogEntry Debug leaked {secret}: {dbg}"
+            );
+        }
+
+        let base = "prefix \\u0062earer\\u00a0Round10BsSecret99 suffixKeep";
+        let mut enc = base.to_string();
+        for _ in 0..7 {
+            enc = serde_json::to_string(&enc).unwrap();
+        }
+        let u_rel = enc.find("u0062").unwrap();
+        assert_eq!(
+            enc[..u_rel]
+                .chars()
+                .rev()
+                .take_while(|c| *c == '\\')
+                .count(),
+            128
+        );
+        let input = format!("{{\"ctx\":{enc},\"keep\":42}}");
+        for out in [
+            redact_text(&input, &[], 2_000_000),
+            bounded_summary(input.as_bytes(), 2_000_000, &[]),
+        ] {
+            assert!(
+                !out.contains("Round10BsSecret99"),
+                "128-backslash token leaked: {out}"
+            );
+            assert!(out.contains("suffixKeep"));
+        }
+
+        let tok_base = "trailing \\u0062earer\\u00a0";
+        let mut tenc = tok_base.to_string();
+        for layer in 1..=7usize {
+            if layer > 1 {
+                tenc = serde_json::to_string(&tenc).unwrap();
+            }
+            let tinput = format!("{{\"ctx\":{tenc},\"keep\":42}}");
+            assert_eq!(redact_text(&tinput, &[], 2_000_000), tinput);
+            assert_eq!(bounded_summary(tinput.as_bytes(), 2_000_000, &[]), tinput);
+        }
+
+        for raw_u in [r"\u005c ", r"\u005cabc", r"\u005cu005c"] {
+            let inner = format!("prefix {}", raw_u.repeat(4_000));
+            let ninput = serde_json::json!({"ctx": inner, "keep": 42}).to_string();
+            assert_eq!(redact_text(&ninput, &[], ninput.len() * 2 + 64), ninput);
+            assert_eq!(
+                bounded_summary(ninput.as_bytes(), ninput.len() * 2 + 64, &[]),
+                ninput
+            );
+        }
+    }
 }
