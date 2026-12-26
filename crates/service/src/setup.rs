@@ -633,8 +633,9 @@ pub fn elevate_self_and_wait(args: &[String]) -> u32 {
         return EXIT_ELEVATION_LAUNCH_FAILED;
     };
 
-    // SAFETY: zeroed SHELLEXECUTEINFOW is valid once cbSize is set and pointers reference live
-    // NUL-terminated buffers below; ShellExecuteExW only reads the struct during this call.
+    // SAFETY: `info` is valid writable stack storage for ShellExecuteExW input/output fields; it is
+    // zeroed with cbSize and input fields initialized to pointers to live NUL-terminated buffers
+    // below that outlive the synchronous call while ShellExecuteExW writes hInstApp/hProcess etc.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
