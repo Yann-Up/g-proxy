@@ -17,9 +17,9 @@ use gpui_proxy_app_service::{
 };
 
 use crate::ui::{
-    ExitResolution, NodeSelectionState, SettingsPatchOrigin, accessible_delay_label, format_bytes,
-    overview_delay_presentation, resolve_exit_report, resolve_settings_save, validate_http_url,
-    validate_port, validate_subscription_url,
+    BusyOp, ExitResolution, NodeSelectionState, SettingsPatchOrigin, accessible_delay_label,
+    format_bytes, overview_delay_presentation, resolve_exit_report, resolve_settings_save,
+    validate_http_url, validate_port, validate_subscription_url,
 };
 
 #[test]
@@ -62,6 +62,7 @@ fn byte_formatting_is_readable_and_bounded() {
     assert_eq!(format_bytes(2048), "2.0 KB");
     assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
     assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+    assert_eq!(format_bytes(2 * 1024 * 1024 * 1024 * 1024), "2.0 TB");
 }
 
 struct FixtureServer {
@@ -663,7 +664,7 @@ use crate::p2::{
     MemoryDeepLinkBackend, MemoryProxyBackend, RuleSort, chart_max_y, filter_log_indices,
     filter_sort_connections, filter_sort_rules, log_drop_stats_text, log_snapshot_needs_ui_update,
     normalize_log_level, reconcile_connection_selection, rule_position, series_points,
-    traffic_stats,
+    traffic_stats, traffic_window_samples,
 };
 
 fn fixture_connection(index: usize) -> ConnectionEntry {
@@ -767,6 +768,39 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
     reordered.retain(|r| r.id != "conn-id-1500");
     assert!(reconcile_connection_selection(&mut selected, &reordered));
     assert_eq!(selected, None);
+}
+
+#[test]
+fn p2_traffic_window_samples_and_typed_busy_keys() {
+    let samples: Vec<(f64, f64)> = (0..400).map(|i| (i as f64, (i * 2) as f64)).collect();
+    let window = traffic_window_samples(&samples);
+    let capacity = gpui_proxy_app_service::TRAFFIC_SAMPLE_CAPACITY;
+    assert_eq!(window.len(), capacity);
+    assert_eq!(window[0].0, (400 - capacity) as f64);
+    let window_clone = std::sync::Arc::clone(&window);
+    assert!(std::sync::Arc::ptr_eq(&window, &window_clone));
+    assert!(traffic_window_samples(&[]).is_empty());
+
+    let mut busy = std::collections::BTreeSet::new();
+    let profile_a = BusyOp::Profile {
+        id: "a".to_owned(),
+        kind: crate::ui::ProfileActionKind::Refresh,
+    };
+    let profile_a_delete = BusyOp::Profile {
+        id: "a".to_owned(),
+        kind: crate::ui::ProfileActionKind::Delete,
+    };
+    let profile_b = BusyOp::Profile {
+        id: "b".to_owned(),
+        kind: crate::ui::ProfileActionKind::Refresh,
+    };
+    assert!(busy.insert(profile_a.clone()));
+    assert!(!busy.insert(profile_a));
+    assert!(busy.insert(profile_a_delete));
+    assert!(busy.insert(profile_b));
+    assert!(!busy.contains(&BusyOp::TunSwitch));
+    assert!(busy.insert(BusyOp::TunSwitch));
+    assert!(busy.contains(&BusyOp::TunSwitch));
 }
 
 #[test]
