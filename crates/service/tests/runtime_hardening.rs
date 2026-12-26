@@ -426,14 +426,56 @@ fn one_mib_stored_results_and_large_core_responses_fit_response_frames() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn core_boundary_rejects_junction_and_symlink_dir_before_prepare() {
-    let tmp = tempfile::tempdir().unwrap();
+    async fn assert_reparse_rejected_before_prepare(
+        opts: HostOptions,
+        data_dir: &Path,
+        canonical_core: &Path,
+        label: &str,
+    ) {
+        assert!(
+            !gpui_proxy_platform::privilege::is_user_writable_location(&opts.core_exe),
+            "{label}: core path must not be under user-writable env roots: {}",
+            opts.core_exe.display()
+        );
+        assert!(
+            !gpui_proxy_platform::privilege::is_user_writable_location(canonical_core),
+            "{label}: canonical target must also avoid user-writable env roots: {}",
+            canonical_core.display()
+        );
+        let err = match ServiceHost::open(opts).await {
+            Ok(_) => panic!(
+                "{label}: ServiceHost::open silently followed reparse link and opened core through junction/symlink"
+            ),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            matches!(err, service_host::HostError::CoreBoundary(_))
+                && msg.contains("core reparse check")
+                && msg.contains("reparse point is not allowed"),
+            "{label}: expected specific core reparse boundary rejection, got: {msg}"
+        );
+        assert!(
+            !data_dir.exists(),
+            "{label}: boundary rejection must happen before paths.prepare creates data dir"
+        );
+    }
+
+    // Fixture lives directly under a drive root, outside APPDATA/LOCALAPPDATA/USERPROFILE/TEMP/TMP,
+    // so HostOptions::validate() passes and ServiceHost::open itself reaches boundary verification.
+    let tmp = tempfile::Builder::new()
+        .prefix("gpui-m45-boundary-")
+        .tempdir_in(r"C:\")
+        .or_else(|_| {
+            tempfile::Builder::new()
+                .prefix("gpui-m45-boundary-")
+                .tempdir_in(r"D:\")
+        })
+        .expect("create drive-root fixture outside user-writable env roots");
     let real_dir = tmp.path().join("real-core-dir");
     std::fs::create_dir_all(&real_dir).unwrap();
-    std::fs::copy(
-        common::workspace_core_path().unwrap(),
-        real_dir.join("mihomo.exe"),
-    )
-    .unwrap();
+    let real_core = real_dir.join("mihomo.exe");
+    std::fs::copy(common::workspace_core_path().unwrap(), &real_core).unwrap();
 
     let junction = tmp.path().join("junction-core-dir");
     let out = std::process::Command::new("cmd")
@@ -458,41 +500,31 @@ async fn core_boundary_rejects_junction_and_symlink_dir_before_prepare() {
         test_sid(),
     )
     .with_enforce_binary_boundary(true);
-    let boundary_err = junction_opts
-        .verify_runtime_core_boundary()
-        .expect_err("junction core path must fail boundary check")
-        .to_string();
-    assert!(boundary_err.contains("reparse"), "{boundary_err}");
-    let open_err = match ServiceHost::open(junction_opts).await {
-        Ok(_) => panic!("ServiceHost::open must reject junction core path"),
-        Err(e) => e.to_string(),
-    };
-    assert!(
-        open_err.contains("reparse") || open_err.contains("user-writable"),
-        "unexpected open rejection reason: {open_err}"
-    );
-    assert!(
-        !data_junction.exists(),
-        "boundary rejection must happen before data dir prepare/canonicalize"
-    );
+    assert_reparse_rejected_before_prepare(junction_opts, &data_junction, &real_core, "junction")
+        .await;
+    std::fs::remove_dir(&junction).unwrap();
 
     let symlink_dir = tmp.path().join("symlink-core-dir");
-    if std::os::windows::fs::symlink_dir(&real_dir, &symlink_dir).is_ok() {
-        let data_symlink = tmp.path().join("data-symlink");
-        let opts = HostOptions::for_testing(
-            &data_symlink,
-            symlink_dir.join("mihomo.exe"),
-            unique_pipe_name("core-symlink"),
-            test_sid(),
-        )
-        .with_enforce_binary_boundary(true);
-        let boundary_err = opts
-            .verify_runtime_core_boundary()
-            .expect_err("symlink dir core path must fail boundary check")
-            .to_string();
-        assert!(boundary_err.contains("reparse"), "{boundary_err}");
-        assert!(ServiceHost::open(opts).await.is_err());
-        assert!(!data_symlink.exists());
+    match std::os::windows::fs::symlink_dir(&real_dir, &symlink_dir) {
+        Ok(()) => {
+            let data_symlink = tmp.path().join("data-symlink");
+            let opts = HostOptions::for_testing(
+                &data_symlink,
+                symlink_dir.join("mihomo.exe"),
+                unique_pipe_name("core-symlink"),
+                test_sid(),
+            )
+            .with_enforce_binary_boundary(true);
+            assert_reparse_rejected_before_prepare(opts, &data_symlink, &real_core, "symlink")
+                .await;
+            std::fs::remove_dir(&symlink_dir).unwrap();
+        }
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            eprintln!(
+                "skipping symlink-dir arm: SeCreateSymbolicLinkPrivilege not held (Win32 1314)"
+            );
+        }
+        Err(e) => panic!("symlink_dir creation failed unexpectedly: {e}"),
     }
 }
 
