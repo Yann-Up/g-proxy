@@ -709,15 +709,10 @@ impl ServiceTransport {
         let mut broken: Option<Arc<Connection>> = None;
         let mut last_timeout = true;
         for attempt in 0..2 {
-            let conn = match self.get_connection(broken.as_ref()).await {
-                Ok(c) => c,
-                Err(e) => {
-                    if attempt == 0 {
-                        return Err(self.tag(e, None));
-                    }
-                    continue;
-                }
-            };
+            let conn = self
+                .get_connection(broken.as_ref())
+                .await
+                .map_err(|e| self.tag(e, None))?;
             match self
                 .roundtrip_on_conn(&conn, &command, timeout_dur, None)
                 .await
@@ -857,13 +852,13 @@ impl ServiceTransport {
 
     async fn core_call(
         &self,
+        core_gen: Uuid,
         method: CoreMethod,
         path: String,
         query: &str,
         body: Option<Value>,
         timeout_override: Option<Duration>,
     ) -> Result<CoreResponseResult, ApiError> {
-        let core_gen = self.resolve_core_generation().await?;
         let cmd = CoreRequestCommand {
             operation_id: Uuid::new_v4(),
             op_seq: 0,
@@ -900,7 +895,7 @@ impl ServiceTransport {
     ) -> Result<T, ApiError> {
         let core_gen = self.resolve_core_generation().await?;
         let res = self
-            .core_call(method, path, query, body, timeout_override)
+            .core_call(core_gen, method, path, query, body, timeout_override)
             .await?;
         decode_core_body(res.body, Some(core_gen))
     }
@@ -911,7 +906,8 @@ impl ServiceTransport {
         path: String,
         body: Option<Value>,
     ) -> Result<(), ApiError> {
-        self.core_call(method, path, "", body, None)
+        let core_gen = self.resolve_core_generation().await?;
+        self.core_call(core_gen, method, path, "", body, None)
             .await
             .map(|_| ())
     }
@@ -1270,8 +1266,9 @@ impl ServiceTransport {
         match res {
             ServiceResult::RestartCore => {
                 self.set_core_generation(None);
-                let st = self.status().await?;
-                self.set_core_generation(st.core_generation);
+                if let Ok(st) = self.status().await {
+                    self.set_core_generation(st.core_generation);
+                }
                 Ok(())
             }
             _ => Err(self.invalid_response("expected restart_core result", None)),
@@ -2017,6 +2014,25 @@ enum StreamSessionEnd {
     Cancelled,
     Ended(StreamEndReason),
     Disconnected,
+    ReadTimeout,
+}
+
+fn is_non_retryable_stream_reconnect_error(err: &ApiError) -> bool {
+    matches!(
+        err.service_code(),
+        Some(
+            ServiceErrorCode::InvalidRequest
+                | ServiceErrorCode::RouteDenied
+                | ServiceErrorCode::MethodDenied
+                | ServiceErrorCode::CoreGenerationMismatch
+        )
+    ) || matches!(
+        err.kind,
+        ApiErrorKind::InvalidConfiguration { .. } | ApiErrorKind::InvalidPathEncoding
+    ) || matches!(
+        &err.kind,
+        ApiErrorKind::Transport { detail } if detail.contains("PermissionDenied")
+    )
 }
 
 struct IpcStreamTask<T, F> {
@@ -2048,19 +2064,16 @@ where
         let end = loop {
             let read_next = async {
                 match task.options.read_timeout {
-                    Some(d) => tokio::time::timeout(d, task.route_rx.recv())
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok()),
-                    None => task.route_rx.recv().await.ok(),
+                    Some(d) => tokio::time::timeout(d, task.route_rx.recv()).await,
+                    None => Ok(task.route_rx.recv().await),
                 }
             };
             tokio::select! {
                 biased;
                 _ = task.cancel.cancelled() => break StreamSessionEnd::Cancelled,
                 next = read_next => match next {
-                    Some(ServiceEvent::StreamEnded { reason }) => break StreamSessionEnd::Ended(reason),
-                    Some(ev) => {
+                    Ok(Ok(ServiceEvent::StreamEnded { reason })) => break StreamSessionEnd::Ended(reason),
+                    Ok(Ok(ev)) => {
                         if let Some(payload) = (task.map_fn)(&ev) {
                             if !send_bounded(
                                 &task.out_tx,
@@ -2077,12 +2090,14 @@ where
                             bump(&task.invalid_frames, 1);
                         }
                     }
-                    None => break StreamSessionEnd::Disconnected,
+                    Ok(Err(_)) => break StreamSessionEnd::Disconnected,
+                    Err(_) => break StreamSessionEnd::ReadTimeout,
                 }
             }
         };
 
         task.conn.remove_route(task.stream_id);
+        let timed_out = matches!(end, StreamSessionEnd::ReadTimeout);
         let reason = match end {
             StreamSessionEnd::Cancelled => {
                 if !task
@@ -2101,13 +2116,19 @@ where
                 return;
             }
             StreamSessionEnd::Ended(reason) => reason,
-            StreamSessionEnd::Disconnected => StreamEndReason::Disconnected,
+            StreamSessionEnd::Disconnected | StreamSessionEnd::ReadTimeout => {
+                StreamEndReason::Disconnected
+            }
         };
 
-        let failure = ApiError::new(ApiErrorKind::Transport {
-            detail: format!("service event stream ended ({reason:?})"),
-        })
-        .with_core_generation(task.generation);
+        let failure = if timed_out {
+            ApiError::new(ApiErrorKind::Timeout).with_core_generation(task.generation)
+        } else {
+            ApiError::new(ApiErrorKind::Transport {
+                detail: format!("service event stream ended ({reason:?})"),
+            })
+            .with_core_generation(task.generation)
+        };
 
         if matches!(
             reason,
@@ -2140,13 +2161,14 @@ where
         if session_started.elapsed() >= RECONNECT_RESET_AFTER {
             attempt = 0;
         }
+        let mut last_error = failure;
         loop {
             attempt = attempt.saturating_add(1);
             if let Some(max) = task.options.reconnect.max_attempts
                 && attempt > max
             {
                 let _ = task.status_tx.send_replace(StreamStatus::Closed {
-                    error: Some(failure.clone()),
+                    error: Some(last_error),
                 });
                 return;
             }
@@ -2154,7 +2176,7 @@ where
             let _ = task.status_tx.send_replace(StreamStatus::Reconnecting {
                 attempt,
                 retry_in,
-                error: failure.clone(),
+                error: last_error.clone(),
             });
             tokio::select! {
                 biased;
@@ -2167,12 +2189,21 @@ where
 
             let st = match task.transport.status().await {
                 Ok(st) => st,
-                Err(_) => continue,
+                Err(err) => {
+                    if is_non_retryable_stream_reconnect_error(&err) {
+                        let _ = task
+                            .status_tx
+                            .send_replace(StreamStatus::Closed { error: Some(err) });
+                        return;
+                    }
+                    last_error = err;
+                    continue;
+                }
             };
             if st.core_generation != Some(task.generation) || st.state != ServiceCoreState::Running
             {
                 let _ = task.status_tx.send_replace(StreamStatus::Closed {
-                    error: Some(failure.clone()),
+                    error: Some(last_error),
                 });
                 return;
             }
@@ -2202,7 +2233,15 @@ where
                     let _ = task.status_tx.send_replace(StreamStatus::Connected);
                     continue 'outer;
                 }
-                Err(_) => continue,
+                Err(err) => {
+                    if is_non_retryable_stream_reconnect_error(&err) {
+                        let _ = task
+                            .status_tx
+                            .send_replace(StreamStatus::Closed { error: Some(err) });
+                        return;
+                    }
+                    last_error = err;
+                }
             }
         }
     }
@@ -2289,5 +2328,45 @@ impl Transport for ServiceTransport {
         name: &str,
     ) -> impl Future<Output = Result<(), ApiError>> + Send {
         ServiceTransport::proxy_provider_healthcheck(self, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_retryable_stream_reconnect_classifier_covers_permission_and_protocol_errors() {
+        for code in [
+            ServiceErrorCode::InvalidRequest,
+            ServiceErrorCode::RouteDenied,
+            ServiceErrorCode::MethodDenied,
+            ServiceErrorCode::CoreGenerationMismatch,
+        ] {
+            let err = ApiError::new(ApiErrorKind::Service {
+                code,
+                message: "test".to_string(),
+            });
+            assert!(is_non_retryable_stream_reconnect_error(&err), "{code:?}");
+        }
+        let permission_io = ApiError::new(ApiErrorKind::Transport {
+            detail: "failed to open service pipe x (PermissionDenied, os=Some(5))".to_string(),
+        });
+        assert!(is_non_retryable_stream_reconnect_error(&permission_io));
+
+        for code in [
+            ServiceErrorCode::Timeout,
+            ServiceErrorCode::Overloaded,
+            ServiceErrorCode::ServiceStopping,
+        ] {
+            let err = ApiError::new(ApiErrorKind::Service {
+                code,
+                message: "retryable".to_string(),
+            });
+            assert!(!is_non_retryable_stream_reconnect_error(&err), "{code:?}");
+        }
+        assert!(!is_non_retryable_stream_reconnect_error(&ApiError::new(
+            ApiErrorKind::Timeout
+        )));
     }
 }

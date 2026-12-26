@@ -147,6 +147,8 @@ struct MockCoreShared {
     stop_calls: usize,
     shutdown_calls: usize,
     op_gate: Option<Arc<MockOpGate>>,
+    stop_gate: Option<Arc<MockOpGate>>,
+    fail_shutdowns: bool,
 }
 
 struct MockOpGate {
@@ -218,6 +220,8 @@ impl MockCore {
                 stop_calls: 0,
                 shutdown_calls: 0,
                 op_gate: None,
+                stop_gate: None,
+                fail_shutdowns: false,
             })),
         }
         .with_running_gen(initial_gen)
@@ -312,6 +316,11 @@ impl CoreBackend for MockCore {
 
     fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
         Box::pin(async move {
+            let stop_gate = self.shared.lock().unwrap().stop_gate.take();
+            if let Some(gate) = stop_gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
             let _guard = self.enter();
             let mut g = self.shared.lock().unwrap();
             g.stop_calls += 1;
@@ -335,6 +344,11 @@ impl CoreBackend for MockCore {
         Box::pin(async move {
             let mut g = self.shared.lock().unwrap();
             g.shutdown_calls += 1;
+            if g.fail_shutdowns {
+                return Err(SupervisorError::CleanupFailed {
+                    detail: "injected supervisor shutdown failure".to_string(),
+                });
+            }
             g.status.state = CoreState::Stopped;
             g.status.desired_running = false;
             g.status.pid = None;
@@ -2467,4 +2481,191 @@ async fn profiles_atomic_write_preserves_valid_bak_and_never_writes_corrupt_back
     );
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_rejected_unsequenced_commands_return_op_seq_zero_without_bumping_watermark() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let stop_gate = MockOpGate::new();
+    env.core.shared.lock().unwrap().stop_gate = Some(stop_gate.clone());
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let sh_sub = handle.try_submit(AppCommand::Shutdown);
+    stop_gate.wait_started().await;
+
+    let mut rejected_subs = Vec::new();
+    for i in 0..8u32 {
+        rejected_subs.push(handle.try_submit(AppCommand::SelectNode {
+            group: format!("RejectGroup{i}"),
+            node: "NodeA".to_string(),
+        }));
+    }
+    stop_gate.release();
+
+    let sh_comp = tokio::time::timeout(Duration::from_secs(5), sh_sub)
+        .await
+        .expect("shutdown completion");
+    let sh_seq = sh_comp.op_seq;
+    assert!(sh_seq >= 1, "shutdown itself is sequenced: {sh_comp:?}");
+    assert!(
+        matches!(&sh_comp.result, Ok(CommandOutcome::Shutdown(r)) if r.clean_exit),
+        "shutdown must be clean: {:?}",
+        sh_comp.result
+    );
+
+    for sub in rejected_subs {
+        let comp = tokio::time::timeout(Duration::from_secs(5), sub)
+            .await
+            .expect("rejected completion");
+        assert_eq!(comp.op_seq, 0, "unsequenced rejection must carry op_seq=0");
+        assert!(
+            matches!(&comp.result, Err(e) if e.kind == AppErrorKind::ShuttingDown),
+            "rejected command must fail ShuttingDown: {comp:?}"
+        );
+    }
+
+    let ui_state: Value =
+        serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(ui_state["last_exit_clean"], Value::Bool(true));
+    assert_eq!(
+        ui_state["next_op_seq"],
+        serde_json::json!(sh_seq + 1),
+        "shutdown rejection must not overwrite or increment allocated next_op_seq"
+    );
+
+    let post = handle
+        .submit(AppCommand::SetMode {
+            mode: ProxyMode::Rule,
+        })
+        .await
+        .await;
+    assert_eq!(post.op_seq, 0);
+    assert!(matches!(post.result, Err(e) if e.kind == AppErrorKind::ShuttingDown));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn last_exit_clean_true_not_persisted_before_supervisor_join_succeeds() {
+    let env = make_env(original_proxy_snapshot(), true);
+    env.core.shared.lock().unwrap().fail_shutdowns = true;
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let r1 = handle.shutdown().await.unwrap();
+    assert!(
+        !r1.clean_exit,
+        "supervisor join failure must make shutdown unclean: {r1:?}"
+    );
+    assert_eq!(handle.snapshot().phase, ActorPhase::Ready);
+    let ui_after_fail: Value =
+        serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(ui_after_fail["last_exit_clean"], Value::Bool(false));
+    assert_eq!(env.core.shared.lock().unwrap().shutdown_calls, 1);
+
+    env.core.shared.lock().unwrap().fail_shutdowns = false;
+    let r2 = handle.shutdown().await.unwrap();
+    assert!(
+        r2.clean_exit,
+        "retry after fixing supervisor must be clean: {r2:?}"
+    );
+    assert_eq!(env.core.shared.lock().unwrap().shutdown_calls, 2);
+    let ui_after_clean: Value =
+        serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(ui_after_clean["last_exit_clean"], Value::Bool(true));
+}
+
+#[tokio::test]
+async fn select_node_coalesce_direct_queue_out_of_order_tie_missing_and_routing() {
+    use tokio::sync::oneshot;
+
+    async fn completions(
+        receivers: Vec<oneshot::Receiver<CommandCompletion>>,
+    ) -> Vec<CommandCompletion> {
+        let mut out = Vec::new();
+        for rx in receivers {
+            out.push(
+                tokio::time::timeout(Duration::from_secs(2), rx)
+                    .await
+                    .expect("completion delivered without hang")
+                    .expect("completion sender completed"),
+            );
+        }
+        out
+    }
+
+    fn assert_node_selected(c: &CommandCompletion, node: &str, seq: u64) {
+        match &c.result {
+            Ok(CommandOutcome::NodeSelected(r)) => {
+                assert_eq!(r.node, node);
+                assert_eq!(r.selection_seq, seq);
+            }
+            other => panic!("expected NodeSelected({node},{seq}), got {other:?}"),
+        }
+    }
+
+    fn assert_coalesced_by(c: &CommandCompletion, winner_op_id: &str) {
+        match &c.result {
+            Ok(CommandOutcome::Coalesced {
+                superseded_by_operation_id,
+            }) => assert_eq!(superseded_by_operation_id, winner_op_id),
+            other => panic!("expected Coalesced by {winner_op_id}, got {other:?}"),
+        }
+    }
+
+    // Direct [SelectNode(seq=2), SelectNode(seq=1)] descending queue must keep seq2 and route completions.
+    let (retained, rxs) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("seq2-node".to_string(), Some(2), false),
+        ("seq1-node".to_string(), Some(1), false),
+    ]);
+    assert_eq!(retained, vec![("seq2-node".to_string(), Some(2))]);
+    let cs = completions(rxs).await;
+    assert_eq!(cs[0].operation_id, "op-0");
+    assert_eq!(cs[0].op_seq, 1);
+    assert_node_selected(&cs[0], "seq2-node", 2);
+    assert_eq!(cs[1].operation_id, "op-1");
+    assert_eq!(cs[1].op_seq, 2);
+    assert_coalesced_by(&cs[1], "op-0");
+
+    // Equal selection_seq ties prefer the later queue entry.
+    let (retained, rxs) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("tie-first".to_string(), Some(5), false),
+        ("tie-later".to_string(), Some(5), false),
+    ]);
+    assert_eq!(retained, vec![("tie-later".to_string(), Some(5))]);
+    let cs = completions(rxs).await;
+    assert_coalesced_by(&cs[0], "op-1");
+    assert_node_selected(&cs[1], "tie-later", 5);
+
+    // Missing selection_seq ties prefer the later queue entry.
+    let (retained, rxs) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("none-first".to_string(), None, false),
+        ("none-later".to_string(), None, false),
+    ]);
+    assert_eq!(retained, vec![("none-later".to_string(), None)]);
+    let cs = completions(rxs).await;
+    assert_coalesced_by(&cs[0], "op-1");
+    assert_node_selected(&cs[1], "none-later", 0);
+
+    // Known sequence still beats a later missing sequence.
+    let (retained, _) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("known-seq".to_string(), Some(4), false),
+        ("missing-later".to_string(), None, false),
+    ]);
+    assert_eq!(retained, vec![("known-seq".to_string(), Some(4))]);
+
+    // follow_winner=true routes winner outcome to the follower's own completion channel.
+    let (retained, rxs) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("seq2-node".to_string(), Some(2), true),
+        ("seq1-node".to_string(), Some(1), true),
+    ]);
+    assert_eq!(retained, vec![("seq2-node".to_string(), Some(2))]);
+    let cs = completions(rxs).await;
+    assert_eq!(cs[0].operation_id, "op-0");
+    assert_node_selected(&cs[0], "seq2-node", 2);
+    assert_eq!(cs[1].operation_id, "op-1");
+    assert_eq!(cs[1].op_seq, 2);
+    assert_node_selected(&cs[1], "seq2-node", 2);
 }

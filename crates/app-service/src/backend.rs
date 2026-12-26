@@ -7,12 +7,12 @@ use core_api::{
     ApiError, ApiErrorKind, ConnectionsResponse, LocalTransport, LogEntry, LogLevel, MemorySample,
     ProxiesResponse, RealtimeStream, RulesResponse, ServiceTransport, StreamOptions, TrafficSample,
 };
-use core_manager::CoreStatus;
 use core_manager::SupervisorError;
 use core_manager::supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreState, CoreSupervisor, DelayOutcome, SelectionOutcome,
     SupervisorOptions,
 };
+use core_manager::{ConfigError, CoreStatus};
 use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry, WindowsAutoLaunchBackend};
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
@@ -124,10 +124,10 @@ impl From<ServiceTransport> for RealtimeTransport {
 }
 
 impl RealtimeTransport {
-    pub fn core_generation(&self) -> Uuid {
+    pub fn core_generation(&self) -> Option<Uuid> {
         match self {
-            Self::Local(t) => t.core_generation(),
-            Self::Service(t) => t.core_generation().unwrap_or_else(Uuid::nil),
+            Self::Local(t) => Some(t.core_generation()),
+            Self::Service(t) => t.core_generation(),
         }
     }
 
@@ -430,6 +430,32 @@ impl ServiceCoreBackend {
     }
 }
 
+fn semantic_candidate_config_error(e: &AppError) -> SupervisorError {
+    let msg = crate::redact::redact_text(&e.message, &[]);
+    tracing::warn!(error = %msg, "failed to build service semantic candidate");
+    SupervisorError::Config(ConfigError::InvalidSettings(
+        "invalid service semantic candidate",
+    ))
+}
+
+fn map_service_config_error(err: ApiError) -> SupervisorError {
+    use service_ipc::ServiceErrorCode;
+    if matches!(
+        err.service_code(),
+        Some(
+            ServiceErrorCode::InvalidRequest
+                | ServiceErrorCode::InvalidPath
+                | ServiceErrorCode::InvalidQuery
+                | ServiceErrorCode::InvalidBody
+                | ServiceErrorCode::SemanticYamlTooLarge
+        )
+    ) {
+        SupervisorError::Config(ConfigError::InvalidSettings("service candidate rejected"))
+    } else {
+        SupervisorError::Api(err)
+    }
+}
+
 impl CoreBackend for ServiceCoreBackend {
     fn status(&self) -> CoreStatus {
         core_status_from_service(&self.cached())
@@ -454,15 +480,13 @@ impl CoreBackend for ServiceCoreBackend {
                 crate::host_switch::HostKind::Service,
                 &stack,
             )
-            .map_err(|e| SupervisorError::Io {
-                operation: "service semantic candidate",
-                path: std::path::PathBuf::new(),
-                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, e.message),
-            })?;
-            let _ = self.refresh().await;
+            .map_err(|e| semantic_candidate_config_error(&e))?;
+            if let Err(err) = self.refresh().await {
+                tracing::warn!(error = %err, "service status refresh before start_core failed");
+            }
             let cmd = StartCoreCommand {
                 operation_id: Uuid::new_v4(),
-                op_seq: 0,
+                op_seq: input.op_seq,
                 semantic_yaml,
                 profile_id: input.profile_id,
                 source_revision: input.source_revision,
@@ -471,7 +495,10 @@ impl CoreBackend for ServiceCoreBackend {
                     &input.settings,
                 ),
             };
-            self.client.start_core(cmd).await?;
+            self.client
+                .start_core(cmd)
+                .await
+                .map_err(map_service_config_error)?;
             let st = self.refresh().await?;
             Ok(core_status_from_service(&st))
         })
@@ -492,20 +519,18 @@ impl CoreBackend for ServiceCoreBackend {
                 crate::host_switch::HostKind::Service,
                 &stack,
             )
-            .map_err(|e| SupervisorError::Io {
-                operation: "service semantic candidate",
-                path: std::path::PathBuf::new(),
-                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, e.message),
-            })?;
-            let _ = self.refresh().await;
+            .map_err(|e| semantic_candidate_config_error(&e))?;
+            if let Err(err) = self.refresh().await {
+                tracing::warn!(error = %err, "service status refresh before apply_config failed");
+            }
             let expected = self
                 .cached()
                 .core_generation
                 .or_else(|| self.client.transport().and_then(|t| t.core_generation()))
-                .unwrap_or_else(Uuid::nil);
+                .ok_or(SupervisorError::NotRunning)?;
             let cmd = ApplyConfigCommand {
                 operation_id: Uuid::new_v4(),
-                op_seq: 0,
+                op_seq: input.op_seq,
                 expected_core_generation: expected,
                 semantic_yaml,
                 profile_id: input.profile_id,
@@ -515,7 +540,10 @@ impl CoreBackend for ServiceCoreBackend {
                     &input.settings,
                 ),
             };
-            self.client.apply_config(cmd).await?;
+            self.client
+                .apply_config(cmd)
+                .await
+                .map_err(map_service_config_error)?;
             let st = self.refresh().await?;
             Ok(core_status_from_service(&st))
         })
@@ -573,7 +601,7 @@ impl CoreBackend for ServiceCoreBackend {
                 .transport()
                 .and_then(|t| t.core_generation())
                 .or_else(|| self.cached().core_generation)
-                .unwrap_or_else(Uuid::nil);
+                .ok_or(SupervisorError::NotRunning)?;
             let proxies = self.client.proxies().await?;
             Ok(SelectionOutcome {
                 core_generation,
@@ -595,7 +623,7 @@ impl CoreBackend for ServiceCoreBackend {
                 .transport()
                 .and_then(|t| t.core_generation())
                 .or_else(|| self.cached().core_generation)
-                .unwrap_or_else(Uuid::nil);
+                .ok_or(SupervisorError::NotRunning)?;
             Ok(DelayOutcome {
                 core_generation,
                 delay_ms,
@@ -739,7 +767,12 @@ impl SupervisorCoreBackend {
         };
         let generation = gen_str
             .and_then(|s| Uuid::parse_str(s).ok())
-            .unwrap_or_else(Uuid::new_v4);
+            .ok_or_else(|| {
+                AppError::new(
+                    AppErrorKind::CoreNotRunning,
+                    "mihomo core generation is unavailable because core is not running",
+                )
+            })?;
         let mut cache = self
             .transport_cache
             .lock()

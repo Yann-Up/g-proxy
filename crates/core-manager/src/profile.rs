@@ -228,6 +228,36 @@ impl ProfileStore {
         })
     }
 
+    pub fn delete_profile(&self, profile_id: &str) -> Result<(), StoreError> {
+        self.mutate_profiles(|file| {
+            let before = file.profiles.len();
+            file.profiles.retain(|p| p.id != profile_id);
+            if file.profiles.len() == before {
+                return Err(StoreError::ProfileNotFound {
+                    profile_id: profile_id.to_string(),
+                });
+            }
+            if file.active_profile_id.as_deref() == Some(profile_id) {
+                file.active_profile_id = None;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_auto_update(&self, profile_id: &str, auto_update: bool) -> Result<(), StoreError> {
+        self.mutate_profiles(|file| {
+            let entry = file
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| StoreError::ProfileNotFound {
+                    profile_id: profile_id.to_string(),
+                })?;
+            entry.auto_update = auto_update;
+            Ok(())
+        })
+    }
+
     pub fn save_source_revision(
         &self,
         profile_id: &str,
@@ -712,6 +742,88 @@ mod tests {
         }
         let loaded = store.load_profiles().unwrap();
         assert_eq!(loaded.profiles.len(), 8);
+        assert_no_leftover_temp(dir.path());
+    }
+
+    #[test]
+    fn concurrent_save_delete_and_auto_update_keep_locked_valid_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        let keep_ids: Vec<String> = (0..4)
+            .map(|i| format!("11111111-0000-4000-8000-{i:012}"))
+            .collect();
+        let update_id = "99999999-0000-4000-8000-000000000099";
+        for id in &keep_ids {
+            store
+                .ensure_profile(Some(id), id, ProfileKind::Remote)
+                .unwrap();
+        }
+        store
+            .ensure_profile(Some(update_id), "update-target", ProfileKind::Remote)
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for (worker, keep_id) in keep_ids.iter().enumerate() {
+            let store = store.clone();
+            let id = keep_id.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..12 {
+                    store
+                        .save_source_revision(
+                            &id,
+                            &format!("name-{worker}"),
+                            ProfileKind::Remote,
+                            Some("https://example.invalid/sub?token=concurrent"),
+                            &sample_norm(),
+                            &SubscriptionMetadata::default(),
+                        )
+                        .unwrap();
+                    store.set_auto_update(&id, round % 2 == 0).unwrap();
+                    let disposable =
+                        format!("22222222-0000-4000-8000-{:012}", worker * 100 + round);
+                    store
+                        .ensure_profile(Some(&disposable), "temp", ProfileKind::Local)
+                        .unwrap();
+                    store.set_auto_update(&disposable, false).unwrap();
+                    store.delete_profile(&disposable).unwrap();
+                    assert!(store.delete_profile(&disposable).is_err());
+                }
+            }));
+        }
+        let store_for_flag = store.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..40 {
+                store_for_flag
+                    .set_auto_update(update_id, i % 2 == 0)
+                    .unwrap();
+            }
+        }));
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let loaded = store.load_profiles().unwrap();
+        for id in &keep_ids {
+            assert!(loaded.profiles.iter().any(|p| p.id == *id), "lost {id}");
+        }
+        assert!(
+            loaded
+                .profiles
+                .iter()
+                .all(|p| !p.id.starts_with("22222222-")),
+            "disposable profiles leaked"
+        );
+        assert_eq!(
+            loaded
+                .profiles
+                .iter()
+                .find(|p| p.id == update_id)
+                .map(|p| p.auto_update),
+            Some(false)
+        );
+        let main_raw = fs::read(dir.path().join("profiles.json")).unwrap();
+        let parsed: ProfilesFile = serde_json::from_slice(&main_raw).unwrap();
+        assert_eq!(parsed, loaded);
         assert_no_leftover_temp(dir.path());
     }
 

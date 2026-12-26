@@ -42,7 +42,7 @@ pub fn encode_segment(value: &str) -> String {
 }
 
 fn validated_segment(value: &str) -> Result<String, ApiError> {
-    if value == "." || value == ".." {
+    if value.is_empty() || value == "." || value == ".." {
         return Err(ApiErrorKind::InvalidPathEncoding.into());
     }
     Ok(encode_segment(value))
@@ -196,7 +196,6 @@ mod tests {
             "...",
             "..hidden",
             "a\\b:c",
-            "",
         ];
         for name in names {
             let encoded = encode_segment(name);
@@ -220,6 +219,13 @@ mod tests {
                 "Url decoded segment mismatch for {name:?}: {segments:?}"
             );
         }
+        assert!(encode_segment("").is_empty());
+        assert!(select_proxy_path("").is_err());
+        assert!(node_delay_path("").is_err());
+        assert!(group_delay_path("").is_err());
+        assert!(connection_path("").is_err());
+        assert!(proxy_provider_path("").is_err());
+        assert!(proxy_provider_healthcheck_path("").is_err());
     }
 
     #[test]

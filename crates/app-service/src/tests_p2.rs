@@ -112,7 +112,7 @@ fn websocket_handshake_sha1_base64_matches_rfc6455_vector() {
     assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
 }
 
-enum WsControl {
+pub(crate) enum WsControl {
     Text(String),
     CloseNow,
 }
@@ -130,14 +130,14 @@ struct WsServerShared {
     conns: Vec<WsConnRecord>,
 }
 
-struct WsTestServer {
-    port: u16,
+pub(crate) struct WsTestServer {
+    pub(crate) port: u16,
     shared: Arc<Mutex<WsServerShared>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl WsTestServer {
-    async fn spawn(secret: &str, reject_auth: bool) -> Self {
+    pub(crate) async fn spawn(secret: &str, reject_auth: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Mutex::new(WsServerShared::default()));
@@ -158,7 +158,7 @@ impl WsTestServer {
         Self { port, shared, task }
     }
 
-    fn conns_for(&self, path_prefix: &str) -> Vec<mpsc::UnboundedSender<WsControl>> {
+    pub(crate) fn conns_for(&self, path_prefix: &str) -> Vec<mpsc::UnboundedSender<WsControl>> {
         self.shared
             .lock()
             .unwrap()
@@ -301,7 +301,7 @@ async fn handle_ws_client(
     shared.lock().unwrap().closed += 1;
 }
 
-async fn ws_send(tx: &mpsc::UnboundedSender<WsControl>, text: String) {
+pub(crate) async fn ws_send(tx: &mpsc::UnboundedSender<WsControl>, text: String) {
     tx.send(WsControl::Text(text)).unwrap();
 }
 
@@ -2743,6 +2743,58 @@ fn custom_core_path_change_clears_cached_local_core_backend() {
             built_paths.lock().unwrap().iter().any(|p| p == &core_b),
             "new custom path must be used to construct backend"
         );
+
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn idle_log_pump_produces_zero_watch_changes_over_500ms() {
+    run_rt(|rt| async move {
+        let env = P2Env::new(true);
+        let ws = WsTestServer::spawn(P2_SECRET, false).await;
+        env.core.shared.lock().unwrap().ws_port = Some(ws.port);
+        let handle = env.spawn_with(&rt, |_opts| {}).await;
+
+        handle
+            .start_stream(StreamKind::Logs, Some(LogLevel::Info))
+            .await
+            .unwrap();
+        wait_for("logs connection registered", Duration::from_secs(3), || {
+            !ws.conns_for("/logs").is_empty()
+        })
+        .await;
+        let l_tx = ws.conns_for("/logs").pop().unwrap();
+        for i in 0..3u32 {
+            ws_send(
+                &l_tx,
+                format!("{{\"type\":\"info\",\"payload\":\"idle-probe-{i}\"}}"),
+            )
+            .await;
+        }
+        wait_for("3 log entries flushed", Duration::from_secs(3), || {
+            handle.logs_snapshot().received_total >= 3 && handle.logs_snapshot().entries.len() == 3
+        })
+        .await;
+
+        let mut logs_rx = handle.subscribe_logs();
+        assert_eq!(logs_rx.borrow_and_update().received_total, 3);
+        assert!(!logs_rx.has_changed().unwrap());
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !logs_rx.has_changed().unwrap(),
+            "idle log pump must not emit watch updates during a quiet 500ms window"
+        );
+        assert_eq!(logs_rx.borrow().entries.len(), 3);
+
+        handle.clear_logs().await.unwrap();
+        wait_for(
+            "clear_logs publishes emptied snapshot",
+            Duration::from_secs(2),
+            || handle.logs_snapshot().entries.is_empty(),
+        )
+        .await;
 
         handle.shutdown().await.unwrap();
     });

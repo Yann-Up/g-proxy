@@ -125,6 +125,7 @@ pub struct AppActorOptions {
     pub(crate) sysproxy_backend: Option<Box<dyn ProxyBackend + Send>>,
     pub(crate) auto_launch_backend: Option<Box<dyn AutoLaunchRestoreBackend + Send>>,
     pub(crate) deep_link_backend: Option<Box<dyn DeepLinkBackend + Send>>,
+    #[cfg(test)]
     pub(crate) fail_next_settings_save: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     pub(crate) fail_last_exit_clean_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -165,6 +166,7 @@ impl Default for AppActorOptions {
             sysproxy_backend: None,
             auto_launch_backend: None,
             deep_link_backend: None,
+            #[cfg(test)]
             fail_next_settings_save: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_last_exit_clean_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
@@ -369,8 +371,8 @@ fn launch_actor(
                     return;
                 }
                 on_init(Ok(handle));
-                if auto_recover {
-                    let _ = state.recover_startup_impl().await;
+                if auto_recover && let Err(err) = state.recover_startup_impl().await {
+                    tracing::warn!(error = %err, "automatic startup recovery failed");
                 }
                 state.run_loop(cmd_rx).await;
             }
@@ -1281,6 +1283,7 @@ struct ActorState {
     service_status_cache: Option<ServiceStatus>,
     service_core_backend: Option<Arc<ServiceCoreBackend>>,
     local_core: Option<Arc<dyn CoreBackend>>,
+    shutdown_joined_core: Option<Arc<dyn CoreBackend>>,
     host_switch: Option<HostSwitchRecord>,
     cleared_host_switch_operation_id: Option<String>,
     recoverable_error: Option<RecoverableErrorSnapshot>,
@@ -1455,6 +1458,7 @@ impl ActorState {
             service_status_cache: None,
             service_core_backend: None,
             local_core: None,
+            shutdown_joined_core: None,
             host_switch: initial_host_switch.clone(),
             cleared_host_switch_operation_id: None,
             recoverable_error: None,
@@ -1493,32 +1497,36 @@ impl ActorState {
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
         self.refresh_host_snapshots();
-        if self.snapshot.core.is_running() {
-            let _ = self.refresh_proxies_from_core().await;
+        if self.snapshot.core.is_running()
+            && let Err(err) = self.refresh_proxies_from_core().await
+        {
+            tracing::warn!(error = %err, "proxy snapshot refresh failed");
         }
         self.snapshot.phase = ActorPhase::Ready;
         self.publish();
         Ok(())
     }
 
-    fn ensure_core_backend(&mut self) -> Result<(), AppError> {
+    fn ensure_core_backend(&mut self) -> Result<Arc<dyn CoreBackend>, AppError> {
         if self.active_host == HostKind::Service {
             if self.core.is_none() {
                 let st = self.service_status_cache.clone().unwrap_or_default();
                 self.install_service_backend(st)?;
             }
-            return Ok(());
+            return self.core.clone().ok_or_else(|| {
+                AppError::new(AppErrorKind::CoreNotRunning, "core backend is unavailable")
+            });
         }
         if let Some(local) = self.local_core.clone() {
             if self.core.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &local)) {
                 self.core_events_rx = Some(local.events());
-                self.core = Some(local);
+                self.core = Some(local.clone());
                 self.refresh_core_snapshot();
             }
-            return Ok(());
+            return Ok(local);
         }
-        if self.core.is_some() {
-            return Ok(());
+        if let Some(existing) = self.core.clone() {
+            return Ok(existing);
         }
         let settings = self
             .settings_store
@@ -1552,10 +1560,10 @@ impl ActorState {
                 self.core_events_rx = Some(backend.events());
                 let shared: Arc<dyn CoreBackend> = Arc::from(backend);
                 self.local_core = Some(shared.clone());
-                self.core = Some(shared);
+                self.core = Some(shared.clone());
                 self.core_init_error = None;
                 self.settings = settings;
-                let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+                let status = shared.status();
                 self.snapshot.core = CoreStatusSnapshot::from_core_status(&status, &secret);
                 self.settings_revision = self
                     .runtime_store
@@ -1564,7 +1572,7 @@ impl ActorState {
                     .and_then(|s| s.committed_metadata.map(|m| m.settings_revision))
                     .unwrap_or(self.settings_revision)
                     .max(self.settings_revision);
-                Ok(())
+                Ok(shared)
             }
             Err(err) => {
                 self.core_init_error = Some(err.clone());
@@ -1846,18 +1854,7 @@ impl ActorState {
                 self.snapshot.visibility.connection_polling = false;
                 self.publish();
 
-                let mut report = self.run_shutdown_cleanup(is_force).await;
-                if !is_force
-                    && report.clean_exit
-                    && let Err(err) = self.join_core_supervisor().await
-                {
-                    report.errors.push(err);
-                    report.clean_exit = false;
-                    let _ = write_ui_state_fields(
-                        self.sysproxy_mgr.store().path(),
-                        &[("last_exit_clean", json!(false))],
-                    );
-                }
+                let report = self.run_shutdown_cleanup(is_force).await;
 
                 if report.clean_exit || is_force {
                     cmd_rx.close();
@@ -1865,14 +1862,6 @@ impl ActorState {
                     while let Ok(extra) = cmd_rx.try_recv() {
                         rejected.push(extra);
                     }
-                    let rejected_seq_start = self.next_op_seq;
-                    let rejected_count = rejected.len() as u64;
-                    self.next_op_seq = self.next_op_seq.saturating_add(rejected_count);
-                    let rejected_persisted = write_ui_state_fields(
-                        self.sysproxy_mgr.store().path(),
-                        &[("next_op_seq", json!(self.next_op_seq))],
-                    )
-                    .is_ok();
 
                     self.push_notification(
                         if report.clean_exit {
@@ -1898,12 +1887,8 @@ impl ActorState {
                     };
                     self.publish();
 
-                    for (idx, item) in rejected.into_iter().enumerate() {
-                        let seq = if rejected_persisted {
-                            rejected_seq_start + idx as u64
-                        } else {
-                            0
-                        };
+                    for item in rejected {
+                        let seq = item.op_seq.unwrap_or(0);
                         send_envelope_completion(item, seq, Err(AppError::shutting_down()));
                     }
 
@@ -1960,7 +1945,12 @@ impl ActorState {
             send_envelope_completion(env, op_seq, result);
         }
 
-        let _ = self.run_shutdown_cleanup(true).await;
+        let report = self.run_shutdown_cleanup(true).await;
+        if !report.clean_exit {
+            for err in &report.errors {
+                tracing::warn!(error = %err, kind = ?err.kind, "shutdown cleanup on loop exit reported error");
+            }
+        }
         self.snapshot.phase = ActorPhase::Stopped;
         self.publish();
     }
@@ -2153,7 +2143,9 @@ impl ActorState {
                 self.reload_settings_best_effort();
                 self.snapshot.core = CoreStatusSnapshot::from_core_status(&status, &secret);
                 if matches!(status.state, CoreState::Running { .. }) {
-                    let _ = self.refresh_proxies_from_core().await;
+                    if let Err(err) = self.refresh_proxies_from_core().await {
+                        tracing::warn!(error = %err, "proxy snapshot refresh failed");
+                    }
                     self.sync_sysproxy_after_core_change().await;
                 }
             }
@@ -2219,7 +2211,9 @@ impl ActorState {
                 && st.state == ServiceCoreState::Running
             {
                 self.install_service_backend(st)?;
-                let _ = self.refresh_proxies_from_core().await;
+                if let Err(err) = self.refresh_proxies_from_core().await {
+                    tracing::warn!(error = %err, "proxy snapshot refresh failed");
+                }
                 self.reconcile_streams_and_polling().await;
             }
             self.refresh_host_snapshots();
@@ -2285,7 +2279,9 @@ impl ActorState {
                 .map_err(|e| AppError::from_store(&e, &secret))?;
         }
 
-        self.ensure_core_backend().ok();
+        if let Err(err) = self.ensure_core_backend() {
+            tracing::warn!(error = %err, "core backend initialization during startup recovery failed");
+        }
         let reconcile_res = self.reconcile_metadata_for_current_host();
         if let Err(err) = reconcile_res {
             self.push_notification(
@@ -2305,35 +2301,22 @@ impl ActorState {
             )
         })?;
         let mut core_recovery = if state.pending.is_some() {
-            if self.core.is_none() {
-                let err = self.core_init_error.clone().unwrap_or_else(|| {
-                    AppError::new(
-                        AppErrorKind::CoreNotFound,
-                        "mihomo core is unavailable for recovery",
-                    )
-                });
-                self.push_notification(
-                    NotificationLevel::Error,
-                    err.message.clone(),
-                    Some(err.kind),
-                    None,
-                    None,
-                    None,
-                );
-                CoreRecoveryStatus::Failed(err)
-            } else {
+            if let Some(core_arc) = self.core.clone() {
                 let events_rx = self.core_events_rx.clone();
-                let core_ref = self.core.as_ref().unwrap().as_ref();
-                let (res, events) = run_with_core_events(events_rx, core_ref.recover()).await;
+                let (res, events) = run_with_core_events(events_rx, core_arc.recover()).await;
                 for ev in events {
                     self.handle_core_event(ev).await;
                 }
                 match res {
                     Ok(st) => {
-                        let _ = self.reconcile_metadata_for_current_host();
+                        if let Err(err) = self.reconcile_metadata_for_current_host() {
+                            tracing::warn!(error = %err, "metadata reconcile after core recovery failed");
+                        }
                         self.reload_settings_best_effort();
                         self.refresh_core_snapshot();
-                        let _ = self.refresh_proxies_from_core().await;
+                        if let Err(err) = self.refresh_proxies_from_core().await {
+                            tracing::warn!(error = %err, "proxy snapshot refresh failed");
+                        }
                         self.sync_sysproxy_after_core_change().await;
                         CoreRecoveryStatus::Recovered {
                             core_generation: status_core_generation(&st),
@@ -2353,6 +2336,22 @@ impl ActorState {
                         CoreRecoveryStatus::Failed(err)
                     }
                 }
+            } else {
+                let err = self.core_init_error.clone().unwrap_or_else(|| {
+                    AppError::new(
+                        AppErrorKind::CoreNotFound,
+                        "mihomo core is unavailable for recovery",
+                    )
+                });
+                self.push_notification(
+                    NotificationLevel::Error,
+                    err.message.clone(),
+                    Some(err.kind),
+                    None,
+                    None,
+                    None,
+                );
+                CoreRecoveryStatus::Failed(err)
             }
         } else {
             CoreRecoveryStatus::NotNeeded
@@ -2420,10 +2419,9 @@ impl ActorState {
 
         let mut core_stopped = true;
         let mut stop_failed = false;
-        if self.core.is_some() {
+        if let Some(core) = self.core.clone() {
             let secret = self.settings.controller_secret.clone();
             let (stop_res, stop_events) = {
-                let core = self.core.as_ref().unwrap().as_ref();
                 let events_rx = self.core_events_rx.clone();
                 run_with_core_events(events_rx, core.stop()).await
             };
@@ -2434,11 +2432,11 @@ impl ActorState {
                 && !matches!(e, SupervisorError::NotRunning)
             {
                 stop_failed = true;
+                tracing::warn!(error = %e, "core stop during shutdown failed");
                 errors.push(AppError::from_supervisor(e, &secret));
             }
             if finalize_core {
                 let (shutdown_res, shutdown_events) = {
-                    let core = self.core.as_ref().unwrap().as_ref();
                     let events_rx = self.core_events_rx.clone();
                     run_with_core_events(events_rx, core.shutdown()).await
                 };
@@ -2447,6 +2445,7 @@ impl ActorState {
                 }
                 match shutdown_res {
                     Ok(status) => {
+                        self.shutdown_joined_core = Some(core.clone());
                         core_stopped = !matches!(
                             status.state,
                             CoreState::Running { .. }
@@ -2456,11 +2455,12 @@ impl ActorState {
                     }
                     Err(e) => {
                         core_stopped = false;
+                        tracing::warn!(error = %e, "core supervisor shutdown during cleanup failed");
                         errors.push(AppError::from_supervisor(&e, &secret));
                     }
                 }
             } else {
-                let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+                let status = core.status();
                 core_stopped = !stop_failed && matches!(status.state, CoreState::Stopped);
             }
         }
@@ -2488,9 +2488,17 @@ impl ActorState {
             self.snapshot.proxies = ProxiesSnapshot::default();
         }
 
-        let pre_clean = core_stopped && sysproxy_restored && errors.is_empty();
+        let mut pre_clean = core_stopped && sysproxy_restored && errors.is_empty();
+        if !finalize_core
+            && pre_clean
+            && let Err(err) = self.join_core_supervisor().await
+        {
+            errors.push(err);
+        }
+        pre_clean = core_stopped && sysproxy_restored && errors.is_empty();
         let write_res = self.write_last_exit_clean(pre_clean);
         if let Err(err) = write_res {
+            tracing::warn!(error = %err, "persisting last_exit_clean failed");
             errors.push(err);
         }
         let clean_exit = pre_clean && errors.is_empty();
@@ -2540,20 +2548,34 @@ impl ActorState {
         if self.active_host == HostKind::Service {
             return Ok(());
         }
-        if self.core.is_none() {
+        let Some(core) = self.core.clone() else {
+            return Ok(());
+        };
+        if self
+            .shutdown_joined_core
+            .as_ref()
+            .is_some_and(|joined| Arc::ptr_eq(joined, &core))
+        {
             return Ok(());
         }
         let secret = self.settings.controller_secret.clone();
         let (res, events) = {
-            let core_ref = self.core.as_ref().unwrap().as_ref();
             let events_rx = self.core_events_rx.clone();
-            run_with_core_events(events_rx, core_ref.shutdown()).await
+            run_with_core_events(events_rx, core.shutdown()).await
         };
         for ev in events {
             self.handle_core_event(ev).await;
         }
-        res.map(|_| ())
-            .map_err(|e| AppError::from_supervisor(&e, &secret))
+        match res {
+            Ok(_) => {
+                self.shutdown_joined_core = Some(core);
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "joining core supervisor failed");
+                Err(AppError::from_supervisor(&e, &secret))
+            }
+        }
     }
 
     async fn restore_owned_system_proxy(&mut self, errors: &mut Vec<AppError>) -> bool {
@@ -2578,10 +2600,12 @@ impl ActorState {
                         AppErrorKind::SystemProxyRecoveryRequired,
                         "system proxy recovery is required before it can be restored",
                     ));
-                    if attempt + 1 < MAX_ATTEMPTS {
-                        let _ = self
+                    if attempt + 1 < MAX_ATTEMPTS
+                        && let Err(err) = self
                             .sysproxy_mgr
-                            .recover_startup(&mut self.sysproxy_backend);
+                            .recover_startup(&mut self.sysproxy_backend)
+                    {
+                        tracing::warn!(error = %err, "system proxy startup recovery attempt failed");
                     }
                 }
                 Err(e) => {
@@ -2733,9 +2757,12 @@ impl ActorState {
                     return;
                 }
                 Ok(ApplyOutcome::RecoveryRequired(_)) if attempt == 0 => {
-                    let _ = self
+                    if let Err(err) = self
                         .sysproxy_mgr
-                        .recover_startup(&mut self.sysproxy_backend);
+                        .recover_startup(&mut self.sysproxy_backend)
+                    {
+                        tracing::warn!(error = %err, "system proxy recovery retry failed");
+                    }
                     continue;
                 }
                 Ok(ApplyOutcome::RecoveryRequired(_)) => {
@@ -2873,8 +2900,7 @@ impl ActorState {
                 .map(CommandOutcome::CoreStatus),
             AppCommand::StopCore => self.stop_core_inner().await.map(CommandOutcome::CoreStatus),
             AppCommand::RestartCore => {
-                self.ensure_core_backend()?;
-                let core_ref = self.core.as_ref().unwrap().as_ref();
+                let core_ref = self.ensure_core_backend()?;
                 let events_rx = self.core_events_rx.clone();
                 let (res, events) = run_with_core_events(events_rx, core_ref.restart()).await;
                 for ev in events {
@@ -2895,8 +2921,7 @@ impl ActorState {
                 }
             }
             AppCommand::RecoverCore => {
-                self.ensure_core_backend()?;
-                let core_ref = self.core.as_ref().unwrap().as_ref();
+                let core_ref = self.ensure_core_backend()?;
                 let events_rx = self.core_events_rx.clone();
                 let (res, events) = run_with_core_events(events_rx, core_ref.recover()).await;
                 for ev in events {
@@ -2904,7 +2929,9 @@ impl ActorState {
                 }
                 match res {
                     Ok(_) => {
-                        let _ = self.reconcile_metadata_for_current_host();
+                        if let Err(err) = self.reconcile_metadata_for_current_host() {
+                            tracing::warn!(error = %err, "metadata reconcile after core recover failed");
+                        }
                         self.finish_lifecycle_success().await;
                         Ok(CommandOutcome::CoreStatus(self.snapshot.core.clone()))
                     }
@@ -3123,7 +3150,9 @@ impl ActorState {
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
         if self.snapshot.core.is_running() {
-            let _ = self.refresh_proxies_from_core().await;
+            if let Err(err) = self.refresh_proxies_from_core().await {
+                tracing::warn!(error = %err, "proxy snapshot refresh failed");
+            }
         } else {
             self.snapshot.proxies = ProxiesSnapshot::default();
         }
@@ -3234,7 +3263,7 @@ impl ActorState {
                 "service core ownership is unconfirmed; refusing local candidate apply/start",
             ));
         }
-        self.ensure_core_backend()?;
+        let core_ref = self.ensure_core_backend()?;
         let events_rx = self.core_events_rx.clone();
         let (in_profile_id, in_source_rev, in_settings) = (
             input.profile_id.clone(),
@@ -3242,7 +3271,6 @@ impl ActorState {
             input.settings.clone(),
         );
         let (res, events) = {
-            let core_ref = self.core.as_ref().unwrap().as_ref();
             if matches!(core_ref.status().state, CoreState::Running { .. }) {
                 run_with_core_events(events_rx, core_ref.apply(input)).await
             } else {
@@ -3266,7 +3294,9 @@ impl ActorState {
             Err(e) => {
                 self.refresh_core_snapshot();
                 self.refresh_settings_snapshot();
-                let _ = self.refresh_profiles_snapshot();
+                if let Err(err) = self.refresh_profiles_snapshot() {
+                    tracing::warn!(error = %err, "profiles snapshot refresh after candidate failure failed");
+                }
                 Err(AppError::from_supervisor(
                     &e,
                     &self.settings.controller_secret,
@@ -3313,20 +3343,19 @@ impl ActorState {
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
         self.refresh_profiles_snapshot()?;
-        if matches!(status.state, CoreState::Running { .. }) || self.snapshot.core.is_running() {
-            let _ = self.refresh_proxies_from_core().await;
+        if (matches!(status.state, CoreState::Running { .. }) || self.snapshot.core.is_running())
+            && let Err(err) = self.refresh_proxies_from_core().await
+        {
+            tracing::warn!(error = %err, "proxy snapshot refresh failed");
         }
         self.sync_sysproxy_after_core_change().await;
         Ok(())
     }
 
     async fn stop_core_inner(&mut self) -> Result<CoreStatusSnapshot, AppError> {
-        self.ensure_core_backend()?;
+        let core_ref = self.ensure_core_backend()?;
         let events_rx = self.core_events_rx.clone();
-        let (res, events) = {
-            let core_ref = self.core.as_ref().unwrap().as_ref();
-            run_with_core_events(events_rx, core_ref.stop()).await
-        };
+        let (res, events) = { run_with_core_events(events_rx, core_ref.stop()).await };
         for ev in events {
             self.handle_core_event(ev).await;
         }
@@ -3627,12 +3656,9 @@ impl ActorState {
                 })?;
         }
 
-        let mut updated = profiles;
-        updated.profiles.retain(|p| p.id != profile_id);
-        if updated.active_profile_id.as_deref() == Some(profile_id) {
-            updated.active_profile_id = None;
-        }
-        self.write_profiles_file_atomic(&updated)?;
+        self.profile_store
+            .delete_profile(profile_id)
+            .map_err(|e| AppError::from_store(&e, &secret))?;
 
         if let Ok(dir) = self.paths.profile_dir(profile_id)
             && dir.exists()
@@ -3729,12 +3755,8 @@ impl ActorState {
                 ),
             ));
         }
-        self.ensure_core_backend()?;
-        if !self
-            .core
-            .as_ref()
-            .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }))
-        {
+        let core_ref = self.ensure_core_backend()?;
+        if !matches!(core_ref.status().state, CoreState::Running { .. }) {
             return Err(AppError::new(
                 AppErrorKind::CoreNotRunning,
                 "cannot select a node while the core is not running",
@@ -3750,10 +3772,8 @@ impl ActorState {
         self.publish();
 
         let events_rx = self.core_events_rx.clone();
-        let (res, events) = {
-            let core_ref = self.core.as_ref().unwrap().as_ref();
-            run_with_core_events(events_rx, core_ref.switch_node(group, node)).await
-        };
+        let (res, events) =
+            { run_with_core_events(events_rx, core_ref.switch_node(group, node)).await };
         for ev in events {
             self.handle_core_event(ev).await;
         }
@@ -3800,7 +3820,9 @@ impl ActorState {
                 })
             }
             Err(e) => {
-                let _ = self.refresh_proxies_from_core().await;
+                if let Err(err) = self.refresh_proxies_from_core().await {
+                    tracing::warn!(error = %err, "proxy snapshot refresh failed");
+                }
                 self.refresh_core_snapshot();
                 let mut err = AppError::from_supervisor(&e, &self.settings.controller_secret);
                 if matches!(
@@ -3821,9 +3843,9 @@ impl ActorState {
         test_url: Option<String>,
         timeout_ms: Option<u32>,
     ) -> Result<NodeDelayResult, AppError> {
-        self.ensure_core_backend()?;
+        let core_ref = self.ensure_core_backend()?;
         let (gen_at_start, settings_url, default_timeout) = {
-            let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+            let status = core_ref.status();
             if !matches!(status.state, CoreState::Running { .. }) {
                 return Err(AppError::new(
                     AppErrorKind::CoreNotRunning,
@@ -3849,10 +3871,8 @@ impl ActorState {
         self.publish();
 
         let events_rx = self.core_events_rx.clone();
-        let (res, events) = {
-            let core_ref = self.core.as_ref().unwrap().as_ref();
-            run_with_core_events(events_rx, core_ref.delay_test(name, &url, timeout)).await
-        };
+        let (res, events) =
+            { run_with_core_events(events_rx, core_ref.delay_test(name, &url, timeout)).await };
         for ev in events {
             self.handle_core_event(ev).await;
         }
@@ -3913,9 +3933,9 @@ impl ActorState {
         test_url: Option<String>,
         timeout_ms: Option<u32>,
     ) -> Result<GroupDelayResult, AppError> {
-        self.ensure_core_backend()?;
+        let core_ref = self.ensure_core_backend()?;
         let (gen_at_start, settings_url, default_timeout) = {
-            let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+            let status = core_ref.status();
             if !matches!(status.state, CoreState::Running { .. }) {
                 return Err(AppError::new(
                     AppErrorKind::CoreNotRunning,
@@ -3942,7 +3962,6 @@ impl ActorState {
 
         let events_rx = self.core_events_rx.clone();
         let (res, events) = {
-            let core_ref = self.core.as_ref().unwrap().as_ref();
             run_with_core_events(events_rx, core_ref.group_delay_test(group, &url, timeout)).await
         };
         for ev in events {
@@ -4007,7 +4026,7 @@ impl ActorState {
             return Ok(());
         }
         let gen_before = status_core_generation(&status_before);
-        let res = self.core.as_ref().unwrap().proxies().await;
+        let res = core.proxies().await;
         let gen_after = self
             .core
             .as_ref()
@@ -4290,9 +4309,12 @@ impl ActorState {
                         ));
                     }
                     Ok(ApplyOutcome::RecoveryRequired(_)) if attempt == 0 => {
-                        let _ = self
+                        if let Err(err) = self
                             .sysproxy_mgr
-                            .recover_startup(&mut self.sysproxy_backend);
+                            .recover_startup(&mut self.sysproxy_backend)
+                        {
+                            tracing::warn!(error = %err, "system proxy startup recovery attempt failed");
+                        }
                         continue;
                     }
                     Ok(ApplyOutcome::RecoveryRequired(_)) => {
@@ -4517,9 +4539,9 @@ impl ActorState {
         &mut self,
         op_seq: u64,
     ) -> Result<ConnectionsSnapshot, AppError> {
-        self.ensure_core_backend()?;
+        let core = self.ensure_core_backend()?;
         let (gen_before, running_before) = {
-            let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+            let status = core.status();
             (
                 status_core_generation(&status),
                 matches!(status.state, CoreState::Running { .. }),
@@ -4531,10 +4553,7 @@ impl ActorState {
                 "cannot fetch connections while the core is not running",
             ));
         }
-        let res = {
-            let core = self.core.as_ref().unwrap().as_ref();
-            core.connections().await
-        };
+        let res = core.connections().await;
         let gen_after = self
             .core
             .as_ref()
@@ -4560,9 +4579,9 @@ impl ActorState {
     }
 
     async fn fetch_rules_inner(&mut self, op_seq: u64) -> Result<RulesSnapshot, AppError> {
-        self.ensure_core_backend()?;
+        let core = self.ensure_core_backend()?;
         let (gen_before, running_before) = {
-            let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+            let status = core.status();
             (
                 status_core_generation(&status),
                 matches!(status.state, CoreState::Running { .. }),
@@ -4574,10 +4593,7 @@ impl ActorState {
                 "cannot fetch rules while the core is not running",
             ));
         }
-        let res = {
-            let core = self.core.as_ref().unwrap().as_ref();
-            core.rules().await
-        };
+        let res = core.rules().await;
         let gen_after = self
             .core
             .as_ref()
@@ -4629,9 +4645,9 @@ impl ActorState {
                 AppError::from_api(AppErrorKind::ConnectionCloseFailed, &e, &secret)
             })?;
         }
-        self.ensure_core_backend()?;
+        let core = self.ensure_core_backend()?;
         let (gen_before, running_before) = {
-            let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
+            let status = core.status();
             (
                 status_core_generation(&status),
                 matches!(status.state, CoreState::Running { .. }),
@@ -4645,7 +4661,6 @@ impl ActorState {
         }
         let gen_before = gen_before.unwrap_or_default();
         {
-            let core = self.core.as_ref().unwrap().as_ref();
             match id {
                 Some(id) => core.close_connection(id).await?,
                 None => core.close_all_connections().await?,
@@ -4657,7 +4672,9 @@ impl ActorState {
             .and_then(|c| status_core_generation(&c.status()));
         let applied_to_current = gen_after.as_deref() == Some(gen_before.as_str());
         if applied_to_current {
-            let _ = self.fetch_connections_inner(op_seq).await;
+            if let Err(err) = self.fetch_connections_inner(op_seq).await {
+                tracing::warn!(error = %err, "connections refresh after close failed");
+            }
         } else {
             self.reconcile_streams_and_polling().await;
         }
@@ -4755,11 +4772,8 @@ impl ActorState {
         kind: StreamKind,
         log_level: Option<LogLevel>,
     ) -> Result<StreamStateSummary, AppError> {
-        self.ensure_core_backend()?;
-        let running = self
-            .core
-            .as_ref()
-            .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }));
+        let core = self.ensure_core_backend()?;
+        let running = matches!(core.status().state, CoreState::Running { .. });
         if !running {
             self.streams_rt.enable_waiting(kind, log_level);
             let summary = self.streams_rt.summary(kind);
@@ -4767,7 +4781,7 @@ impl ActorState {
             self.publish();
             return Ok(summary);
         }
-        let transport = self.core.as_ref().unwrap().realtime_source()?;
+        let transport = core.realtime_source()?;
         let res = self
             .streams_rt
             .start_kind(
@@ -4877,6 +4891,7 @@ impl ActorState {
             settings
                 .extra
                 .insert("auto_launch".to_string(), Value::Bool(enabled));
+            #[cfg(test)]
             if self
                 .options
                 .fail_next_settings_save
@@ -5018,7 +5033,12 @@ impl ActorState {
                 "subscription import confirmation is no longer pending or request_id does not match",
             ));
         }
-        let (_, url) = self.pending_deep_link.take().unwrap();
+        let Some((_, url)) = self.pending_deep_link.take() else {
+            return Err(AppError::new(
+                AppErrorKind::DeepLinkConfirmationMismatch,
+                "subscription import confirmation is no longer pending",
+            ));
+        };
         self.snapshot.deep_link.pending_import = None;
         self.publish();
         self.add_subscription_inner(&url, name, activate, op_seq)
@@ -5121,83 +5141,15 @@ impl ActorState {
         Ok(())
     }
 
-    fn write_profiles_file_atomic(
-        &self,
-        updated: &core_manager::profile::ProfilesFile,
-    ) -> Result<(), AppError> {
-        let secret = &self.settings.controller_secret;
-        let target_path = self.paths.profiles_json();
-        let main_bytes = match std::fs::read(&target_path) {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(AppError::new(
-                    AppErrorKind::StorageFailed,
-                    format!("failed to read profiles.json: {err}"),
-                ));
-            }
-        };
-        let main_valid = main_bytes
-            .as_deref()
-            .filter(|b| serde_json::from_slice::<core_manager::profile::ProfilesFile>(b).is_ok());
-        if main_bytes.is_some() && main_valid.is_none() {
-            let bak_ok = std::fs::read(backup_path(&target_path))
-                .ok()
-                .is_some_and(|b| {
-                    serde_json::from_slice::<core_manager::profile::ProfilesFile>(&b).is_ok()
-                });
-            if !bak_ok {
-                return Err(AppError::with_secrets(
-                    AppErrorKind::StorageFailed,
-                    "profiles.json is corrupt and has no valid backup; files were preserved",
-                    &[secret],
-                ));
-            }
-        }
-        let mut bytes = serde_json::to_vec_pretty(updated).map_err(|e| {
-            AppError::with_secrets(AppErrorKind::StorageFailed, e.to_string(), &[secret])
-        })?;
-        bytes.push(b'\n');
-        let bak_bytes: Option<Vec<u8>> = std::fs::read(backup_path(&target_path))
-            .ok()
-            .filter(|b| serde_json::from_slice::<core_manager::profile::ProfilesFile>(b).is_ok());
-        let backup: Option<&[u8]> = match main_valid {
-            Some(valid) => Some(valid),
-            None => bak_bytes.as_deref(),
-        };
-        atomic_write_bytes_with_backup(&target_path, &bytes, backup).map_err(|e| {
-            AppError::with_secrets(
-                AppErrorKind::StorageFailed,
-                format!("failed to write profiles.json: {e}"),
-                &[secret],
-            )
-        })
-    }
-
     async fn set_subscription_auto_update_inner(
         &mut self,
         profile_id: &str,
         auto_update: bool,
     ) -> Result<ProfileSummary, AppError> {
         let secret = self.settings.controller_secret.clone();
-        let mut file = self
-            .profile_store
-            .load_profiles()
+        self.profile_store
+            .set_auto_update(profile_id, auto_update)
             .map_err(|e| AppError::from_store(&e, &secret))?;
-        let entry = file
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == profile_id)
-            .ok_or_else(|| {
-                AppError::from_store(
-                    &StoreError::ProfileNotFound {
-                        profile_id: profile_id.to_string(),
-                    },
-                    &secret,
-                )
-            })?;
-        entry.auto_update = auto_update;
-        self.write_profiles_file_atomic(&file)?;
         if !auto_update {
             self.auto_refresh_backoff.remove(profile_id);
         }
@@ -5711,16 +5663,28 @@ fn coalesce_pending(pending: &mut VecDeque<Envelope>) -> Vec<CoalescedCompletion
             }
         }
         let len = run.len();
-        let mut last_by_key: HashMap<String, usize> = HashMap::new();
+        let mut winner_by_key: HashMap<String, usize> = HashMap::new();
         for (offset, env) in run.iter().enumerate() {
             if let Some(key) = env.command.coalesce_key() {
-                last_by_key.insert(key, offset);
+                let replace = match winner_by_key.get(&key) {
+                    None => true,
+                    Some(&prev) => {
+                        if matches!(env.command, AppCommand::SelectNode { .. }) {
+                            env.selection_seq.unwrap_or(0) >= run[prev].selection_seq.unwrap_or(0)
+                        } else {
+                            true
+                        }
+                    }
+                };
+                if replace {
+                    winner_by_key.insert(key, offset);
+                }
             }
         }
         let winner_offsets: Vec<usize> = (0..len)
             .map(|offset| {
                 let key = run[offset].command.coalesce_key().unwrap_or_default();
-                last_by_key.get(&key).copied().unwrap_or(offset)
+                winner_by_key.get(&key).copied().unwrap_or(offset)
             })
             .collect();
 
@@ -5734,7 +5698,9 @@ fn coalesce_pending(pending: &mut VecDeque<Envelope>) -> Vec<CoalescedCompletion
         for offset in 0..len {
             let winner_offset = winner_offsets[offset];
             if winner_offset != offset {
-                let env = slots[offset].take().unwrap();
+                let Some(env) = slots[offset].take() else {
+                    continue;
+                };
                 let Envelope {
                     operation_id,
                     reply,
@@ -6103,4 +6069,72 @@ fn latest_revision_on_disk(paths: &AppPaths, profile_id: &str) -> Option<String>
         }
     }
     best.map(|(_, stem)| stem)
+}
+
+#[cfg(test)]
+pub(crate) type CoalesceQueueTestResult = (
+    Vec<(String, Option<u64>)>,
+    Vec<oneshot::Receiver<CommandCompletion>>,
+);
+
+#[cfg(test)]
+pub(crate) fn coalesce_select_queue_for_test(
+    items: Vec<(String, Option<u64>, bool)>,
+) -> CoalesceQueueTestResult {
+    let mut pending: VecDeque<Envelope> = VecDeque::new();
+    let mut receivers = Vec::with_capacity(items.len());
+    for (idx, (node, seq, follow_winner)) in items.into_iter().enumerate() {
+        let (tx, rx) = oneshot::channel();
+        pending.push_back(Envelope {
+            command: AppCommand::SelectNode {
+                group: "Proxy".to_string(),
+                node,
+            },
+            operation_id: format!("op-{idx}"),
+            selection_seq: seq,
+            reply: tx,
+            op_seq: Some(idx as u64 + 1),
+            follow_winner,
+            followers: Vec::new(),
+        });
+        receivers.push(rx);
+    }
+
+    for item in coalesce_pending(&mut pending) {
+        let _ = item.reply.send(CommandCompletion {
+            operation_id: item.operation_id,
+            op_seq: item.op_seq,
+            result: Ok(CommandOutcome::Coalesced {
+                superseded_by_operation_id: item.superseded_by_operation_id,
+            }),
+        });
+    }
+
+    let mut retained = Vec::new();
+    for env in &pending {
+        let AppCommand::SelectNode { node, .. } = &env.command else {
+            continue;
+        };
+        retained.push((node.clone(), env.selection_seq));
+    }
+
+    for env in pending {
+        let op_seq = env.op_seq.unwrap_or(0);
+        let AppCommand::SelectNode { node, .. } = &env.command else {
+            continue;
+        };
+        let node = node.clone();
+        let selection_seq = env.selection_seq.unwrap_or(0);
+        send_envelope_completion(
+            env,
+            op_seq,
+            Ok(CommandOutcome::NodeSelected(SelectionResult {
+                group: "Proxy".to_string(),
+                node,
+                selection_seq,
+                core_generation: "test-gen".to_string(),
+            })),
+        );
+    }
+    (retained, receivers)
 }
