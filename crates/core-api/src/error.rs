@@ -194,4 +194,65 @@ mod tests {
         assert!(!folded.contains(known) && !folded.contains('\n'));
         assert!(!folded.contains("  ") && !folded.contains('\t'));
     }
+
+    #[test]
+    fn structured_authorization_payloads_fully_redact_in_wrapper_and_bounded_summary() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "Authorization: Digest username=\"aliceDigestUser\", response=\"digestResponseSecret\"",
+                "Authorization: <redacted>",
+                &["Digest", "aliceDigestUser", "digestResponseSecret"],
+            ),
+            (
+                "Proxy-Authorization: Digest username=\"proxyUserSecret\", realm=\"proxyRealmSecret\", response=\"proxyRespSecret\"",
+                "Proxy-Authorization: <redacted>",
+                &["proxyUserSecret", "proxyRealmSecret", "proxyRespSecret"],
+            ),
+            (
+                r#"Authorization: Digest username="ali\"ceSecret", response="resp\"moreSecret""#,
+                "Authorization: <redacted>",
+                &["ali", "ceSecret", "resp", "moreSecret"],
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIAWS4SecretKey/20261226/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=aws4SignatureSecretHex",
+                "Authorization: <redacted>",
+                &[
+                    "AWS4-HMAC",
+                    "AKIAWS4SecretKey",
+                    "SignedHeaders",
+                    "x-amz-date",
+                    "Signature",
+                    "aws4SignatureSecretHex",
+                ],
+            ),
+            (
+                "Proxy-Authorization: AWS4-HMAC-SHA256 Credential=proxyCredSecret/2026,SignedHeaders=host;sig-a, Signature=proxySigSecret next_field=keepme",
+                "Proxy-Authorization: <redacted> next_field=keepme",
+                &["proxyCredSecret", "proxySigSecret", "Signature"],
+            ),
+            (
+                "prefix Authorization: Digest username=\"uSecret\", response=\"rSecret\" status=200 done",
+                "prefix Authorization: <redacted> status=200 done",
+                &["uSecret", "rSecret"],
+            ),
+        ];
+        for (input, expected, forbidden) in cases {
+            for out in [
+                redact_text(input, &[], 2048),
+                bounded_summary(input.as_bytes(), 2048, &[]),
+            ] {
+                assert_eq!(&out, expected, "input: {input}");
+                for secret in *forbidden {
+                    assert!(!out.contains(secret), "{secret} leaked in {out}");
+                }
+            }
+        }
+
+        let nbsp = redact_text(
+            "Proxy-Authorization: Digest\u{00A0}username=\"nbSpaceUser\",\u{2003}response=\"nbSpaceResp\"",
+            &[],
+            2048,
+        );
+        assert_eq!(nbsp, "Proxy-Authorization: <redacted>");
+    }
 }

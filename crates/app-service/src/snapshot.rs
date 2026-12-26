@@ -832,5 +832,18 @@ mod tests {
             );
         }
         assert!(!last_error.contains('\n'));
+
+        let structured = service_ipc::ServiceStatus {
+            last_error: Some(
+                "Authorization: Digest username=\"snapUserSecret\", response=\"snapRespSecret\" status=502"
+                    .to_string(),
+            ),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&structured);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some("Authorization: <redacted> status=502")
+        );
     }
 }

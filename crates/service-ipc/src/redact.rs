@@ -309,6 +309,154 @@ fn redact_bearer_tokens(text: &str) -> String {
     out
 }
 
+fn skip_horiz_ws(text: &str, mut i: usize) -> usize {
+    while let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) {
+        if ch != '\n' && ch != '\r' && ch.is_whitespace() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn param_name_end(text: &str, mut i: usize) -> usize {
+    while let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn param_value_start(text: &str, param_start: usize) -> Option<usize> {
+    let name_end = param_name_end(text, param_start);
+    if name_end == param_start {
+        return None;
+    }
+    let eq_pos = skip_horiz_ws(text, name_end);
+    if text.as_bytes().get(eq_pos) != Some(&b'=') {
+        return None;
+    }
+    Some(skip_horiz_ws(text, eq_pos + 1))
+}
+
+fn escaped_quoted_end(text: &str, mut i: usize, quote: u8) -> usize {
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&quote) {
+                return i + 2;
+            }
+            i += 1;
+            if i < bytes.len() {
+                i += 1;
+                while i < bytes.len() && (bytes[i] & 0xc0) == 0x80 {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn quoted_value_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) == Some(&b'"') || bytes.get(start) == Some(&b'\'') {
+        let quote = bytes[start];
+        let close = quoted_close(bytes, start + 1, quote);
+        let mut end = if close < bytes.len() {
+            close + 1
+        } else {
+            close
+        };
+        while let Some(ch) = text.get(end..).and_then(|rest| rest.chars().next()) {
+            if ch.is_whitespace() || matches!(ch, ',' | '&' | '}' | ']' | ')') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        return Some(end);
+    }
+    if bytes.get(start) == Some(&b'\\')
+        && let Some(&q) = bytes.get(start + 1).filter(|q| **q == b'"' || **q == b'\'')
+    {
+        return Some(escaped_quoted_end(text, start + 2, q));
+    }
+    None
+}
+
+fn simple_credential_end(text: &str, start: usize) -> usize {
+    let mut end = start;
+    for (off, ch) in text[start..].char_indices() {
+        if ch.is_whitespace() || matches!(ch, ',' | '&' | '}' | ']' | ')' | ';' | '"' | '\'') {
+            break;
+        }
+        end = start + off + ch.len_utf8();
+    }
+    end
+}
+
+fn unquoted_param_value_end(text: &str, start: usize, allow_semicolon: bool) -> usize {
+    let mut p = start;
+    while let Some(ch) = text.get(p..).and_then(|rest| rest.chars().next()) {
+        if ch == '\\' {
+            let next_pos = p + 1;
+            let Some(next) = text.get(next_pos..).and_then(|rest| rest.chars().next()) else {
+                return text.len();
+            };
+            if next == '\n' || next == '\r' {
+                return next_pos;
+            }
+            p = next_pos + next.len_utf8();
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, ',' | '&' | '}' | ']' | ')' | '"' | '\'') {
+            break;
+        }
+        if ch == ';' && !allow_semicolon {
+            break;
+        }
+        p += ch.len_utf8();
+    }
+    p
+}
+
+fn param_value_end(text: &str, value_start: usize, allow_semicolon: bool) -> usize {
+    if let Some(end) = quoted_value_end(text, value_start) {
+        return end;
+    }
+    unquoted_param_value_end(text, value_start, allow_semicolon)
+}
+
+fn structured_auth_end(text: &str, payload_start: usize) -> usize {
+    let mut cur = payload_start;
+    loop {
+        let Some(vstart) = param_value_start(text, cur) else {
+            return simple_credential_end(text, cur);
+        };
+        let name_end = param_name_end(text, cur);
+        let allow_semicolon = text[cur..name_end].eq_ignore_ascii_case("signedheaders");
+        let vend = param_value_end(text, vstart, allow_semicolon);
+        let after_ws = skip_horiz_ws(text, vend);
+        if text.as_bytes().get(after_ws) == Some(&b',') {
+            let next_param = skip_horiz_ws(text, after_ws + 1);
+            if param_value_start(text, next_param).is_some() {
+                cur = next_param;
+                continue;
+            }
+        }
+        return vend;
+    }
+}
+
 fn auth_value_end(text: &str, start: usize) -> Option<usize> {
     let mut token_end = start;
     for (off, ch) in text[start..].char_indices() {
@@ -323,28 +471,25 @@ fn auth_value_end(text: &str, start: usize) -> Option<usize> {
     {
         return None;
     }
-    let payload_start = skip_ws(text, token_end);
-    if payload_start >= text.len() {
+    let payload_start = skip_horiz_ws(text, token_end);
+    if payload_start >= text.len()
+        || matches!(
+            text.as_bytes()[payload_start],
+            b',' | b'}' | b']' | b')' | b'&' | b';' | b'\n' | b'\r'
+        )
+    {
         return Some(token_end);
     }
-    let bytes = text.as_bytes();
-    if bytes[payload_start] == b'"' || bytes[payload_start] == b'\'' {
-        let quote = bytes[payload_start];
-        let close = quoted_close(bytes, payload_start + 1, quote);
-        return Some(if close < bytes.len() {
-            close + 1
-        } else {
-            close
-        });
+    if let Some(end) = quoted_value_end(text, payload_start) {
+        return Some(end.max(token_end));
     }
-    let mut end = payload_start;
-    for (off, ch) in text[payload_start..].char_indices() {
-        if ch.is_whitespace() || matches!(ch, '&' | ',' | '}' | '"' | '\'' | ';' | ']' | ')') {
-            end = payload_start + off;
-            break;
-        }
-        end = payload_start + off + ch.len_utf8();
-    }
+    let structured = text[start..token_end].eq_ignore_ascii_case("digest")
+        || text[start..token_end].eq_ignore_ascii_case("aws4-hmac-sha256");
+    let end = if structured {
+        structured_auth_end(text, payload_start)
+    } else {
+        simple_credential_end(text, payload_start)
+    };
     Some(end.max(token_end))
 }
 
@@ -792,5 +937,94 @@ mod tests {
                 assert!(!out.contains(secret), "{link} leaked {secret} in {out}");
             }
         }
+    }
+
+    #[test]
+    fn structured_digest_and_aws4_payloads_redact_fully_and_preserve_outer_fields() {
+        let exact_cases: &[(&str, &str, &[&str])] = &[
+            (
+                "Authorization: Digest username=\"alice\", response=\"deadbeef\"",
+                "Authorization: <redacted>",
+                &["Digest", "alice", "deadbeef", "username", "response"],
+            ),
+            (
+                "Proxy-Authorization: digest username=\"alice\", realm=\"test realm\", nonce=\"n-123\", uri=\"/a,b\", response=\"deadbeef\", qop=auth, nc=00000001",
+                "Proxy-Authorization: <redacted>",
+                &[
+                    "Digest",
+                    "digest",
+                    "alice",
+                    "test realm",
+                    "n-123",
+                    "/a,b",
+                    "deadbeef",
+                    "00000001",
+                ],
+            ),
+            (
+                r#"Authorization: Digest username="ali\"ce", realm="r\\x", response="dead beef", cnonce="c\"nonce""#,
+                "Authorization: <redacted>",
+                &["ali", "ce", "dead", "beef", "nonce"],
+            ),
+            (
+                "Authorization: Digest\u{00A0}username=\"a\", \u{2003}response=\"b\"",
+                "Authorization: <redacted>",
+                &["username", "response"],
+            ),
+            (
+                "err Authorization: Digest username=\"alice\", response=\"deadbeef\" status=200 tail",
+                "err Authorization: <redacted> status=200 tail",
+                &["alice", "deadbeef"],
+            ),
+            (
+                "Authorization: Digest username=\"alice\", response=\"deadbeef\") next=keep",
+                "Authorization: <redacted>) next=keep",
+                &["alice", "deadbeef"],
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261226/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date;x-amz-content-sha256, Signature=0123456789abcdef0123456789abcdef",
+                "Authorization: <redacted>",
+                &[
+                    "AWS4-HMAC",
+                    "Credential",
+                    "AKIAIOSFODNN7EXAMPLE",
+                    "us-east-1",
+                    "SignedHeaders",
+                    "x-amz-date",
+                    "Signature",
+                    "0123456789abcdef",
+                ],
+            ),
+            (
+                "Proxy-Authorization: aws4-hmac-sha256 Credential=credsecret/2026,SignedHeaders=host;x-amz-date,Signature=sigsecret tail",
+                "Proxy-Authorization: <redacted> tail",
+                &[
+                    "Credential",
+                    "credsecret",
+                    "SignedHeaders",
+                    "Signature",
+                    "sigsecret",
+                ],
+            ),
+            (
+                "Authorization: Token \"tok part one\"",
+                "Authorization: <redacted>",
+                &["Token", "tok part one"],
+            ),
+        ];
+        for (input, expected, forbidden) in exact_cases {
+            let out = redact_text(input, &[], 4096);
+            assert_eq!(&out, expected, "input: {input}");
+            for secret in *forbidden {
+                assert!(!out.contains(secret), "{secret} leaked in {out}");
+            }
+        }
+
+        let raw_json = r#"{"ctx":"Authorization: Digest username=\"alice\", response=\"deadbeef\"", "keep": 42}"#;
+        let out = redact_text(raw_json, &[], 4096);
+        assert_eq!(out, r#"{"ctx":"Authorization: <redacted>", "keep": 42}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["keep"], serde_json::json!(42));
+        assert!(!out.contains("alice") && !out.contains("deadbeef"));
     }
 }

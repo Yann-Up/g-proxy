@@ -2549,6 +2549,8 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
             "upstream failed Proxy-Authorization: Token proxyTokenSecret789",
             "node failed uuid=550e8400-e29b-41d4-a716-446655440000",
             "auth failed Bearer\u{00A0}NbspCredentialSecret and Bearer\u{2003}EmspaceCredentialSecret",
+            "Header failure Authorization: Digest username=\"digestUserSecret\", response=\"digestRespSecret\"",
+            "SigV4 failure Proxy-Authorization: AWS4-HMAC-SHA256 Credential=awsCredSecret/2026, SignedHeaders=host;x-amz-date, Signature=awsSignatureSecret",
         ] {
             let req = conn.read_req_or_panic(Duration::from_secs(3)).await;
             let raw_err = ServiceError {
@@ -2565,6 +2567,8 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
         &["proxyTokenSecret789"][..],
         &["550e8400-e29b-41d4-a716-446655440000"][..],
         &["NbspCredentialSecret", "EmspaceCredentialSecret"][..],
+        &["digestUserSecret", "digestRespSecret", "Digest"][..],
+        &["awsCredSecret", "awsSignatureSecret", "Signature"][..],
     ] {
         let err = client.version().await.unwrap_err();
         for rendered in [err.to_string(), format!("{err:?}")] {
