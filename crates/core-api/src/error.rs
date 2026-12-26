@@ -329,4 +329,93 @@ mod tests {
             assert!(out.contains("keepLine=99"), "next field lost: {out}");
         }
     }
+
+    #[test]
+    fn raw_json_quoted_bearer_and_seven_scheme_matrix_clean_in_core_api_both_helpers() {
+        let probes = [
+            (
+                r#"{"ctx":"Authorization: Bearer \"nestedBearerSecret words\"", "keep":42}"#,
+                "Authorization",
+                "nestedBearerSecret",
+            ),
+            (
+                r#"{"ctx":"Proxy-Authorization: Bearer \"nestedProxyBearerSecret words\"", "keep":42}"#,
+                "Proxy-Authorization",
+                "nestedProxyBearerSecret",
+            ),
+        ];
+        for (input, key, secret) in probes {
+            for out in [
+                redact_text(input, &[], 8192),
+                bounded_summary(input.as_bytes(), 8192, &[]),
+            ] {
+                assert_eq!(out, format!(r#"{{"ctx":"{key}: <redacted>", "keep":42}}"#));
+                assert!(!out.contains(secret));
+                let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(v["keep"], serde_json::json!(42));
+            }
+        }
+
+        for scheme in [
+            "Basic",
+            "Bearer",
+            "Digest",
+            "Token",
+            "Negotiate",
+            "NTLM",
+            "AWS4-HMAC-SHA256",
+        ] {
+            for key in ["Authorization", "Proxy-Authorization"] {
+                for n in 0..=4usize {
+                    let odd_bs_quote = format!("{}{}", "\\".repeat(2 * n + 1), '"');
+                    let inner = format!(
+                        "coreSchemeAlpha{}{scheme}{}{}coreBetaWords",
+                        odd_bs_quote,
+                        "\\".repeat(n),
+                        "coreEndMarker"
+                    );
+                    let ctx_str = format!("{key}: {scheme} \"{inner}\"");
+                    let raw_json = format!(
+                        "{{\"ctx\":{},\"keep\":42}}",
+                        serde_json::to_string(&ctx_str).unwrap()
+                    );
+                    for out in [
+                        redact_text(&raw_json, &[], 8192),
+                        bounded_summary(raw_json.as_bytes(), 8192, &[]),
+                    ] {
+                        let v: serde_json::Value = serde_json::from_str(&out)
+                            .unwrap_or_else(|e| panic!("bad JSON {out}: {e}"));
+                        assert_eq!(v["keep"], serde_json::json!(42));
+                        assert_eq!(v["ctx"], format!("{key}: <redacted>"), "{ctx_str} -> {out}");
+                    }
+                    let plain = format!(
+                        "{key}: {scheme} \"corePlainSecretA{odd_bs_quote}corePlainSecretB words\" after"
+                    );
+                    for out in [
+                        redact_text(&plain, &[], 8192),
+                        bounded_summary(plain.as_bytes(), 8192, &[]),
+                    ] {
+                        assert_eq!(out, format!("{key}: <redacted> after"), "{plain}");
+                    }
+                }
+            }
+        }
+
+        for out in [
+            redact_text(
+                r#"{"ctx":"log Bearer \"standAloneCoreSecret words\" done", "keep":42}"#,
+                &[],
+                8192,
+            ),
+            bounded_summary(
+                r#"{"ctx":"log Bearer \"standAloneCoreSecret words\" done", "keep":42}"#.as_bytes(),
+                8192,
+                &[],
+            ),
+        ] {
+            assert!(!out.contains("standAloneCoreSecret") && out.contains("done"));
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["keep"], serde_json::json!(42));
+        }
+    }
 }

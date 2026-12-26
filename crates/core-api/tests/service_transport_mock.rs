@@ -2553,6 +2553,8 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
             "SigV4 failure Proxy-Authorization: AWS4-HMAC-SHA256 Credential=awsCredSecret/2026, SignedHeaders=host;x-amz-date, Signature=awsSignatureSecret",
             r#"{"ctx":"Authorization: Digest username=\"ali\\\"ce\", response=\"deadbeef\"", "keep":42}"#,
             "Tail failure Authorization: Digest username=\"alice\", response=deadbeef, malformedCommaTailSecret",
+            r#"{"ctx":"Authorization: Bearer \"transportBearerSecret words\"", "keep":42}"#,
+            r#"{"ctx":"Proxy-Authorization: Bearer \"transportProxyBearerSecret words\"", "keep":42}"#,
         ] {
             let req = conn.read_req_or_panic(Duration::from_secs(3)).await;
             let raw_err = ServiceError {
@@ -2573,6 +2575,8 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
         &["awsCredSecret", "awsSignatureSecret", "Signature"][..],
         &["ali", "deadbeef", "response="][..],
         &["malformedCommaTailSecret", "deadbeef"][..],
+        &["transportBearerSecret"][..],
+        &["transportProxyBearerSecret"][..],
     ] {
         let err = client.version().await.unwrap_err();
         for rendered in [err.to_string(), format!("{err:?}")] {

@@ -2,7 +2,9 @@
 //! Used by wire error messages, `Debug` formatting, log events and `get_log_tail`.
 //!
 //! Order matters: URLs/share links are summarized (or replaced) before explicit secret
-//! replacement so a `<redacted>` placeholder is never spliced into the middle of a link.
+//! replacement so a `<redacted>` placeholder is never spliced into the middle of a link;
+//! credential assignments/auth schemes are consumed before the standalone Bearer pass so
+//! the two passes never partially replace the same credential value.
 
 use std::fmt;
 
@@ -109,8 +111,8 @@ pub fn redact_text(raw: &str, secrets: &[&str], max_chars: usize) -> String {
         }
     }
 
-    let text = redact_bearer_tokens(&text);
     let text = redact_assignments(&text);
+    let text = redact_bearer_tokens(&text);
 
     let count = text.chars().count();
     let mut out: String = text.chars().take(max_chars).collect();
@@ -244,7 +246,6 @@ fn skip_ws(text: &str, mut i: usize) -> usize {
 
 fn redact_bearer_tokens(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     let mut search = 0;
@@ -280,29 +281,13 @@ fn redact_bearer_tokens(text: &str) -> String {
         }
         out.push_str(&text[cursor..start]);
 
-        if bytes[start] == b'"' || bytes[start] == b'\'' {
-            let quote = bytes[start];
-            out.push(quote as char);
-            let close = quoted_close(bytes, start + 1, quote);
-            out.push_str(REDACTED_PLACEHOLDER);
-            if close < bytes.len() {
-                out.push(quote as char);
-                cursor = close + 1;
-            } else {
-                cursor = close;
-            }
+        let end = if let Some(end) = quoted_value_end(text, start) {
+            end
         } else {
-            let mut end = start;
-            for (off, ch) in text[start..].char_indices() {
-                if ch.is_whitespace() || matches!(ch, ',' | ')' | ']' | '}' | ';' | '"' | '\'') {
-                    end = start + off;
-                    break;
-                }
-                end = start + off + ch.len_utf8();
-            }
-            out.push_str(REDACTED_PLACEHOLDER);
-            cursor = end;
-        }
+            simple_credential_end(text, start)
+        };
+        out.push_str(REDACTED_PLACEHOLDER);
+        cursor = end.max(start);
         search = search.max(cursor);
     }
     out.push_str(&text[cursor..]);
@@ -635,7 +620,7 @@ fn redact_assignments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < text.len() {
-        let mut best: Option<(usize, usize, bool)> = None;
+        let mut best: Option<(usize, usize)> = None;
         for key in CREDENTIAL_KEYS {
             let mut search = cursor;
             while search <= lower.len() {
@@ -652,23 +637,21 @@ fn redact_assignments(text: &str) -> String {
                 q = skip_ws(text, q);
                 if boundary_ok && q < bytes.len() && (bytes[q] == b'=' || bytes[q] == b':') {
                     q = skip_ws(text, q + 1);
-                    if best.is_none_or(|(b, _, _)| pos < b) {
-                        let is_auth = matches!(key, "authorization" | "proxy-authorization");
-                        best = Some((pos, q, is_auth));
+                    if best.is_none_or(|(b, _)| pos < b) {
+                        best = Some((pos, q));
                     }
                     break;
                 }
                 search = pos + key.len();
             }
         }
-        let Some((_, mut p, is_auth)) = best else {
+        let Some((_, mut p)) = best else {
             break;
         };
         out.push_str(&text[cursor..p]);
 
-        if is_auth
-            && !(p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\''))
-            && let Some(end) = auth_value_end(text, p)
+        if !(p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\''))
+            && let Some(end) = auth_value_end(text, p).or_else(|| quoted_value_end(text, p))
         {
             out.push_str(REDACTED_PLACEHOLDER);
             cursor = end;
@@ -1255,5 +1238,85 @@ mod tests {
         let out = redact_text(json_malformed_tail, &[], 8192);
         assert_eq!(out, r#"{"ctx":"Authorization: <redacted>", "keep": 42}"#);
         assert!(!out.contains("badTailSecret") && !out.contains("uSec"));
+    }
+
+    #[test]
+    fn quoted_bearer_raw_json_and_all_scheme_pipeline_matrix_never_interfere() {
+        let probes = [
+            (
+                r#"{"ctx":"Authorization: Bearer \"nestedBearerSecret words\"", "keep":42}"#,
+                "Authorization",
+            ),
+            (
+                r#"{"ctx":"Proxy-Authorization: Bearer \"nestedProxyBearerSecret words\"", "keep":42}"#,
+                "Proxy-Authorization",
+            ),
+        ];
+        for (input, key) in probes {
+            let out = redact_text(input, &[], 8192);
+            let expected = format!(r#"{{"ctx":"{key}: <redacted>", "keep":42}}"#);
+            assert_eq!(out, expected, "{input}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["keep"], serde_json::json!(42));
+            assert_eq!(v["ctx"], format!("{key}: <redacted>"));
+        }
+
+        let schemes = [
+            "Basic",
+            "Bearer",
+            "Digest",
+            "Token",
+            "Negotiate",
+            "NTLM",
+            "AWS4-HMAC-SHA256",
+        ];
+        for scheme in schemes {
+            for key in ["Authorization", "Proxy-Authorization"] {
+                for n in 0..=4usize {
+                    let odd_bs_quote = format!("{}{}", "\\".repeat(2 * n + 1), '"');
+                    let pure_bs = "\\".repeat(n);
+                    let inner = format!(
+                        "schemePartAlpha{}{scheme}{pure_bs}partBetaWords",
+                        odd_bs_quote
+                    );
+                    let header = format!("{key}: {scheme} \"{inner}\"");
+
+                    let plain_out = redact_text(&format!("pre {header} post"), &[], 8192);
+                    assert_eq!(plain_out, format!("pre {key}: <redacted> post"), "{header}");
+                    assert!(
+                        !plain_out.contains("schemePartAlpha")
+                            && !plain_out.contains("partBetaWords")
+                    );
+
+                    let raw_json = format!(
+                        "{{\"ctx\":{},\"keep\":42}}",
+                        serde_json::to_string(&header).unwrap()
+                    );
+                    let out = redact_text(&raw_json, &[], 8192);
+                    let v: serde_json::Value = serde_json::from_str(&out)
+                        .unwrap_or_else(|e| panic!("bad JSON {out}: {e}"));
+                    assert_eq!(v["keep"], serde_json::json!(42));
+                    assert_eq!(v["ctx"], format!("{key}: <redacted>"), "{header} -> {out}");
+                }
+
+                let lower = scheme.to_ascii_lowercase();
+                let mixed = format!("{key}: {lower} plainSchemeSecret999 tailAfter");
+                assert_eq!(
+                    redact_text(&mixed, &[], 8192),
+                    format!("{key}: <redacted> tailAfter")
+                );
+            }
+        }
+
+        let standalone_json =
+            r#"{"ctx":"log Bearer \"standAloneRawSecret words\" done", "keep":42}"#;
+        let out = redact_text(standalone_json, &[], 8192);
+        assert_eq!(out, r#"{"ctx":"log Bearer <redacted> done", "keep":42}"#);
+        assert!(!out.contains("standAloneRawSecret"));
+
+        let plain_standalone = redact_text("log Bearer plainTokenSecret tail", &[], 8192);
+        assert_eq!(plain_standalone, "log Bearer <redacted> tail");
+        let password_bearer = redact_text("password=Bearer passBearerSecret tail", &[], 8192);
+        assert_eq!(password_bearer, "password=<redacted> tail");
     }
 }
