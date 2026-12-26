@@ -69,8 +69,14 @@ impl ServiceSecret {
         target_path: &Path,
         apply_acl: bool,
     ) -> Result<(), HostError> {
-        if target_path.exists() {
-            return Ok(());
+        match read_secret_via_pinned_handle(target_path, apply_acl) {
+            Ok(_) => {
+                // A verified control/secret already exists: clean up any residual legacy copy from
+                // an interrupted prior migration without following links.
+                return remove_residual_legacy_secret(legacy_path);
+            }
+            Err(PinnedSecretError::NotFound) => {}
+            Err(PinnedSecretError::Host(e)) => return Err(e),
         }
         let raw = match read_secret_via_pinned_handle(legacy_path, apply_acl) {
             Ok(raw) => raw,
@@ -88,11 +94,7 @@ impl ServiceSecret {
             ));
         }
         // Remove legacy runtime/secret only after target write and pinned read-back verified.
-        std::fs::remove_file(legacy_path).map_err(|e| HostError::ProtectedPath {
-            path: legacy_path.to_path_buf(),
-            detail: format!("remove legacy runtime/secret after migration: {e}"),
-        })?;
-        Ok(())
+        remove_residual_legacy_secret(legacy_path)
     }
 
     pub fn as_str(&self) -> &str {
@@ -103,6 +105,38 @@ impl ServiceSecret {
 enum PinnedSecretError {
     NotFound,
     Host(HostError),
+}
+
+fn remove_residual_legacy_secret(path: &Path) -> Result<(), HostError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(HostError::ProtectedPath {
+                path: path.to_path_buf(),
+                detail: format!("inspect residual legacy secret metadata: {e}"),
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        if std::fs::remove_file(path).is_err() {
+            std::fs::remove_dir(path).map_err(|e| HostError::ProtectedPath {
+                path: path.to_path_buf(),
+                detail: format!("remove residual legacy secret symlink: {e}"),
+            })?;
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        return Err(HostError::ProtectedPath {
+            path: path.to_path_buf(),
+            detail: "legacy secret path is a directory; refusing removal".to_string(),
+        });
+    }
+    std::fs::remove_file(path).map_err(|e| HostError::ProtectedPath {
+        path: path.to_path_buf(),
+        detail: format!("remove residual legacy runtime/secret: {e}"),
+    })
 }
 
 fn pinned_err_to_host(err: PinnedSecretError) -> HostError {
@@ -124,6 +158,8 @@ fn read_secret_via_pinned_handle(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer alive for the call; on success `handle`
+    // is owned and either closed on every early return or transferred once via `from_raw_handle`.
     unsafe {
         let handle = CreateFileW(
             wide.as_ptr(),
@@ -220,6 +256,7 @@ fn move_file_replace(src: &Path, dst: &Path) -> Result<(), HostError> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 buffers alive for the call.
     let ok = unsafe {
         MoveFileExW(
             src_w.as_ptr(),

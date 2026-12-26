@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::core::CoreHandle;
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
 use crate::faults::ServiceFaultHooks;
 
 const SOURCE_WS_CHANNEL_CAPACITY: usize = 64;
@@ -356,6 +357,7 @@ async fn open_ws_source(
             core_api::ReconnectPolicy::new(Duration::from_secs(1), Duration::from_secs(5))
                 .with_max_attempts(Some(3)),
         );
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     if ServiceFaultHooks::take(&core.options_fault_hooks().fail_ws_open_attempts) {
         return Err(core_api::ApiError::from(
             core_api::ApiErrorKind::InvalidControllerUrl,

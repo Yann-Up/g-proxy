@@ -1,7 +1,7 @@
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 #[cfg(any(test, debug_assertions, feature = "test-faults"))]
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Deterministic fault injection seams for service recovery and persistence tests.
 /// Compiled with full counters only in test, debug-assertion, or `test-faults` builds.
@@ -17,7 +17,7 @@ pub struct ServiceFaultHooks {
 
 #[cfg(any(test, debug_assertions, feature = "test-faults"))]
 impl ServiceFaultHooks {
-    pub fn shared() -> Arc<Self> {
+    pub(crate) fn shared() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
@@ -29,20 +29,8 @@ impl ServiceFaultHooks {
 }
 
 #[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
-#[derive(Debug)]
-pub struct ServiceFaultHooks {
-    pub(crate) fail_ws_open_attempts: AtomicUsize,
-}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServiceFaultHooks;
 
 #[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
-impl ServiceFaultHooks {
-    pub(crate) fn shared() -> Arc<Self> {
-        Arc::new(Self {
-            fail_ws_open_attempts: AtomicUsize::new(0),
-        })
-    }
-
-    pub(crate) fn take(_counter: &AtomicUsize) -> bool {
-        false
-    }
-}
+const _: () = assert!(std::mem::size_of::<ServiceFaultHooks>() == 0);

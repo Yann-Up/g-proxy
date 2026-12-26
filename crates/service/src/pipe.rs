@@ -258,11 +258,15 @@ async fn start_pipe_server_with_config(
                         continue;
                     }
                 };
-                if unsafe {
+                // SAFETY: `next_platform.handle()` is a valid open pipe server handle owned by
+                // `next_platform`, which stays alive for the duration of this call.
+                if let Err(e) = unsafe {
                     inspect_pipe_instance(next_platform.handle(), &accept_sid, enforce_acl)
-                }
-                .is_err()
-                {
+                } {
+                    tracing::warn!(
+                        error = %e,
+                        "created service pipe instance failed security inspection; dropping"
+                    );
                     drop(next_platform);
                     if sleep_or_shutdown(&shutdown_for_task, backoff).await {
                         break;
@@ -336,16 +340,23 @@ fn create_pipe_instance(
     }
 }
 
+/// Inspects a named pipe server handle's security descriptor and ACL principal allowlist.
+///
+/// # Safety
+/// `handle` must be a valid, open pipe server handle that remains open for the entire call. The
+/// function does not take ownership of `handle` and only queries its security descriptor.
 unsafe fn inspect_pipe_instance(
     handle: HANDLE,
     sid: &str,
     enforce_acl: bool,
 ) -> Result<(), String> {
     if enforce_acl {
+        // SAFETY: caller guarantees `handle` is a valid open pipe server handle for the call.
         return unsafe { inspect_service_pipe_security(handle, sid) }
             .map(|_| ())
             .map_err(|e| e.to_string());
     }
+    // SAFETY: caller guarantees `handle` is a valid open pipe handle with READ_CONTROL access.
     let snap = unsafe { read_handle_acl(handle) }.map_err(|e| e.to_string())?;
     if !snap.dacl_present || !snap.dacl_protected {
         return Err("test pipe DACL missing or not protected".to_string());
