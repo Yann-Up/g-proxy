@@ -516,4 +516,105 @@ mod tests {
             }
         }
     }
+
+    fn seven_schemes_for_escape() -> [&'static str; 7] {
+        [
+            "Basic",
+            "Bearer",
+            "Digest",
+            "Token",
+            "Negotiate",
+            "NTLM",
+            "AWS4-HMAC-SHA256",
+        ]
+    }
+
+    #[test]
+    fn round6_nested_standalone_ws_and_scheme_escapes_in_both_helpers() {
+        let exact_cases = [
+            (
+                r#"{"ctx":"Authorization: Bearer \\\"NestedAlpha NestedBeta words\\\"","keep":42}"#,
+                &["NestedAlpha", "NestedBeta"][..],
+            ),
+            (
+                r#"{"ctx":"Authorization: Be\u0061rer EscapedSchemeSecret","keep":42}"#,
+                &["EscapedSchemeSecret"][..],
+            ),
+        ];
+        for (input, forbidden) in exact_cases {
+            for out in [
+                redact_text(input, &[], 16384),
+                bounded_summary(input.as_bytes(), 16384, &[]),
+            ] {
+                for bad in forbidden {
+                    assert!(!out.contains(bad), "{bad} leaked in {out}");
+                }
+                let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(v["keep"], serde_json::json!(42));
+            }
+        }
+
+        for w in [r"\t", r"\u00a0", r"\u2003"] {
+            let input =
+                format!(r#"{{"ctx":"prefix Bearer{w}CoreStandaloneEscSec suffix","keep":42}}"#);
+            for out in [
+                redact_text(&input, &[], 8192),
+                bounded_summary(input.as_bytes(), 8192, &[]),
+            ] {
+                assert!(
+                    !out.contains("CoreStandaloneEscSec") && out.contains("suffix"),
+                    "{out}"
+                );
+                let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(v["keep"], serde_json::json!(42));
+            }
+        }
+
+        for scheme in seven_schemes_for_escape() {
+            for key in ["Authorization", "Proxy-Authorization"] {
+                // Double-escaped opening quote in valid outer JSON at 2..=3 layers:
+                let header = format!("{key}: {scheme} \"CoreNestAlphaSecret CoreNestBetaSecret\"");
+                let mut doc = serde_json::to_string(&header).unwrap();
+                for depth in 1..=3usize {
+                    doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                    for out in [
+                        redact_text(&doc, &[], 16384),
+                        bounded_summary(doc.as_bytes(), 16384, &[]),
+                    ] {
+                        assert!(
+                            !out.contains("CoreNestAlphaSecret")
+                                && !out.contains("CoreNestBetaSecret"),
+                            "depth {depth} {out}"
+                        );
+                        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                        assert_eq!(v["keep"], serde_json::json!(42));
+                    }
+                }
+
+                let esc_char = scheme.chars().nth(1).unwrap_or('e');
+                // Build explicit \uXXXX for second character:
+                let escaped_scheme: String = scheme
+                    .chars()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        if i == 1 {
+                            format!("\\u{:04x}", esc_char as u32)
+                        } else {
+                            c.to_string()
+                        }
+                    })
+                    .collect();
+                let raw_input =
+                    format!(r#"{{"ctx":"{key}: {escaped_scheme} CoreEscSchemeSec99","keep":42}}"#);
+                for out in [
+                    redact_text(&raw_input, &[], 8192),
+                    bounded_summary(raw_input.as_bytes(), 8192, &[]),
+                ] {
+                    assert!(!out.contains("CoreEscSchemeSec99"), "{out}");
+                    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                    assert_eq!(v["keep"], serde_json::json!(42));
+                }
+            }
+        }
+    }
 }

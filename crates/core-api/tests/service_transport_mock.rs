@@ -2557,6 +2557,9 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
             r#"{"ctx":"Proxy-Authorization: Bearer \"transportProxyBearerSecret words\"", "keep":42}"#,
             r#"{"ctx":"Proxy-Authorization:\tBearer\t\"transportTabBearerSecret words\"","keep":42}"#,
             r#"Authorization: Digest username="alice", response=deadbeef, malformed"transportInnerQuoteSecret"#,
+            r#"{"ctx":"prefix Bearer\ttransportStandaloneEscTabSec suffix","keep":42}"#,
+            r#"{"ctx":"Authorization: Be\u0061rer transportEscapedSchemeSec","keep":42}"#,
+            r#"{"ctx":"Authorization: Bearer \\\"transportNested2A transportNested2B\\\"","keep":42}"#,
         ] {
             let req = conn.read_req_or_panic(Duration::from_secs(3)).await;
             let raw_err = ServiceError {
@@ -2581,6 +2584,9 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
         &["transportProxyBearerSecret"][..],
         &["transportTabBearerSecret"][..],
         &["transportInnerQuoteSecret"][..],
+        &["transportStandaloneEscTabSec"][..],
+        &["transportEscapedSchemeSec"][..],
+        &["transportNested2A", "transportNested2B"][..],
     ] {
         let err = client.version().await.unwrap_err();
         for rendered in [err.to_string(), format!("{err:?}")] {

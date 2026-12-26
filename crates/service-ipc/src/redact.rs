@@ -552,19 +552,44 @@ fn fail_closed_tail_end(text: &str, in_json: bool, from: usize) -> usize {
     text.len()
 }
 
-fn simple_unquoted_end(text: &str, in_json: bool, start: usize, stop_inner_quote: bool) -> usize {
+fn scan_unquoted_clean(
+    text: &str,
+    in_json: bool,
+    start: usize,
+    allow_semicolon: bool,
+    stop_inner_quote: bool,
+) -> (usize, bool) {
     let mut pos = start;
+    let mut clean = true;
     while let Some(u) = raw_unit(text, pos, in_json) {
-        if is_hard_boundary(in_json, u) || is_hspace_char(u.ch) || is_value_stop_char(in_json, u.ch)
-        {
-            return u.start;
+        if is_hard_boundary(in_json, u) || is_hspace_char(u.ch) {
+            break;
         }
-        if stop_inner_quote && matches!(u.ch, '"' | '\'') {
-            return u.start;
+        if u.ch == ',' || u.ch == '&' || is_outer_close_delim(in_json, u.ch) {
+            break;
+        }
+        if u.ch == ';' && !allow_semicolon {
+            break;
+        }
+        if matches!(u.ch, '"' | '\'') {
+            clean = false;
+            if stop_inner_quote {
+                break;
+            }
+        }
+        if u.escaped || u.ch == '\\' {
+            clean = false;
         }
         pos = u.end;
     }
-    text.len()
+    (pos, clean)
+}
+
+fn advance_after_value(text: &str, in_json: bool, start: usize, end: usize) -> usize {
+    if end > start {
+        return end;
+    }
+    raw_unit(text, start, in_json).map_or(text.len(), |u| u.end.max(end))
 }
 
 fn simple_value_end(text: &str, in_json: bool, payload_start: usize) -> usize {
@@ -596,7 +621,10 @@ fn simple_value_end(text: &str, in_json: bool, payload_start: usize) -> usize {
         return end_q;
     }
 
-    let end_t = simple_unquoted_end(text, in_json, payload_start, false);
+    let (end_t, clean) = scan_unquoted_clean(text, in_json, payload_start, false, false);
+    if !clean {
+        return fail_closed_tail_end(text, in_json, payload_start);
+    }
     let after_ws = skip_hspace_from(text, in_json, end_t);
     let Some(ua) = raw_unit(text, after_ws, in_json) else {
         return end_t;
@@ -612,23 +640,6 @@ fn simple_value_end(text: &str, in_json: bool, payload_start: usize) -> usize {
         };
     }
     end_t
-}
-
-fn unquoted_param_end(text: &str, in_json: bool, start: usize, allow_semicolon: bool) -> usize {
-    let mut pos = start;
-    while let Some(u) = raw_unit(text, pos, in_json) {
-        if is_hard_boundary(in_json, u) || is_hspace_char(u.ch) {
-            return u.start;
-        }
-        if u.ch == ',' || u.ch == '&' || is_outer_close_delim(in_json, u.ch) {
-            return u.start;
-        }
-        if u.ch == ';' && !allow_semicolon {
-            return u.start;
-        }
-        pos = u.end;
-    }
-    text.len()
 }
 
 fn malformed_segment_end(text: &str, in_json: bool, start: usize) -> usize {
@@ -671,10 +682,14 @@ fn structured_value_end(text: &str, in_json: bool, payload_start: usize) -> usiz
                 Some(u) if (u.ch == '"' || u.ch == '\'') && !is_outer_json_quote(in_json, u) => {
                     header_quoted_end(text, in_json, vstart, false)
                 }
-                _ => (
-                    unquoted_param_end(text, in_json, vstart, allow_semicolon),
-                    true,
-                ),
+                _ => {
+                    let (end_p, clean) =
+                        scan_unquoted_clean(text, in_json, vstart, allow_semicolon, false);
+                    if !clean {
+                        return fail_closed_tail_end(text, in_json, vstart);
+                    }
+                    (end_p, true)
+                }
             };
             if !closed {
                 return vend;
@@ -715,10 +730,14 @@ fn structured_value_end(text: &str, in_json: bool, payload_start: usize) -> usiz
     }
 }
 
+const MAX_SCHEME_CHARS: usize = 32;
+
 fn auth_value_end(text: &str, start: usize) -> Option<usize> {
     let in_json = inside_json_string(text, start);
-    let mut scheme_end = start;
     let mut pos = start;
+    let mut decoded = String::new();
+    let mut overlong = false;
+    let mut suspicious = false;
     while let Some(u) = raw_unit(text, pos, in_json) {
         if is_hard_boundary(in_json, u)
             || is_hspace_char(u.ch)
@@ -728,13 +747,23 @@ fn auth_value_end(text: &str, start: usize) -> Option<usize> {
         {
             break;
         }
-        scheme_end = u.end;
+        if u.ch == '\\' || u.ch.is_whitespace() || u.ch.is_control() || !u.ch.is_ascii() {
+            suspicious = true;
+        }
+        if decoded.chars().count() < MAX_SCHEME_CHARS {
+            decoded.push(u.ch);
+        } else {
+            overlong = true;
+        }
         pos = u.end;
     }
-    let scheme_slice = text.get(start..scheme_end)?;
+    let scheme_end = pos;
+    if overlong || suspicious || decoded.is_empty() {
+        return None;
+    }
     if !AUTH_SCHEMES
         .iter()
-        .any(|scheme| scheme_slice.eq_ignore_ascii_case(scheme))
+        .any(|scheme| scheme.eq_ignore_ascii_case(&decoded))
     {
         return None;
     }
@@ -745,8 +774,8 @@ fn auth_value_end(text: &str, start: usize) -> Option<usize> {
     if is_hard_boundary(in_json, u) {
         return Some(scheme_end);
     }
-    let structured = scheme_slice.eq_ignore_ascii_case("digest")
-        || scheme_slice.eq_ignore_ascii_case("aws4-hmac-sha256");
+    let structured =
+        decoded.eq_ignore_ascii_case("digest") || decoded.eq_ignore_ascii_case("aws4-hmac-sha256");
     let end = if structured {
         structured_value_end(text, in_json, payload_start)
     } else {
@@ -756,52 +785,64 @@ fn auth_value_end(text: &str, start: usize) -> Option<usize> {
 }
 
 fn redact_bearer_tokens(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
+    use std::collections::VecDeque;
+
+    const NEEDLE: [char; 6] = ['b', 'e', 'a', 'r', 'e', 'r'];
     let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    let mut search = 0;
-    while search < text.len() {
-        let Some(rel) = lower[search..].find("bearer") else {
-            break;
-        };
-        let bearer_pos = search + rel;
-        search = bearer_pos + 6;
+    let mut cursor = 0usize;
+    let mut pos = 0usize;
+    let mut in_json = false;
+    let mut before_window: Option<char> = None;
+    let mut last6: VecDeque<char> = VecDeque::with_capacity(6);
 
-        if bearer_pos > 0
-            && text[..bearer_pos]
-                .chars()
-                .next_back()
-                .is_some_and(|prev| prev.is_ascii_alphanumeric() || prev == '_')
-        {
-            continue;
+    while let Some(u) = raw_unit(text, pos, in_json) {
+        if !u.escaped && u.ch == '"' {
+            in_json = !in_json;
         }
-        let ws_start = bearer_pos + 6;
-        if ws_start >= text.len() {
-            continue;
+        if !u.escaped && u.ch == '\n' {
+            in_json = false;
         }
-        if !text[ws_start..]
-            .chars()
-            .next()
-            .is_some_and(char::is_whitespace)
-        {
-            continue;
-        }
-        let start = skip_ws(text, ws_start);
-        if start >= text.len() {
-            break;
-        }
-        out.push_str(&text[cursor..start]);
 
-        let in_json = inside_json_string(text, start);
-        let end = match raw_unit(text, start, in_json) {
-            Some(u) if (u.ch == '"' || u.ch == '\'') && !is_outer_json_quote(in_json, u) => {
-                header_quoted_end(text, in_json, start, false).0
+        last6.push_back(u.ch);
+        if last6.len() > 6 {
+            before_window = last6.pop_front();
+        }
+
+        let mut is_bearer = false;
+        if last6.len() == 6 {
+            let prev_ok = before_window.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+            if prev_ok {
+                let mut chars6 = ['\0'; 6];
+                for (i, c) in last6.iter().enumerate() {
+                    chars6[i] = *c;
+                }
+                is_bearer = (0..6).all(|i| chars6[i].eq_ignore_ascii_case(&NEEDLE[i]));
             }
-            _ => simple_unquoted_end(text, in_json, start, true),
-        };
-        out.push_str(REDACTED_PLACEHOLDER);
-        cursor = end.max(start);
-        search = search.max(cursor);
+        }
+
+        if is_bearer {
+            let ws_start = u.end;
+            let next_is_hspace =
+                raw_unit(text, ws_start, in_json).is_some_and(|nu| is_hspace_char(nu.ch));
+            if next_is_hspace {
+                let start = skip_hspace_from(text, in_json, ws_start);
+                let token_present =
+                    raw_unit(text, start, in_json).is_some_and(|tu| !is_line_break(tu.ch));
+                if token_present {
+                    out.push_str(&text[cursor..start]);
+                    let end = simple_value_end(text, in_json, start).max(start);
+                    let end = advance_after_value(text, in_json, start, end);
+                    out.push_str(REDACTED_PLACEHOLDER);
+                    cursor = end;
+                    pos = end;
+                    before_window = Some(' ');
+                    last6.clear();
+                    continue;
+                }
+            }
+        }
+
+        pos = u.end;
     }
     out.push_str(&text[cursor..]);
     out
@@ -813,7 +854,7 @@ fn redact_assignments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < text.len() {
-        let mut best: Option<(usize, usize)> = None;
+        let mut best: Option<(usize, usize, bool)> = None;
         for key in CREDENTIAL_KEYS {
             let mut search = cursor;
             while search <= lower.len() {
@@ -830,15 +871,16 @@ fn redact_assignments(text: &str) -> String {
                 q = skip_json_hspace(text, q);
                 if boundary_ok && q < bytes.len() && (bytes[q] == b'=' || bytes[q] == b':') {
                     q = skip_json_hspace(text, q + 1);
-                    if best.is_none_or(|(b, _)| pos < b) {
-                        best = Some((pos, q));
+                    if best.is_none_or(|(b, _, _)| pos < b) {
+                        let is_auth = matches!(key, "authorization" | "proxy-authorization");
+                        best = Some((pos, q, is_auth));
                     }
                     break;
                 }
                 search = pos + key.len();
             }
         }
-        let Some((_, p)) = best else {
+        let Some((_, p, is_auth)) = best else {
             break;
         };
         out.push_str(&text[cursor..p]);
@@ -849,7 +891,7 @@ fn redact_assignments(text: &str) -> String {
                 if u0.escaped {
                     let (end_q, _) = header_quoted_end(text, in_json, p, true);
                     out.push_str(REDACTED_PLACEHOLDER);
-                    cursor = end_q.max(u0.end);
+                    cursor = advance_after_value(text, in_json, p, end_q);
                 } else {
                     let mut content_pos = u0.end;
                     let close = quoted_close(bytes, content_pos, u0.ch as u8);
@@ -870,24 +912,30 @@ fn redact_assignments(text: &str) -> String {
 
             if let Some(end) = auth_value_end(text, p) {
                 out.push_str(REDACTED_PLACEHOLDER);
-                cursor = end.max(p);
+                cursor = advance_after_value(text, in_json, p, end);
                 continue;
             }
 
-            let end_u = simple_unquoted_end(text, in_json, p, true);
+            if is_auth {
+                let end = fail_closed_tail_end(text, in_json, p);
+                out.push_str(REDACTED_PLACEHOLDER);
+                cursor = advance_after_value(text, in_json, p, end);
+                continue;
+            }
+
+            let end_u = scan_unquoted_clean(text, in_json, p, false, true).0;
             if end_u > p {
                 out.push_str(REDACTED_PLACEHOLDER);
             }
-            cursor = end_u.max(p);
+            cursor = advance_after_value(text, in_json, p, end_u);
             continue;
         }
 
-        cursor = p.max(cursor);
+        cursor = advance_after_value(text, in_json, p, p);
     }
     out.push_str(&text[cursor..]);
     out
 }
-
 pub struct RedactedText<'a>(pub &'a str);
 
 impl fmt::Debug for RedactedText<'_> {
@@ -1689,5 +1737,156 @@ mod tests {
             8192,
         );
         assert_eq!(indep, "Authorization: <redacted> status=200");
+    }
+
+    fn all_seven_schemes() -> [&'static str; 7] {
+        [
+            "Basic",
+            "Bearer",
+            "Digest",
+            "Token",
+            "Negotiate",
+            "NTLM",
+            "AWS4-HMAC-SHA256",
+        ]
+    }
+
+    fn unicode_escape_ascii(s: &str, idx: usize) -> String {
+        let mut out = String::new();
+        for (i, ch) in s.chars().enumerate() {
+            if i == idx {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn nested_multi_layer_json_and_fail_closed_suspicious_openings() {
+        let exact =
+            r#"{"ctx":"Authorization: Bearer \\\"NestedAlpha NestedBeta words\\\"","keep":42}"#;
+        let out = redact_text(exact, &[], 8192);
+        assert_eq!(out, r#"{"ctx":"Authorization: <redacted>","keep":42}"#);
+        assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+
+        for scheme in all_seven_schemes() {
+            for key in ["Authorization", "Proxy-Authorization"] {
+                for structured in [false, true] {
+                    let header = if structured
+                        && (scheme == "Digest" || scheme == "AWS4-HMAC-SHA256")
+                    {
+                        format!(
+                            "{key}: {scheme} username=\"NestUserAlphaSec\", response=\"NestRespBetaSec\""
+                        )
+                    } else {
+                        format!("{key}: {scheme} \"NestAlphaSec NestedBetaSec words\"")
+                    };
+                    let mut doc = serde_json::to_string(&header).unwrap();
+                    for depth in 1..=4usize {
+                        doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                        let out = redact_text(&doc, &[], 16384);
+                        for bad in [
+                            "NestAlphaSec",
+                            "NestBetaSec",
+                            "NestUserAlphaSec",
+                            "NestRespBetaSec",
+                        ] {
+                            assert!(!out.contains(bad), "depth {depth} leaked {bad}: {out}");
+                        }
+                        let v: serde_json::Value = serde_json::from_str(&out)
+                            .unwrap_or_else(|e| panic!("depth {depth} invalid JSON {out}: {e}"));
+                        assert_eq!(v["keep"], serde_json::json!(42));
+                        let again = redact_text(&out, &[], 16384);
+                        assert_eq!(again, out, "depth {depth} non-idempotent");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_bearer_escaped_whitespace_and_spelling() {
+        for w in [
+            r"\t", r"\u00a0", r"\u00A0", r"\u2003", "\u{00A0}", "\u{2003}", " ",
+        ] {
+            let input =
+                format!(r#"{{"ctx":"prefix Bearer{w}StandaloneEscapedSecret suffix","keep":42}}"#);
+            assert!(serde_json::from_str::<serde_json::Value>(&input).is_ok());
+            let out = redact_text(&input, &[], 8192);
+            assert!(!out.contains("StandaloneEscapedSecret"), "{out}");
+            assert!(out.contains("suffix"), "suffix lost: {out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["keep"], serde_json::json!(42));
+            assert_eq!(redact_text(&out, &[], 8192), out);
+        }
+
+        for spelling in [
+            unicode_escape_ascii("Bearer", 2),
+            "BEARER".to_string(),
+            "bearer".to_string(),
+            unicode_escape_ascii("Bearer", 5),
+        ] {
+            let input = format!(
+                r#"{{"ctx":"log {spelling}\u00a0StandAloneEscLetterSec tailKeep","keep":42}}"#
+            );
+            let out = redact_text(&input, &[], 8192);
+            assert!(!out.contains("StandAloneEscLetterSec"), "{out}");
+            assert!(out.contains("tailKeep") && out.contains("keep"), "{out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["keep"], serde_json::json!(42));
+        }
+
+        let plain = redact_text("log Bearer\tPlainTabBearerSec tailKeep", &[], 8192);
+        assert_eq!(plain, "log Bearer\t<redacted> tailKeep");
+    }
+
+    #[test]
+    fn unicode_escaped_scheme_spellings_all_schemes_and_fail_closed_unknown() {
+        let exact = r#"{"ctx":"Authorization: Be\u0061rer EscapedSchemeSecret","keep":42}"#;
+        assert_eq!(
+            redact_text(exact, &[], 8192),
+            r#"{"ctx":"Authorization: <redacted>","keep":42}"#
+        );
+
+        for scheme in all_seven_schemes() {
+            for key in ["Authorization", "Proxy-Authorization"] {
+                for idx in 0..scheme.chars().count() {
+                    let sp = unicode_escape_ascii(scheme, idx);
+                    for spelling in [sp.clone(), sp.to_uppercase()] {
+                        let header = format!("{key}: {spelling} EscapedSchemePayloadSecret99");
+                        let input = format!(
+                            "{{\"ctx\":{},\"keep\":42}}",
+                            serde_json::to_string(&header).unwrap()
+                        );
+                        let out = redact_text(&input, &[], 8192);
+                        assert!(
+                            !out.contains("EscapedSchemePayloadSecret99"),
+                            "{header} leaked: {out}"
+                        );
+                        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                        assert_eq!(v["keep"], serde_json::json!(42));
+                    }
+                    // Raw \u escape form in raw JSON string (not JSON re-escaped backslash):
+                    let raw_input =
+                        format!(r#"{{"ctx":"{key}: {sp} EscapedRawSchemeSecret88","keep":42}}"#);
+                    let raw_out = redact_text(&raw_input, &[], 8192);
+                    assert!(
+                        !raw_out.contains("EscapedRawSchemeSecret88"),
+                        "{raw_input} -> {raw_out}"
+                    );
+                    let rv: serde_json::Value = serde_json::from_str(&raw_out).unwrap();
+                    assert_eq!(rv["keep"], serde_json::json!(42));
+                }
+
+                let bad_scheme =
+                    format!(r#"{{"ctx":"{key}: Be\tarer SuspiciousSchemeSecret77","keep":42}}"#);
+                let bad_out = redact_text(&bad_scheme, &[], 8192);
+                assert!(!bad_out.contains("SuspiciousSchemeSecret77"), "{bad_out}");
+                let bv: serde_json::Value = serde_json::from_str(&bad_out).unwrap();
+                assert_eq!(bv["keep"], serde_json::json!(42));
+            }
+        }
     }
 }
