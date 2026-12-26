@@ -2747,3 +2747,55 @@ fn custom_core_path_change_clears_cached_local_core_backend() {
         handle.shutdown().await.unwrap();
     });
 }
+
+#[test]
+fn idle_log_pump_produces_zero_watch_changes_over_500ms() {
+    run_rt(|rt| async move {
+        let env = P2Env::new(true);
+        let ws = WsTestServer::spawn(P2_SECRET, false).await;
+        env.core.shared.lock().unwrap().ws_port = Some(ws.port);
+        let handle = env.spawn_with(&rt, |_opts| {}).await;
+
+        handle
+            .start_stream(StreamKind::Logs, Some(LogLevel::Info))
+            .await
+            .unwrap();
+        wait_for("logs connection registered", Duration::from_secs(3), || {
+            !ws.conns_for("/logs").is_empty()
+        })
+        .await;
+        let l_tx = ws.conns_for("/logs").pop().unwrap();
+        for i in 0..3u32 {
+            ws_send(
+                &l_tx,
+                format!("{{\"type\":\"info\",\"payload\":\"idle-probe-{i}\"}}"),
+            )
+            .await;
+        }
+        wait_for("3 log entries flushed", Duration::from_secs(3), || {
+            handle.logs_snapshot().received_total >= 3 && handle.logs_snapshot().entries.len() == 3
+        })
+        .await;
+
+        let mut logs_rx = handle.subscribe_logs();
+        assert_eq!(logs_rx.borrow_and_update().received_total, 3);
+        assert!(!logs_rx.has_changed().unwrap());
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !logs_rx.has_changed().unwrap(),
+            "idle log pump must not emit watch updates during a quiet 500ms window"
+        );
+        assert_eq!(logs_rx.borrow().entries.len(), 3);
+
+        handle.clear_logs().await.unwrap();
+        wait_for(
+            "clear_logs publishes emptied snapshot",
+            Duration::from_secs(2),
+            || handle.logs_snapshot().entries.is_empty(),
+        )
+        .await;
+
+        handle.shutdown().await.unwrap();
+    });
+}

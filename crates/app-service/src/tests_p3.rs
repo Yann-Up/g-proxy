@@ -2774,7 +2774,7 @@ async fn service_startup_does_not_build_local_replaying_supervisor_before_host_k
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn service_core_backend_uses_transport_op_seq_and_fresh_generation() {
+async fn service_core_backend_forwards_input_op_seq_and_fresh_generation() {
     let (_tmp, paths, _world, _local, service, sim) = fixture_env();
     let (pid, rev) = seed_profile(&paths);
     let source_yaml = ProfileStore::new(paths.root().to_path_buf())
@@ -2788,7 +2788,7 @@ async fn service_core_backend_uses_transport_op_seq_and_fresh_generation() {
         profile_id: Some(pid),
         source_revision: Some(rev),
         settings_revision: 1,
-        op_seq: 1,
+        op_seq: 50_001,
     };
 
     {
@@ -2806,18 +2806,311 @@ async fn service_core_backend_uses_transport_op_seq_and_fresh_generation() {
     let started = CoreBackend::start(&backend, input.clone()).await;
     assert!(
         started.is_ok(),
-        "start must succeed despite high server op_seq watermark: {started:?}"
+        "start must succeed with forwarded op_seq above watermark: {started:?}"
     );
-    assert_eq!(sim.lock().unwrap().start_commands.last().unwrap().op_seq, 0);
+    assert_eq!(
+        sim.lock().unwrap().start_commands.last().unwrap().op_seq,
+        50_001,
+        "ServiceCoreBackend must forward input.op_seq into start_core"
+    );
 
-    let applied = CoreBackend::apply(&backend, input).await;
+    let applied = CoreBackend::apply(&backend, input.clone()).await;
     assert!(
         applied.is_ok(),
-        "apply must use fresh core_generation and op_seq 0: {applied:?}"
+        "apply must use fresh core_generation and forwarded op_seq: {applied:?}"
     );
-    let s = sim.lock().unwrap();
-    assert_eq!(s.apply_count, 1);
-    assert_eq!(s.status.committed.as_ref().unwrap().op_seq, 0);
+    {
+        let s = sim.lock().unwrap();
+        assert_eq!(s.apply_count, 1);
+        assert_eq!(s.status.committed.as_ref().unwrap().op_seq, 50_001);
+    }
+
+    {
+        let mut s = sim.lock().unwrap();
+        s.status.core_generation = None;
+        s.status.state = ServiceCoreState::Stopped;
+        s.status.pid = None;
+    }
+    let err = CoreBackend::apply(&backend, input).await.unwrap_err();
+    assert!(
+        matches!(err, SupervisorError::NotRunning),
+        "missing service generation must return NotRunning, never Uuid::nil: {err:?}"
+    );
+    assert_eq!(sim.lock().unwrap().apply_count, 1);
+}
+
+struct StubServiceClient {
+    status: ServiceStatus,
+    start_err: Option<ApiError>,
+    apply_err: Option<ApiError>,
+    apply_calls: Arc<Mutex<usize>>,
+}
+
+impl ServiceClient for StubServiceClient {
+    fn status(&self) -> ServiceFut<'_, ServiceStatus> {
+        Box::pin(async move { Ok(self.status.clone()) })
+    }
+
+    fn operation_status(&self, operation_id: Uuid) -> ServiceFut<'_, OperationStatusReport> {
+        Box::pin(async move {
+            Ok(OperationStatusReport {
+                operation_id,
+                op_seq: None,
+                state: OperationState::NotFound,
+                result: None,
+                error: None,
+                highest_received_op_seq: 0,
+                last_completed_op_seq: 0,
+            })
+        })
+    }
+
+    fn start_core(&self, _cmd: StartCoreCommand) -> ServiceFut<'_, StartCoreResult> {
+        Box::pin(async move {
+            match &self.start_err {
+                Some(err) => Err(err.clone()),
+                None => Err(service_api_err(
+                    ServiceErrorCode::Internal,
+                    "unexpected start",
+                )),
+            }
+        })
+    }
+
+    fn apply_config(&self, _cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
+        Box::pin(async move {
+            *self.apply_calls.lock().unwrap() += 1;
+            match &self.apply_err {
+                Some(err) => Err(err.clone()),
+                None => Err(service_api_err(
+                    ServiceErrorCode::Internal,
+                    "unexpected apply",
+                )),
+            }
+        })
+    }
+
+    fn stop_core(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn restart_core(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn select_proxy<'a>(&'a self, _group: &'a str, _node: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn node_delay<'a>(
+        &'a self,
+        _name: &'a str,
+        _test_url: &'a str,
+        _timeout_ms: u32,
+    ) -> ServiceFut<'a, u32> {
+        Box::pin(async move { Ok(20) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_core_backend_maps_semantic_failures_and_missing_gen_without_nil_or_random() {
+    let (_tmp, paths, _world, _local, _service, _sim) = fixture_env();
+    let settings = SettingsStore::from_paths(paths.clone()).load().unwrap();
+    let base_input = CandidateInput {
+        source_yaml: Some("proxies: []\nrules:\n  - MATCH,DIRECT\n".to_string()),
+        merge_yaml: None,
+        settings: settings.core_settings_snapshot(),
+        profile_id: None,
+        source_revision: None,
+        settings_revision: 1,
+        op_seq: 77,
+    };
+
+    let rejecting_client = Arc::new(StubServiceClient {
+        status: ServiceStatus {
+            state: ServiceCoreState::Stopped,
+            ..ServiceStatus::default()
+        },
+        start_err: Some(service_api_err(
+            ServiceErrorCode::InvalidRequest,
+            "semantic yaml rejected by service",
+        )),
+        apply_err: Some(service_api_err(
+            ServiceErrorCode::InvalidRequest,
+            "apply semantic yaml rejected",
+        )),
+        apply_calls: Arc::new(Mutex::new(0)),
+    });
+    let backend = crate::backend::ServiceCoreBackend::new(
+        rejecting_client.clone(),
+        rejecting_client.status.clone(),
+        "mixed".to_string(),
+        true,
+    );
+    let start_err = CoreBackend::start(&backend, base_input.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        AppError::from_supervisor(&start_err, "").kind,
+        AppErrorKind::CoreConfigRejected,
+        "start InvalidRequest must map to CoreConfigRejected: {start_err:?}"
+    );
+
+    let apply_gen = Uuid::new_v4();
+    let apply_client = Arc::new(StubServiceClient {
+        status: ServiceStatus {
+            state: ServiceCoreState::Running,
+            core_generation: Some(apply_gen),
+            ..ServiceStatus::default()
+        },
+        start_err: None,
+        apply_err: Some(service_api_err(
+            ServiceErrorCode::InvalidRequest,
+            "apply semantic yaml rejected",
+        )),
+        apply_calls: Arc::new(Mutex::new(0)),
+    });
+    let apply_client_calls = apply_client.apply_calls.clone();
+    let apply_backend = crate::backend::ServiceCoreBackend::new(
+        apply_client.clone(),
+        apply_client.status.clone(),
+        "mixed".to_string(),
+        true,
+    );
+    let rejected_apply = CoreBackend::apply(&apply_backend, base_input.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(*apply_client_calls.lock().unwrap(), 1);
+    assert_eq!(
+        AppError::from_supervisor(&rejected_apply, "").kind,
+        AppErrorKind::CoreConfigRejected,
+        "apply InvalidRequest must map to CoreConfigRejected: {rejected_apply:?}"
+    );
+
+    let no_gen_client = Arc::new(StubServiceClient {
+        status: ServiceStatus::default(),
+        start_err: None,
+        apply_err: None,
+        apply_calls: Arc::new(Mutex::new(0)),
+    });
+    let apply_calls = no_gen_client.apply_calls.clone();
+    let no_gen_backend = crate::backend::ServiceCoreBackend::new(
+        no_gen_client,
+        ServiceStatus::default(),
+        "mixed".to_string(),
+        true,
+    );
+    let apply_err = CoreBackend::apply(&no_gen_backend, base_input.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(apply_err, SupervisorError::NotRunning));
+    assert_eq!(*apply_calls.lock().unwrap(), 0);
+
+    let sel_err = CoreBackend::switch_node(&no_gen_backend, "Proxy", "A")
+        .await
+        .unwrap_err();
+    assert!(matches!(sel_err, SupervisorError::NotRunning));
+    let delay_err = CoreBackend::delay_test(&no_gen_backend, "A", "http://example.invalid", 1000)
+        .await
+        .unwrap_err();
+    assert!(matches!(delay_err, SupervisorError::NotRunning));
+
+    let invalid_yaml_input = CandidateInput {
+        source_yaml: Some("proxies: [unclosed".to_string()),
+        ..base_input.clone()
+    };
+    let sem_err = CoreBackend::start(&backend, invalid_yaml_input)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(sem_err, SupervisorError::Config(_)),
+        "semantic yaml build failure must be Config error: {sem_err:?}"
+    );
+    assert_eq!(
+        AppError::from_supervisor(&sem_err, "").kind,
+        AppErrorKind::CoreConfigRejected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervisor_core_backend_transport_errors_core_not_running_without_core() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(tmp.path().join("home"));
+    std::fs::create_dir_all(paths.root()).unwrap();
+    let settings = SettingsStore::from_paths(paths.clone()).load().unwrap();
+    let opts = core_manager::supervisor::SupervisorOptions::new(fake_core_path(), settings);
+    let backend = crate::backend::SupervisorCoreBackend::new(&paths, opts).unwrap();
+    let err = backend.realtime_transport().unwrap_err();
+    assert_eq!(err.kind, AppErrorKind::CoreNotRunning);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tun_disable_with_unconfirmed_ownership_requires_trusted_service_stop() {
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    let (pid, _rev) = seed_profile(&paths);
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.host_switch_timeout = Duration::from_millis(300);
+    opts.service_status_timeout = Duration::from_millis(100);
+    opts.service_poll_interval = Duration::from_secs(30);
+    opts.download_options.allow_private_addresses = true;
+    let handle = spawn_opts(opts).await;
+
+    handle.start_core().await.unwrap();
+    make_remote_due_profile(&paths, &pid);
+    {
+        let mut s = sim.lock().unwrap();
+        s.fail_starts = 1;
+        s.leave_running_on_failed_start = false;
+        s.disconnect_on_failed_start = true;
+    }
+    handle.set_tun_enabled(true).await.unwrap_err();
+    assert_eq!(handle.snapshot().active_host, HostKind::Local);
+    assert!(
+        handle.snapshot().recoverable_error.is_some(),
+        "failed switch with unconfirmed ownership records recoverable_error"
+    );
+
+    // While service is still unreachable, set_tun_enabled(false) must not fake no-op success
+    // or clear recoverable_error.
+    let stop_before = sim.lock().unwrap().stop_count;
+    let err1 = handle.set_tun_enabled(false).await.unwrap_err();
+    assert_ne!(err1.kind, AppErrorKind::ShuttingDown);
+    assert!(handle.snapshot().recoverable_error.is_some());
+    assert!(
+        sim.lock().unwrap().stop_count > stop_before,
+        "unconfirmed disable must attempt trusted service stop rather than no-op fast path"
+    );
+
+    // Reachable status but running service that refuses to stop: still cannot clear error.
+    {
+        let mut s = sim.lock().unwrap();
+        s.unreachable = false;
+        s.status.state = ServiceCoreState::Running;
+        s.status.desired_running = true;
+        s.status.pid = Some(4242);
+        s.status.core_generation = Some(Uuid::new_v4());
+        s.fail_stops = 50;
+    }
+    let err2 = handle.set_tun_enabled(false).await.unwrap_err();
+    assert_ne!(err2.kind, AppErrorKind::ShuttingDown);
+    assert!(handle.snapshot().recoverable_error.is_some());
+    assert_eq!(sim.lock().unwrap().status.state, ServiceCoreState::Running);
+
+    // Once service genuinely stops, disable reconciles trusted stop and only then clears error.
+    {
+        let mut s = sim.lock().unwrap();
+        s.fail_stops = 0;
+    }
+    handle.set_tun_enabled(false).await.unwrap();
+    assert!(handle.snapshot().recoverable_error.is_none());
+    {
+        let s = sim.lock().unwrap();
+        assert_eq!(s.status.state, ServiceCoreState::Stopped);
+        assert!(!s.status.desired_running);
+        assert!(s.status.pid.is_none());
+    }
+    assert_eq!(local.local.lock().unwrap().status.state, CoreState::Stopped);
+    let _ = handle.shutdown().await;
 }
 
 async fn assert_condition_holds_for<F: Fn() -> bool>(desc: &str, window: Duration, pred: F) {

@@ -59,6 +59,7 @@ struct PreparedOpen {
     kind: StreamKind,
     epoch: u64,
     transport: RealtimeTransport,
+    transport_gen: Uuid,
     opts: StreamOptions,
     log_level: Option<LogLevel>,
     gen_str: String,
@@ -81,6 +82,7 @@ struct LogBuffer {
     next_seq: u64,
     received_total: u64,
     evicted_oldest: u64,
+    revision: u64,
 }
 
 pub(crate) struct StreamsRuntime {
@@ -131,7 +133,7 @@ impl StreamsRuntime {
         let (memory_tx, memory_rx) = watch::channel(MemorySnapshot::default());
         let (logs_tx, logs_rx) = watch::channel(LogSnapshot::default());
         let (notice_tx, notice_rx) = async_channel::bounded(64);
-        let (open_tx, open_rx) = async_channel::unbounded();
+        let (open_tx, open_rx) = async_channel::bounded(16);
         let runtime = Self {
             enabled: [false; 3],
             log_level: None,
@@ -321,8 +323,14 @@ impl StreamsRuntime {
         transport: RealtimeTransport,
         mut opts: StreamOptions,
         log_level: Option<LogLevel>,
-    ) -> PreparedOpen {
-        let gen_str = transport.core_generation().to_string();
+    ) -> Result<PreparedOpen, AppError> {
+        let transport_gen = transport.core_generation().ok_or_else(|| {
+            AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "stream transport core generation is unavailable",
+            )
+        })?;
+        let gen_str = transport_gen.to_string();
         let i = idx(kind);
         let epoch = self.invalidate_session(kind);
         self.enabled[i] = true;
@@ -349,15 +357,16 @@ impl StreamsRuntime {
             StreamConnectionStatus::Connecting,
         );
 
-        PreparedOpen {
+        Ok(PreparedOpen {
             kind,
             epoch,
             transport,
+            transport_gen,
             opts,
             log_level,
             gen_str,
             cancel,
-        }
+        })
     }
 
     fn install_opened_source(
@@ -464,7 +473,13 @@ impl StreamsRuntime {
         force_new: bool,
     ) -> Result<StreamStateSummary, AppError> {
         let transport = transport.into();
-        let gen_str = transport.core_generation().to_string();
+        let transport_gen = transport.core_generation().ok_or_else(|| {
+            AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "stream transport core generation is unavailable",
+            )
+        })?;
+        let gen_str = transport_gen.to_string();
         let i = idx(kind);
         let expected_level = if kind == StreamKind::Logs {
             log_level
@@ -484,7 +499,7 @@ impl StreamsRuntime {
             return Ok(self.summary(kind));
         }
 
-        let prepared = self.prepare_open(kind, transport, opts, log_level);
+        let prepared = self.prepare_open(kind, transport, opts, log_level)?;
         let opened = open_stream_source(&prepared).await;
         if self.epochs[i] != prepared.epoch || !self.enabled[i] {
             prepared.cancel.cancel();
@@ -495,7 +510,7 @@ impl StreamsRuntime {
                 OpenedSessionMeta {
                     kind,
                     epoch: prepared.epoch,
-                    transport_gen: prepared.transport.core_generation(),
+                    transport_gen: prepared.transport_gen,
                     gen_str: prepared.gen_str,
                     log_level: expected_level,
                     cancel: prepared.cancel,
@@ -620,14 +635,21 @@ impl StreamsRuntime {
                         };
                         let prepared =
                             self.prepare_open(kind, transport_ref.clone(), opts.clone(), log_level);
+                        let Ok(prepared) = prepared else {
+                            self.mark_waiting_for_core(kind);
+                            continue;
+                        };
                         let epoch = prepared.epoch;
                         let generation = prepared.gen_str.clone();
                         let open_tx = self.open_tx.clone();
+                        let open_rx = self.open_rx.clone();
                         let join = tokio::spawn(async move {
-                            let transport_gen = prepared.transport.core_generation();
+                            let transport_gen = prepared.transport_gen;
                             let result = open_stream_source(&prepared).await;
-                            let _ = open_tx
-                                .send(OpenFinished {
+                            send_open_finished(
+                                &open_tx,
+                                &open_rx,
+                                OpenFinished {
                                     kind: prepared.kind,
                                     epoch: prepared.epoch,
                                     generation: prepared.gen_str,
@@ -635,8 +657,8 @@ impl StreamsRuntime {
                                     log_level: prepared.log_level,
                                     cancel: prepared.cancel,
                                     result,
-                                })
-                                .await;
+                                },
+                            );
                         });
                         self.pending_opens[i] = Some(PendingOpen {
                             epoch,
@@ -658,6 +680,7 @@ impl StreamsRuntime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             buf.entries.clear();
+            buf.revision = buf.revision.saturating_add(1);
         }
         let summary = self.summary(StreamKind::Logs);
         let mut snap = self.logs_tx.borrow().clone();
@@ -755,6 +778,29 @@ impl Drop for StreamsRuntime {
         for pending in self.pending_opens.iter_mut().flatten() {
             pending.join.abort();
         }
+    }
+}
+
+fn send_open_finished(
+    tx: &async_channel::Sender<OpenFinished>,
+    rx: &async_channel::Receiver<OpenFinished>,
+    item: OpenFinished,
+) {
+    let item = match tx.try_send(item) {
+        Ok(()) => return,
+        Err(async_channel::TrySendError::Full(item)) => item,
+        Err(async_channel::TrySendError::Closed(item)) => {
+            item.cancel.cancel();
+            return;
+        }
+    };
+    if let Ok(evicted) = rx.try_recv() {
+        evicted.cancel.cancel();
+    }
+    match tx.try_send(item) {
+        Ok(()) => {}
+        Err(async_channel::TrySendError::Full(item))
+        | Err(async_channel::TrySendError::Closed(item)) => item.cancel.cancel(),
     }
 }
 
@@ -1072,54 +1118,59 @@ async fn run_logs_pump(
     let mut flush = tokio::time::interval(flush_interval);
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut status = map_stream_status(stream.status(), &secret);
+    let mut last_flushed: Option<(u64, u64, u64, StreamConnectionStatus)> = None;
     let mut last_summary: Option<StreamStateSummary> = None;
 
-    let flush_now = |status: &StreamConnectionStatus, last: &mut Option<StreamStateSummary>| {
-        let (entries, evicted, received) = {
-            let buf = log_buffer.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                buf.entries.iter().cloned().collect(),
-                buf.evicted_oldest,
-                buf.received_total,
-            )
-        };
-        let dropped = stream.dropped_count();
-        let invalid = stream.invalid_frame_count();
-        let snap = LogSnapshot {
-            epoch,
-            core_generation: Some(gen_str.clone()),
-            status: status.clone(),
-            entries,
-            capacity: MAX_LOG_ENTRIES,
-            evicted_oldest: evicted,
-            dropped_frames: dropped,
-            invalid_frames: invalid,
-            received_total: received,
-        };
-        let summary = StreamStateSummary {
-            enabled: true,
-            status: status.clone(),
-            core_generation: snap.core_generation.clone(),
-            dropped_frames: dropped,
-            invalid_frames: invalid,
-        };
-        publish_if_current(&epoch_gate, kind, epoch, &tx, snap);
-        if last.as_ref() != Some(&summary) {
-            *last = Some(summary.clone());
-            emit_notice_if_current(
-                &epoch_gate,
-                kind,
+    let mut flush_now =
+        |status: &StreamConnectionStatus,
+         last_flush: &mut Option<(u64, u64, u64, StreamConnectionStatus)>| {
+            let dropped = stream.dropped_count();
+            let invalid = stream.invalid_frame_count();
+            let (entries, evicted, received) = {
+                let buf = log_buffer.lock().unwrap_or_else(|p| p.into_inner());
+                let key = (buf.revision, dropped, invalid, status.clone());
+                if last_flush.as_ref() == Some(&key) {
+                    return;
+                }
+                let entries: Vec<LogLine> = buf.entries.iter().cloned().collect();
+                *last_flush = Some(key);
+                (entries, buf.evicted_oldest, buf.received_total)
+            };
+            let snap = LogSnapshot {
                 epoch,
-                &notice_tx,
-                &notice_rx,
-                StreamNotice {
+                core_generation: Some(gen_str.clone()),
+                status: status.clone(),
+                entries,
+                capacity: MAX_LOG_ENTRIES,
+                evicted_oldest: evicted,
+                dropped_frames: dropped,
+                invalid_frames: invalid,
+                received_total: received,
+            };
+            let summary = StreamStateSummary {
+                enabled: true,
+                status: status.clone(),
+                core_generation: snap.core_generation.clone(),
+                dropped_frames: dropped,
+                invalid_frames: invalid,
+            };
+            publish_if_current(&epoch_gate, kind, epoch, &tx, snap);
+            if last_summary.as_ref() != Some(&summary) {
+                last_summary = Some(summary.clone());
+                emit_notice_if_current(
+                    &epoch_gate,
                     kind,
                     epoch,
-                    summary,
-                },
-            );
-        }
-    };
+                    &notice_tx,
+                    &notice_rx,
+                    StreamNotice {
+                        kind,
+                        epoch,
+                        summary,
+                    },
+                );
+            }
+        };
 
     let push_batch = |first: core_api::LogEntry| {
         let mut guard = log_buffer.lock().unwrap_or_else(|p| p.into_inner());
@@ -1148,21 +1199,10 @@ async fn run_logs_pump(
                 guard.evicted_oldest = guard.evicted_oldest.saturating_add(1);
             }
         }
+        guard.revision = guard.revision.saturating_add(1);
     };
 
-    publish_if_current(
-        &epoch_gate,
-        kind,
-        epoch,
-        &tx,
-        LogSnapshot {
-            epoch,
-            core_generation: Some(gen_str.clone()),
-            status: status.clone(),
-            ..LogSnapshot::default()
-        },
-    );
-    flush_now(&status, &mut last_summary);
+    flush_now(&status, &mut last_flushed);
 
     loop {
         tokio::select! {
@@ -1173,25 +1213,22 @@ async fn run_logs_pump(
                     break;
                 }
                 let next = map_stream_status(status_rx.borrow().clone(), &secret);
-                if status != next {
-                    status = next;
-                    flush_now(&status, &mut last_summary);
-                }
+                status = next;
+                flush_now(&status, &mut last_flushed);
                 if matches!(
                     status,
                     StreamConnectionStatus::Closed { .. } | StreamConnectionStatus::Cancelled
                 ) {
-                    flush_now(&status, &mut last_summary);
                     return;
                 }
             }
             _ = flush.tick() => {
-                flush_now(&status, &mut last_summary);
+                flush_now(&status, &mut last_flushed);
             }
             event = stream.recv() => {
                 let Some(event) = event else {
                     status = map_stream_status(stream.status(), &secret);
-                    flush_now(&status, &mut last_summary);
+                    flush_now(&status, &mut last_flushed);
                     return;
                 };
                 if event.core_generation != gen_uuid || cancel.is_cancelled() {
@@ -1201,7 +1238,7 @@ async fn run_logs_pump(
             }
         }
     }
-    flush_now(&status, &mut last_summary);
+    flush_now(&status, &mut last_flushed);
 }
 
 #[cfg(test)]

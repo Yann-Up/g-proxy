@@ -73,8 +73,9 @@ impl ActorState {
             if let Ok(Some(record)) = parse_host_switch(&map)
                 && self.cleared_host_switch_operation_id.as_deref()
                     == Some(record.operation_id.as_str())
+                && let Err(err) = self.persist_host_switch_disk(None)
             {
-                let _ = self.persist_host_switch_disk(None);
+                tracing::warn!(error = %err, "failed to persist cleared host_switch record");
             }
         }
     }
@@ -420,7 +421,9 @@ impl ActorState {
             return;
         }
         let scm = WindowsScmBackend;
-        let _ = scm.start_service(gpui_proxy_platform::privilege::SERVICE_NAME);
+        if let Err(err) = scm.start_service(gpui_proxy_platform::privilege::SERVICE_NAME) {
+            tracing::warn!(error = %err, "SCM start_service for gpui-proxy-service failed");
+        }
     }
 
     pub(super) fn should_poll_service(&self) -> bool {
@@ -453,11 +456,12 @@ impl ActorState {
                         Ok(()) => {
                             self.host_ownership_unconfirmed = false;
                             if st.state == ServiceCoreState::Running {
-                                if generation_changed
+                                if (generation_changed
                                     || self.snapshot.proxies.core_generation.as_deref()
-                                        != st.core_generation.map(|g| g.to_string()).as_deref()
+                                        != st.core_generation.map(|g| g.to_string()).as_deref())
+                                    && let Err(err) = self.refresh_proxies_from_core().await
                                 {
-                                    let _ = self.refresh_proxies_from_core().await;
+                                    tracing::warn!(error = %err, "proxy snapshot refresh failed");
                                 }
                                 self.reconcile_streams_and_polling().await;
                             } else {
@@ -554,8 +558,10 @@ impl ActorState {
                     {
                         let st_gen = st.core_generation.map(|g| g.to_string());
                         self.install_service_backend(st)?;
-                        if self.snapshot.proxies.core_generation.as_deref() != st_gen.as_deref() {
-                            let _ = self.refresh_proxies_from_core().await;
+                        if self.snapshot.proxies.core_generation.as_deref() != st_gen.as_deref()
+                            && let Err(err) = self.refresh_proxies_from_core().await
+                        {
+                            tracing::warn!(error = %err, "proxy snapshot refresh failed");
                         }
                         self.reconcile_streams_and_polling().await;
                     }
@@ -811,9 +817,24 @@ impl ActorState {
             return self.compensate_switch(&record, reason, None).await;
         }
 
-        let _ = self
-            .operation_status_bounded(Uuid::parse_str(&record.operation_id).unwrap())
-            .await;
+        match Uuid::parse_str(&record.operation_id) {
+            Ok(op_id) => {
+                if let Err(err) = self.operation_status_bounded(op_id).await {
+                    tracing::warn!(
+                        operation_id = %record.operation_id,
+                        error = %err,
+                        "operation_status query during local host switch reconcile failed"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    operation_id = %record.operation_id,
+                    error = %err,
+                    "persisted host switch operation_id is not a valid UUID"
+                );
+            }
+        }
         if record.phase == HostSwitchPhase::Committed {
             let st = self.query_and_record_service_status(false).await?;
             if is_service_tun_running(&st) || st.desired_running {
@@ -830,7 +851,9 @@ impl ActorState {
                     self.host_ownership_unconfirmed = false;
                     self.recoverable_error = None;
                     self.last_failed_switch_target = None;
-                    let _ = self.refresh_proxies_from_core().await;
+                    if let Err(err) = self.refresh_proxies_from_core().await {
+                        tracing::warn!(error = %err, "proxy snapshot refresh failed");
+                    }
                     self.reconcile_streams_and_polling().await;
                     self.refresh_host_snapshots();
                     self.publish();
@@ -895,7 +918,9 @@ impl ActorState {
         self.refresh_settings_snapshot();
         self.refresh_sysproxy_snapshot();
         self.refresh_profiles_snapshot()?;
-        let _ = self.refresh_proxies_from_core().await;
+        if let Err(err) = self.refresh_proxies_from_core().await {
+            tracing::warn!(error = %err, "proxy snapshot refresh failed");
+        }
         self.reconcile_streams_and_polling().await;
         self.refresh_host_snapshots();
         self.publish();
@@ -1320,21 +1345,57 @@ impl ActorState {
 
         if !force {
             if target_host == HostKind::Local && self.active_host == HostKind::Local {
-                if tun_enabled_setting(&self.settings) {
-                    let mut settings = self.settings.clone();
-                    set_tun_enabled_setting(&mut settings, false);
-                    settings.system_proxy_enabled = self.settings.system_proxy_enabled;
-                    self.settings_store
-                        .save(&settings)
-                        .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
-                    self.settings = settings;
+                let cached_service_busy = self
+                    .service_status_cache
+                    .as_ref()
+                    .is_some_and(|st| st.desired_running || is_service_tun_running(st));
+                if !self.host_ownership_unconfirmed && !cached_service_busy {
+                    if tun_enabled_setting(&self.settings) {
+                        let mut settings = self.settings.clone();
+                        set_tun_enabled_setting(&mut settings, false);
+                        settings.system_proxy_enabled = self.settings.system_proxy_enabled;
+                        self.settings_store.save(&settings).map_err(|e| {
+                            AppError::from_store(&e, &self.settings.controller_secret)
+                        })?;
+                        self.settings = settings;
+                    }
+                    self.recoverable_error = None;
+                    self.last_failed_switch_target = None;
+                    self.refresh_settings_snapshot();
+                    self.refresh_host_snapshots();
+                    self.publish();
+                    return Ok(());
                 }
-                self.recoverable_error = None;
-                self.last_failed_switch_target = None;
-                self.refresh_settings_snapshot();
-                self.refresh_host_snapshots();
-                self.publish();
-                return Ok(());
+                if self.host_ownership_unconfirmed {
+                    let stopped = match self.confirm_service_stopped(true).await {
+                        Ok(st) => st,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "set_tun_enabled(false) could not confirm service stopped with unconfirmed ownership"
+                            );
+                            self.record_recoverable_error(&err, None);
+                            return Err(err);
+                        }
+                    };
+                    self.host_ownership_unconfirmed = false;
+                    self.service_status_cache = Some(stopped);
+                    if tun_enabled_setting(&self.settings) {
+                        let mut settings = self.settings.clone();
+                        set_tun_enabled_setting(&mut settings, false);
+                        settings.system_proxy_enabled = self.settings.system_proxy_enabled;
+                        self.settings_store.save(&settings).map_err(|e| {
+                            AppError::from_store(&e, &self.settings.controller_secret)
+                        })?;
+                        self.settings = settings;
+                    }
+                    self.recoverable_error = None;
+                    self.last_failed_switch_target = None;
+                    self.refresh_settings_snapshot();
+                    self.refresh_host_snapshots();
+                    self.publish();
+                    return Ok(());
+                }
             }
             if target_host == HostKind::Service
                 && self.active_host == HostKind::Service
@@ -1535,7 +1596,9 @@ impl ActorState {
             self.refresh_settings_snapshot();
             self.refresh_sysproxy_snapshot();
             self.refresh_profiles_snapshot()?;
-            let _ = self.refresh_proxies_from_core().await;
+            if let Err(err) = self.refresh_proxies_from_core().await {
+                tracing::warn!(error = %err, "proxy snapshot refresh failed");
+            }
             self.reconcile_streams_and_polling().await;
             self.refresh_host_snapshots();
             self.publish();
@@ -1581,7 +1644,9 @@ impl ActorState {
             self.refresh_settings_snapshot();
             self.refresh_sysproxy_snapshot();
             self.refresh_profiles_snapshot()?;
-            let _ = self.refresh_proxies_from_core().await;
+            if let Err(err) = self.refresh_proxies_from_core().await {
+                tracing::warn!(error = %err, "proxy snapshot refresh failed");
+            }
             self.reconcile_streams_and_polling().await;
             self.refresh_host_snapshots();
             self.publish();
@@ -1631,7 +1696,11 @@ impl ActorState {
                 _ = tokio::time::sleep(self.switch_poll_interval()) => {
                     if TokioInstant::now() >= deadline {
                         join.abort();
-                        let _ = tokio::time::timeout(Duration::from_secs(1), &mut join).await;
+                        if let Err(err) =
+                            tokio::time::timeout(Duration::from_secs(1), &mut join).await
+                        {
+                            tracing::warn!(error = %err, "timed out joining aborted service start task");
+                        }
                         break 'wait Err(AppError::new(
                             AppErrorKind::HostSwitchFailed,
                             "timed out waiting for service target core commit",
@@ -1725,12 +1794,22 @@ impl ActorState {
                 _ = tokio::time::sleep(self.switch_poll_interval()) => {
                     if TokioInstant::now() >= deadline {
                         join.abort();
-                        let _ = join.await;
+                        if let Err(err) = join.await {
+                            tracing::warn!(error = %err, "aborted local start task join failed");
+                        }
                         let stop_budget = self
                             .options
                             .host_switch_timeout
                             .min(Duration::from_secs(2));
-                        let _ = tokio::time::timeout(stop_budget, backend.stop()).await;
+                        match tokio::time::timeout(stop_budget, backend.stop()).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(stop_err)) => {
+                                tracing::warn!(error = %stop_err, "local target stop after start timeout failed");
+                            }
+                            Err(_) => {
+                                tracing::warn!("local target stop after start timeout timed out");
+                            }
+                        }
                         break 'wait Err(AppError::new(
                             AppErrorKind::HostSwitchFailed,
                             "timed out waiting for local target core commit",
@@ -1898,7 +1977,12 @@ impl ActorState {
                             Ok(()) => proxy_error = Some(err),
                             Err(off_err) => {
                                 self.settings.system_proxy_enabled = true;
-                                let _ = self.settings_store.save(&self.settings);
+                                if let Err(save_err) = self.settings_store.save(&self.settings) {
+                                    tracing::error!(
+                                        error = %save_err,
+                                        "saving system_proxy_enabled=true during rollback failed"
+                                    );
+                                }
                                 self.reload_settings_best_effort();
                                 self.refresh_sysproxy_snapshot();
                                 let combined = AppError::new(
@@ -1929,7 +2013,9 @@ impl ActorState {
                     self.refresh_core_snapshot();
                     self.refresh_settings_snapshot();
                     self.refresh_sysproxy_snapshot();
-                    let _ = self.refresh_proxies_from_core().await;
+                    if let Err(err) = self.refresh_proxies_from_core().await {
+                        tracing::warn!(error = %err, "proxy snapshot refresh failed");
+                    }
                     self.reconcile_streams_and_polling().await;
                     self.publish();
                     return Ok(());
@@ -1949,7 +2035,15 @@ impl ActorState {
         if let Some(temp) = &local_temp
             && matches!(temp.status().state, CoreState::Running { .. })
         {
-            let _ = tokio::time::timeout(Duration::from_secs(10), temp.stop()).await;
+            match tokio::time::timeout(Duration::from_secs(10), temp.stop()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "temporary local core stop failed during compensation");
+                }
+                Err(_) => {
+                    tracing::warn!("temporary local core stop timed out during compensation");
+                }
+            }
         }
         let st = match self.query_and_record_service_status(false).await {
             Ok(st) => st,
@@ -1967,8 +2061,9 @@ impl ActorState {
         if record.phase == HostSwitchPhase::Prepared && is_service_tun_running(&st) {
             if let Some(temp) = &local_temp
                 && !matches!(temp.status().state, CoreState::Stopped)
+                && let Err(err) = temp.stop().await
             {
-                let _ = temp.stop().await;
+                tracing::warn!(error = %err, "temporary local core stop failed before compensation");
             }
             if let Err(proxy_err) = self.close_system_proxy_with_retries().await {
                 let err = AppError::new(
@@ -2055,7 +2150,9 @@ impl ActorState {
                 self.refresh_profiles_snapshot()?;
                 self.refresh_core_snapshot();
                 self.refresh_sysproxy_snapshot();
-                let _ = self.refresh_proxies_from_core().await;
+                if let Err(err) = self.refresh_proxies_from_core().await {
+                    tracing::warn!(error = %err, "proxy snapshot refresh failed");
+                }
                 self.reconcile_streams_and_polling().await;
                 self.publish();
                 Ok(())
@@ -2090,10 +2187,15 @@ impl ActorState {
             }
         } else {
             if let Some(local) = self.local_core.clone() {
-                let _ = self
+                if let Err(err) = self
                     .stop_local_with_budget(Duration::from_millis(500))
-                    .await;
-                let _ = self.close_system_proxy_with_retries().await;
+                    .await
+                {
+                    tracing::warn!(error = %err, "stopping local core during rollback failed");
+                }
+                if let Err(err) = self.close_system_proxy_with_retries().await {
+                    tracing::warn!(error = %err, "closing system proxy during rollback failed");
+                }
                 self.install_local_backend_arc(local);
             } else {
                 self.active_host = HostKind::Local;
@@ -2125,7 +2227,15 @@ impl ActorState {
         if let Some(temp) = &local_temp
             && !matches!(temp.status().state, CoreState::Stopped)
         {
-            let _ = tokio::time::timeout(Duration::from_secs(2), temp.stop()).await;
+            match tokio::time::timeout(Duration::from_secs(2), temp.stop()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "temporary local stop in unreachable rollback failed");
+                }
+                Err(_) => {
+                    tracing::warn!("temporary local stop timed out in unreachable rollback");
+                }
+            }
         }
         if let Ok(local) = self.local_backend_handle() {
             self.install_local_backend_arc(local);
@@ -2524,7 +2634,9 @@ impl ActorState {
         let st = self.fetch_service_status_once().await?;
         if st.state == ServiceCoreState::Running {
             self.install_service_backend(st)?;
-            let _ = self.refresh_proxies_from_core().await;
+            if let Err(err) = self.refresh_proxies_from_core().await {
+                tracing::warn!(error = %err, "proxy snapshot refresh failed");
+            }
             self.reconcile_streams_and_polling().await;
             return Ok(self.snapshot.core.clone());
         }
@@ -2575,7 +2687,9 @@ impl ActorState {
         self.recoverable_error = None;
         self.refresh_settings_snapshot();
         self.refresh_profiles_snapshot()?;
-        let _ = self.refresh_proxies_from_core().await;
+        if let Err(err) = self.refresh_proxies_from_core().await {
+            tracing::warn!(error = %err, "proxy snapshot refresh failed");
+        }
         self.reconcile_streams_and_polling().await;
         self.refresh_host_snapshots();
         Ok(self.snapshot.core.clone())

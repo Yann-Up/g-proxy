@@ -2598,3 +2598,302 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
     client.close().await;
     server_task.await.unwrap();
 }
+
+async fn wait_stream_closed_error(
+    stream: &core_api::RealtimeStream<core_api::TrafficSample>,
+) -> core_api::ApiError {
+    let mut rx = stream.watch_status();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let core_api::StreamStatus::Closed { error: Some(err) } = &*rx.borrow_and_update() {
+                return err.clone();
+            }
+            rx.changed().await.expect("status channel open");
+        }
+    })
+    .await
+    .expect("stream reaches Closed with error")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_timeout_reports_timeout_error_when_reconnect_budget_exhausted() {
+    let mut pipe = start_mock_pipe("read-timeout-kind");
+    let gen1 = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(gen1);
+    let options = StreamOptions::default()
+        .with_read_timeout(Some(Duration::from_millis(150)))
+        .with_reconnect_policy(
+            ReconnectPolicy::new(Duration::from_millis(50), Duration::from_millis(50))
+                .with_max_attempts(Some(0)),
+        );
+
+    let server_fut = async {
+        let mut c1 = next_server(&mut pipe).await;
+        let sub1 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        let sid1 = Uuid::new_v4();
+        c1.send_resp(&subscribe_ok(&sub1, gen1, sid1)).await;
+
+        let un = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(un.command, ServiceCommand::UnsubscribeEvents(_)));
+        c1.send_resp(&unsubscribe_ok(&un, sid1)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    let client_fut = async {
+        let stream = client.traffic_stream_with_options(options).await.unwrap();
+        let err = wait_stream_closed_error(&stream).await;
+        assert!(
+            matches!(err.kind, ApiErrorKind::Timeout),
+            "read_timeout must surface Timeout, got {err:?}"
+        );
+        stream.cancel();
+    };
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(server_fut, client_fut);
+    })
+    .await
+    .expect("read_timeout test completes");
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_stops_immediately_on_invalid_request_from_status_and_keeps_real_error() {
+    let mut pipe = start_mock_pipe("reconnect-nonretry-status");
+    let gen1 = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(gen1);
+    let options = StreamOptions::default().with_reconnect_policy(
+        ReconnectPolicy::new(Duration::from_millis(40), Duration::from_millis(40))
+            .with_max_attempts(Some(20)),
+    );
+
+    let server_fut = async {
+        let mut c1 = next_server(&mut pipe).await;
+        let sub1 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        let sid1 = Uuid::new_v4();
+        c1.send_resp(&subscribe_ok(&sub1, gen1, sid1)).await;
+
+        c1.send_ev(&EventEnvelope::new(
+            gen1,
+            sid1,
+            ServiceEvent::StreamEnded {
+                reason: StreamEndReason::Disconnected,
+            },
+        ))
+        .await;
+
+        let un = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(un.command, ServiceCommand::UnsubscribeEvents(_)));
+        c1.send_resp(&unsubscribe_ok(&un, sid1)).await;
+
+        let st = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(st.command, ServiceCommand::Status { .. }));
+        c1.send_resp(&st.error_response(ServiceError::new(
+            ServiceErrorCode::InvalidRequest,
+            "status rejected non-retryably",
+        )))
+        .await;
+
+        assert!(
+            c1.read_req(Duration::from_millis(400)).await.is_none(),
+            "no further reconnect requests after non-retryable status error"
+        );
+    };
+    let client_fut = async {
+        let stream = client.traffic_stream_with_options(options).await.unwrap();
+        let err = wait_stream_closed_error(&stream).await;
+        assert_eq!(
+            err.service_code(),
+            Some(ServiceErrorCode::InvalidRequest),
+            "closed error must be the real InvalidRequest error, got {err:?}"
+        );
+        stream.cancel();
+    };
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(server_fut, client_fut);
+    })
+    .await
+    .expect("non-retryable status reconnect test completes");
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_stops_immediately_on_generation_mismatch_from_subscribe() {
+    let mut pipe = start_mock_pipe("reconnect-nonretry-sub");
+    let gen1 = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(gen1);
+    let options = StreamOptions::default().with_reconnect_policy(
+        ReconnectPolicy::new(Duration::from_millis(40), Duration::from_millis(40))
+            .with_max_attempts(Some(20)),
+    );
+
+    let server_fut = async {
+        let mut c1 = next_server(&mut pipe).await;
+        let sub1 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        let sid1 = Uuid::new_v4();
+        c1.send_resp(&subscribe_ok(&sub1, gen1, sid1)).await;
+
+        c1.send_ev(&EventEnvelope::new(
+            gen1,
+            sid1,
+            ServiceEvent::StreamEnded {
+                reason: StreamEndReason::Disconnected,
+            },
+        ))
+        .await;
+
+        let un = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        c1.send_resp(&unsubscribe_ok(&un, sid1)).await;
+
+        let st = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(st.command, ServiceCommand::Status { .. }));
+        c1.send_resp(&st.ok_response(ServiceResult::status(running_status(gen1))))
+            .await;
+
+        let sub2 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(sub2.command, ServiceCommand::SubscribeEvents(_)));
+        c1.send_resp(&sub2.error_response(ServiceError::new(
+            ServiceErrorCode::CoreGenerationMismatch,
+            "generation mismatch during resubscribe",
+        )))
+        .await;
+
+        assert!(
+            c1.read_req(Duration::from_millis(400)).await.is_none(),
+            "no further resubscribe after CoreGenerationMismatch"
+        );
+    };
+    let client_fut = async {
+        let stream = client.traffic_stream_with_options(options).await.unwrap();
+        let err = wait_stream_closed_error(&stream).await;
+        assert_eq!(
+            err.service_code(),
+            Some(ServiceErrorCode::CoreGenerationMismatch),
+            "closed error must retain CoreGenerationMismatch, got {err:?}"
+        );
+        stream.cancel();
+    };
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(server_fut, client_fut);
+    })
+    .await
+    .expect("non-retryable subscribe reconnect test completes");
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_core_ignores_transient_post_restart_status_failure() {
+    let mut pipe = start_mock_pipe("restart-transient-status");
+    let gen1 = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(gen1);
+
+    let server_task = tokio::spawn(async move {
+        let mut c1 = next_server(&mut pipe).await;
+        let restart = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(
+            restart.command,
+            ServiceCommand::RestartCore { .. }
+        ));
+        c1.send_resp(&restart.ok_response(ServiceResult::RestartCore))
+            .await;
+
+        let st = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(st.command, ServiceCommand::Status { .. }));
+        c1.send_resp(&st.error_response(ServiceError::new(
+            ServiceErrorCode::Timeout,
+            "transient status failure",
+        )))
+        .await;
+    });
+
+    let res = client.restart_core().await;
+    assert!(
+        res.is_ok(),
+        "restart_core must succeed despite transient status failure: {res:?}"
+    );
+    assert_eq!(client.core_generation(), None);
+    server_task.await.unwrap();
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_query_preserves_get_connection_error_on_retry() {
+    let mut pipe = start_mock_pipe("query-get-conn-err");
+    let mut opts = test_options(&pipe.name);
+    opts.connect_timeout = Duration::from_millis(400);
+    let client = ServiceTransport::with_options(opts).unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let mut c1 = next_server(&mut pipe).await;
+        let first = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(first.command, ServiceCommand::Status { .. }));
+        drop(c1);
+        pipe.cancel.cancel();
+        pipe.task.abort();
+    });
+
+    let err = client.status().await.unwrap_err();
+    match &err.kind {
+        ApiErrorKind::Timeout => {}
+        ApiErrorKind::Transport { detail } => {
+            assert!(
+                detail.contains("failed to open service pipe"),
+                "expected real get_connection pipe-open error, got {detail}"
+            );
+        }
+        other => panic!("expected real get_connection error, got {other:?}"),
+    }
+
+    server_task.await.unwrap();
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_json_resolves_uncached_generation_once_per_request() {
+    let mut pipe = start_mock_pipe("core-json-once-gen");
+    let gen1 = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name)).unwrap();
+    assert_eq!(client.core_generation(), None);
+
+    let server_task = tokio::spawn(async move {
+        let mut c1 = next_server(&mut pipe).await;
+        let st = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(
+            matches!(st.command, ServiceCommand::Status { .. }),
+            "uncached generation resolves via one status call, got {:?}",
+            st.command
+        );
+        c1.send_resp(&st.ok_response(ServiceResult::status(running_status(gen1))))
+            .await;
+
+        let core = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        match &core.command {
+            ServiceCommand::CoreRequest(cmd) => {
+                assert_eq!(cmd.core_generation, gen1);
+                assert_eq!(cmd.path, "/version");
+            }
+            other => panic!("expected CoreRequest, got {other:?}"),
+        }
+        c1.send_resp(&core_result(&core, 200, json!({"version": "1.19.35"})))
+            .await;
+
+        assert!(
+            c1.read_req(Duration::from_millis(250)).await.is_none(),
+            "core_json must not issue a second generation/status lookup"
+        );
+    });
+
+    let version = client.version().await.unwrap();
+    assert_eq!(version.version, "1.19.35");
+    server_task.await.unwrap();
+    client.close().await;
+}
