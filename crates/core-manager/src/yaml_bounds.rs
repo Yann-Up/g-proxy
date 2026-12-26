@@ -102,6 +102,58 @@ impl<'de, 'a> DeserializeSeed<'de> for BoundedSeed<'a> {
     }
 }
 
+struct TagSeed<'a> {
+    budget: &'a mut Budget,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for TagSeed<'a> {
+    type Value = Tag;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Tag, D::Error> {
+        deserializer.deserialize_str(TagVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct TagVisitor<'a> {
+    budget: &'a mut Budget,
+}
+
+impl<'a> TagVisitor<'a> {
+    fn make_tag<E: de::Error>(self, s: &str) -> Result<Tag, E> {
+        self.budget.add_scalar_bytes(s.len())?;
+        if s.is_empty() {
+            return Err(de::Error::custom("empty YAML tag"));
+        }
+        Ok(Tag::new(s.to_owned()))
+    }
+}
+
+impl<'de, 'a> Visitor<'de> for TagVisitor<'a> {
+    type Value = Tag;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a YAML tag string")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Tag, E> {
+        self.make_tag(v)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Tag, E> {
+        self.make_tag(v)
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Tag, E> {
+        self.budget.add_scalar_bytes(v.len())?;
+        if v.is_empty() {
+            return Err(de::Error::custom("empty YAML tag"));
+        }
+        Ok(Tag::new(v))
+    }
+}
+
 struct BoundedVisitor<'a> {
     budget: &'a mut Budget,
     depth: usize,
@@ -209,18 +261,14 @@ impl<'de, 'a> Visitor<'de> for BoundedVisitor<'a> {
     }
 
     fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Value, A::Error> {
-        let (tag_str, contents) = data.variant::<String>()?;
-        if tag_str.is_empty() {
-            return Err(de::Error::custom("empty YAML tag"));
-        }
+        let (tag, contents) = data.variant_seed(TagSeed {
+            budget: self.budget,
+        })?;
         let value = contents.newtype_variant_seed(BoundedSeed {
             budget: self.budget,
             depth: self.depth,
         })?;
-        Ok(Value::Tagged(Box::new(TaggedValue {
-            tag: Tag::new(tag_str),
-            value,
-        })))
+        Ok(Value::Tagged(Box::new(TaggedValue { tag, value })))
     }
 }
 
@@ -299,5 +347,70 @@ mod tests {
 
         let dup = "a: 1\na: 2\n";
         assert!(parse_yaml_value_bounded(dup, &ParseLimits::default()).is_err());
+    }
+
+    #[test]
+    fn tagged_null_alias_bombs_are_bounded_by_tag_bytes_independent_of_alias_count() {
+        let small = "a: &x !small-tag ~\nrefs: [*x, *x]\n";
+        let control = parse_yaml_value_bounded(small, &ParseLimits::default()).unwrap();
+        assert!(matches!(control.get("a"), Some(Value::Tagged(_))));
+        assert!(
+            matches!(control.get("refs"), Some(Value::Sequence(s)) if s.len() == 2 && s.iter().all(|v| matches!(v, Value::Tagged(_))))
+        );
+
+        let tag = format!("!{}", "T".repeat(500 * 1024));
+        for n_aliases in [2_000usize, 40_000] {
+            let refs = vec!["*x"; n_aliases].join(",");
+            let doc = format!("a: &x {tag} ~\nrefs: [{refs}]\n");
+            for scalar_limit_bytes in [10 * 1024 * 1024usize, 2 * 1024 * 1024] {
+                let limits = ParseLimits {
+                    max_normalized_bytes: scalar_limit_bytes / 2,
+                    ..ParseLimits::default()
+                };
+                let start = Instant::now();
+                let err = parse_yaml_value_bounded(&doc, &limits).unwrap_err();
+                assert_eq!(
+                    err,
+                    ParseError::NormalizedTooLarge {
+                        limit: scalar_limit_bytes
+                    },
+                    "tagged-null bomb must hit tag byte budget for n={n_aliases}"
+                );
+                assert!(start.elapsed() < Duration::from_millis(500));
+            }
+        }
+    }
+
+    #[test]
+    fn tagged_collection_and_nested_tag_bombs_and_forms_are_bounded() {
+        let nested = "outer: !outer [ !inner ~, !other [1, 2], !map {k: v} ]\n";
+        let value = parse_yaml_value_bounded(nested, &ParseLimits::default()).unwrap();
+        assert!(matches!(value.get("outer"), Some(Value::Tagged(_))));
+        let seq = value.get("outer").and_then(Value::as_sequence).unwrap();
+        assert!(matches!(seq[0], Value::Tagged(_)));
+        assert!(matches!(seq[1], Value::Tagged(_)));
+        assert!(matches!(seq[2], Value::Tagged(_)));
+
+        let tag = format!("!{}", "U".repeat(500 * 1024));
+        for anchor_body in ["[1, 2]", "{k: v}"] {
+            for n_aliases in [2_000usize, 30_000] {
+                let refs = vec!["*x"; n_aliases].join(",");
+                let doc = format!("a: &x {tag} {anchor_body}\nrefs: [{refs}]\n");
+                let limits = ParseLimits {
+                    max_normalized_bytes: 2 * 1024 * 1024,
+                    ..ParseLimits::default()
+                };
+                let start = Instant::now();
+                let err = parse_yaml_value_bounded(&doc, &limits).unwrap_err();
+                assert_eq!(
+                    err,
+                    ParseError::NormalizedTooLarge {
+                        limit: 4 * 1024 * 1024
+                    },
+                    "tagged-collection bomb {anchor_body} must hit tag byte budget for n={n_aliases}"
+                );
+                assert!(start.elapsed() < Duration::from_millis(500));
+            }
+        }
     }
 }

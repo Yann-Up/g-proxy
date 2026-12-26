@@ -159,6 +159,10 @@ impl SubscriptionDownloader {
             .connect_timeout(options.connect_timeout)
             .timeout(options.total_timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
             .user_agent(options.user_agent.clone());
         match proxy {
             Some(p) => builder.proxy(p.clone()),
@@ -302,13 +306,24 @@ impl SubscriptionDownloader {
                 });
             }
 
-            let content_encoding = response
-                .headers()
-                .get(CONTENT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let has_content_encoding = !content_encoding.trim().is_empty()
-                && !content_encoding.trim().eq_ignore_ascii_case("identity");
+            let mut has_content_encoding = false;
+            for value in response.headers().get_all(CONTENT_ENCODING).iter() {
+                match value.to_str() {
+                    Ok(s) => {
+                        if s.split(',')
+                            .map(str::trim)
+                            .any(|t| !t.is_empty() && !t.eq_ignore_ascii_case("identity"))
+                        {
+                            has_content_encoding = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        has_content_encoding = true;
+                        break;
+                    }
+                }
+            }
             if let Some(len) = response
                 .headers()
                 .get(CONTENT_LENGTH)
@@ -328,6 +343,11 @@ impl SubscriptionDownloader {
                         actual: len,
                     });
                 }
+            }
+            if has_content_encoding {
+                return Err(DownloadError::Transport {
+                    detail: "compressed Content-Encoding response is not supported when streaming decompression is disabled".to_string(),
+                });
             }
 
             let mut body = Vec::new();
