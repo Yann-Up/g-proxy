@@ -29,6 +29,7 @@ struct MockResponse {
     delay_before_response: Duration,
     stall_before_body: Duration,
     trickle: Option<(usize, Duration)>,
+    omit_content_length: bool,
 }
 
 impl MockResponse {
@@ -40,6 +41,7 @@ impl MockResponse {
             delay_before_response: Duration::ZERO,
             stall_before_body: Duration::ZERO,
             trickle: None,
+            omit_content_length: false,
         }
     }
 
@@ -60,6 +62,11 @@ impl MockResponse {
 
     fn trickle(mut self, chunk_size: usize, interval: Duration) -> Self {
         self.trickle = Some((chunk_size, interval));
+        self
+    }
+
+    fn omit_content_length(mut self) -> Self {
+        self.omit_content_length = true;
         self
     }
 }
@@ -161,7 +168,7 @@ where
                 for (k, v) in &resp.headers {
                     head.push_str(&format!("{k}: {v}\r\n"));
                 }
-                if !has_cl {
+                if !has_cl && !resp.omit_content_length {
                     head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
                 }
                 head.push_str("Connection: close\r\n\r\n");
@@ -228,6 +235,32 @@ fn local_opts() -> DownloadOptions {
     DownloadOptions {
         allow_private_addresses: true,
         ..DownloadOptions::default()
+    }
+}
+
+async fn compress_for_test(encoding: &str, data: &[u8]) -> Vec<u8> {
+    use async_compression::tokio::write::{BrotliEncoder, GzipEncoder, ZstdEncoder};
+
+    match encoding {
+        "gzip" => {
+            let mut enc = GzipEncoder::new(Vec::new());
+            enc.write_all(data).await.unwrap();
+            enc.shutdown().await.unwrap();
+            enc.into_inner()
+        }
+        "br" => {
+            let mut enc = BrotliEncoder::new(Vec::new());
+            enc.write_all(data).await.unwrap();
+            enc.shutdown().await.unwrap();
+            enc.into_inner()
+        }
+        "zstd" => {
+            let mut enc = ZstdEncoder::new(Vec::new());
+            enc.write_all(data).await.unwrap();
+            enc.shutdown().await.unwrap();
+            enc.into_inner()
+        }
+        _ => unreachable!("unsupported test encoding {encoding}"),
     }
 }
 
@@ -704,7 +737,12 @@ async fn encoded_contract_and_plain_and_default_5mib_size_limits() {
 
     let five_mib_plus_one = vec![b'b'; 5 * 1024 * 1024 + 1];
     let server = start_server(move |target| match target {
-        "/gzip" => MockResponse::new(200, gz_body.clone()).header("Content-Encoding", "gzip"),
+        "/gzip" => MockResponse::new(200, gz_body.clone())
+            .header("Content-Encoding", "gzip")
+            .header(
+                "Subscription-UserInfo",
+                "upload=11; download=22; total=33; expire=0",
+            ),
         "/identity" => {
             MockResponse::new(200, SAMPLE_YAML.as_bytes()).header("Content-Encoding", "identity")
         }
@@ -724,8 +762,12 @@ async fn encoded_contract_and_plain_and_default_5mib_size_limits() {
         .await
         .unwrap_err();
     assert!(
-        matches!(gz_err, DownloadError::Transport { ref detail } if detail.contains("Content-Encoding")),
-        "small non-identity compressed response must be explicitly rejected, got {gz_err:?}"
+        matches!(
+            gz_err,
+            DownloadError::BodyTooLarge { limit, actual }
+                if limit == 1024 * 1024 && actual > 1024 * 1024 && actual <= 1024 * 1024 + 16 * 1024
+        ),
+        "decoded gzip body over limit must abort at decompressed size cap, got {gz_err:?}"
     );
 
     let identity_ok = small_limit_dl
@@ -744,6 +786,18 @@ async fn encoded_contract_and_plain_and_default_5mib_size_limits() {
     ));
 
     let default_dl = SubscriptionDownloader::new(local_opts()).unwrap();
+    let gz_ok = default_dl
+        .download(&format!("{}/gzip", server.base_url))
+        .await
+        .expect("4 MiB gzip body within default 5 MiB limit must succeed");
+    assert_eq!(gz_ok.body(), &uncompressed[..]);
+    let gz_userinfo = gz_ok
+        .metadata
+        .userinfo
+        .expect("raw response headers stay observable");
+    assert_eq!(gz_userinfo.upload, 11);
+    assert_eq!(gz_userinfo.total, 33);
+
     let default_err = default_dl
         .download(&format!("{}/five-mib", server.base_url))
         .await
@@ -752,6 +806,13 @@ async fn encoded_contract_and_plain_and_default_5mib_size_limits() {
         default_err,
         DownloadError::BodyTooLarge { limit, .. } if limit == 5 * 1024 * 1024
     ));
+
+    let records = server.records.lock().unwrap();
+    assert!(records.iter().all(|r| {
+        r.headers
+            .get("accept-encoding")
+            .is_some_and(|v| v.contains("gzip") && v.contains("br") && v.contains("zstd"))
+    }));
 }
 
 #[tokio::test]
@@ -1246,68 +1307,237 @@ async fn real_gzip_br_zstd_declared_oversize_stalled_body_fail_fast_and_zero_fal
 }
 
 #[tokio::test]
-async fn small_real_compressed_responses_rejected_before_body_and_never_reach_yaml() {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(SAMPLE_YAML.as_bytes()).unwrap();
-    let gz_body = encoder.finish().unwrap();
-    assert!(gz_body.len() < SAMPLE_YAML.len());
+async fn valid_gzip_br_and_zstd_subscriptions_decode_and_import() {
+    let sample = SAMPLE_YAML.as_bytes();
+    let gz_body = compress_for_test("gzip", sample).await;
+    let br_body = compress_for_test("br", sample).await;
+    let zstd_body = compress_for_test("zstd", sample).await;
+    assert!(gz_body.len() < sample.len());
+    assert!(br_body.len() < sample.len());
+    assert!(zstd_body.len() < sample.len());
 
-    let server = start_server(move |target| {
-        let (enc, body): (&str, Vec<u8>) = match target {
-            "/gzip" => ("gzip", gz_body.clone()),
-            "/br" => ("br", b"brotli-bytes".to_vec()),
-            _ => ("zstd", b"zstd-frame-bytes".to_vec()),
-        };
-        MockResponse::new(200, body)
-            .header("Content-Encoding", enc)
-            .stall_body(Duration::from_secs(3))
+    let server = start_server(move |target| match target {
+        "/gzip" => MockResponse::new(200, gz_body.clone()).header("Content-Encoding", "gzip"),
+        "/GZIP-MIXED-CASE" => {
+            MockResponse::new(200, gz_body.clone()).header("Content-Encoding", "GZIP")
+        }
+        "/br" => MockResponse::new(200, br_body.clone()).header("Content-Encoding", "br"),
+        "/zstd" => MockResponse::new(200, zstd_body.clone()).header("Content-Encoding", "zstd"),
+        "/redirect-gzip" => MockResponse::new(302, Vec::new()).header("Location", "/gzip"),
+        _ => MockResponse::new(404, Vec::new()),
     })
     .await;
 
-    let dl = SubscriptionDownloader::new(DownloadOptions {
-        max_body_bytes: 1024 * 1024,
-        total_timeout: Duration::from_secs(6),
-        ..local_opts()
-    })
-    .unwrap();
-
-    for path in ["/gzip", "/br", "/zstd"] {
+    let dl = SubscriptionDownloader::new(local_opts()).unwrap();
+    for path in [
+        "/gzip",
+        "/GZIP-MIXED-CASE",
+        "/br",
+        "/zstd",
+        "/redirect-gzip",
+    ] {
         let url = format!("{}{path}", server.base_url);
-        let start = Instant::now();
-        let err = dl.download(&url).await.unwrap_err();
-        assert!(
-            matches!(err, DownloadError::Transport { ref detail } if detail.contains("Content-Encoding")),
-            "{path} expected explicit encoding rejection, got {err:?}"
-        );
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let downloaded = dl
+            .download(&url)
+            .await
+            .unwrap_or_else(|e| panic!("{path} compressed download failed: {e:?}"));
+        assert_eq!(downloaded.status, 200);
+        assert_eq!(downloaded.body(), sample, "{path} body mismatch");
     }
 
     let dir = tempfile::tempdir().unwrap();
     let service = ProfileService::new(ProfileStore::new(dir.path()), dl);
-    let err = service
-        .refresh_remote(
-            &RemoteFetchRequest {
-                profile_id: None,
-                name_hint: "compressed",
-                url: &format!("{}/gzip", server.base_url),
-            },
-            None,
-        )
+    for path in ["/gzip", "/br", "/zstd"] {
+        let outcome = service
+            .refresh_remote(
+                &RemoteFetchRequest {
+                    profile_id: None,
+                    name_hint: "compressed",
+                    url: &format!("{}{path}", server.base_url),
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{path} refresh_remote failed: {e:?}"));
+        assert_eq!(outcome.format, SourceFormat::MihomoYaml);
+        assert_eq!(outcome.imported_count, 1, "{path} should import one node");
+        assert_eq!(outcome.skipped_count(), 0);
+    }
+
+    let records = server.records.lock().unwrap();
+    assert!(records.len() >= 5);
+    assert!(records.iter().all(|r| {
+        r.headers
+            .get("accept-encoding")
+            .is_some_and(|v| v.contains("gzip") && v.contains("br") && v.contains("zstd"))
+    }));
+}
+
+#[tokio::test]
+async fn compressed_stalled_body_hits_total_timeout() {
+    let gz_body = compress_for_test("gzip", SAMPLE_YAML.as_bytes()).await;
+    let server = start_server(move |_| {
+        MockResponse::new(200, gz_body.clone())
+            .header("Content-Encoding", "gzip")
+            .stall_body(Duration::from_secs(4))
+    })
+    .await;
+
+    let dl = SubscriptionDownloader::new(DownloadOptions {
+        total_timeout: Duration::from_millis(300),
+        ..local_opts()
+    })
+    .unwrap();
+    let start = Instant::now();
+    let err = dl
+        .download(&format!("{}/gzip", server.base_url))
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            err,
-            SubscriptionError::Download(DownloadError::Transport { .. })
-        ),
-        "compressed bytes must fail at download stage before YAML parse, got {err:?}"
+        err.is_timeout(),
+        "expected total timeout on stalled body, got {err:?}"
     );
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn decompression_bombs_and_raw_stream_caps_abort_immediately_with_zero_fallback() {
+    const MAX_BODY: u64 = 16 * 1024;
+    let raw_cap = 2 * MAX_BODY;
+    let bomb_input = vec![b'a'; 2 * 1024 * 1024];
+    let gz_bomb = compress_for_test("gzip", &bomb_input).await;
+    let br_bomb = compress_for_test("br", &bomb_input).await;
+    let zstd_bomb = compress_for_test("zstd", &bomb_input).await;
+    assert!(gz_bomb.len() < raw_cap as usize);
+
+    let extra_field: Vec<u8> = (0..15_000).flat_map(|_| *b"XiAA").collect();
+    let tiny_gz = compress_for_test("gzip", b"ok").await;
+    let mut header_bloated_gz = Vec::new();
+    header_bloated_gz.extend_from_slice(&[0x1f, 0x8b, 8, 0x04, 0, 0, 0, 0, 0, 255]);
+    header_bloated_gz.extend_from_slice(&(60_000u16).to_le_bytes());
+    header_bloated_gz.extend_from_slice(&extra_field);
+    header_bloated_gz.extend_from_slice(&tiny_gz[10..]);
+    assert!(header_bloated_gz.len() as u64 > raw_cap);
+
+    let identity_big = vec![b'z'; (raw_cap + 8192) as usize];
+
+    let origin = start_server(move |target| match target {
+        "/gzip-bomb" => MockResponse::new(200, gz_bomb.clone()).header("Content-Encoding", "gzip"),
+        "/br-bomb" => MockResponse::new(200, br_bomb.clone()).header("Content-Encoding", "br"),
+        "/zstd-bomb" => {
+            MockResponse::new(200, zstd_bomb.clone()).header("Content-Encoding", "zstd")
+        }
+        "/raw-over-2x" => MockResponse::new(200, header_bloated_gz.clone())
+            .header("Content-Encoding", "gzip")
+            .omit_content_length(),
+        "/identity-over" => MockResponse::new(200, identity_big.clone())
+            .header("Content-Encoding", "identity")
+            .omit_content_length(),
+        _ => MockResponse::new(404, Vec::new()),
+    })
+    .await;
+    let proxy_sink = start_server(|_| MockResponse::new(200, SAMPLE_YAML.as_bytes())).await;
+
+    let opts = DownloadOptions {
+        max_body_bytes: MAX_BODY,
+        total_timeout: Duration::from_secs(5),
+        ..local_opts()
+    };
+    let direct = SubscriptionDownloader::new(opts.clone()).unwrap();
+    let fallback = SubscriptionDownloader::via_local_proxy(opts, proxy_sink.port).unwrap();
+
+    for path in ["/gzip-bomb", "/br-bomb", "/zstd-bomb"] {
+        let err = direct
+            .download_with_fallback(&format!("{}{path}", origin.base_url), Some(&fallback), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DownloadError::BodyTooLarge { limit, actual }
+                    if limit == MAX_BODY && actual > MAX_BODY && actual <= MAX_BODY + 16 * 1024
+            ),
+            "{path} expected decoded bomb cap, got {err:?}"
+        );
+    }
+
+    for (path, expected_limit) in [("/raw-over-2x", raw_cap), ("/identity-over", MAX_BODY)] {
+        let start = Instant::now();
+        let err = direct
+            .download_with_fallback(&format!("{}{path}", origin.base_url), Some(&fallback), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DownloadError::BodyTooLarge { limit, actual }
+                    if limit == expected_limit && actual > expected_limit
+            ),
+            "{path} expected raw streaming cap {expected_limit}, got {err:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
     assert!(
-        !dir.path().join("profiles").exists()
-            || fs::read_dir(dir.path().join("profiles"))
-                .unwrap()
-                .next()
-                .is_none()
+        proxy_sink.records.lock().unwrap().is_empty(),
+        "bomb / size cap failures must never reach fallback proxy"
+    );
+    assert_eq!(origin.records.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn unsupported_encodings_are_dedicated_nonretryable_and_never_reach_fallback() {
+    let origin = start_server(|target| {
+        let enc = match target {
+            "/deflate" => "deflate",
+            "/x-gzip" => "x-gzip",
+            "/compress" => "compress",
+            _ => "gzip, br",
+        };
+        MockResponse::new(200, SAMPLE_YAML.as_bytes())
+            .header("Content-Encoding", enc)
+            .stall_body(Duration::from_secs(3))
+    })
+    .await;
+    let proxy_sink = start_server(|_| MockResponse::new(200, SAMPLE_YAML.as_bytes())).await;
+
+    let opts = DownloadOptions {
+        max_body_bytes: 1024 * 1024,
+        total_timeout: Duration::from_secs(6),
+        ..local_opts()
+    };
+    let direct = SubscriptionDownloader::new(opts.clone()).unwrap();
+    let fallback = SubscriptionDownloader::via_local_proxy(opts, proxy_sink.port).unwrap();
+
+    for (path, expected_label) in [
+        ("/deflate", "deflate"),
+        ("/x-gzip", "x-gzip"),
+        ("/compress", "compress"),
+        ("/stacked", "gzip"),
+    ] {
+        let start = Instant::now();
+        let err = direct
+            .download_with_fallback(&format!("{}{path}", origin.base_url), Some(&fallback), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DownloadError::UnsupportedEncoding { ref encoding } if encoding.contains(expected_label)),
+            "{path} expected UnsupportedEncoding, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{path} must reject unsupported encoding before waiting on body"
+        );
+    }
+
+    assert!(
+        proxy_sink.records.lock().unwrap().is_empty(),
+        "unsupported encoding must never trigger proxy fallback"
+    );
+    assert_eq!(
+        origin.records.lock().unwrap().len(),
+        4,
+        "unsupported encoding must not retry origin or fallback"
     );
 }
 

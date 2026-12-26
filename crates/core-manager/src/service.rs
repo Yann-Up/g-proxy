@@ -237,6 +237,7 @@ fn download_error_kind(err: &DownloadError) -> &'static str {
         DownloadError::TooManyRedirects { .. } => "too_many_redirects",
         DownloadError::Redirect { .. } => "redirect",
         DownloadError::BodyTooLarge { .. } => "body_too_large",
+        DownloadError::UnsupportedEncoding { .. } => "unsupported_encoding",
         DownloadError::Cancelled => "cancelled",
         DownloadError::Transport { .. } => "transport",
     }
