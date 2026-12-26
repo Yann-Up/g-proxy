@@ -134,13 +134,17 @@ struct StreamRoute {
     invalid_frames: Arc<AtomicU64>,
 }
 
+struct RouteTable {
+    streams: HashMap<Uuid, StreamRoute>,
+    unmatched: VecDeque<EventEnvelope>,
+}
+
 struct Connection {
     writer: AsyncMutex<PipeWriter>,
     cancel: CancellationToken,
     closed: AtomicBool,
     pending: Mutex<HashMap<Uuid, PendingEntry>>,
-    streams: Mutex<HashMap<Uuid, StreamRoute>>,
-    unmatched: Mutex<VecDeque<EventEnvelope>>,
+    routes: Mutex<RouteTable>,
     max_pending: usize,
 }
 
@@ -158,17 +162,11 @@ impl Connection {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.unmatched
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        let routes: Vec<StreamRoute> = self
-            .streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, r)| r)
-            .collect();
+        let routes: Vec<StreamRoute> = {
+            let mut table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            table.unmatched.clear();
+            table.streams.drain().map(|(_, r)| r).collect()
+        };
         for route in routes {
             let _ = route.tx.try_send(ServiceEvent::StreamEnded {
                 reason: StreamEndReason::Disconnected,
@@ -193,61 +191,42 @@ impl Connection {
     }
 
     fn dispatch_event(&self, env: EventEnvelope) {
-        {
-            let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(route) = streams.get(&env.stream_id) {
-                push_route_event(route, env);
-                return;
-            }
+        let mut table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(route) = table.streams.get(&env.stream_id) {
+            push_route_event(route, env);
+            return;
         }
-        let mut unmatched = self.unmatched.lock().unwrap_or_else(|e| e.into_inner());
-        if unmatched.len() >= MAX_UNMATCHED_EVENTS {
-            unmatched.pop_front();
+        if table.unmatched.len() >= MAX_UNMATCHED_EVENTS {
+            table.unmatched.pop_front();
         }
-        unmatched.push_back(env);
+        table.unmatched.push_back(env);
     }
 
     fn add_route(&self, stream_id: Uuid, route: StreamRoute) {
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(stream_id, route);
-        let buffered: Vec<EventEnvelope> = {
-            let mut unmatched = self.unmatched.lock().unwrap_or_else(|e| e.into_inner());
-            let mut matched = Vec::new();
-            unmatched.retain(|ev| {
-                if ev.stream_id == stream_id {
-                    matched.push(ev.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            matched
-        };
-        if !buffered.is_empty() {
-            let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(route) = streams.get(&stream_id) {
-                for ev in buffered {
-                    push_route_event(route, ev);
-                }
+        let mut table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buffered = Vec::new();
+        table.unmatched.retain(|ev| {
+            if ev.stream_id == stream_id {
+                buffered.push(ev.clone());
+                false
+            } else {
+                true
+            }
+        });
+        table.streams.insert(stream_id, route);
+        if let Some(route) = table.streams.get(&stream_id) {
+            for ev in buffered {
+                push_route_event(route, ev);
             }
         }
     }
 
     fn remove_route(&self, stream_id: Uuid) {
-        if let Some(route) = self
-            .streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&stream_id)
-        {
+        let mut table = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(route) = table.streams.remove(&stream_id) {
             route.tx.close();
         }
-        self.unmatched
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|ev| ev.stream_id != stream_id);
+        table.unmatched.retain(|ev| ev.stream_id != stream_id);
     }
 }
 
@@ -530,8 +509,10 @@ impl ServiceTransport {
             cancel: CancellationToken::new(),
             closed: AtomicBool::new(false),
             pending: Mutex::new(HashMap::new()),
-            streams: Mutex::new(HashMap::new()),
-            unmatched: Mutex::new(VecDeque::new()),
+            routes: Mutex::new(RouteTable {
+                streams: HashMap::new(),
+                unmatched: VecDeque::new(),
+            }),
             max_pending: self.inner.options.max_pending_requests,
         });
         let reader_conn = conn.clone();
@@ -563,7 +544,12 @@ impl ServiceTransport {
         }
     }
 
-    fn map_service_error(&self, err: ServiceError, generation: Option<Uuid>) -> ApiError {
+    fn map_service_error(
+        &self,
+        err: ServiceError,
+        generation: Option<Uuid>,
+        request: Option<&ServiceCommand>,
+    ) -> ApiError {
         let code = err.code;
         let current_cache = self.core_generation();
         let status_gen = err.status.as_ref().and_then(|s| s.core_generation);
@@ -584,7 +570,7 @@ impl ServiceTransport {
             ApiError::new(ApiErrorKind::Timeout)
         } else if code == ServiceErrorCode::FrameTooLarge {
             ApiError::new(ApiErrorKind::ResponseTooLarge {
-                limit: service_ipc::MAX_NORMAL_FRAME_BYTES,
+                limit: frame_too_large_limit(&err, request),
             })
         } else {
             ApiError::new(ApiErrorKind::Service {
@@ -720,9 +706,11 @@ impl ServiceTransport {
                 Ok(env) => {
                     return env
                         .into_result()
-                        .map_err(|e| self.map_service_error(e, None));
+                        .map_err(|e| self.map_service_error(e, None, Some(&command)));
                 }
-                Err(RtError::Service(e)) => return Err(self.map_service_error(e, None)),
+                Err(RtError::Service(e)) => {
+                    return Err(self.map_service_error(e, None, Some(&command)));
+                }
                 Err(RtError::Api(e)) => return Err(self.tag(e, None)),
                 Err(RtError::Timeout) => {
                     last_timeout = true;
@@ -835,7 +823,7 @@ impl ServiceTransport {
             cmd.operation_id = Uuid::new_v4();
         }
         let validated = service_ipc::validate_core_request(&cmd)
-            .map_err(|e| self.map_service_error(e, Some(cmd.core_generation)))?;
+            .map_err(|e| self.map_service_error(e, Some(cmd.core_generation), None))?;
         cmd.path = validated.path;
         cmd.query = validated.query;
         cmd.body = validated.body;
@@ -965,7 +953,7 @@ impl ServiceTransport {
                     Err(err) => {
                         if err.code == ServiceErrorCode::StaleOperation && is_journaled {
                             if stale_retries >= MAX_STALE_OP_RETRIES {
-                                return Err(self.map_service_error(err, None));
+                                return Err(self.map_service_error(err, None, Some(&command)));
                             }
                             stale_retries += 1;
                             if let Some(st) = &err.status {
@@ -990,10 +978,12 @@ impl ServiceTransport {
                             explicit_seq = None;
                             continue;
                         }
-                        return Err(self.map_service_error(err, None));
+                        return Err(self.map_service_error(err, None, Some(&command)));
                     }
                 },
-                Err(RtError::Service(e)) => return Err(self.map_service_error(e, None)),
+                Err(RtError::Service(e)) => {
+                    return Err(self.map_service_error(e, None, Some(&command)));
+                }
                 Err(RtError::Api(e)) => return Err(self.tag(e, None)),
                 Err(RtError::Timeout | RtError::Disconnected | RtError::Protocol) => {
                     if conn.is_closed() {
@@ -1077,34 +1067,36 @@ impl ServiceTransport {
                 .max(Duration::from_millis(10));
 
             let query = ServiceCommand::OperationStatus { operation_id };
-            let fetched: Result<OperationStatusReport, ApiError> =
-                match self.get_connection(broken.as_ref()).await {
-                    Ok(conn) => match self
-                        .roundtrip_on_conn(&conn, &query, attempt_timeout, None)
-                        .await
-                    {
-                        Ok(env) => match env.into_result() {
-                            Ok(ServiceResult::OperationStatus(report)) => Ok(report),
-                            Ok(_) => Err(self.invalid_response(
-                                "expected operation_status result during reconciliation",
-                                None,
-                            )),
-                            Err(e) => Err(self.map_service_error(e, None)),
-                        },
-                        Err(RtError::Timeout) => Err(ApiError::new(ApiErrorKind::Timeout)),
-                        Err(RtError::Disconnected | RtError::Protocol) => {
-                            conn.close();
-                            broken = Some(conn);
-                            Err(ApiError::new(ApiErrorKind::Transport {
-                                detail: "disconnected during operation_status reconciliation"
-                                    .to_string(),
-                            }))
-                        }
-                        Err(RtError::Service(e)) => Err(self.map_service_error(e, None)),
-                        Err(RtError::Api(e)) => Err(e),
+            let fetched: Result<OperationStatusReport, ApiError> = match self
+                .get_connection(broken.as_ref())
+                .await
+            {
+                Ok(conn) => match self
+                    .roundtrip_on_conn(&conn, &query, attempt_timeout, None)
+                    .await
+                {
+                    Ok(env) => match env.into_result() {
+                        Ok(ServiceResult::OperationStatus(report)) => Ok(report),
+                        Ok(_) => Err(self.invalid_response(
+                            "expected operation_status result during reconciliation",
+                            None,
+                        )),
+                        Err(e) => Err(self.map_service_error(e, None, Some(&query))),
                     },
-                    Err(e) => Err(e),
-                };
+                    Err(RtError::Timeout) => Err(ApiError::new(ApiErrorKind::Timeout)),
+                    Err(RtError::Disconnected | RtError::Protocol) => {
+                        conn.close();
+                        broken = Some(conn);
+                        Err(ApiError::new(ApiErrorKind::Transport {
+                            detail: "disconnected during operation_status reconciliation"
+                                .to_string(),
+                        }))
+                    }
+                    Err(RtError::Service(e)) => Err(self.map_service_error(e, None, Some(&query))),
+                    Err(RtError::Api(e)) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
 
             match fetched {
                 Ok(report) => {
@@ -1159,7 +1151,7 @@ impl ServiceTransport {
             }
             OperationState::Failed | OperationState::Rejected | OperationState::RolledBack => {
                 let err = match report.error {
-                    Some(se) => self.map_service_error(se, None),
+                    Some(se) => self.map_service_error(se, None, None),
                     None => ApiError::new(ApiErrorKind::Service {
                         code: ServiceErrorCode::Internal,
                         message: format!("operation ended in {:?} state", report.state),
@@ -1189,7 +1181,7 @@ impl ServiceTransport {
             cmd.operation_id = Uuid::new_v4();
         }
         cmd.validate()
-            .map_err(|e| self.map_service_error(e, None))?;
+            .map_err(|e| self.map_service_error(e, None, None))?;
         let res = self
             .execute_tracked(
                 ServiceCommand::StartCore(cmd),
@@ -1217,7 +1209,7 @@ impl ServiceTransport {
         }
         let expected_gen = Some(cmd.expected_core_generation);
         cmd.validate()
-            .map_err(|e| self.map_service_error(e, expected_gen))?;
+            .map_err(|e| self.map_service_error(e, expected_gen, None))?;
         let res = self
             .execute_tracked(
                 ServiceCommand::ApplyConfig(cmd),
@@ -1290,7 +1282,7 @@ impl ServiceTransport {
             max_lines,
         };
         cmd.validate()
-            .map_err(|e| self.map_service_error(e, Some(core_generation)))?;
+            .map_err(|e| self.map_service_error(e, Some(core_generation), None))?;
         let res = self
             .execute_query(
                 ServiceCommand::GetLogTail(cmd),
@@ -1476,14 +1468,15 @@ impl ServiceTransport {
                 streams: vec![EventStreamSpec { kind, level }],
             };
             cmd.validate()
-                .map_err(|e| self.map_service_error(e, Some(core_generation)))?;
+                .map_err(|e| self.map_service_error(e, Some(core_generation), None))?;
             let sub_op_id = cmd.operation_id;
+            let service_cmd = ServiceCommand::SubscribeEvents(cmd);
             let timeout_err =
                 || self.tag(ApiError::new(ApiErrorKind::Timeout), Some(core_generation));
             let round = self
                 .roundtrip_on_conn(
                     &conn,
-                    &ServiceCommand::SubscribeEvents(cmd),
+                    &service_cmd,
                     self.inner.options.request_timeout,
                     None,
                 )
@@ -1539,16 +1532,26 @@ impl ServiceTransport {
                             if attempt == 0 {
                                 SubStep::Retry(if conn.is_closed() { Some(conn) } else { None })
                             } else {
-                                SubStep::Done(Err(self.map_service_error(e, Some(core_generation))))
+                                SubStep::Done(Err(self.map_service_error(
+                                    e,
+                                    Some(core_generation),
+                                    Some(&service_cmd),
+                                )))
                             }
                         } else {
-                            SubStep::Done(Err(self.map_service_error(e, Some(core_generation))))
+                            SubStep::Done(Err(self.map_service_error(
+                                e,
+                                Some(core_generation),
+                                Some(&service_cmd),
+                            )))
                         }
                     }
                 },
-                Err(RtError::Service(e)) => {
-                    SubStep::Done(Err(self.map_service_error(e, Some(core_generation))))
-                }
+                Err(RtError::Service(e)) => SubStep::Done(Err(self.map_service_error(
+                    e,
+                    Some(core_generation),
+                    Some(&service_cmd),
+                ))),
                 Err(RtError::Api(e)) => SubStep::Done(Err(self.tag(e, Some(core_generation)))),
                 Err(RtError::Timeout) => {
                     if conn.is_closed() {
@@ -1914,6 +1917,20 @@ fn is_retryable_pipe_open(err: &std::io::Error) -> bool {
     ) || err.raw_os_error() == Some(ERROR_PIPE_BUSY)
 }
 
+fn frame_too_large_limit(err: &ServiceError, request: Option<&ServiceCommand>) -> usize {
+    if let Some((_, tail)) = err.message.split_once(" exceeds ")
+        && let Some(limit_str) = tail.strip_suffix(" byte limit")
+        && let Ok(limit) = limit_str.trim().parse::<usize>()
+        && limit > 0
+    {
+        return limit;
+    }
+    match request {
+        Some(cmd) => service_ipc::request_max_frame_bytes(cmd),
+        None => service_ipc::MAX_RESPONSE_FRAME_BYTES,
+    }
+}
+
 fn frame_error_to_api(err: &service_ipc::FrameError) -> ApiError {
     match err {
         service_ipc::FrameError::FrameTooLarge { limit, .. } => {
@@ -2022,6 +2039,7 @@ fn is_non_retryable_stream_reconnect_error(err: &ApiError) -> bool {
         err.service_code(),
         Some(
             ServiceErrorCode::InvalidRequest
+                | ServiceErrorCode::InvalidStream
                 | ServiceErrorCode::RouteDenied
                 | ServiceErrorCode::MethodDenied
                 | ServiceErrorCode::CoreGenerationMismatch
@@ -2339,6 +2357,7 @@ mod tests {
     fn non_retryable_stream_reconnect_classifier_covers_permission_and_protocol_errors() {
         for code in [
             ServiceErrorCode::InvalidRequest,
+            ServiceErrorCode::InvalidStream,
             ServiceErrorCode::RouteDenied,
             ServiceErrorCode::MethodDenied,
             ServiceErrorCode::CoreGenerationMismatch,
@@ -2368,5 +2387,115 @@ mod tests {
         assert!(!is_non_retryable_stream_reconnect_error(&ApiError::new(
             ApiErrorKind::Timeout
         )));
+    }
+
+    #[test]
+    fn frame_too_large_limit_uses_reported_or_context_limit() {
+        let reported = service_ipc::FrameError::FrameTooLarge {
+            size: service_ipc::MAX_CONFIG_FRAME_BYTES + 1,
+            limit: service_ipc::MAX_CONFIG_FRAME_BYTES,
+        };
+        let msg_err = ServiceError::new(ServiceErrorCode::FrameTooLarge, reported.to_string());
+        assert_eq!(
+            frame_too_large_limit(&msg_err, None),
+            service_ipc::MAX_CONFIG_FRAME_BYTES
+        );
+
+        let apply_cmd = ServiceCommand::ApplyConfig(service_ipc::ApplyConfigCommand {
+            operation_id: Uuid::new_v4(),
+            op_seq: 1,
+            expected_core_generation: Uuid::new_v4(),
+            semantic_yaml: "proxies: []\n".to_string(),
+            profile_id: None,
+            source_revision: None,
+            settings_revision: 1,
+            core_settings_snapshot: service_ipc::CoreSettingsSnapshot::default(),
+        });
+        let bare = ServiceError::new(ServiceErrorCode::FrameTooLarge, "frame too large");
+        assert_eq!(
+            frame_too_large_limit(&bare, Some(&apply_cmd)),
+            service_ipc::MAX_CONFIG_FRAME_BYTES
+        );
+
+        let status_cmd = ServiceCommand::Status { operation_id: None };
+        assert_eq!(
+            frame_too_large_limit(&bare, Some(&status_cmd)),
+            service_ipc::MAX_NORMAL_FRAME_BYTES
+        );
+        assert_eq!(
+            frame_too_large_limit(&bare, None),
+            service_ipc::MAX_RESPONSE_FRAME_BYTES
+        );
+    }
+
+    #[test]
+    fn add_route_flush_is_atomic_with_concurrent_dispatch_order() {
+        const TRIALS: usize = 2000;
+        const WARM: usize = 24;
+        const TOTAL: usize = 56;
+
+        for trial in 0..TRIALS {
+            let (writer_io, _peer_io) = tokio::io::duplex(64);
+            let conn = Connection {
+                writer: AsyncMutex::new(Box::new(writer_io) as PipeWriter),
+                cancel: CancellationToken::new(),
+                closed: AtomicBool::new(false),
+                pending: Mutex::new(HashMap::new()),
+                routes: Mutex::new(RouteTable {
+                    streams: HashMap::new(),
+                    unmatched: VecDeque::new(),
+                }),
+                max_pending: 16,
+            };
+            let stream_id = Uuid::new_v4();
+            let (route_tx, route_rx) = new_route_channel(EventStreamKind::Logs);
+            let route = StreamRoute {
+                core_generation: Uuid::new_v4(),
+                kind: EventStreamKind::Logs,
+                tx: route_tx,
+                rx: route_rx.clone(),
+                dropped: Arc::new(AtomicU64::new(0)),
+                invalid_frames: Arc::new(AtomicU64::new(0)),
+            };
+            let core_gen = route.core_generation;
+            let barrier = std::sync::Barrier::new(2);
+            let send_log = |seq: usize| {
+                conn.dispatch_event(EventEnvelope::new(
+                    core_gen,
+                    stream_id,
+                    ServiceEvent::Log {
+                        level: service_ipc::LogLevel::Info,
+                        payload: seq.to_string(),
+                    },
+                ));
+            };
+
+            std::thread::scope(|s| {
+                let barrier_ref = &barrier;
+                s.spawn(move || {
+                    for seq in 0..WARM {
+                        send_log(seq);
+                    }
+                    barrier_ref.wait();
+                    for seq in WARM..TOTAL {
+                        std::thread::yield_now();
+                        send_log(seq);
+                    }
+                });
+                barrier.wait();
+                conn.add_route(stream_id, route);
+            });
+
+            let mut got = Vec::new();
+            while let Ok(ev) = route_rx.try_recv() {
+                if let ServiceEvent::Log { payload, .. } = ev
+                    && let Ok(seq) = payload.parse::<usize>()
+                {
+                    got.push(seq);
+                }
+            }
+            let expected: Vec<usize> = (0..TOTAL).collect();
+            assert_eq!(got, expected, "FIFO order broken on trial {trial}");
+        }
     }
 }

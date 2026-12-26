@@ -2897,3 +2897,253 @@ async fn core_json_resolves_uncached_generation_once_per_request() {
     server_task.await.unwrap();
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn immediate_events_after_subscribe_response_are_routed_before_close() {
+    const ROUNDS: u32 = 64;
+    let mut pipe = start_mock_pipe("immediate-first-frame");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::connect_with_options(test_options(&pipe.name))
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let server_task = tokio::spawn(async move {
+        let mut conn = next_server(&mut pipe).await;
+        for round in 0..ROUNDS {
+            let sub = conn.read_req_or_panic(Duration::from_secs(3)).await;
+            assert!(matches!(sub.command, ServiceCommand::SubscribeEvents(_)));
+            let sid = Uuid::new_v4();
+            let resp = sub.ok_response(ServiceResult::SubscribeEvents(SubscribeEventsResult {
+                core_generation: core_gen,
+                streams: vec![SubscribedStream {
+                    stream_id: sid,
+                    kind: EventStreamKind::Logs,
+                    level: Some(service_ipc::LogLevel::Info),
+                }],
+            }));
+            let ev_log = EventEnvelope::new(
+                core_gen,
+                sid,
+                ServiceEvent::Log {
+                    level: service_ipc::LogLevel::Info,
+                    payload: format!("round-{round}-immediate"),
+                },
+            );
+            let ev_end = EventEnvelope::new(
+                core_gen,
+                sid,
+                ServiceEvent::StreamEnded {
+                    reason: StreamEndReason::CoreStopped,
+                },
+            );
+            let mut burst = service_ipc::encode_response_frame(&resp).unwrap();
+            burst.extend_from_slice(&service_ipc::encode_event_frame(&ev_log).unwrap());
+            burst.extend_from_slice(&service_ipc::encode_event_frame(&ev_end).unwrap());
+            conn.send_raw(&burst).await;
+        }
+        assert!(
+            conn.read_req(Duration::from_millis(200)).await.is_none(),
+            "CoreStopped stream close must not trigger reconnect or extra requests"
+        );
+    });
+
+    for round in 0..ROUNDS {
+        let stream = client.logs_stream(LogLevel::Info).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.recv())
+            .await
+            .expect("first immediate log must arrive")
+            .expect("log channel yields first event");
+        assert_eq!(first.payload.log_type, "info");
+        assert_eq!(first.payload.payload, format!("round-{round}-immediate"));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut rx = stream.watch_status();
+            loop {
+                if matches!(
+                    *rx.borrow_and_update(),
+                    core_api::StreamStatus::Closed { .. }
+                ) {
+                    break;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("stream reaches Closed after StreamEnded");
+
+        assert_eq!(stream.dropped_count(), 0);
+        assert_eq!(stream.invalid_frame_count(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), stream.recv())
+                .await
+                .expect("stream output closes")
+                .is_none(),
+            "no duplicate delivery after first log"
+        );
+    }
+
+    server_task.await.unwrap();
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frame_too_large_maps_actual_server_and_context_limits() {
+    let mut pipe = start_mock_pipe("frame-too-large-limit");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::connect_with_options(test_options(&pipe.name))
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let server_task = tokio::spawn(async move {
+        let mut conn = next_server(&mut pipe).await;
+
+        let r1 = conn.read_req_or_panic(Duration::from_secs(3)).await;
+        let reported = service_ipc::FrameError::FrameTooLarge {
+            size: service_ipc::MAX_CONFIG_FRAME_BYTES + 1024,
+            limit: service_ipc::MAX_CONFIG_FRAME_BYTES,
+        };
+        conn.send_resp(&r1.error_response(ServiceError::new(
+            ServiceErrorCode::FrameTooLarge,
+            reported.to_string(),
+        )))
+        .await;
+
+        let r2 = conn.read_req_or_panic(Duration::from_secs(3)).await;
+        let response_report = service_ipc::FrameError::FrameTooLarge {
+            size: service_ipc::MAX_RESPONSE_FRAME_BYTES + 2048,
+            limit: service_ipc::MAX_RESPONSE_FRAME_BYTES,
+        };
+        conn.send_resp(&r2.error_response(ServiceError::new(
+            ServiceErrorCode::FrameTooLarge,
+            response_report.to_string(),
+        )))
+        .await;
+
+        let r3 = conn.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(r3.command, ServiceCommand::Status { .. }));
+        conn.send_resp(&r3.error_response(ServiceError::new(
+            ServiceErrorCode::FrameTooLarge,
+            "request frame rejected by peer",
+        )))
+        .await;
+
+        let r4 = conn.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(r4.command, ServiceCommand::ApplyConfig(_)));
+        conn.send_resp(&r4.error_response(ServiceError::new(
+            ServiceErrorCode::FrameTooLarge,
+            "config request frame too large",
+        )))
+        .await;
+    });
+
+    let err1 = client.version().await.unwrap_err();
+    assert_eq!(
+        err1.kind,
+        ApiErrorKind::ResponseTooLarge {
+            limit: service_ipc::MAX_CONFIG_FRAME_BYTES
+        },
+        "must use limit reported by peer: {err1:?}"
+    );
+
+    let err2 = client.version().await.unwrap_err();
+    assert_eq!(
+        err2.kind,
+        ApiErrorKind::ResponseTooLarge {
+            limit: service_ipc::MAX_RESPONSE_FRAME_BYTES
+        },
+        "must report response limit from server context: {err2:?}"
+    );
+
+    let err3 = client.status().await.unwrap_err();
+    assert_eq!(
+        err3.kind,
+        ApiErrorKind::ResponseTooLarge {
+            limit: service_ipc::MAX_NORMAL_FRAME_BYTES
+        },
+        "normal request fallback uses normal frame limit: {err3:?}"
+    );
+
+    let err4 = client
+        .apply_config(apply_cmd_fixture(Uuid::new_v4(), 0, core_gen))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err4.kind,
+        ApiErrorKind::ResponseTooLarge {
+            limit: service_ipc::MAX_CONFIG_FRAME_BYTES
+        },
+        "config request fallback uses config frame limit: {err4:?}"
+    );
+
+    server_task.await.unwrap();
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnect_stops_immediately_on_invalid_stream_from_subscribe() {
+    let mut pipe = start_mock_pipe("reconnect-nonretry-invalid-stream");
+    let gen1 = Uuid::new_v4();
+    let client = ServiceTransport::with_options(test_options(&pipe.name))
+        .unwrap()
+        .with_core_generation(gen1);
+    let options = StreamOptions::default().with_reconnect_policy(
+        ReconnectPolicy::new(Duration::from_millis(40), Duration::from_millis(40))
+            .with_max_attempts(Some(20)),
+    );
+
+    let server_fut = async {
+        let mut c1 = next_server(&mut pipe).await;
+        let sub1 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        let sid1 = Uuid::new_v4();
+        c1.send_resp(&subscribe_ok(&sub1, gen1, sid1)).await;
+
+        c1.send_ev(&EventEnvelope::new(
+            gen1,
+            sid1,
+            ServiceEvent::StreamEnded {
+                reason: StreamEndReason::Disconnected,
+            },
+        ))
+        .await;
+
+        let un = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        c1.send_resp(&unsubscribe_ok(&un, sid1)).await;
+
+        let st = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(st.command, ServiceCommand::Status { .. }));
+        c1.send_resp(&st.ok_response(ServiceResult::status(running_status(gen1))))
+            .await;
+
+        let sub2 = c1.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(sub2.command, ServiceCommand::SubscribeEvents(_)));
+        c1.send_resp(&sub2.error_response(ServiceError::new(
+            ServiceErrorCode::InvalidStream,
+            "stream id is invalid during resubscribe",
+        )))
+        .await;
+
+        assert!(
+            c1.read_req(Duration::from_millis(400)).await.is_none(),
+            "no further reconnect requests after InvalidStream during resubscribe"
+        );
+    };
+    let client_fut = async {
+        let stream = client.traffic_stream_with_options(options).await.unwrap();
+        let err = wait_stream_closed_error(&stream).await;
+        assert_eq!(
+            err.service_code(),
+            Some(ServiceErrorCode::InvalidStream),
+            "closed error must retain InvalidStream, got {err:?}"
+        );
+        stream.cancel();
+    };
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(server_fut, client_fut);
+    })
+    .await
+    .expect("InvalidStream reconnect stop test completes");
+    client.close().await;
+}
