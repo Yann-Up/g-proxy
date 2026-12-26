@@ -624,6 +624,14 @@ fn test_core_paths_have_no_hardcoded_developer_fallbacks() {
     );
     assert!(source.contains("GPUI_PROXY_TEST_CORE"));
     assert!(source.contains("GPUI_PROXY_TEST_CORE_PATH"));
+    assert!(!source.contains(concat!("\"..", "/")));
+    assert!(!source.contains(concat!("\"..", "\\")));
+    let primary = source.find("\"GPUI_PROXY_TEST_CORE\"").unwrap();
+    let alias = source.find("\"GPUI_PROXY_TEST_CORE_PATH\"").unwrap();
+    assert!(
+        primary < alias,
+        "GPUI_PROXY_TEST_CORE must be checked first"
+    );
 }
 
 #[test]
@@ -1193,8 +1201,20 @@ fn find_console_service_exe() -> Option<PathBuf> {
     {
         candidates.push(p);
     }
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(exe_dir) = current_exe.parent()
+    {
+        candidates.push(exe_dir.join("gpui-proxy-service.exe"));
+        if let Some(parent_dir) = exe_dir.parent() {
+            candidates.push(parent_dir.join("gpui-proxy-service.exe"));
+        }
+    }
     candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/gpui-proxy-service.exe"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("target/debug/gpui-proxy-service.exe"),
     );
     candidates.into_iter().find(|p| p.exists())
 }
@@ -1209,8 +1229,13 @@ fn find_mihomo_exe() -> Option<PathBuf> {
             candidates.push(p);
         }
     }
-    candidates
-        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/core/mihomo.exe"));
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("resources/core/mihomo.exe"),
+    );
     candidates.into_iter().find(|p| p.is_file())
 }
 

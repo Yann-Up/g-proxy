@@ -1,7 +1,8 @@
 //! Explicit opt-in live test (design §15.2 item 4).
 //!
-//! Runs ONLY when `GPUI_PROXY_TEST_SUBSCRIPTION_URL` is set (and uses `GPUI_PROXY_TEST_CORE_PATH`
-//! or `resources/core/mihomo.exe` fetched by `scripts/fetch-core.ps1`). All files are written under
+//! Runs ONLY when `GPUI_PROXY_TEST_SUBSCRIPTION_URL` is set (and uses `GPUI_PROXY_TEST_CORE`,
+//! `GPUI_PROXY_TEST_CORE_PATH`, or `resources/core/mihomo.exe` fetched by `scripts/fetch-core.ps1`).
+//! All files are written under
 //! an isolated `GPUI_PROXY_HOME`, which is removed (and the core stopped) even when body assertions
 //! panic, before the panic is resumed. Never prints the subscription URL, node credentials, or secret.
 
@@ -26,10 +27,12 @@ fn free_port() -> u16 {
 }
 
 fn resolve_core_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_CORE_PATH").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(p);
-        if path.exists() && path.is_absolute() {
-            return Some(path);
+    for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
+        if let Some(p) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(p);
+            if path.exists() && path.is_absolute() {
+                return Some(path);
+            }
         }
     }
     let local = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -143,7 +146,7 @@ async fn live_cleanup_guard_removes_home_before_resume_unwind() {
 async fn live_subscription_proxy_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     let Ok(sub_url) = std::env::var("GPUI_PROXY_TEST_SUBSCRIPTION_URL") else {
         eprintln!(
-            "skipping opt-in live test: set GPUI_PROXY_TEST_SUBSCRIPTION_URL (and GPUI_PROXY_TEST_CORE_PATH or run scripts/fetch-core.ps1) to enable"
+            "skipping opt-in live test: set GPUI_PROXY_TEST_SUBSCRIPTION_URL (and GPUI_PROXY_TEST_CORE or run scripts/fetch-core.ps1) to enable"
         );
         return Ok(());
     };
@@ -153,7 +156,7 @@ async fn live_subscription_proxy_lifecycle() -> Result<(), Box<dyn std::error::E
     }
     let Some(core_path) = resolve_core_path() else {
         eprintln!(
-            "skipping opt-in live test: mihomo binary not found; set GPUI_PROXY_TEST_CORE_PATH or run scripts/fetch-core.ps1"
+            "skipping opt-in live test: mihomo binary not found; set GPUI_PROXY_TEST_CORE or run scripts/fetch-core.ps1"
         );
         return Ok(());
     };
