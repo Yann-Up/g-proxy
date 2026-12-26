@@ -112,7 +112,7 @@ fn websocket_handshake_sha1_base64_matches_rfc6455_vector() {
     assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
 }
 
-enum WsControl {
+pub(crate) enum WsControl {
     Text(String),
     CloseNow,
 }
@@ -130,14 +130,14 @@ struct WsServerShared {
     conns: Vec<WsConnRecord>,
 }
 
-struct WsTestServer {
-    port: u16,
+pub(crate) struct WsTestServer {
+    pub(crate) port: u16,
     shared: Arc<Mutex<WsServerShared>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl WsTestServer {
-    async fn spawn(secret: &str, reject_auth: bool) -> Self {
+    pub(crate) async fn spawn(secret: &str, reject_auth: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Mutex::new(WsServerShared::default()));
@@ -158,7 +158,7 @@ impl WsTestServer {
         Self { port, shared, task }
     }
 
-    fn conns_for(&self, path_prefix: &str) -> Vec<mpsc::UnboundedSender<WsControl>> {
+    pub(crate) fn conns_for(&self, path_prefix: &str) -> Vec<mpsc::UnboundedSender<WsControl>> {
         self.shared
             .lock()
             .unwrap()
@@ -301,7 +301,7 @@ async fn handle_ws_client(
     shared.lock().unwrap().closed += 1;
 }
 
-async fn ws_send(tx: &mpsc::UnboundedSender<WsControl>, text: String) {
+pub(crate) async fn ws_send(tx: &mpsc::UnboundedSender<WsControl>, text: String) {
     tx.send(WsControl::Text(text)).unwrap();
 }
 

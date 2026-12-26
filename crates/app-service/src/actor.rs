@@ -6072,68 +6072,69 @@ fn latest_revision_on_disk(paths: &AppPaths, profile_id: &str) -> Option<String>
 }
 
 #[cfg(test)]
-mod wp06_tests {
-    use super::*;
+pub(crate) type CoalesceQueueTestResult = (
+    Vec<(String, Option<u64>)>,
+    Vec<oneshot::Receiver<CommandCompletion>>,
+);
 
-    fn select_env(group: &str, node: &str, seq: Option<u64>) -> Envelope {
-        let (tx, _rx) = oneshot::channel();
-        Envelope {
+#[cfg(test)]
+pub(crate) fn coalesce_select_queue_for_test(
+    items: Vec<(String, Option<u64>, bool)>,
+) -> CoalesceQueueTestResult {
+    let mut pending: VecDeque<Envelope> = VecDeque::new();
+    let mut receivers = Vec::with_capacity(items.len());
+    for (idx, (node, seq, follow_winner)) in items.into_iter().enumerate() {
+        let (tx, rx) = oneshot::channel();
+        pending.push_back(Envelope {
             command: AppCommand::SelectNode {
-                group: group.to_string(),
-                node: node.to_string(),
+                group: "Proxy".to_string(),
+                node,
             },
-            operation_id: format!("op-{node}"),
+            operation_id: format!("op-{idx}"),
             selection_seq: seq,
             reply: tx,
-            op_seq: None,
-            follow_winner: false,
+            op_seq: Some(idx as u64 + 1),
+            follow_winner,
             followers: Vec::new(),
-        }
+        });
+        receivers.push(rx);
     }
 
-    #[test]
-    fn select_node_coalescing_keeps_max_selection_seq_and_later_tie_or_missing() {
-        let mut pending: VecDeque<Envelope> = VecDeque::from([
-            select_env("Proxy", "seq2-node", Some(2)),
-            select_env("Proxy", "seq1-node", Some(1)),
-            select_env("Other", "other-only", Some(4)),
-        ]);
-        let superseded = coalesce_pending(&mut pending);
-        assert_eq!(pending.len(), 2);
-        assert_eq!(superseded.len(), 1);
-        assert_eq!(superseded[0].superseded_by_operation_id, "op-seq2-node");
-        assert!(
-            matches!(&pending[0].command, AppCommand::SelectNode { node, .. } if node == "seq2-node")
-        );
+    for item in coalesce_pending(&mut pending) {
+        let _ = item.reply.send(CommandCompletion {
+            operation_id: item.operation_id,
+            op_seq: item.op_seq,
+            result: Ok(CommandOutcome::Coalesced {
+                superseded_by_operation_id: item.superseded_by_operation_id,
+            }),
+        });
+    }
 
-        let mut tied: VecDeque<Envelope> = VecDeque::from([
-            select_env("Proxy", "first", Some(7)),
-            select_env("Proxy", "later-tie", Some(7)),
-        ]);
-        coalesce_pending(&mut tied);
-        assert_eq!(tied.len(), 1);
-        assert!(
-            matches!(&tied[0].command, AppCommand::SelectNode { node, .. } if node == "later-tie")
-        );
+    let mut retained = Vec::new();
+    for env in &pending {
+        let AppCommand::SelectNode { node, .. } = &env.command else {
+            continue;
+        };
+        retained.push((node.clone(), env.selection_seq));
+    }
 
-        let mut missing: VecDeque<Envelope> = VecDeque::from([
-            select_env("Proxy", "first-none", None),
-            select_env("Proxy", "later-none", None),
-        ]);
-        coalesce_pending(&mut missing);
-        assert_eq!(missing.len(), 1);
-        assert!(
-            matches!(&missing[0].command, AppCommand::SelectNode { node, .. } if node == "later-none")
-        );
-
-        let mut max_beats_missing: VecDeque<Envelope> = VecDeque::from([
-            select_env("Proxy", "known-seq", Some(9)),
-            select_env("Proxy", "no-seq", None),
-        ]);
-        coalesce_pending(&mut max_beats_missing);
-        assert_eq!(max_beats_missing.len(), 1);
-        assert!(
-            matches!(&max_beats_missing[0].command, AppCommand::SelectNode { node, .. } if node == "known-seq")
+    for env in pending {
+        let op_seq = env.op_seq.unwrap_or(0);
+        let AppCommand::SelectNode { node, .. } = &env.command else {
+            continue;
+        };
+        let node = node.clone();
+        let selection_seq = env.selection_seq.unwrap_or(0);
+        send_envelope_completion(
+            env,
+            op_seq,
+            Ok(CommandOutcome::NodeSelected(SelectionResult {
+                group: "Proxy".to_string(),
+                node,
+                selection_seq,
+                core_generation: "test-gen".to_string(),
+            })),
         );
     }
+    (retained, receivers)
 }

@@ -643,12 +643,14 @@ impl StreamsRuntime {
                         let generation = prepared.gen_str.clone();
                         let open_tx = self.open_tx.clone();
                         let open_rx = self.open_rx.clone();
+                        let epoch_gate = Arc::clone(&self.epoch_gate);
                         let join = tokio::spawn(async move {
                             let transport_gen = prepared.transport_gen;
                             let result = open_stream_source(&prepared).await;
                             send_open_finished(
                                 &open_tx,
                                 &open_rx,
+                                &epoch_gate,
                                 OpenFinished {
                                     kind: prepared.kind,
                                     epoch: prepared.epoch,
@@ -658,7 +660,8 @@ impl StreamsRuntime {
                                     cancel: prepared.cancel,
                                     result,
                                 },
-                            );
+                            )
+                            .await;
                         });
                         self.pending_opens[i] = Some(PendingOpen {
                             epoch,
@@ -781,11 +784,20 @@ impl Drop for StreamsRuntime {
     }
 }
 
-fn send_open_finished(
+fn open_epoch_is_current(gate: &Arc<Mutex<[u64; 3]>>, kind: StreamKind, epoch: u64) -> bool {
+    gate.lock().unwrap_or_else(|p| p.into_inner())[idx(kind)] == epoch
+}
+
+async fn send_open_finished(
     tx: &async_channel::Sender<OpenFinished>,
     rx: &async_channel::Receiver<OpenFinished>,
+    epoch_gate: &Arc<Mutex<[u64; 3]>>,
     item: OpenFinished,
 ) {
+    if !open_epoch_is_current(epoch_gate, item.kind, item.epoch) {
+        item.cancel.cancel();
+        return;
+    }
     let item = match tx.try_send(item) {
         Ok(()) => return,
         Err(async_channel::TrySendError::Full(item)) => item,
@@ -794,13 +806,44 @@ fn send_open_finished(
             return;
         }
     };
-    if let Ok(evicted) = rx.try_recv() {
-        evicted.cancel.cancel();
+
+    let mut kept: Vec<OpenFinished> = Vec::new();
+    for _ in 0..64 {
+        match rx.try_recv() {
+            Ok(queued) => {
+                if open_epoch_is_current(epoch_gate, queued.kind, queued.epoch) {
+                    kept.push(queued);
+                } else {
+                    queued.cancel.cancel();
+                }
+            }
+            Err(_) => break,
+        }
     }
-    match tx.try_send(item) {
-        Ok(()) => {}
-        Err(async_channel::TrySendError::Full(item))
-        | Err(async_channel::TrySendError::Closed(item)) => item.cancel.cancel(),
+    kept.push(item);
+
+    let mut queue: VecDeque<OpenFinished> = VecDeque::from(kept);
+    while let Some(mut open) = queue.pop_front() {
+        loop {
+            if !open_epoch_is_current(epoch_gate, open.kind, open.epoch) {
+                open.cancel.cancel();
+                break;
+            }
+            match tx.try_send(open) {
+                Ok(()) => break,
+                Err(async_channel::TrySendError::Full(back)) => {
+                    open = back;
+                    tokio::task::yield_now().await;
+                }
+                Err(async_channel::TrySendError::Closed(back)) => {
+                    back.cancel.cancel();
+                    for rest in queue {
+                        rest.cancel.cancel();
+                    }
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1096,6 +1139,26 @@ async fn run_memory_pump(
     }
 }
 
+type LogFlushKey = (u64, u64, u64, StreamConnectionStatus);
+
+fn log_flush_is_dirty(
+    last: Option<&LogFlushKey>,
+    revision: u64,
+    dropped: u64,
+    invalid: u64,
+    status: &StreamConnectionStatus,
+) -> bool {
+    match last {
+        None => true,
+        Some((last_rev, last_dropped, last_invalid, last_status)) => {
+            *last_rev != revision
+                || *last_dropped != dropped
+                || *last_invalid != invalid
+                || last_status != status
+        }
+    }
+}
+
 async fn run_logs_pump(
     stream: RealtimeStream<core_api::LogEntry>,
     tx: watch::Sender<LogSnapshot>,
@@ -1118,59 +1181,65 @@ async fn run_logs_pump(
     let mut flush = tokio::time::interval(flush_interval);
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut status = map_stream_status(stream.status(), &secret);
-    let mut last_flushed: Option<(u64, u64, u64, StreamConnectionStatus)> = None;
+    let mut last_flushed: Option<LogFlushKey> = None;
     let mut last_summary: Option<StreamStateSummary> = None;
 
-    let mut flush_now =
-        |status: &StreamConnectionStatus,
-         last_flush: &mut Option<(u64, u64, u64, StreamConnectionStatus)>| {
-            let dropped = stream.dropped_count();
-            let invalid = stream.invalid_frame_count();
-            let (entries, evicted, received) = {
-                let buf = log_buffer.lock().unwrap_or_else(|p| p.into_inner());
-                let key = (buf.revision, dropped, invalid, status.clone());
-                if last_flush.as_ref() == Some(&key) {
-                    return;
-                }
-                let entries: Vec<LogLine> = buf.entries.iter().cloned().collect();
-                *last_flush = Some(key);
-                (entries, buf.evicted_oldest, buf.received_total)
-            };
-            let snap = LogSnapshot {
+    let mut flush_now = |status: &StreamConnectionStatus| {
+        let dropped = stream.dropped_count();
+        let invalid = stream.invalid_frame_count();
+        let (entries, evicted, received) = {
+            let buf = log_buffer.lock().unwrap_or_else(|p| p.into_inner());
+            if !log_flush_is_dirty(
+                last_flushed.as_ref(),
+                buf.revision,
+                dropped,
+                invalid,
+                status,
+            ) {
+                return;
+            }
+            last_flushed = Some((buf.revision, dropped, invalid, status.clone()));
+            (
+                buf.entries.iter().cloned().collect::<Vec<LogLine>>(),
+                buf.evicted_oldest,
+                buf.received_total,
+            )
+        };
+        let snap = LogSnapshot {
+            epoch,
+            core_generation: Some(gen_str.clone()),
+            status: status.clone(),
+            entries,
+            capacity: MAX_LOG_ENTRIES,
+            evicted_oldest: evicted,
+            dropped_frames: dropped,
+            invalid_frames: invalid,
+            received_total: received,
+        };
+        let summary = StreamStateSummary {
+            enabled: true,
+            status: status.clone(),
+            core_generation: snap.core_generation.clone(),
+            dropped_frames: dropped,
+            invalid_frames: invalid,
+        };
+        publish_if_current(&epoch_gate, kind, epoch, &tx, snap);
+        if last_summary.as_ref() != Some(&summary) {
+            last_summary = Some(summary.clone());
+            emit_notice_if_current(
+                &epoch_gate,
+                kind,
                 epoch,
-                core_generation: Some(gen_str.clone()),
-                status: status.clone(),
-                entries,
-                capacity: MAX_LOG_ENTRIES,
-                evicted_oldest: evicted,
-                dropped_frames: dropped,
-                invalid_frames: invalid,
-                received_total: received,
-            };
-            let summary = StreamStateSummary {
-                enabled: true,
-                status: status.clone(),
-                core_generation: snap.core_generation.clone(),
-                dropped_frames: dropped,
-                invalid_frames: invalid,
-            };
-            publish_if_current(&epoch_gate, kind, epoch, &tx, snap);
-            if last_summary.as_ref() != Some(&summary) {
-                last_summary = Some(summary.clone());
-                emit_notice_if_current(
-                    &epoch_gate,
+                &notice_tx,
+                &notice_rx,
+                StreamNotice {
                     kind,
                     epoch,
-                    &notice_tx,
-                    &notice_rx,
-                    StreamNotice {
-                        kind,
-                        epoch,
-                        summary,
-                    },
-                );
-            }
-        };
+                    summary,
+                },
+            );
+        }
+    };
 
     let push_batch = |first: core_api::LogEntry| {
         let mut guard = log_buffer.lock().unwrap_or_else(|p| p.into_inner());
@@ -1202,7 +1271,7 @@ async fn run_logs_pump(
         guard.revision = guard.revision.saturating_add(1);
     };
 
-    flush_now(&status, &mut last_flushed);
+    flush_now(&status);
 
     loop {
         tokio::select! {
@@ -1214,7 +1283,7 @@ async fn run_logs_pump(
                 }
                 let next = map_stream_status(status_rx.borrow().clone(), &secret);
                 status = next;
-                flush_now(&status, &mut last_flushed);
+                flush_now(&status);
                 if matches!(
                     status,
                     StreamConnectionStatus::Closed { .. } | StreamConnectionStatus::Cancelled
@@ -1223,12 +1292,12 @@ async fn run_logs_pump(
                 }
             }
             _ = flush.tick() => {
-                flush_now(&status, &mut last_flushed);
+                flush_now(&status);
             }
             event = stream.recv() => {
                 let Some(event) = event else {
                     status = map_stream_status(stream.status(), &secret);
-                    flush_now(&status, &mut last_flushed);
+                    flush_now(&status);
                     return;
                 };
                 if event.core_generation != gen_uuid || cancel.is_cancelled() {
@@ -1238,7 +1307,7 @@ async fn run_logs_pump(
             }
         }
     }
-    flush_now(&status, &mut last_flushed);
+    flush_now(&status);
 }
 
 #[cfg(test)]
@@ -1341,5 +1410,275 @@ mod tests {
                 StreamConnectionStatus::Disabled
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wp06_stream_tests {
+    use std::alloc::GlobalAlloc;
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::snapshot::StreamConnectionStatus;
+
+    struct ThreadCountAlloc;
+
+    thread_local! {
+        static TRACK_ALLOCS: Cell<bool> = const { Cell::new(false) };
+        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note_alloc() {
+        let tracked = TRACK_ALLOCS.with(|c| c.get());
+        if tracked {
+            ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    // SAFETY: every method delegates to std::alloc::System with the original pointer/layout and
+    // only performs non-allocating thread-local Cell counter updates.
+    unsafe impl GlobalAlloc for ThreadCountAlloc {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            note_alloc();
+            // SAFETY: layout is supplied by the caller of GlobalAlloc and forwarded unchanged to System.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: ptr and layout come from a prior System allocation and are forwarded unchanged.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            note_alloc();
+            // SAFETY: ptr and layout come from a prior System allocation; new_size is forwarded to System.
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static WP06_TEST_ALLOC: ThreadCountAlloc = ThreadCountAlloc;
+
+    struct TrackGuard;
+
+    impl Drop for TrackGuard {
+        fn drop(&mut self) {
+            TRACK_ALLOCS.with(|c| c.set(false));
+        }
+    }
+
+    fn begin_count() -> TrackGuard {
+        TRACK_ALLOCS.with(|c| c.set(false));
+        ALLOC_COUNT.with(|c| c.set(0));
+        TRACK_ALLOCS.with(|c| c.set(true));
+        TrackGuard
+    }
+
+    fn end_count(guard: TrackGuard) -> usize {
+        drop(guard);
+        ALLOC_COUNT.with(|c| c.get())
+    }
+
+    #[test]
+    fn log_flush_borrowed_dirty_compare_is_zero_allocation() {
+        let long_error = || "ws reconnect error detail with heap text ".repeat(512);
+        let last: LogFlushKey = (
+            11,
+            4,
+            2,
+            StreamConnectionStatus::Reconnecting {
+                attempt: 3,
+                error: Some(long_error()),
+            },
+        );
+        let same_status = StreamConnectionStatus::Reconnecting {
+            attempt: 3,
+            error: Some(long_error()),
+        };
+        let changed_status = StreamConnectionStatus::Reconnecting {
+            attempt: 4,
+            error: Some("different error".to_string()),
+        };
+
+        let _ = TRACK_ALLOCS.with(|c| c.get());
+        let guard = begin_count();
+        for _ in 0..10_000 {
+            assert!(!log_flush_is_dirty(Some(&last), 11, 4, 2, &same_status));
+            assert!(log_flush_is_dirty(Some(&last), 12, 4, 2, &same_status));
+            assert!(log_flush_is_dirty(Some(&last), 11, 5, 2, &same_status));
+            assert!(log_flush_is_dirty(Some(&last), 11, 4, 3, &same_status));
+            assert!(log_flush_is_dirty(Some(&last), 11, 4, 2, &changed_status));
+        }
+        assert_eq!(
+            end_count(guard),
+            0,
+            "borrowed dirty check must not allocate"
+        );
+        assert!(log_flush_is_dirty(None, 11, 4, 2, &same_status));
+
+        // Sanity check that the thread-local allocator counter actually counts String allocations.
+        let sanity_guard = begin_count();
+        let s = String::from("allocation-probe");
+        drop(s);
+        assert!(end_count(sanity_guard) >= 1);
+    }
+
+    fn err_open(kind: StreamKind, epoch: u64, cancel: CancellationToken) -> OpenFinished {
+        OpenFinished {
+            kind,
+            epoch,
+            generation: format!("g-{epoch}"),
+            transport_gen: Uuid::new_v4(),
+            log_level: None,
+            cancel,
+            result: Err(core_api::ApiError::new(core_api::ApiErrorKind::Timeout)),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn open_queue_overflow_drops_only_stale_and_preserves_live_pending() {
+        let (mut rt, _bus) = StreamsRuntime::new(Duration::from_millis(40));
+        rt.epochs = [100, 200, 300];
+        *rt.epoch_gate.lock().unwrap() = [100, 200, 300];
+        rt.enabled = [true, true, true];
+
+        let mem_token = CancellationToken::new();
+        rt.open_tx
+            .try_send(err_open(StreamKind::Memory, 200, mem_token.clone()))
+            .unwrap();
+        let mut stale_tokens = Vec::new();
+        let kinds = [StreamKind::Traffic, StreamKind::Memory, StreamKind::Logs];
+        for i in 0..15u64 {
+            let kind = kinds[(i as usize) % 3];
+            let token = CancellationToken::new();
+            stale_tokens.push(token.clone());
+            rt.open_tx
+                .try_send(err_open(kind, 9_000 + i, token))
+                .unwrap();
+        }
+        assert_eq!(rt.open_rx.len(), 16);
+        rt.pending_opens[1] = Some(PendingOpen {
+            epoch: 200,
+            generation: "g-mem".to_string(),
+            join: tokio::spawn(async {}),
+        });
+        rt.last_auto_start_gen[1] = Some("g-mem".to_string());
+
+        rt.pending_opens[0] = Some(PendingOpen {
+            epoch: 100,
+            generation: "g-traffic".to_string(),
+            join: tokio::spawn(async {}),
+        });
+        rt.last_auto_start_gen[0] = Some("g-traffic".to_string());
+
+        // Stale completion offered to producer side is cancelled immediately without enqueueing.
+        let stale_extra = CancellationToken::new();
+        send_open_finished(
+            &rt.open_tx,
+            &rt.open_rx,
+            &rt.epoch_gate,
+            err_open(StreamKind::Traffic, 55, stale_extra.clone()),
+        )
+        .await;
+        assert!(stale_extra.is_cancelled());
+        assert_eq!(rt.open_rx.len(), 16);
+
+        let traffic_token = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            send_open_finished(
+                &rt.open_tx,
+                &rt.open_rx,
+                &rt.epoch_gate,
+                err_open(StreamKind::Traffic, 100, traffic_token.clone()),
+            ),
+        )
+        .await
+        .expect("overflow send must not block");
+
+        assert_eq!(rt.open_rx.len(), 2, "only current completions remain");
+        assert!(
+            !mem_token.is_cancelled(),
+            "live Memory completion preserved"
+        );
+        assert!(
+            !traffic_token.is_cancelled(),
+            "new Traffic completion preserved"
+        );
+        assert!(stale_tokens.iter().all(CancellationToken::is_cancelled));
+
+        let mut handled = 0;
+        while let Ok(open) = rt.open_rx.try_recv() {
+            if rt.complete_open(open, "secret") {
+                handled += 1;
+            }
+        }
+        assert_eq!(handled, 2);
+        assert!(rt.pending_opens.iter().all(Option::is_none));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn automatic_streams_start_after_sixteen_stale_completions_backlog() {
+        let secret = "wp06-overflow-secret";
+        let ws = crate::tests_p2::WsTestServer::spawn(secret, false).await;
+        let (mut rt, _bus) = StreamsRuntime::new(Duration::from_millis(40));
+        rt.enable_waiting(StreamKind::Traffic, None);
+        rt.enable_waiting(StreamKind::Memory, None);
+
+        let mut stale_tokens = Vec::new();
+        let kinds = [StreamKind::Traffic, StreamKind::Memory, StreamKind::Logs];
+        for i in 0..16u64 {
+            let token = CancellationToken::new();
+            stale_tokens.push(token.clone());
+            rt.open_tx
+                .try_send(err_open(kinds[(i as usize) % 3], 9_000 + i, token))
+                .unwrap();
+        }
+        assert_eq!(rt.open_rx.len(), 16);
+
+        let gen_uuid = Uuid::new_v4();
+        let gen_str = gen_uuid.to_string();
+        let transport = RealtimeTransport::Local(
+            core_api::LocalTransport::new(ws.port, secret)
+                .unwrap()
+                .with_core_generation(gen_uuid),
+        );
+        rt.reconcile_with_core(
+            Some((gen_uuid, gen_str.clone())),
+            Some(transport),
+            StreamOptions::default(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if rt.active_count() == 2 && rt.pending_opens.iter().all(Option::is_none) {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_secs(3), rt.open_rx.recv()).await {
+                    Ok(Ok(open)) => {
+                        rt.complete_open(open, secret);
+                    }
+                    _ => panic!("open completion missing or blocked during overflow recovery"),
+                }
+            }
+        })
+        .await
+        .expect("automatic streams recover after >16 stale completion backlog");
+
+        assert_eq!(rt.active_count(), 2);
+        for kind in [StreamKind::Traffic, StreamKind::Memory] {
+            let summary = rt.summary(kind);
+            assert_eq!(summary.status, StreamConnectionStatus::Connected);
+            assert_eq!(summary.core_generation.as_deref(), Some(gen_str.as_str()));
+        }
+        assert!(stale_tokens.iter().all(CancellationToken::is_cancelled));
+        assert!(!ws.conns_for("/traffic").is_empty());
+        assert!(!ws.conns_for("/memory").is_empty());
+        rt.stop_all(StreamConnectionStatus::Cancelled);
     }
 }

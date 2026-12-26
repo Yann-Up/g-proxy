@@ -2576,3 +2576,96 @@ async fn last_exit_clean_true_not_persisted_before_supervisor_join_succeeds() {
             .unwrap();
     assert_eq!(ui_after_clean["last_exit_clean"], Value::Bool(true));
 }
+
+#[tokio::test]
+async fn select_node_coalesce_direct_queue_out_of_order_tie_missing_and_routing() {
+    use tokio::sync::oneshot;
+
+    async fn completions(
+        receivers: Vec<oneshot::Receiver<CommandCompletion>>,
+    ) -> Vec<CommandCompletion> {
+        let mut out = Vec::new();
+        for rx in receivers {
+            out.push(
+                tokio::time::timeout(Duration::from_secs(2), rx)
+                    .await
+                    .expect("completion delivered without hang")
+                    .expect("completion sender completed"),
+            );
+        }
+        out
+    }
+
+    fn assert_node_selected(c: &CommandCompletion, node: &str, seq: u64) {
+        match &c.result {
+            Ok(CommandOutcome::NodeSelected(r)) => {
+                assert_eq!(r.node, node);
+                assert_eq!(r.selection_seq, seq);
+            }
+            other => panic!("expected NodeSelected({node},{seq}), got {other:?}"),
+        }
+    }
+
+    fn assert_coalesced_by(c: &CommandCompletion, winner_op_id: &str) {
+        match &c.result {
+            Ok(CommandOutcome::Coalesced {
+                superseded_by_operation_id,
+            }) => assert_eq!(superseded_by_operation_id, winner_op_id),
+            other => panic!("expected Coalesced by {winner_op_id}, got {other:?}"),
+        }
+    }
+
+    // Direct [SelectNode(seq=2), SelectNode(seq=1)] descending queue must keep seq2 and route completions.
+    let (retained, rxs) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("seq2-node".to_string(), Some(2), false),
+        ("seq1-node".to_string(), Some(1), false),
+    ]);
+    assert_eq!(retained, vec![("seq2-node".to_string(), Some(2))]);
+    let cs = completions(rxs).await;
+    assert_eq!(cs[0].operation_id, "op-0");
+    assert_eq!(cs[0].op_seq, 1);
+    assert_node_selected(&cs[0], "seq2-node", 2);
+    assert_eq!(cs[1].operation_id, "op-1");
+    assert_eq!(cs[1].op_seq, 2);
+    assert_coalesced_by(&cs[1], "op-0");
+
+    // Equal selection_seq ties prefer the later queue entry.
+    let (retained, rxs) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("tie-first".to_string(), Some(5), false),
+        ("tie-later".to_string(), Some(5), false),
+    ]);
+    assert_eq!(retained, vec![("tie-later".to_string(), Some(5))]);
+    let cs = completions(rxs).await;
+    assert_coalesced_by(&cs[0], "op-1");
+    assert_node_selected(&cs[1], "tie-later", 5);
+
+    // Missing selection_seq ties prefer the later queue entry.
+    let (retained, rxs) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("none-first".to_string(), None, false),
+        ("none-later".to_string(), None, false),
+    ]);
+    assert_eq!(retained, vec![("none-later".to_string(), None)]);
+    let cs = completions(rxs).await;
+    assert_coalesced_by(&cs[0], "op-1");
+    assert_node_selected(&cs[1], "none-later", 0);
+
+    // Known sequence still beats a later missing sequence.
+    let (retained, _) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("known-seq".to_string(), Some(4), false),
+        ("missing-later".to_string(), None, false),
+    ]);
+    assert_eq!(retained, vec![("known-seq".to_string(), Some(4))]);
+
+    // follow_winner=true routes winner outcome to the follower's own completion channel.
+    let (retained, rxs) = crate::actor::coalesce_select_queue_for_test(vec![
+        ("seq2-node".to_string(), Some(2), true),
+        ("seq1-node".to_string(), Some(1), true),
+    ]);
+    assert_eq!(retained, vec![("seq2-node".to_string(), Some(2))]);
+    let cs = completions(rxs).await;
+    assert_eq!(cs[0].operation_id, "op-0");
+    assert_node_selected(&cs[0], "seq2-node", 2);
+    assert_eq!(cs[1].operation_id, "op-1");
+    assert_eq!(cs[1].op_seq, 2);
+    assert_node_selected(&cs[1], "seq2-node", 2);
+}
