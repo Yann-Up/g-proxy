@@ -1,0 +1,40 @@
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BusyOp {
+    RecoverStartup,
+    Core,
+    Sysproxy,
+    AddSubscription,
+    Profile { id: String, kind: ProfileActionKind },
+    Mode,
+    GroupDelay(String),
+    Settings,
+    ResourceCheck,
+    FetchConnections,
+    FetchRules,
+    ImportLinks,
+    ProfileAutoUpdate(String),
+    ProfileInterval(String),
+    AutoLaunch,
+    DeepLinkRegistration,
+    CustomCore,
+    RequestUrlImport,
+    TunSwitch,
+    TunStack,
+    ServiceReconnect,
+    ServiceRefresh,
+    Elevation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ProfileActionKind {
+    Activate,
+    Refresh,
+    Delete,
+}
+
+#[derive(Default)]
+pub(crate) struct BusyTracker {
+    pub(crate) ops: BTreeSet<BusyOp>,
+}

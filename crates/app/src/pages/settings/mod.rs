@@ -1,0 +1,372 @@
+pub(crate) mod actions;
+pub(crate) mod core_resources;
+
+use gpui_kit::base::{StyledExt, h_flex, v_flex};
+use gpui_kit::component::button::*;
+use gpui_kit::component::{Disableable as _, Selectable, Sizable};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use gpui_proxy_app_service::SettingsPatch;
+
+use crate::theme;
+
+use crate::components::controls::capsule_switch;
+use crate::components::core_state_label;
+use crate::components::primitives::card;
+use crate::components::primitives::labeled_input;
+use crate::components::primitives::section_heading;
+use crate::components::primitives::setting_row;
+use crate::state::AppView;
+use crate::state::SettingsPatchOrigin;
+use crate::state::busy::BusyOp;
+use crate::state::formatting::auto_launch_status_text;
+use crate::state::formatting::auto_update_scheduler_text;
+use crate::state::formatting::deep_link_status_text;
+use crate::state::formatting::effective_auto_launch_enabled;
+
+impl AppView {
+    pub(crate) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let settings = &self.snapshot.settings;
+        let settings_busy = self.settings_busy();
+
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(section_heading(
+                "代理与系统",
+                format!(
+                    "配置端口 {} / {} · 实际监听 {} / {}",
+                    settings.mixed_port,
+                    settings.controller_port,
+                    settings
+                        .actual_mixed_port
+                        .map_or("—".to_owned(), |p| p.to_string()),
+                    settings
+                        .actual_controller_port
+                        .map_or("—".to_owned(), |p| p.to_string())
+                ),
+            ))
+            .when(settings_busy || self.settings.settings_dirty, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .rounded_lg()
+                        .bg(rgb(theme::colors().surface_subtle))
+                        .px_4()
+                        .py_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::colors().muted_text))
+                                .child(if settings_busy {
+                                    "正在提交设置事务，请稍候…"
+                                } else {
+                                    "有未保存的端口或测速设置；保存失败时输入内容会保留。"
+                                }),
+                        )
+                        .when(!settings_busy && self.settings.settings_dirty, |row| {
+                            row.child(
+                                Button::new("reset-settings-form")
+                                    .ghost()
+                                    .small()
+                                    .label("还原为已保存值")
+                                    .accessibility_label("还原设置表单为已保存值")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let settings = this.snapshot.settings.clone();
+                                        this.sync_settings_inputs_from(&settings, cx);
+                                        this.settings.settings_dirty = false;
+                                        this.settings.settings_edit_seq =
+                                            this.settings.settings_edit_seq.wrapping_add(1);
+                                        this.settings.settings_error = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .child(
+                card()
+                    .v_flex()
+                    .w_full()
+                    .child(setting_row(
+                        "混合代理端口",
+                        "HTTP / SOCKS 共用端口",
+                        labeled_input(
+                            &self.settings.mixed_port_input,
+                            "mixed-port-input",
+                            "混合代理端口",
+                            200.,
+                        ),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "外部控制器端口",
+                        "仅绑定 127.0.0.1",
+                        labeled_input(
+                            &self.settings.controller_port_input,
+                            "controller-port-input",
+                            "外部控制器端口",
+                            200.,
+                        ),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "允许局域网连接",
+                        if settings.allow_lan {
+                            "已对局域网设备开放"
+                        } else {
+                            ""
+                        },
+                        capsule_switch(
+                            "settings-allow-lan",
+                            settings.allow_lan,
+                            theme::colors().primary,
+                        )
+                        .disabled(settings_busy)
+                        .accessibility_label("切换允许局域网连接")
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.update_settings_patch(
+                                SettingsPatch {
+                                    allow_lan: Some(*checked),
+                                    ..Default::default()
+                                },
+                                SettingsPatchOrigin::Preference,
+                                cx,
+                            );
+                        }))
+                        .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "延迟测试 URL",
+                        "",
+                        labeled_input(
+                            &self.settings.test_url_input,
+                            "test-url-input",
+                            "延迟测试 URL",
+                            340.,
+                        ),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "系统代理绕过列表",
+                        "",
+                        labeled_input(
+                            &self.settings.bypass_input,
+                            "system-bypass-input",
+                            "系统代理绕过列表",
+                            340.,
+                        ),
+                        false,
+                    ))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_3()
+                            .p_5()
+                            .pt_0()
+                            .child(
+                                h_flex().items_center().gap_3().child(
+                                    Button::new("save-settings")
+                                        .primary()
+                                        .small()
+                                        .h_10()
+                                        .px_4()
+                                        .label(if settings_busy {
+                                            "保存中…"
+                                        } else {
+                                            "保存设置"
+                                        })
+                                        .loading(settings_busy)
+                                        .disabled(settings_busy)
+                                        .accessibility_label("保存网络与测速设置")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_settings_form(cx);
+                                        })),
+                                ),
+                            )
+                            .when_some(self.settings.settings_error.clone(), |col, error| {
+                                col.child(
+                                    div()
+                                        .id("settings-inline-error")
+                                        .text_sm()
+                                        .text_color(rgb(theme::colors().danger))
+                                        .child(error),
+                                )
+                            }),
+                    ),
+            )
+            .child(section_heading("系统代理与偏好", ""))
+            .child(
+                card()
+                    .v_flex()
+                    .w_full()
+                    .children(self.render_settings_tun_rows(cx))
+                    .child(setting_row(
+                        "自动更新订阅",
+                        auto_update_scheduler_text(&self.snapshot),
+                        capsule_switch(
+                            "auto-update",
+                            settings.auto_update_subscriptions,
+                            theme::colors().primary,
+                        )
+                        .disabled(settings_busy)
+                        .accessibility_label("切换自动更新订阅")
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.update_settings_patch(
+                                SettingsPatch {
+                                    auto_update_subscriptions: Some(*checked),
+                                    ..Default::default()
+                                },
+                                SettingsPatchOrigin::Preference,
+                                cx,
+                            );
+                        }))
+                        .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "内核异常时关闭系统代理",
+                        "",
+                        capsule_switch(
+                            "disable-proxy-on-failure",
+                            settings.disable_system_proxy_on_core_failure,
+                            theme::colors().primary,
+                        )
+                        .disabled(settings_busy)
+                        .accessibility_label("切换内核异常时关闭系统代理")
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.update_settings_patch(
+                                SettingsPatch {
+                                    disable_system_proxy_on_core_failure: Some(*checked),
+                                    ..Default::default()
+                                },
+                                SettingsPatchOrigin::Preference,
+                                cx,
+                            );
+                        }))
+                        .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "关闭窗口最小化到托盘",
+                        "",
+                        capsule_switch(
+                            "close-to-tray",
+                            settings.close_to_tray,
+                            theme::colors().primary,
+                        )
+                        .disabled(settings_busy)
+                        .accessibility_label("切换关闭窗口最小化到托盘")
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.update_settings_patch(
+                                SettingsPatch {
+                                    close_to_tray: Some(*checked),
+                                    ..Default::default()
+                                },
+                                SettingsPatchOrigin::Preference,
+                                cx,
+                            );
+                        }))
+                        .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "开机自启",
+                        auto_launch_status_text(&self.snapshot.auto_launch),
+                        capsule_switch(
+                            "settings-auto-launch",
+                            effective_auto_launch_enabled(&self.snapshot.auto_launch),
+                            theme::colors().primary,
+                        )
+                        .disabled(self.busy.ops.contains(&BusyOp::AutoLaunch))
+                        .accessibility_label("切换开机自启")
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.set_auto_launch_preference(*checked, cx);
+                        }))
+                        .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "clash:// 深链协议注册",
+                        deep_link_status_text(&self.snapshot.deep_link),
+                        capsule_switch(
+                            "settings-deep-link-reg",
+                            self.snapshot.deep_link.registered,
+                            theme::colors().primary,
+                        )
+                        .disabled(self.busy.ops.contains(&BusyOp::DeepLinkRegistration))
+                        .accessibility_label("切换 clash:// 深链协议注册")
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.set_deep_link_registration_preference(*checked, cx);
+                        }))
+                        .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "日志等级",
+                        "",
+                        h_flex()
+                            .gap_1()
+                            .children(
+                                ["silent", "error", "warning", "info", "debug"]
+                                    .into_iter()
+                                    .map(|level| {
+                                        let selected = settings.log_level == level;
+                                        let button = Button::new(format!("log-level-{level}"))
+                                            .small()
+                                            .h_8()
+                                            .px_3()
+                                            .label(level)
+                                            .selected(selected)
+                                            .aria_selected(selected)
+                                            .accessibility_label(format!("设置日志等级为 {level}"))
+                                            .disabled(settings_busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_settings_patch(
+                                                    SettingsPatch {
+                                                        log_level: Some(level.to_owned()),
+                                                        ..Default::default()
+                                                    },
+                                                    SettingsPatchOrigin::Preference,
+                                                    cx,
+                                                );
+                                            }));
+                                        if selected {
+                                            button.primary()
+                                        } else {
+                                            button.secondary()
+                                        }
+                                    }),
+                            )
+                            .into_any_element(),
+                        false,
+                    )),
+            )
+            .child(section_heading("内核控制", ""))
+            .child(
+                card()
+                    .v_flex()
+                    .w_full()
+                    .p_5()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(theme::colors().text))
+                            .child(format!(
+                                "当前状态：{} · {}",
+                                core_state_label(self.snapshot.core.state),
+                                self.snapshot.core.version.as_deref().unwrap_or("版本未知")
+                            )),
+                    )
+                    .child(h_flex().gap_2().children(self.core_action_buttons(cx)))
+                    .into_any_element(),
+            )
+            .child(self.render_custom_core_card(cx))
+            .child(self.render_resource_status_card(cx))
+            .into_any_element()
+    }
+}
