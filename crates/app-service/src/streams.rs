@@ -37,6 +37,7 @@ struct ActiveStream {
     epoch: u64,
     cancel: CancellationToken,
     join: JoinHandle<()>,
+    #[cfg_attr(not(test), allow(dead_code))]
     log_level: Option<LogLevel>,
 }
 
@@ -74,6 +75,22 @@ pub(crate) struct OpenFinished {
     log_level: Option<LogLevel>,
     cancel: CancellationToken,
     result: Result<StreamSource, core_api::ApiError>,
+}
+
+pub(crate) struct ManualOpenRequest {
+    pub kind: StreamKind,
+    pub epoch: u64,
+    pub transport_gen: Uuid,
+    pub gen_str: String,
+    pub log_level: Option<LogLevel>,
+    pub cancel: CancellationToken,
+    prepared: PreparedOpen,
+}
+
+impl ManualOpenRequest {
+    pub async fn run(&self) -> Result<StreamSource, core_api::ApiError> {
+        open_stream_source(&self.prepared).await
+    }
 }
 
 #[derive(Default)]
@@ -463,6 +480,73 @@ impl StreamsRuntime {
         summary
     }
 
+    pub(crate) fn begin_manual_open(
+        &mut self,
+        kind: StreamKind,
+        transport: RealtimeTransport,
+        opts: StreamOptions,
+        log_level: Option<LogLevel>,
+    ) -> Result<ManualOpenRequest, AppError> {
+        let prepared = self.prepare_open(kind, transport, opts, log_level)?;
+        let expected_level = if kind == StreamKind::Logs {
+            prepared.log_level
+        } else {
+            None
+        };
+        Ok(ManualOpenRequest {
+            kind,
+            epoch: prepared.epoch,
+            transport_gen: prepared.transport_gen,
+            gen_str: prepared.gen_str.clone(),
+            log_level: expected_level,
+            cancel: prepared.cancel.clone(),
+            prepared,
+        })
+    }
+
+    pub(crate) fn complete_manual_open(
+        &mut self,
+        request: &ManualOpenRequest,
+        opened: Result<StreamSource, core_api::ApiError>,
+        secret: &str,
+    ) -> (Result<StreamStateSummary, AppError>, bool) {
+        let i = idx(request.kind);
+        if self.epochs[i] != request.epoch || !self.enabled[i] {
+            request.cancel.cancel();
+            return (Ok(self.summary(request.kind)), false);
+        }
+        match opened {
+            Ok(source) => {
+                let summary = self.install_opened_source(
+                    OpenedSessionMeta {
+                        kind: request.kind,
+                        epoch: request.epoch,
+                        transport_gen: request.transport_gen,
+                        gen_str: request.gen_str.clone(),
+                        log_level: request.log_level,
+                        cancel: request.cancel.clone(),
+                    },
+                    source,
+                    secret,
+                );
+                (Ok(summary), true)
+            }
+            Err(err) => {
+                let msg = redact_text(&err.to_string(), &[secret]);
+                self.record_open_error(request.kind, request.gen_str.clone(), err, secret);
+                (
+                    Err(AppError::with_secrets(
+                        AppErrorKind::StreamFailed,
+                        format!("failed to open {} stream: {msg}", request.kind.as_str()),
+                        &[secret],
+                    )),
+                    true,
+                )
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub async fn start_kind(
         &mut self,
         kind: StreamKind,
@@ -867,7 +951,7 @@ async fn open_stream_source(prepared: &PreparedOpen) -> Result<StreamSource, cor
     }
 }
 
-enum StreamSource {
+pub(crate) enum StreamSource {
     Traffic(RealtimeStream<TrafficSample>),
     Memory(RealtimeStream<MemorySample>),
     Logs(RealtimeStream<core_api::LogEntry>),

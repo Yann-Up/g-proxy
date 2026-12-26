@@ -438,6 +438,25 @@ fn semantic_candidate_config_error(e: &AppError) -> SupervisorError {
     ))
 }
 
+async fn build_service_semantic_yaml(
+    input: CandidateInput,
+    tun_stack: String,
+) -> Result<String, SupervisorError> {
+    tokio::task::spawn_blocking(move || {
+        crate::host_switch::generate_forward_semantic_candidate(
+            &input,
+            crate::host_switch::HostKind::Service,
+            &tun_stack,
+        )
+    })
+    .await
+    .map_err(|err| {
+        tracing::warn!(error = %err, "service semantic candidate generation task failed");
+        SupervisorError::ChannelClosed
+    })?
+    .map_err(|e| semantic_candidate_config_error(&e))
+}
+
 fn map_service_config_error(err: ApiError) -> SupervisorError {
     use service_ipc::ServiceErrorCode;
     if matches!(
@@ -475,12 +494,7 @@ impl CoreBackend for ServiceCoreBackend {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let semantic_yaml = crate::host_switch::generate_forward_semantic_candidate(
-                &input,
-                crate::host_switch::HostKind::Service,
-                &stack,
-            )
-            .map_err(|e| semantic_candidate_config_error(&e))?;
+            let semantic_yaml = build_service_semantic_yaml(input.clone(), stack).await?;
             if let Err(err) = self.refresh().await {
                 let err = AppError::from_service_api(AppErrorKind::ServiceUnavailable, &err);
                 tracing::warn!(error = %err, "service status refresh before start_core failed");
@@ -515,12 +529,7 @@ impl CoreBackend for ServiceCoreBackend {
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let semantic_yaml = crate::host_switch::generate_forward_semantic_candidate(
-                &input,
-                crate::host_switch::HostKind::Service,
-                &stack,
-            )
-            .map_err(|e| semantic_candidate_config_error(&e))?;
+            let semantic_yaml = build_service_semantic_yaml(input.clone(), stack).await?;
             if let Err(err) = self.refresh().await {
                 let err = AppError::from_service_api(AppErrorKind::ServiceUnavailable, &err);
                 tracing::warn!(error = %err, "service status refresh before apply_config failed");
@@ -1065,5 +1074,313 @@ pub(crate) fn status_core_generation(status: &CoreStatus) -> Option<String> {
             last_core_generation,
         } => last_core_generation.clone(),
         CoreState::Stopped => status.last_core_generation.clone(),
+    }
+}
+
+#[cfg(test)]
+mod service_yaml_offload_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{oneshot, watch};
+
+    struct GateServiceClient {
+        status: ServiceStatus,
+        status_calls: AtomicUsize,
+        start_calls: AtomicUsize,
+        apply_calls: AtomicUsize,
+        last_semantic_bytes: AtomicUsize,
+        ticks: Arc<AtomicUsize>,
+        ticks_at_first_status: Arc<AtomicUsize>,
+        first_status_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+        release_rx: watch::Receiver<bool>,
+    }
+
+    impl ServiceClient for GateServiceClient {
+        fn status(&self) -> ServiceFut<'_, ServiceStatus> {
+            let idx = self.status_calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                self.ticks_at_first_status
+                    .store(self.ticks.load(Ordering::SeqCst), Ordering::SeqCst);
+                if let Some(tx) = self
+                    .first_status_tx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+            let mut release_rx = self.release_rx.clone();
+            let st = self.status.clone();
+            Box::pin(async move {
+                while !*release_rx.borrow_and_update() {
+                    if release_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(st)
+            })
+        }
+
+        fn operation_status(&self, _: Uuid) -> ServiceFut<'_, OperationStatusReport> {
+            Box::pin(async { Err(ApiError::new(ApiErrorKind::Timeout)) })
+        }
+
+        fn start_core(&self, cmd: StartCoreCommand) -> ServiceFut<'_, StartCoreResult> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_semantic_bytes
+                .store(cmd.semantic_yaml.len(), Ordering::SeqCst);
+            let gen_id = self.status.core_generation.unwrap_or_else(Uuid::new_v4);
+            Box::pin(async move {
+                Ok(StartCoreResult {
+                    core_generation: gen_id,
+                    config_generation: Uuid::new_v4(),
+                    already_running: false,
+                })
+            })
+        }
+
+        fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
+            self.apply_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_semantic_bytes
+                .store(cmd.semantic_yaml.len(), Ordering::SeqCst);
+            let gen_id = self.status.core_generation.unwrap_or_else(Uuid::new_v4);
+            Box::pin(async move {
+                Ok(ApplyConfigResult {
+                    core_generation: gen_id,
+                    config_generation: Uuid::new_v4(),
+                })
+            })
+        }
+
+        fn stop_core(&self) -> ServiceUnitFut<'_> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn restart_core(&self) -> ServiceUnitFut<'_> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn large_candidate_input() -> CandidateInput {
+        let mut source = String::with_capacity(700_000);
+        source.push_str("proxies:\n");
+        for i in 0..12_000 {
+            source.push_str(&format!("  - {{name: node-{i}, type: direct}}\n"));
+        }
+        source.push_str("proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n");
+        for i in 0..12_000 {
+            source.push_str(&format!("      - node-{i}\n"));
+        }
+        source.push_str("rules:\n");
+        for i in 0..4_000 {
+            source.push_str(&format!("  - DOMAIN-SUFFIX,example{i}.com,Proxy\n"));
+        }
+        source.push_str("  - MATCH,Proxy\n");
+
+        CandidateInput {
+            source_yaml: Some(source),
+            merge_yaml: Some("rules:\n  - MATCH,Proxy\n".to_string()),
+            settings: core_manager::settings::CoreSettingsSnapshot {
+                mixed_port: 7890,
+                controller_port: 19090,
+                allow_lan: false,
+                mode: "rule".to_string(),
+                log_level: "info".to_string(),
+            },
+            profile_id: Some(Uuid::new_v4().to_string()),
+            source_revision: Some(Uuid::new_v4().to_string()),
+            settings_revision: 1,
+            op_seq: 7,
+        }
+    }
+
+    fn initial_status(gen_id: Uuid) -> ServiceStatus {
+        ServiceStatus {
+            state: service_ipc::ServiceCoreState::Running,
+            desired_running: true,
+            core_generation: Some(gen_id),
+            pid: Some(4242),
+            ..ServiceStatus::default()
+        }
+    }
+
+    struct CaseEnv {
+        backend: Arc<ServiceCoreBackend>,
+        client: Arc<GateServiceClient>,
+        release_tx: watch::Sender<bool>,
+        first_status_rx: oneshot::Receiver<()>,
+        ticks: Arc<AtomicUsize>,
+        ticker: tokio::task::JoinHandle<()>,
+    }
+
+    fn setup_case() -> CaseEnv {
+        let (release_tx, release_rx) = watch::channel(false);
+        let (first_tx, first_status_rx) = oneshot::channel();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_for_ticker = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                ticks_for_ticker.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let gen_id = Uuid::new_v4();
+        let st = initial_status(gen_id);
+        let client = Arc::new(GateServiceClient {
+            status: st.clone(),
+            status_calls: AtomicUsize::new(0),
+            start_calls: AtomicUsize::new(0),
+            apply_calls: AtomicUsize::new(0),
+            last_semantic_bytes: AtomicUsize::new(0),
+            ticks: ticks.clone(),
+            ticks_at_first_status: Arc::new(AtomicUsize::new(0)),
+            first_status_tx: std::sync::Mutex::new(Some(first_tx)),
+            release_rx,
+        });
+        let backend = Arc::new(ServiceCoreBackend::new(
+            client.clone(),
+            st,
+            "mixed".to_string(),
+            true,
+        ));
+        CaseEnv {
+            backend,
+            client,
+            release_tx,
+            first_status_rx,
+            ticks,
+            ticker,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn service_backend_start_and_apply_generate_yaml_without_blocking_worker() {
+        // Start path on single Tokio worker: concurrent timer ticks during large YAML merge.
+        let env = setup_case();
+        let input = large_candidate_input();
+        let h = {
+            let b = env.backend.clone();
+            tokio::spawn(async move { b.start(input).await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), env.first_status_rx)
+            .await
+            .expect("start reached service status query after candidate generation")
+            .unwrap();
+        let ticks_at_gen_done = env.client.ticks_at_first_status.load(Ordering::SeqCst);
+        assert!(
+            ticks_at_gen_done >= 5,
+            "expected concurrent Tokio timer ticks during service start YAML merge; got {ticks_at_gen_done}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            env.ticks.load(Ordering::SeqCst) > ticks_at_gen_done,
+            "concurrent runtime tasks continue while service start awaits client"
+        );
+        env.release_tx.send(true).unwrap();
+        let start_res = tokio::time::timeout(Duration::from_secs(10), h)
+            .await
+            .expect("start completed after releasing gate")
+            .unwrap();
+        assert!(start_res.is_ok(), "service start succeeded: {start_res:?}");
+        assert_eq!(env.client.start_calls.load(Ordering::SeqCst), 1);
+        assert!(env.client.last_semantic_bytes.load(Ordering::SeqCst) > 0);
+        env.ticker.abort();
+
+        // Apply path on single Tokio worker.
+        let env = setup_case();
+        let input = large_candidate_input();
+        let h = {
+            let b = env.backend.clone();
+            tokio::spawn(async move { b.apply(input).await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), env.first_status_rx)
+            .await
+            .expect("apply reached service status query after candidate generation")
+            .unwrap();
+        let ticks_at_gen_done = env.client.ticks_at_first_status.load(Ordering::SeqCst);
+        assert!(
+            ticks_at_gen_done >= 5,
+            "expected concurrent Tokio timer ticks during service apply YAML merge; got {ticks_at_gen_done}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            env.ticks.load(Ordering::SeqCst) > ticks_at_gen_done,
+            "concurrent runtime tasks continue while service apply awaits client"
+        );
+        env.release_tx.send(true).unwrap();
+        let apply_res = tokio::time::timeout(Duration::from_secs(10), h)
+            .await
+            .expect("apply completed after releasing gate")
+            .unwrap();
+        assert!(apply_res.is_ok(), "service apply succeeded: {apply_res:?}");
+        assert_eq!(env.client.apply_calls.load(Ordering::SeqCst), 1);
+        assert!(env.client.last_semantic_bytes.load(Ordering::SeqCst) > 0);
+        env.ticker.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_backend_candidate_error_mapping_preserved_and_generated_once() {
+        let (_tx, rx) = watch::channel(false);
+        let (first_tx, _first_rx) = oneshot::channel();
+        let gen_id = Uuid::new_v4();
+        let client = Arc::new(GateServiceClient {
+            status: initial_status(gen_id),
+            status_calls: AtomicUsize::new(0),
+            start_calls: AtomicUsize::new(0),
+            apply_calls: AtomicUsize::new(0),
+            last_semantic_bytes: AtomicUsize::new(0),
+            ticks: Arc::new(AtomicUsize::new(0)),
+            ticks_at_first_status: Arc::new(AtomicUsize::new(0)),
+            first_status_tx: std::sync::Mutex::new(Some(first_tx)),
+            release_rx: rx,
+        });
+        drop(_tx);
+        let backend = ServiceCoreBackend::new(
+            client.clone(),
+            initial_status(gen_id),
+            "mixed".to_string(),
+            true,
+        );
+        let mut bad = large_candidate_input();
+        bad.source_yaml = Some("tun: [unclosed\n".to_string());
+
+        let err1 = backend.start(bad.clone()).await.unwrap_err();
+        assert!(
+            matches!(
+                err1,
+                SupervisorError::Config(ConfigError::InvalidSettings(
+                    "invalid service semantic candidate"
+                ))
+            ),
+            "start error mapping preserved: {err1:?}"
+        );
+        assert_eq!(
+            AppError::from_supervisor(&err1, "").kind,
+            AppErrorKind::CoreConfigRejected
+        );
+
+        let err2 = backend.apply(bad).await.unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                SupervisorError::Config(ConfigError::InvalidSettings(
+                    "invalid service semantic candidate"
+                ))
+            ),
+            "apply error mapping preserved: {err2:?}"
+        );
+        assert_eq!(
+            AppError::from_supervisor(&err2, "").kind,
+            AppErrorKind::CoreConfigRejected
+        );
+        assert_eq!(
+            client.status_calls.load(Ordering::SeqCst),
+            0,
+            "invalid candidate never triggers service status refresh"
+        );
+        assert_eq!(client.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(client.apply_calls.load(Ordering::SeqCst), 0);
     }
 }

@@ -465,6 +465,7 @@ struct P2CoreShared {
     conn_calls: usize,
     conn_gate: Option<Arc<ConnGate>>,
     rule_calls: usize,
+    delay_calls: usize,
     closed_ids: Vec<String>,
     close_all_calls: usize,
     conn_delay_ms: u64,
@@ -536,6 +537,7 @@ impl P2Core {
                 conn_calls: 0,
                 conn_gate: None,
                 rule_calls: 0,
+                delay_calls: 0,
                 closed_ids: Vec::new(),
                 close_all_calls: 0,
                 conn_delay_ms: 0,
@@ -729,15 +731,17 @@ impl CoreBackend for P2Core {
         _test_url: &'a str,
         _timeout_ms: u32,
     ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>> {
+        self.shared.lock().unwrap().delay_calls += 1;
         Box::pin(async { Err(SupervisorError::Cancelled) })
     }
 
     fn group_delay_test<'a>(
         &'a self,
         _group: &'a str,
-        _test_url: &'a str,
+        _url: &'a str,
         _timeout_ms: u32,
     ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
+        self.shared.lock().unwrap().delay_calls += 1;
         Box::pin(async { Err(SupervisorError::Cancelled) })
     }
 
@@ -2794,5 +2798,489 @@ fn idle_log_pump_produces_zero_watch_changes_over_500ms() {
         .await;
 
         handle.shutdown().await.unwrap();
+    });
+}
+
+async fn inject_unresolved_switch_for_test(paths: &AppPaths, handle: &crate::AppActorHandle) {
+    let record = crate::HostSwitchRecord {
+        operation_id: Uuid::new_v4().to_string(),
+        from_host: crate::HostKind::Local,
+        to_host: crate::HostKind::Service,
+        phase: crate::HostSwitchPhase::Prepared,
+        prev_system_proxy_enabled: false,
+    };
+    let state_path = paths.root().join("ui-state.json");
+    let mut map: serde_json::Map<String, Value> =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap_or_default();
+    map.insert(
+        "host_switch".to_string(),
+        serde_json::to_value(&record).unwrap(),
+    );
+    std::fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&Value::Object(map)).unwrap(),
+    )
+    .unwrap();
+    let err = handle.set_tun_enabled(true).await.unwrap_err();
+    assert_eq!(err.kind, AppErrorKind::HostSwitchInProgress);
+    assert!(handle.snapshot().host_switch.is_some());
+}
+
+#[test]
+fn background_all_variants_rejected_under_unresolved_switch_without_side_effects() {
+    run_rt(|rt| async move {
+        let sub_server = SubHttpServer::spawn().await;
+        let ws = WsTestServer::spawn(P2_SECRET, false).await;
+        let env = P2Env::new(true);
+        env.core.shared.lock().unwrap().ws_port = Some(ws.port);
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.host_switch_timeout = Duration::from_millis(200);
+                opts.host_switch_reconcile_timeout = Duration::from_millis(200);
+                opts.service_status_timeout = Duration::from_millis(200);
+            })
+            .await;
+
+        handle
+            .add_subscription(
+                sub_server.url("seed-token"),
+                Some("SeedProfile".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let files_before = env.profiles_file();
+        assert_eq!(files_before.profiles.len(), 1);
+        let existing_pid = files_before.profiles[0].id.clone();
+        let active_rev_before = files_before.profiles[0].active_revision.clone();
+        let prompt = handle
+            .request_import_url(&sub_server.url("confirm-token"))
+            .await
+            .unwrap();
+        assert!(handle.snapshot().deep_link.pending_import.is_some());
+        let base_hits = sub_server.hits();
+        let ws_before = ws.accepted_count();
+
+        inject_unresolved_switch_for_test(&env.paths, &handle).await;
+
+        let add_false_err = handle
+            .add_subscription(sub_server.url("add-false"), Some("A".to_string()), false)
+            .await
+            .expect_err("non-activating add rejected during unresolved switch");
+        assert_eq!(add_false_err.kind, AppErrorKind::HostSwitchInProgress);
+        let add_true_err = handle
+            .add_subscription(sub_server.url("add-true"), Some("B".to_string()), true)
+            .await
+            .expect_err("activating add rejected during unresolved switch");
+        assert_eq!(add_true_err.kind, AppErrorKind::HostSwitchInProgress);
+        let refresh_err = handle
+            .refresh_subscription(&existing_pid)
+            .await
+            .expect_err("refresh rejected during unresolved switch");
+        assert_eq!(refresh_err.kind, AppErrorKind::HostSwitchInProgress);
+        let confirm_err = handle
+            .confirm_deep_link_import(&prompt.request_id, None, false)
+            .await
+            .expect_err("confirm deep link rejected before consuming prompt");
+        assert_eq!(confirm_err.kind, AppErrorKind::HostSwitchInProgress);
+        assert!(
+            handle.snapshot().deep_link.pending_import.is_some(),
+            "pending deep-link prompt must not be consumed when guard rejects command"
+        );
+
+        let node_err = handle
+            .test_node_delay("NodeA", None, Some(500))
+            .await
+            .expect_err("node delay rejected under host switch guard");
+        assert_eq!(node_err.kind, AppErrorKind::HostSwitchInProgress);
+        let group_err = handle
+            .test_group_delay("Proxy", None, Some(500))
+            .await
+            .expect_err("group delay rejected under host switch guard");
+        assert_eq!(group_err.kind, AppErrorKind::HostSwitchInProgress);
+
+        let stream_err = handle
+            .start_stream(StreamKind::Traffic, None)
+            .await
+            .expect_err("start_stream rejected under host switch guard");
+        assert_eq!(stream_err.kind, AppErrorKind::HostSwitchInProgress);
+
+        assert_eq!(
+            sub_server.hits(),
+            base_hits,
+            "no subscription download may hit server while host switch unresolved"
+        );
+        assert_eq!(
+            env.core.shared.lock().unwrap().delay_calls,
+            0,
+            "no delay probe may run while host switch unresolved"
+        );
+        assert_eq!(
+            ws.accepted_count(),
+            ws_before,
+            "no websocket stream handshake may start while host switch unresolved"
+        );
+        assert_eq!(
+            handle.snapshot().streams.traffic.status,
+            StreamConnectionStatus::Disabled
+        );
+        assert!(handle.snapshot().busy.testing_nodes.is_empty());
+        assert!(handle.snapshot().busy.testing_groups.is_empty());
+        let files_after = env.profiles_file();
+        assert_eq!(files_after.profiles.len(), 1);
+        assert_eq!(files_after.profiles[0].id, existing_pid);
+        assert_eq!(files_after.profiles[0].active_revision, active_rev_before);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle.force_shutdown()).await;
+    });
+}
+
+#[test]
+fn queued_background_task_revalidates_host_guard_on_promotion() {
+    run_rt(|rt| async move {
+        let sub_server = SubHttpServer::spawn().await;
+        let env = P2Env::new(true);
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.host_switch_timeout = Duration::from_millis(200);
+                opts.host_switch_reconcile_timeout = Duration::from_millis(200);
+                opts.service_status_timeout = Duration::from_millis(200);
+            })
+            .await;
+
+        handle
+            .add_subscription(
+                sub_server.url("seed-refresh"),
+                Some("RefreshTarget".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let base_hits = sub_server.hits();
+        let inflight_url = sub_server.url("inflight-add");
+        let queued_url = sub_server.url("queued-add");
+
+        sub_server.set_delay(600);
+        let h1 = handle.clone();
+        let first = tokio::spawn(async move {
+            h1.add_subscription(inflight_url, Some("InFlight".to_string()), false)
+                .await
+        });
+        wait_for(
+            "first non-activating add request reached delayed server",
+            Duration::from_secs(3),
+            || sub_server.hits() > base_hits,
+        )
+        .await;
+
+        inject_unresolved_switch_for_test(&env.paths, &handle).await;
+
+        // Slot 0 is still busy with first in-flight download -> second add is queued in bg_pending.
+        let h2 = handle.clone();
+        let second = tokio::spawn(async move {
+            h2.add_subscription(queued_url, Some("Queued".to_string()), false)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !second.is_finished(),
+            "second add should still be queued behind slot before first finishes"
+        );
+
+        let first_res = tokio::time::timeout(Duration::from_secs(4), first)
+            .await
+            .expect("first add completed")
+            .unwrap()
+            .expect_err("first non-activating add must not persist once switch became pending");
+        assert_eq!(first_res.kind, AppErrorKind::HostSwitchInProgress);
+        let second_err = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("promoted second add completed without network wait")
+            .unwrap()
+            .expect_err("promoted queued add must fail host guard revalidation");
+        assert_eq!(second_err.kind, AppErrorKind::HostSwitchInProgress);
+
+        assert_eq!(
+            sub_server.hits(),
+            base_hits + 1,
+            "promoted queued add must never start a network download after guard revalidation"
+        );
+        assert_eq!(
+            env.profiles_file().profiles.len(),
+            1,
+            "neither in-flight nor promoted non-activating add may persist new profile metadata"
+        );
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle.force_shutdown()).await;
+    });
+}
+
+#[test]
+fn manual_refresh_deleted_during_download_is_not_resurrected() {
+    run_rt(|rt| async move {
+        let sub_server = SubHttpServer::spawn().await;
+        let env = P2Env::new(true);
+        let handle = env.spawn_with(&rt, |_| {}).await;
+
+        handle
+            .add_subscription(
+                sub_server.url("refresh-delete"),
+                Some("ToBeDeleted".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let pid = env.profiles_file().profiles[0].id.clone();
+        let profile_dir = env.paths.profile_dir(&pid).unwrap();
+        assert!(profile_dir.exists());
+
+        sub_server.set_delay(1000);
+        let base_hits = sub_server.hits();
+        let h_refresh = handle.clone();
+        let pid_r = pid.clone();
+        let refresh_task =
+            tokio::spawn(async move { h_refresh.refresh_subscription(&pid_r).await });
+        wait_for(
+            "refresh HTTP request reached server before delete",
+            Duration::from_secs(3),
+            || sub_server.hits() == base_hits + 1,
+        )
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(2), handle.delete_subscription(&pid))
+            .await
+            .expect("delete executes on actor while download in flight")
+            .expect("delete succeeds");
+        assert!(env.profiles_file().profiles.is_empty());
+        assert!(
+            !profile_dir.exists(),
+            "delete removed profile directory before late download finished"
+        );
+
+        let err = tokio::time::timeout(Duration::from_secs(6), refresh_task)
+            .await
+            .expect("late download completed")
+            .unwrap()
+            .expect_err("refresh persist must fail when profile deleted mid-download");
+        assert_eq!(
+            err.kind,
+            AppErrorKind::ProfileNotFound,
+            "caller receives explicit profile-not-found/deleted error, got {err:?}"
+        );
+        assert!(!err.message.contains("token="));
+
+        assert!(env.profiles_file().profiles.is_empty());
+        assert!(
+            !profile_dir.exists(),
+            "late refresh must not recreate profile directory or revision files"
+        );
+
+        assert!(handle.shutdown().await.unwrap().clean_exit);
+    });
+}
+
+#[test]
+fn auto_refresh_fail_closed_on_corrupt_ui_state_and_recovers_after_restore() {
+    run_rt(|rt| async move {
+        let sub_server = SubHttpServer::spawn().await;
+        let url = sub_server.url("corrupt-auto-token");
+        let env = P2Env::new(true);
+
+        let handle1 = env.spawn_with(&rt, |_| {}).await;
+        handle1
+            .add_subscription(url, Some("AutoCorrupt".to_string()), true)
+            .await
+            .unwrap();
+        assert!(handle1.shutdown().await.unwrap().clean_exit);
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        backdate_last_updated(
+            &env.paths,
+            &env.profiles_file().profiles[0].id,
+            now_secs - 48 * 3600,
+        );
+        let base_hits = sub_server.hits();
+
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.auto_refresh_initial_delay = Duration::from_millis(100);
+                opts.auto_refresh_tick_interval = Duration::from_millis(40);
+            })
+            .await;
+
+        let state_path = env.paths.root().join("ui-state.json");
+        let bak_path = core_manager::atomic_write::backup_path(&state_path);
+        let valid_bytes = std::fs::read(&state_path).unwrap();
+        std::fs::write(&state_path, b"{ corrupt main").unwrap();
+        std::fs::write(&bak_path, b"{ corrupt backup").unwrap();
+
+        assert_condition_never(
+            "auto refresh blocked when ui-state.json unreadable/corrupt",
+            Duration::from_millis(500),
+            || {
+                sub_server.hits() > base_hits
+                    || handle.snapshot().auto_update.running_profile_id.is_some()
+                    || handle.snapshot().auto_update.completed_refreshes > 0
+            },
+        )
+        .await;
+
+        std::fs::write(&state_path, &valid_bytes).unwrap();
+        std::fs::write(&bak_path, &valid_bytes).unwrap();
+        wait_for(
+            "auto refresh resumes once valid ui-state reload succeeds",
+            Duration::from_secs(5),
+            || sub_server.hits() > base_hits,
+        )
+        .await;
+
+        let _ = handle.shutdown().await;
+    });
+}
+
+struct StalledHandshakeServer {
+    port: u16,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    request_read: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StalledHandshakeServer {
+    async fn spawn() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request_read = Arc::new(tokio::sync::Notify::new());
+        let accepted_inner = accepted.clone();
+        let notify_inner = request_read.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let notify_conn = notify_inner.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 1024];
+                    if let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
+                        && n > 0
+                    {
+                        notify_conn.notify_one();
+                    }
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                });
+            }
+        });
+        Self {
+            port,
+            accepted,
+            request_read,
+            task,
+        }
+    }
+}
+
+#[test]
+fn manual_stream_handshake_cancelled_immediately_on_stop_stream_and_slot_released() {
+    run_rt(|rt| async move {
+        let stalled = StalledHandshakeServer::spawn().await;
+        let real_ws = WsTestServer::spawn(P2_SECRET, false).await;
+        let env = P2Env::new(true);
+        env.core.shared.lock().unwrap().ws_port = Some(stalled.port);
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.stream_options.handshake_timeout = Duration::from_secs(30);
+            })
+            .await;
+
+        let h1 = handle.clone();
+        let start1 = tokio::spawn(async move { h1.start_stream(StreamKind::Traffic, None).await });
+        tokio::time::timeout(Duration::from_secs(3), stalled.request_read.notified())
+            .await
+            .expect("server received WS handshake bytes (in-flight handshake)");
+        assert_eq!(
+            stalled.accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        tokio::time::timeout(
+            Duration::from_millis(800),
+            handle.stop_stream(StreamKind::Traffic),
+        )
+        .await
+        .expect("stop_stream completes promptly")
+        .unwrap();
+        let res1 = tokio::time::timeout(Duration::from_millis(800), start1)
+            .await
+            .expect("in-flight start_stream resolved promptly after stop_stream")
+            .unwrap();
+        assert!(
+            res1.is_err(),
+            "cancelled manual handshake must not return Ok success"
+        );
+        assert_eq!(
+            handle.snapshot().streams.traffic.status,
+            StreamConnectionStatus::Disabled
+        );
+
+        env.core.shared.lock().unwrap().ws_port = Some(real_ws.port);
+        let second = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.start_stream(StreamKind::Traffic, None),
+        )
+        .await
+        .expect("subsequent start_stream must not queue behind cancelled stalled slot")
+        .expect("subsequent start_stream succeeds on healthy server");
+        assert_eq!(second.status, StreamConnectionStatus::Connected);
+
+        assert!(handle.shutdown().await.unwrap().clean_exit);
+        stalled.task.abort();
+    });
+}
+
+#[test]
+fn manual_stream_handshake_cancelled_on_core_generation_change() {
+    run_rt(|rt| async move {
+        let stalled = StalledHandshakeServer::spawn().await;
+        let real_ws = WsTestServer::spawn(P2_SECRET, false).await;
+        let env = P2Env::new(true);
+        env.core.shared.lock().unwrap().ws_port = Some(stalled.port);
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.stream_options.handshake_timeout = Duration::from_secs(30);
+            })
+            .await;
+
+        let h1 = handle.clone();
+        let start1 = tokio::spawn(async move { h1.start_stream(StreamKind::Memory, None).await });
+        tokio::time::timeout(Duration::from_secs(3), stalled.request_read.notified())
+            .await
+            .expect("stalled handshake request reached server");
+
+        env.core.shared.lock().unwrap().ws_port = Some(real_ws.port);
+        env.core.set_running(Uuid::new_v4(), true);
+
+        let res1 = tokio::time::timeout(Duration::from_secs(2), start1)
+            .await
+            .expect("generation change cancels stalled manual handshake promptly")
+            .unwrap();
+        assert!(
+            res1.is_err(),
+            "stale-generation manual handshake must not succeed"
+        );
+
+        let mem_summary = handle
+            .start_stream(StreamKind::Memory, None)
+            .await
+            .expect("slot released after generation-change cancellation");
+        assert_eq!(mem_summary.status, StreamConnectionStatus::Connected);
+
+        assert!(handle.shutdown().await.unwrap().clean_exit);
+        stalled.task.abort();
     });
 }

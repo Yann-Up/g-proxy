@@ -137,6 +137,7 @@ struct MockCoreShared {
     apply_queue: VecDeque<Result<(), SupervisorError>>,
     switch_queue: VecDeque<SupervisorError>,
     apply_delay_ms: u64,
+    restart_delay_ms: u64,
     switch_delay_ms: u64,
     delay_test_delay_ms: u64,
     group_delay_delay_ms: u64,
@@ -213,6 +214,7 @@ impl MockCore {
                 apply_queue: VecDeque::new(),
                 switch_queue: VecDeque::new(),
                 apply_delay_ms: 0,
+                restart_delay_ms: 0,
                 switch_delay_ms: 0,
                 delay_test_delay_ms: 0,
                 group_delay_delay_ms: 0,
@@ -311,6 +313,10 @@ impl CoreBackend for MockCore {
     fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
         Box::pin(async move {
             let _guard = self.enter();
+            let restart_delay_ms = self.shared.lock().unwrap().restart_delay_ms;
+            if restart_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(restart_delay_ms)).await;
+            }
             let new_gen = Uuid::new_v4();
             let mut g = self.shared.lock().unwrap();
             g.status.state = CoreState::Running {
@@ -1964,14 +1970,8 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
     let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
 
     // 1. Typed set_mode with failing winner: both calls must return Err, never fake Ok or ActorClosed.
-    env.core.shared.lock().unwrap().delay_test_delay_ms = 250;
-    let blocker = handle
-        .submit(AppCommand::TestNodeDelay {
-            name: "NodeA".into(),
-            test_url: None,
-            timeout_ms: Some(1000),
-        })
-        .await;
+    env.core.shared.lock().unwrap().restart_delay_ms = 600;
+    let blocker = handle.submit(AppCommand::RestartCore).await;
     assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight == 1, 2000).await);
     env.core
         .shared
@@ -2001,16 +2001,10 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
         "rule"
     );
     assert!(blocker.await.result.is_ok());
-    env.core.shared.lock().unwrap().delay_test_delay_ms = 200;
+    env.core.shared.lock().unwrap().restart_delay_ms = 600;
 
     // 2. Typed set_mode with succeeding winner: both resolve Ok once winner commits Direct.
-    let blocker2 = handle
-        .submit(AppCommand::TestNodeDelay {
-            name: "NodeA".into(),
-            test_url: None,
-            timeout_ms: Some(1000),
-        })
-        .await;
+    let blocker2 = handle.submit(AppCommand::RestartCore).await;
     assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight >= 1, 2000).await);
     let h3 = handle.clone();
     let t3 = tokio::spawn(async move { h3.set_mode(ProxyMode::Global).await });
@@ -2023,13 +2017,7 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
     assert!(blocker2.await.result.is_ok());
 
     // 3. Typed select_node with failing winner: both return Err, never ActorClosed or fake success.
-    let blocker3 = handle
-        .submit(AppCommand::TestNodeDelay {
-            name: "NodeA".into(),
-            test_url: None,
-            timeout_ms: Some(1000),
-        })
-        .await;
+    let blocker3 = handle.submit(AppCommand::RestartCore).await;
     assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight >= 1, 2000).await);
     env.core
         .shared
@@ -2054,13 +2042,7 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
     assert!(blocker3.await.result.is_ok());
 
     // 4. Typed select_node with succeeding winner: superseded call gets winner's SelectionResult.
-    let blocker4 = handle
-        .submit(AppCommand::TestNodeDelay {
-            name: "NodeA".into(),
-            test_url: None,
-            timeout_ms: Some(1000),
-        })
-        .await;
+    let blocker4 = handle.submit(AppCommand::RestartCore).await;
     assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight >= 1, 2000).await);
     let hn3 = handle.clone();
     let tn3 = tokio::spawn(async move { hn3.select_node("Proxy", "DIRECT").await });
@@ -2995,4 +2977,231 @@ mod log_capture {
         assert!(!converted.message.contains(query_secret));
         assert!(!format!("{converted:?}").contains(&secret));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_delay_keeps_actor_responsive_and_force_shutdown_preempts() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let gen1 = Uuid::new_v4();
+    env.core.set_running_gen(gen1);
+    let gate = MockOpGate::new();
+    env.core.shared.lock().unwrap().op_gate = Some(gate.clone());
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let h_delay = handle.clone();
+    let delay_task =
+        tokio::spawn(async move { h_delay.test_group_delay("Proxy", None, Some(3000)).await });
+    gate.wait_started().await;
+
+    let h_node = handle.clone();
+    let queued_probe =
+        tokio::spawn(async move { h_node.test_node_delay("NodeB", None, Some(3000)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let settings = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.update_settings(SettingsPatch {
+            close_to_tray: Some(false),
+            test_timeout_ms: Some(2345),
+            ..SettingsPatch::default()
+        }),
+    )
+    .await
+    .expect("update_settings must not block behind an in-flight delay probe")
+    .expect("update_settings succeeds while delay probe is in flight");
+    assert!(!settings.close_to_tray);
+    assert_eq!(settings.test_timeout_ms, 2345);
+
+    let report = tokio::time::timeout(Duration::from_secs(3), handle.force_shutdown())
+        .await
+        .expect("ForceShutdown preempts background delay probes immediately")
+        .expect("force shutdown report");
+    assert_eq!(handle.snapshot().phase, ActorPhase::Stopped);
+    assert!(report.clean_exit || !report.errors.is_empty());
+
+    let delay_err = tokio::time::timeout(Duration::from_secs(2), delay_task)
+        .await
+        .expect("in-flight delay task resolved")
+        .unwrap()
+        .expect_err("cancelled in-flight delay returns error");
+    assert_eq!(delay_err.kind, AppErrorKind::ShuttingDown);
+    let queued_err = tokio::time::timeout(Duration::from_secs(2), queued_probe)
+        .await
+        .expect("queued delay task resolved")
+        .unwrap()
+        .expect_err("queued delay returns error on force shutdown");
+    assert_eq!(queued_err.kind, AppErrorKind::ShuttingDown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_subscription_download_cancels_promptly_on_force_shutdown_and_redacts_url() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel::<()>();
+    let accept_task = tokio::spawn(async move {
+        let mut req_tx = Some(req_tx);
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let tx_once = req_tx.take();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                if n > 0
+                    && let Some(tx) = tx_once
+                {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let secret_query = "token=superSecretQueryValue";
+    let url = format!("http://{addr}/subscribe?{secret_query}");
+    let h_sub = handle.clone();
+    let sub_task = tokio::spawn(async move { h_sub.add_subscription(&url, None, false).await });
+    tokio::time::timeout(Duration::from_secs(3), req_rx)
+        .await
+        .expect("server received HTTP request before shutdown")
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), handle.force_shutdown())
+        .await
+        .expect("ForceShutdown preempts manual subscription download")
+        .unwrap();
+
+    let sub_err = tokio::time::timeout(Duration::from_secs(2), sub_task)
+        .await
+        .expect("download completion delivered")
+        .unwrap()
+        .expect_err("stalled download must not succeed after force shutdown");
+    assert_eq!(sub_err.kind, AppErrorKind::ShuttingDown);
+    assert!(!sub_err.message.contains("superSecretQueryValue"));
+    assert!(!sub_err.message.contains("token="));
+    accept_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typed_settings_commands_return_their_own_snapshot_without_shared_slot_race() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let mut joins = Vec::new();
+    for i in 0..16u32 {
+        let h = handle.clone();
+        let expected_timeout = 1500 + i;
+        joins.push(tokio::spawn(async move {
+            let settings = h
+                .update_settings(SettingsPatch {
+                    test_timeout_ms: Some(expected_timeout),
+                    ..SettingsPatch::default()
+                })
+                .await
+                .expect("concurrent update_settings succeeds");
+            (expected_timeout, settings.test_timeout_ms)
+        }));
+    }
+    for join in joins {
+        let (expected, actual) = join.await.unwrap();
+        assert_eq!(
+            actual, expected,
+            "typed update_settings must return the snapshot produced by its own command, not a later concurrent write"
+        );
+    }
+
+    let err = handle
+        .update_settings(SettingsPatch {
+            test_timeout_ms: Some(10),
+            ..SettingsPatch::default()
+        })
+        .await
+        .expect_err("invalid timeout must fail");
+    assert_eq!(err.kind, AppErrorKind::SettingsInvalid);
+
+    handle.stop_core().await.unwrap();
+    let core_file = env.paths.root().join("custom-mihomo.exe");
+    std::fs::write(&core_file, b"MZ-test").unwrap();
+    let path_settings = handle
+        .set_custom_core_path(Some(core_file.clone()))
+        .await
+        .expect("set_custom_core_path succeeds while core stopped or running check");
+    assert_eq!(
+        path_settings.custom_core_path.as_deref(),
+        Some(core_file.as_path())
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_shutdown_and_mutations_blocked_when_ui_state_unreadable_or_corrupt() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let state_path = env.paths.root().join("ui-state.json");
+    let bak_path = core_manager::atomic_write::backup_path(&state_path);
+    std::fs::write(&state_path, b"{ corrupt ui state without closing brace").unwrap();
+    std::fs::write(&bak_path, b"also corrupt backup bytes").unwrap();
+
+    let shutdown_res = tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("shutdown attempt finishes promptly without clean exit");
+    match shutdown_res {
+        Err(err) => assert_eq!(
+            err.kind,
+            AppErrorKind::StorageFailed,
+            "propagated storage error"
+        ),
+        Ok(report) => {
+            assert!(
+                !report.clean_exit,
+                "ordinary shutdown must fail closed when ui-state cannot be read: {report:?}"
+            );
+            assert!(
+                !report.errors.is_empty(),
+                "reload/write errors reported: {report:?}"
+            );
+        }
+    }
+    assert_eq!(
+        handle.snapshot().phase,
+        ActorPhase::Ready,
+        "actor must remain alive in Ready after blocked ordinary shutdown"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        b"{ corrupt ui state without closing brace",
+        "corrupt ui-state file must be preserved, not overwritten with stale cache"
+    );
+
+    let add_err = handle
+        .add_subscription("http://127.0.0.1:9/should-not-download", None, false)
+        .await
+        .expect_err("mutations blocked under fail-closed corrupt ui-state");
+    assert!(
+        matches!(
+            add_err.kind,
+            AppErrorKind::StorageFailed | AppErrorKind::HostSwitchInProgress
+        ),
+        "unexpected error kind for blocked mutation: {add_err:?}"
+    );
+
+    std::fs::write(
+        &state_path,
+        serde_json::json!({"version": 1, "last_exit_clean": false})
+            .to_string()
+            .into_bytes(),
+    )
+    .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle.force_shutdown()).await;
 }

@@ -100,6 +100,13 @@ impl Default for ProfilesFile {
     }
 }
 
+struct SourceRevisionMeta<'a> {
+    profile_id: &'a str,
+    name_hint: &'a str,
+    kind: ProfileKind,
+    remote_url: Option<&'a str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredSourceRevision {
     pub profile_id: String,
@@ -252,61 +259,116 @@ impl ProfileStore {
         normalized: &NormalizedSubscription,
         metadata: &SubscriptionMetadata,
     ) -> Result<StoredSourceRevision, StoreError> {
-        validate_id(profile_id, "profile")?;
-        let revision = Uuid::new_v4().to_string();
-        let revision_path = self.paths.revision_yaml(profile_id, &revision)?;
+        self.save_source_revision_inner(
+            SourceRevisionMeta {
+                profile_id,
+                name_hint,
+                kind,
+                remote_url,
+            },
+            normalized,
+            metadata,
+            false,
+        )
+    }
 
-        atomic_write_bytes(&revision_path, normalized.yaml().as_bytes())
-            .map_err(|e| StoreError::io("write source revision", &revision_path, e))?;
+    pub fn save_source_revision_if_present(
+        &self,
+        profile_id: &str,
+        name_hint: &str,
+        kind: ProfileKind,
+        remote_url: Option<&str>,
+        normalized: &NormalizedSubscription,
+        metadata: &SubscriptionMetadata,
+    ) -> Result<StoredSourceRevision, StoreError> {
+        self.save_source_revision_inner(
+            SourceRevisionMeta {
+                profile_id,
+                name_hint,
+                kind,
+                remote_url,
+            },
+            normalized,
+            metadata,
+            true,
+        )
+    }
+
+    fn save_source_revision_inner(
+        &self,
+        meta: SourceRevisionMeta<'_>,
+        normalized: &NormalizedSubscription,
+        metadata: &SubscriptionMetadata,
+        require_existing: bool,
+    ) -> Result<StoredSourceRevision, StoreError> {
+        validate_id(meta.profile_id, "profile")?;
+        let revision = Uuid::new_v4().to_string();
+        let revision_path = self.paths.revision_yaml(meta.profile_id, &revision)?;
 
         let mut digest = Sha256::new();
         digest.update(normalized.yaml().as_bytes());
         let content_sha256 = hex_lower(&digest.finalize());
 
-        let update_result = self.mutate_profiles(|file| {
-            let now = now_unix_seconds();
-            let entry_index = match file.profiles.iter().position(|p| p.id == profile_id) {
-                Some(idx) => idx,
-                None => {
-                    file.profiles.push(ProfileEntry {
-                        id: profile_id.to_string(),
-                        name: name_hint.to_string(),
-                        kind,
-                        ..ProfileEntry::default()
+        let _guard = self.json.lock();
+        let mut file = self.load_profiles_locked()?;
+        let before = file.clone();
+        let entry_index = match file.profiles.iter().position(|p| p.id == meta.profile_id) {
+            Some(idx) => {
+                if require_existing && file.profiles[idx].kind != meta.kind {
+                    return Err(StoreError::ProfileNotFound {
+                        profile_id: meta.profile_id.to_string(),
                     });
-                    file.profiles.len() - 1
                 }
-            };
-            let entry = &mut file.profiles[entry_index];
-            match kind {
-                ProfileKind::Local => entry.url = None,
-                ProfileKind::Remote => {
-                    if let Some(url) = remote_url.filter(|u| !u.trim().is_empty()) {
-                        entry.url = Some(url.to_string());
-                    }
-                }
+                idx
             }
-            if let Some(preferred) = metadata.preferred_name() {
-                if !preferred.trim().is_empty() {
-                    entry.name = preferred.trim().to_string();
-                }
-            } else if entry.name.trim().is_empty() {
-                entry.name = name_hint.to_string();
+            None if require_existing => {
+                return Err(StoreError::ProfileNotFound {
+                    profile_id: meta.profile_id.to_string(),
+                });
             }
-            if let Some(info) = metadata.userinfo {
-                entry.userinfo = Some(info);
+            None => {
+                file.profiles.push(ProfileEntry {
+                    id: meta.profile_id.to_string(),
+                    name: meta.name_hint.to_string(),
+                    kind: meta.kind,
+                    ..ProfileEntry::default()
+                });
+                file.profiles.len() - 1
             }
-            if let Some(hours) = metadata.update_interval_hours {
-                entry.header_interval_hours = Some(hours);
-            }
-            entry.interval_hours = entry
-                .interval_override_hours
-                .or(entry.header_interval_hours);
-            entry.last_updated_at = Some(now);
-            Ok(())
-        });
+        };
 
-        if let Err(err) = update_result {
+        atomic_write_bytes(&revision_path, normalized.yaml().as_bytes())
+            .map_err(|e| StoreError::io("write source revision", &revision_path, e))?;
+
+        let now = now_unix_seconds();
+        let entry = &mut file.profiles[entry_index];
+        match meta.kind {
+            ProfileKind::Local => entry.url = None,
+            ProfileKind::Remote => {
+                if let Some(url) = meta.remote_url.filter(|u| !u.trim().is_empty()) {
+                    entry.url = Some(url.to_string());
+                }
+            }
+        }
+        if let Some(preferred) = metadata.preferred_name() {
+            if !preferred.trim().is_empty() {
+                entry.name = preferred.trim().to_string();
+            }
+        } else if entry.name.trim().is_empty() {
+            entry.name = meta.name_hint.to_string();
+        }
+        if let Some(info) = metadata.userinfo {
+            entry.userinfo = Some(info);
+        }
+        if let Some(hours) = metadata.update_interval_hours {
+            entry.header_interval_hours = Some(hours);
+        }
+        entry.interval_hours = entry
+            .interval_override_hours
+            .or(entry.header_interval_hours);
+        entry.last_updated_at = Some(now);
+
+        if let Err(err) = self.json.save_before_backup_locked(&file, &before) {
             let _ = fs::remove_file(&revision_path);
             return Err(err);
         }
@@ -314,7 +376,7 @@ impl ProfileStore {
         let skipped = normalized.skipped().to_vec();
         let imported_count = normalized.imported_count();
         Ok(StoredSourceRevision {
-            profile_id: profile_id.to_string(),
+            profile_id: meta.profile_id.to_string(),
             source_revision: revision,
             path: revision_path,
             content_sha256,
@@ -784,6 +846,93 @@ mod tests {
         let main_raw = fs::read(dir.path().join("profiles.json")).unwrap();
         let parsed: ProfilesFile = serde_json::from_slice(&main_raw).unwrap();
         assert_eq!(parsed, loaded);
+        assert_no_leftover_temp(dir.path());
+    }
+
+    #[test]
+    fn save_if_present_refuses_deleted_profile_without_recreating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        let id = "11111111-0000-4000-8000-0000000000aa";
+        store
+            .save_source_revision(
+                id,
+                "initial",
+                ProfileKind::Remote,
+                Some("https://example.invalid/sub?token=one"),
+                &sample_norm(),
+                &SubscriptionMetadata::default(),
+            )
+            .unwrap();
+        store.delete_profile(id).unwrap();
+        let profile_dir = store.paths().profile_dir(id).unwrap();
+        fs::remove_dir_all(&profile_dir).unwrap();
+        let metadata_before = fs::read(store.paths().profiles_json()).unwrap();
+
+        let err = store
+            .save_source_revision_if_present(
+                id,
+                "late-refresh",
+                ProfileKind::Remote,
+                Some("https://example.invalid/sub?token=two"),
+                &sample_norm(),
+                &SubscriptionMetadata::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ProfileNotFound { .. }), "{err}");
+        assert!(store.find_profile(id).unwrap().is_none());
+        assert!(
+            !profile_dir.exists(),
+            "deleted revision dir must not be recreated"
+        );
+        assert_eq!(
+            fs::read(store.paths().profiles_json()).unwrap(),
+            metadata_before,
+            "profiles.json must not be rewritten on rejected persist"
+        );
+        assert_no_leftover_temp(dir.path());
+    }
+
+    #[test]
+    fn concurrent_delete_and_save_if_present_never_resurrect_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(dir.path());
+        let id = "22222222-0000-4000-8000-0000000000bb";
+
+        for _ in 0..32 {
+            store
+                .ensure_profile(Some(id), "seed", ProfileKind::Remote)
+                .unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let delete_store = store.clone();
+            let delete_barrier = barrier.clone();
+            let id_del = id.to_string();
+            let deleter = std::thread::spawn(move || {
+                delete_barrier.wait();
+                delete_store.delete_profile(&id_del).unwrap();
+            });
+            let save_store = store.clone();
+            let id_save = id.to_string();
+            let saver = std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..4 {
+                    let _ = save_store.save_source_revision_if_present(
+                        &id_save,
+                        "racer",
+                        ProfileKind::Remote,
+                        Some("https://example.invalid/sub?token=race"),
+                        &sample_norm(),
+                        &SubscriptionMetadata::default(),
+                    );
+                }
+            });
+            deleter.join().unwrap();
+            saver.join().unwrap();
+            assert!(
+                store.find_profile(id).unwrap().is_none(),
+                "profile metadata resurrected after concurrent delete"
+            );
+        }
         assert_no_leftover_temp(dir.path());
     }
 

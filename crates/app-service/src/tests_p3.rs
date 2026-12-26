@@ -2085,8 +2085,26 @@ async fn poll_timer_local_stop_failure_with_live_pid_never_adopts_service_or_lea
         l.stop_failure_state = StopFailureKind::Crashed;
     }
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let snap = handle.snapshot();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let snap = loop {
+        let snap = handle.snapshot();
+        let ready = snap.active_host == HostKind::Local
+            && snap.core.state == crate::CoreLifecycleState::Crashed
+            && snap.core.pid == Some(local_pid)
+            && snap.service.state == crate::CoreLifecycleState::Running
+            && snap.service.connected
+            && !snap.tun.active
+            && snap
+                .recoverable_error
+                .as_ref()
+                .is_some_and(|e| e.recoverable && e.message.contains("unconfirmed"))
+            && snap.system_proxy.ownership == crate::SystemProxyOwnership::Unowned
+            && local.local.lock().unwrap().stop_calls > 1;
+        if ready || tokio::time::Instant::now() >= deadline {
+            break snap;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
         snap.active_host,
         HostKind::Local,
