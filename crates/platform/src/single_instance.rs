@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
-    ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION,
@@ -265,25 +265,14 @@ pub fn decode_frame_payload(payload: &[u8]) -> Result<InstanceCommand, IpcError>
     Ok(command)
 }
 
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-unsafe impl Send for HandleGuard {}
+use crate::windows::HandleGuard;
 
 struct LocalSd(PSECURITY_DESCRIPTOR);
 
 impl Drop for LocalSd {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
             unsafe {
                 let _ = LocalFree(self.0.cast::<c_void>());
             }
@@ -291,16 +280,15 @@ impl Drop for LocalSd {
     }
 }
 
-fn wide_null(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn last_error() -> u32 {
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe { GetLastError() }
 }
 
 fn build_security_descriptor(sddl: &str) -> Result<LocalSd, IpcError> {
-    let sddl_w = wide_null(sddl);
+    let sddl_w =
+        crate::windows::wide_null(sddl).map_err(|_| IpcError::Security("SDDL contains NUL"))?;
+    // SAFETY: security attributes and name pointers are valid for the call; returned handle wrapped in HandleGuard immediately.
     unsafe {
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -321,6 +309,7 @@ fn build_security_descriptor(sddl: &str) -> Result<LocalSd, IpcError> {
 }
 
 fn create_manual_reset_event() -> Result<HandleGuard, IpcError> {
+    // SAFETY: security attributes and name pointers are valid for the call; returned handle wrapped in HandleGuard immediately.
     unsafe {
         let handle = CreateEventW(ptr::null(), 1, 0, ptr::null());
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -346,6 +335,7 @@ fn deadline_ms(deadline: Instant) -> u32 {
 }
 
 fn reap_cancelled_overlapped(handle: HANDLE, ovl: &mut OVERLAPPED) {
+    // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
     unsafe {
         let _ = CancelIoEx(handle, ovl);
         let mut transferred = 0u32;
@@ -364,6 +354,7 @@ fn wait_for_overlapped(
     let handles = [event, stop_event.unwrap_or(event)];
     let count = if stop_event.is_some() { 2 } else { 1 };
     let timeout_ms = deadline_ms(deadline);
+    // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
     unsafe {
         let rc = WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms);
         match rc {
@@ -419,6 +410,7 @@ fn overlapped_read_exact(
             hEvent: event.0,
             ..Default::default()
         };
+        // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
         let ok = unsafe {
             ReadFile(
                 handle,
@@ -430,6 +422,7 @@ fn overlapped_read_exact(
         };
         let read = if ok != 0 {
             let mut transferred = 0u32;
+            // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
             let got = unsafe { GetOverlappedResult(handle, &ovl, &mut transferred, 0) };
             if got == 0 {
                 let code = last_error();
@@ -480,6 +473,7 @@ fn overlapped_write_all(handle: HANDLE, mut buf: &[u8], timeout: Duration) -> Re
             hEvent: event.0,
             ..Default::default()
         };
+        // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
         let ok = unsafe {
             WriteFile(
                 handle,
@@ -491,6 +485,7 @@ fn overlapped_write_all(handle: HANDLE, mut buf: &[u8], timeout: Duration) -> Re
         };
         let written = if ok != 0 {
             let mut transferred = 0u32;
+            // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
             let got = unsafe { GetOverlappedResult(handle, &ovl, &mut transferred, 0) };
             if got == 0 {
                 let code = last_error();
@@ -541,6 +536,7 @@ fn connect_pipe_overlapped(
         hEvent: event.0,
         ..Default::default()
     };
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         let ok = ConnectNamedPipe(handle, &mut ovl);
         if ok != 0 {
@@ -573,6 +569,7 @@ fn connect_pipe_overlapped(
 
 fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, IpcError> {
     const MAX_TOKEN_INFO_BYTES: usize = 1024 * 1024;
+    // SAFETY: token handle is valid and buffer pointer/capacity describe a live allocated buffer.
     unsafe {
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
@@ -623,6 +620,7 @@ fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, IpcError> {
 }
 
 fn handle_token_user_sid_bytes(handle: HANDLE) -> Result<Vec<u8>, IpcError> {
+    // SAFETY: process handle is valid; output token slot is a valid stack pointer and token is wrapped in HandleGuard on success.
     unsafe {
         let mut token = ptr::null_mut();
         if OpenProcessToken(handle, TOKEN_QUERY, &mut token) == 0 || token.is_null() {
@@ -648,6 +646,7 @@ pub struct SameUserClientVerifier {
 
 impl SameUserClientVerifier {
     pub fn new() -> Result<Self, IpcError> {
+        // SAFETY: GetCurrentProcess returns a process pseudo-handle constant with no ownership or memory preconditions.
         let expected_sid_bytes = handle_token_user_sid_bytes(unsafe { GetCurrentProcess() })?;
         Ok(Self { expected_sid_bytes })
     }
@@ -655,6 +654,7 @@ impl SameUserClientVerifier {
 
 impl ClientVerifier for SameUserClientVerifier {
     unsafe fn verify_client(&self, pipe: HANDLE) -> Result<(), IpcError> {
+        // SAFETY: process ID and access flags are plain values; output handle slot is valid and wrapped in HandleGuard on success.
         unsafe {
             let mut client_pid = 0u32;
             if GetNamedPipeClientProcessId(pipe, &mut client_pid) == 0 || client_pid == 0 {
@@ -700,6 +700,7 @@ fn create_pipe_instance(
     if first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
+    // SAFETY: pipe name and SECURITY_ATTRIBUTES (with live SDDL descriptor) are valid and alive; handle wrapped in RAII on success.
     unsafe {
         let handle = CreateNamedPipeW(
             name_wide.as_ptr(),
@@ -784,7 +785,8 @@ impl InstanceServer {
         let sid = crate::current_user_sid()
             .map_err(|_| IpcError::Security("failed to read current user SID"))?;
         let sddl = pipe_security_sddl(&sid)?;
-        let name_wide = wide_null(&options.pipe_name);
+        let name_wide = crate::windows::wide_null(&options.pipe_name)
+            .map_err(|_| IpcError::InvalidPipeName("pipe name contains NUL"))?;
         let pipe = create_pipe_instance(&name_wide, options.max_instances, &sddl, true)?;
         Ok(Self {
             pipe_name: options.pipe_name,
@@ -841,6 +843,7 @@ impl InstanceServer {
         deadline: Instant,
         stop_event: Option<HANDLE>,
     ) -> Result<InstanceCommand, IpcError> {
+        // SAFETY: pipe handle is a valid open pipe handle and out pointers point to live variables or null.
         unsafe { self.verifier.verify_client(handle)? };
         let mut prefix = [0u8; 4];
         overlapped_read_exact(handle, &mut prefix, deadline, stop_event)?;
@@ -853,6 +856,7 @@ impl InstanceServer {
     pub fn check_security(&self) -> Result<PipeSecurityReport, IpcError> {
         let handle = self.current_pipe();
         let mut mode_flags = 0u32;
+        // SAFETY: handle is valid; out pointers point to live stack variables and returned SD is freed via LocalFreeGuard.
         unsafe {
             if GetNamedPipeInfo(
                 handle,
@@ -934,9 +938,11 @@ fn open_client_pipe(
     connect_timeout: Duration,
 ) -> Result<HandleGuard, IpcError> {
     validate_pipe_name(name)?;
-    let name_w = wide_null(name);
+    let name_w = crate::windows::wide_null(name)
+        .map_err(|_| IpcError::InvalidPipeName("pipe name contains NUL"))?;
     let deadline = Instant::now() + connect_timeout;
     loop {
+        // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
         unsafe {
             let raw = CreateFileW(
                 name_w.as_ptr(),
@@ -1020,6 +1026,7 @@ fn wait_for_pipe_close(handle: HANDLE, timeout: Duration) -> Result<(), IpcError
         ..Default::default()
     };
     let mut byte = [0u8; 1];
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         let ok = ReadFile(handle, byte.as_mut_ptr(), 1, ptr::null_mut(), &mut ovl);
         if ok != 0 {
@@ -1077,6 +1084,7 @@ impl CommandServerHandle {
     }
 
     fn shutdown_and_join(&mut self) {
+        // SAFETY: event handle is a valid open manual-reset event owned by the caller.
         unsafe {
             let _ = SetEvent(self.stop_event.0);
         }
@@ -1105,6 +1113,7 @@ pub fn spawn_command_listener(
         .spawn(move || {
             let stop_handle = stop_raw as HANDLE;
             loop {
+                // SAFETY: handle is a valid kernel object handle; wait only borrows it without taking ownership.
                 let signaled = unsafe { WaitForSingleObject(stop_handle, 0) };
                 if signaled == WAIT_OBJECT_0 {
                     break;

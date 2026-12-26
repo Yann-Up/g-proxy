@@ -10,14 +10,9 @@ use windows_sys::Win32::System::Registry::{
     RegQueryValueExW, RegSetValueExW,
 };
 
-pub(crate) const MAX_REGISTRY_SZ_BYTES: u32 = 64 * 1024;
+use crate::windows::wide_null;
 
-pub(crate) fn wide_null(value: &str) -> Result<Vec<u16>> {
-    if value.contains('\0') {
-        bail!("string contains an embedded NUL character");
-    }
-    Ok(value.encode_utf16().chain(std::iter::once(0)).collect())
-}
+pub(crate) const MAX_REGISTRY_SZ_BYTES: u32 = 64 * 1024;
 
 fn reg_error(context: &str, code: WIN32_ERROR) -> anyhow::Error {
     anyhow::Error::new(io::Error::from_raw_os_error(code as i32)).context(context.to_string())
@@ -33,6 +28,7 @@ impl RegKey {
 
 impl Drop for RegKey {
     fn drop(&mut self) {
+        // SAFETY: key handle was opened/created by this guard and is closed once here.
         unsafe {
             let _ = RegCloseKey(self.0);
         }
@@ -41,6 +37,7 @@ impl Drop for RegKey {
 
 pub(crate) fn open_hkcu(subkey: &str, access: REG_SAM_FLAGS) -> Result<Option<RegKey>> {
     let subkey_w = wide_null(subkey)?;
+    // SAFETY: subkey_w is NUL-terminated and alive for the call; handle out param is initialized by Win32.
     unsafe {
         let mut handle: HKEY = std::ptr::null_mut();
         let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, access, &mut handle);
@@ -56,6 +53,7 @@ pub(crate) fn open_hkcu(subkey: &str, access: REG_SAM_FLAGS) -> Result<Option<Re
 
 pub(crate) fn open_or_create_hkcu(subkey: &str, access: REG_SAM_FLAGS) -> Result<RegKey> {
     let subkey_w = wide_null(subkey)?;
+    // SAFETY: subkey_w is NUL-terminated and alive for the call; out params are valid stack locations.
     unsafe {
         let mut handle: HKEY = std::ptr::null_mut();
         let rc = RegCreateKeyExW(
@@ -78,6 +76,7 @@ pub(crate) fn open_or_create_hkcu(subkey: &str, access: REG_SAM_FLAGS) -> Result
 
 pub(crate) fn read_sz_value(hkey: HKEY, name: &str) -> Result<Option<(u32, String)>> {
     let name_w = wide_null(name)?;
+    // SAFETY: hkey is a valid open registry key; all pointer buffers are sized to their passed lengths.
     unsafe {
         for _ in 0..3 {
             let mut reg_type: u32 = 0;
@@ -145,6 +144,17 @@ pub(crate) fn read_sz_value(hkey: HKEY, name: &str) -> Result<Option<(u32, Strin
 }
 
 pub(crate) fn write_sz_value(hkey: HKEY, name: &str, value: &str) -> Result<()> {
+    write_typed_string_value(hkey, name, REG_SZ, value)
+}
+
+/// Writes a string value with an explicit Win32 registry type (`REG_SZ`, `REG_EXPAND_SZ`, etc.),
+/// encoding `value` as NUL-terminated UTF-16 while preserving `reg_type` verbatim.
+pub(crate) fn write_typed_string_value(
+    hkey: HKEY,
+    name: &str,
+    reg_type: u32,
+    value: &str,
+) -> Result<()> {
     let name_w = wide_null(name)?;
     let value_w = wide_null(value)?;
     let byte_len = value_w
@@ -152,12 +162,13 @@ pub(crate) fn write_sz_value(hkey: HKEY, name: &str, value: &str) -> Result<()> 
         .checked_mul(size_of::<u16>())
         .and_then(|len| u32::try_from(len).ok())
         .context("registry value is too large")?;
+    // SAFETY: name_w and value_w are NUL-terminated and alive for the call; byte_len matches value_w bytes.
     unsafe {
         let rc = RegSetValueExW(
             hkey,
             name_w.as_ptr(),
             0,
-            REG_SZ,
+            reg_type,
             value_w.as_ptr().cast::<u8>(),
             byte_len,
         );
@@ -170,6 +181,7 @@ pub(crate) fn write_sz_value(hkey: HKEY, name: &str, value: &str) -> Result<()> 
 
 pub(crate) fn delete_value(hkey: HKEY, name: &str) -> Result<()> {
     let name_w = wide_null(name)?;
+    // SAFETY: hkey is valid and name_w is NUL-terminated and alive for the call.
     unsafe {
         let rc = RegDeleteValueW(hkey, name_w.as_ptr());
         if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND {
@@ -187,6 +199,7 @@ pub(crate) fn delete_hkcu_key_if_empty(subkey: &str) -> Result<()> {
     let Some(key) = open_hkcu(subkey, KEY_QUERY_VALUE)? else {
         return Ok(());
     };
+    // SAFETY: key handle is valid; pointers for out params point to valid stack variables or null per API contract.
     unsafe {
         let mut subkey_count = 0u32;
         let mut value_count = 0u32;

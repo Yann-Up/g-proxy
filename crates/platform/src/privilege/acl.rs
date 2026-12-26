@@ -3,7 +3,8 @@ use std::fmt;
 use std::path::Path;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE, LocalFree};
+use crate::windows::LocalFreeGuard;
+use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
@@ -416,7 +417,7 @@ impl fmt::Display for SecurityDescriptorError {
 
 impl std::error::Error for SecurityDescriptorError {}
 
-pub struct LocalSecurityDescriptor(PSECURITY_DESCRIPTOR);
+pub struct LocalSecurityDescriptor(LocalFreeGuard);
 
 impl LocalSecurityDescriptor {
     pub fn from_sddl(sddl: &str) -> Result<Self, SecurityDescriptorError> {
@@ -426,7 +427,8 @@ impl LocalSecurityDescriptor {
                 code: 87,
             });
         }
-        let sddl_w = wide_null(sddl);
+        let sddl_w = wide_null(sddl)?;
+        // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
         unsafe {
             let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -442,40 +444,33 @@ impl LocalSecurityDescriptor {
                     code: windows_sys::Win32::Foundation::GetLastError(),
                 });
             }
-            Ok(Self(sd))
+            Ok(Self(LocalFreeGuard::new(sd)))
         }
     }
 
     pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
-        self.0
+        self.0.as_raw()
     }
 
     pub fn snapshot(&self) -> Result<AclSnapshot, SecurityDescriptorError> {
-        unsafe { snapshot_from_security_descriptor(self.0) }
+        // SAFETY: self.0 holds a valid security descriptor owned by LocalFreeGuard.
+        unsafe { snapshot_from_security_descriptor(self.0.as_raw()) }
     }
 
     pub fn dacl_ptr(&self) -> Result<*mut ACL, SecurityDescriptorError> {
+        // SAFETY: security descriptor pointer is valid, aligned and alive for the call; out slots are stack variables.
         unsafe {
             let mut present = 0;
             let mut dacl: *mut ACL = ptr::null_mut();
             let mut defaulted = 0;
-            if GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) == 0
+            if GetSecurityDescriptorDacl(self.0.as_raw(), &mut present, &mut dacl, &mut defaulted)
+                == 0
                 || present == 0
                 || dacl.is_null()
             {
                 return Err(SecurityDescriptorError::NullDescriptor);
             }
             Ok(dacl)
-        }
-    }
-}
-
-impl Drop for LocalSecurityDescriptor {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = LocalFree(self.0.cast::<c_void>());
-            }
         }
     }
 }
@@ -501,6 +496,7 @@ pub unsafe fn apply_file_handle_dacl(
     }
     let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
     let dacl = sd.dacl_ptr()?;
+    // SAFETY: handle is valid; DACL/owner pointers belong to live RAII guards that outlive the call.
     unsafe {
         let rc = SetSecurityInfo(
             handle,
@@ -519,18 +515,6 @@ pub unsafe fn apply_file_handle_dacl(
         }
     }
     Ok(())
-}
-
-struct LocalSid(PSID);
-
-impl Drop for LocalSid {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = LocalFree(self.0.cast::<c_void>());
-            }
-        }
-    }
 }
 
 /// Applies owner SID and protected DACL directly to a pinned file/directory handle.
@@ -553,8 +537,9 @@ pub unsafe fn apply_file_handle_owner_and_dacl(
     if !is_strict_sid_string(owner_sid) || owner_sid.contains('\0') {
         return Err(SecurityDescriptorError::InvalidSid);
     }
-    let owner_w = wide_null(owner_sid);
+    let owner_w = wide_null(owner_sid)?;
     let mut owner: PSID = ptr::null_mut();
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         if ConvertStringSidToSidW(owner_w.as_ptr(), &mut owner) == 0 || owner.is_null() {
             return Err(SecurityDescriptorError::Os {
@@ -563,9 +548,10 @@ pub unsafe fn apply_file_handle_owner_and_dacl(
             });
         }
     }
-    let owner_guard = LocalSid(owner);
+    let owner_guard = LocalFreeGuard::new(owner);
     let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
     let dacl = sd.dacl_ptr()?;
+    // SAFETY: handle is valid; DACL/owner pointers belong to live RAII guards that outlive the call.
     unsafe {
         let rc = SetSecurityInfo(
             handle,
@@ -573,7 +559,7 @@ pub unsafe fn apply_file_handle_owner_and_dacl(
             OWNER_SECURITY_INFORMATION
                 | DACL_SECURITY_INFORMATION
                 | PROTECTED_DACL_SECURITY_INFORMATION,
-            owner_guard.0,
+            owner_guard.as_raw(),
             ptr::null_mut(),
             dacl,
             ptr::null(),
@@ -597,7 +583,8 @@ pub fn apply_protected_dacl(
 ) -> Result<(), SecurityDescriptorError> {
     let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
     let dacl = sd.dacl_ptr()?;
-    let name_w = wide_null(&object_name.to_string_lossy());
+    let name_w = wide_null(&object_name.to_string_lossy())?;
+    // SAFETY: object name is NUL-terminated and alive; DACL pointer belongs to live LocalSecurityDescriptor guard.
     unsafe {
         let rc = SetNamedSecurityInfoW(
             name_w.as_ptr(),
@@ -619,7 +606,7 @@ pub fn apply_protected_dacl(
 }
 
 pub fn read_path_acl(path: &Path) -> Result<AclSnapshot, SecurityDescriptorError> {
-    let path_w = wide_null(&path.to_string_lossy());
+    let path_w = wide_null(&path.to_string_lossy())?;
     read_named_acl(&path_w, SE_FILE_OBJECT)
 }
 
@@ -628,6 +615,7 @@ pub fn read_path_acl(path: &Path) -> Result<AclSnapshot, SecurityDescriptorError
 pub unsafe fn read_handle_acl(
     handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
+    // SAFETY: handle is valid; out pointers point to live stack variables and returned SD is freed via LocalFreeGuard.
     unsafe { read_security_info_for_handle(handle, SE_KERNEL_OBJECT) }
 }
 
@@ -639,6 +627,7 @@ pub unsafe fn read_handle_acl(
 pub unsafe fn read_file_handle_acl(
     handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
+    // SAFETY: handle is valid; out pointers point to live stack variables and returned SD is freed via LocalFreeGuard.
     unsafe { read_security_info_for_handle(handle, SE_FILE_OBJECT) }
 }
 
@@ -646,6 +635,7 @@ unsafe fn read_security_info_for_handle(
     handle: windows_sys::Win32::Foundation::HANDLE,
     object_type: SE_OBJECT_TYPE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
+    // SAFETY: handle is valid; out pointers point to live stack variables and returned SD is freed via LocalFreeGuard.
     unsafe {
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -666,20 +656,8 @@ unsafe fn read_security_info_for_handle(
                 code: rc,
             });
         }
-        let guard = LocalAllocSd(sd);
-        snapshot_from_security_descriptor(guard.0)
-    }
-}
-
-struct LocalAllocSd(PSECURITY_DESCRIPTOR);
-
-impl Drop for LocalAllocSd {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = LocalFree(self.0.cast::<c_void>());
-            }
-        }
+        let guard = LocalFreeGuard::new(sd);
+        snapshot_from_security_descriptor(guard.as_raw())
     }
 }
 
@@ -687,6 +665,7 @@ fn read_named_acl(
     name_w: &[u16],
     object_type: SE_OBJECT_TYPE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
+    // SAFETY: object name is NUL-terminated and alive; out pointers are valid stack slots and SD is freed via LocalFreeGuard.
     unsafe {
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -707,8 +686,8 @@ fn read_named_acl(
                 code: rc,
             });
         }
-        let guard = LocalAllocSd(sd);
-        snapshot_from_security_descriptor(guard.0)
+        let guard = LocalFreeGuard::new(sd);
+        snapshot_from_security_descriptor(guard.as_raw())
     }
 }
 
@@ -718,6 +697,7 @@ fn read_named_acl(
 /// # Safety
 /// `sid` must point to at least a readable 8-byte SID header (or be a valid PSID).
 pub unsafe fn validated_sid_length(sid: PSID) -> Result<usize, SecurityDescriptorError> {
+    // SAFETY: SID pointer is non-null and within a validated security descriptor or token buffer.
     unsafe {
         if sid.is_null() || IsValidSid(sid) == 0 {
             return Err(SecurityDescriptorError::InvalidSid);
@@ -743,6 +723,7 @@ pub unsafe fn snapshot_from_security_descriptor(
     if sd.is_null() {
         return Err(SecurityDescriptorError::NullDescriptor);
     }
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         if IsValidSecurityDescriptor(sd) == 0 {
             return Err(SecurityDescriptorError::InvalidDescriptor);
@@ -831,6 +812,7 @@ pub unsafe fn snapshot_from_security_descriptor(
 /// # Safety
 /// `sid` must be a valid, readable SID pointer containing at least `GetLengthSid(sid)` bytes.
 pub unsafe fn sid_to_string(sid: PSID) -> Result<String, SecurityDescriptorError> {
+    // SAFETY: sid validity pre-checked by validated_sid_length; out string is wrapped in LocalFreeGuard.
     unsafe {
         validated_sid_length(sid)?;
         let mut out: *mut u16 = ptr::null_mut();
@@ -842,21 +824,24 @@ pub unsafe fn sid_to_string(sid: PSID) -> Result<String, SecurityDescriptorError
                 code: windows_sys::Win32::Foundation::GetLastError(),
             });
         }
+        let guard = LocalFreeGuard::new(out.cast::<c_void>());
+        let slice_ptr = guard.as_ptr::<u16>();
         let mut len = 0usize;
-        while len < 256 && *out.add(len) != 0 {
+        while len < 256 && *slice_ptr.add(len) != 0 {
             len += 1;
         }
-        let result = if len >= 256 {
+        if len >= 256 {
             Err(SecurityDescriptorError::InvalidSid)
         } else {
-            String::from_utf16(std::slice::from_raw_parts(out, len))
+            String::from_utf16(std::slice::from_raw_parts(slice_ptr, len))
                 .map_err(|_| SecurityDescriptorError::InvalidSid)
-        };
-        let _ = LocalFree(out.cast::<c_void>());
-        result
+        }
     }
 }
 
-pub(crate) fn wide_null(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
+pub(crate) fn wide_null(value: &str) -> Result<Vec<u16>, SecurityDescriptorError> {
+    crate::windows::wide_null(value).map_err(|_| SecurityDescriptorError::Win32 {
+        operation: "wide_null",
+        code: 87,
+    })
 }

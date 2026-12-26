@@ -5,25 +5,22 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GetLastError, HANDLE};
-use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALGORITHM, BCryptCloseAlgorithmProvider,
-    BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
-    BCryptOpenAlgorithmProvider,
-};
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFileAttributesW, GetFileInformationByHandle, GetFileSizeEx,
-    GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, ReadFile,
-    VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileSizeEx, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    READ_CONTROL, ReadFile, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath,
 };
 use windows_sys::core::{GUID, PWSTR};
+
+use crate::windows::{HandleGuard, is_valid_handle, wide_null};
 
 use super::acl::{
     AclSnapshot, AclTarget, LocalSecurityDescriptor, ProtectedAclPolicy, SecurityDescriptorError,
@@ -92,10 +89,12 @@ fn known_folder_path(rfid: &GUID) -> Result<PathBuf, PathBoundaryError> {
     impl Drop for CoTaskMemPath {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: pointer was allocated by SHGetKnownFolderPath and is owned solely by this guard (freed once).
                 unsafe { CoTaskMemFree(self.0 as *const std::ffi::c_void) };
             }
         }
     }
+    // SAFETY: known folder GUID pointer is static and out slot is a valid stack pointer wrapped in RAII CoTaskMem guard.
     unsafe {
         let mut raw: PWSTR = ptr::null_mut();
         let hr = SHGetKnownFolderPath(rfid, 0, ptr::null_mut(), &mut raw);
@@ -330,8 +329,14 @@ pub fn verify_no_reparse_points(path: &Path) -> Result<(), PathBoundaryError> {
     verify_final_handle_path(path)
 }
 
+fn path_wide_null(path: &Path) -> Result<Vec<u16>, PathBoundaryError> {
+    wide_null(path.as_os_str())
+        .map_err(|_| PathBoundaryError::UnsafePathSegment("path contains NUL".to_string()))
+}
+
 fn check_reparse_attr(path: &Path) -> Result<(), PathBoundaryError> {
-    let wide = super::acl::wide_null(&path.to_string_lossy());
+    let wide = path_wide_null(path)?;
+    // SAFETY: wide is NUL-terminated and alive for the call; GetFileAttributesW is read-only.
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     if attrs == INVALID_FILE_ATTRIBUTES {
         return Err(PathBoundaryError::NotFound(path.to_path_buf()));
@@ -343,7 +348,8 @@ fn check_reparse_attr(path: &Path) -> Result<(), PathBoundaryError> {
 }
 
 fn verify_final_handle_path(path: &Path) -> Result<(), PathBoundaryError> {
-    let wide = super::acl::wide_null(&path.to_string_lossy());
+    let wide = path_wide_null(path)?;
+    // SAFETY: wide is NUL-terminated and alive for the call; handle wrapped in HandleGuard immediately.
     unsafe {
         let handle = CreateFileW(
             wide.as_ptr(),
@@ -354,32 +360,15 @@ fn verify_final_handle_path(path: &Path) -> Result<(), PathBoundaryError> {
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             ptr::null_mut(),
         );
-        if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        if !is_valid_handle(handle) {
             return Err(PathBoundaryError::Io {
                 operation: "CreateFileW(attributes)",
                 code: GetLastError(),
             });
         }
-        let guard = FileHandleGuard(handle);
-        let mut buf = vec![0u16; 1024];
-        let len = GetFinalPathNameByHandleW(
-            guard.0,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
-        );
-        if len == 0 || (len as usize) >= buf.len() {
-            return Err(PathBoundaryError::Io {
-                operation: "GetFinalPathNameByHandleW",
-                code: GetLastError(),
-            });
-        }
-        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
-        let stripped = resolved
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&resolved)
-            .to_string();
-        if stripped.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(&stripped), path) {
+        let guard = HandleGuard::new(handle);
+        let resolved = final_path_for_handle(guard.as_raw())?;
+        if !paths_lexically_equal(Path::new(&resolved), path) {
             return Err(PathBoundaryError::CanonicalPathMismatch {
                 expected: path.to_path_buf(),
                 resolved,
@@ -389,113 +378,8 @@ fn verify_final_handle_path(path: &Path) -> Result<(), PathBoundaryError> {
     }
 }
 
-struct FileHandleGuard(HANDLE);
-
-impl Drop for FileHandleGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-struct CngAlgHandle(BCRYPT_ALG_HANDLE);
-
-impl Drop for CngAlgHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = BCryptCloseAlgorithmProvider(self.0, 0);
-        }
-    }
-}
-
-struct CngHashHandle(BCRYPT_HASH_HANDLE);
-
-impl Drop for CngHashHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = BCryptDestroyHash(self.0);
-        }
-    }
-}
-
-struct CngSha256 {
-    _alg: CngAlgHandle,
-    hash: CngHashHandle,
-}
-
-impl CngSha256 {
-    fn new() -> Result<Self, PathBoundaryError> {
-        unsafe {
-            let mut alg = ptr::null_mut();
-            let status =
-                BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, ptr::null(), 0);
-            if status != 0 || alg.is_null() {
-                return Err(PathBoundaryError::Io {
-                    operation: "BCryptOpenAlgorithmProvider(SHA256)",
-                    code: status as u32,
-                });
-            }
-            let alg_guard = CngAlgHandle(alg);
-            let mut hash = ptr::null_mut();
-            let status = BCryptCreateHash(
-                alg_guard.0,
-                &mut hash,
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-                0,
-                0,
-            );
-            if status != 0 || hash.is_null() {
-                return Err(PathBoundaryError::Io {
-                    operation: "BCryptCreateHash",
-                    code: status as u32,
-                });
-            }
-            Ok(Self {
-                _alg: alg_guard,
-                hash: CngHashHandle(hash),
-            })
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) -> Result<(), PathBoundaryError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let len = u32::try_from(data.len()).map_err(|_| PathBoundaryError::Io {
-            operation: "BCryptHashData",
-            code: 87,
-        })?;
-        let status = unsafe { BCryptHashData(self.hash.0, data.as_ptr(), len, 0) };
-        if status != 0 {
-            return Err(PathBoundaryError::Io {
-                operation: "BCryptHashData",
-                code: status as u32,
-            });
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Result<[u8; 32], PathBoundaryError> {
-        let mut out = [0u8; 32];
-        let status =
-            unsafe { BCryptFinishHash(self.hash.0, out.as_mut_ptr(), out.len() as u32, 0) };
-        if status != 0 {
-            return Err(PathBoundaryError::Io {
-                operation: "BCryptFinishHash",
-                code: status as u32,
-            });
-        }
-        Ok(out)
-    }
-}
-
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = CngSha256::new().expect("BCrypt SHA256 provider available");
-    hasher.update(bytes).expect("BCryptHashData");
-    hex_lower(&hasher.finish().expect("BCryptFinishHash"))
+    hex_lower(&Sha256::digest(bytes))
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, PathBoundaryError> {
@@ -503,7 +387,7 @@ pub fn sha256_file(path: &Path) -> Result<String, PathBoundaryError> {
         operation: "File::open",
         code: err.raw_os_error().unwrap_or(0) as u32,
     })?;
-    let mut hasher = CngSha256::new()?;
+    let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = file
@@ -515,9 +399,9 @@ pub fn sha256_file(path: &Path) -> Result<String, PathBoundaryError> {
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
     }
-    Ok(hex_lower(&hasher.finish()?))
+    Ok(hex_lower(&hasher.finalize()))
 }
 
 pub fn verify_sha256_hex(path: &Path, expected_hex: &str) -> Result<(), PathBoundaryError> {
@@ -554,6 +438,7 @@ pub fn validate_protected_directory_acl(
     policy: ProtectedAclPolicy,
 ) -> Result<(), PathBoundaryError> {
     let pinned = open_pinned_handle(dir, 0, true)?;
+    // SAFETY: handle comes from a live pinned File/handle guard with READ_CONTROL access and stays open for the call.
     let snapshot = unsafe { read_file_handle_acl(pinned.handle()) }?;
     evaluate_protected_acl(&snapshot, policy, AclTarget::Directory)?;
     Ok(())
@@ -622,28 +507,12 @@ pub fn evaluate_ancestor_chain_with_policy(
 }
 
 fn final_path_for_handle(handle: HANDLE) -> Result<String, PathBoundaryError> {
-    unsafe {
-        let mut buf = vec![0u16; 1024];
-        let len = GetFinalPathNameByHandleW(
-            handle,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
-        );
-        if len == 0 || (len as usize) >= buf.len() {
-            return Err(PathBoundaryError::Io {
-                operation: "GetFinalPathNameByHandleW",
-                code: GetLastError(),
-            });
-        }
-        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
-        Ok(resolved
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&resolved)
-            .to_string())
-    }
+    // SAFETY: internal callers pass handles from live File/HandleGuard owners still alive for the call.
+    unsafe { crate::windows::final_path_for_handle(handle) }.map_err(|err| PathBoundaryError::Io {
+        operation: "GetFinalPathNameByHandleW",
+        code: err.raw_os_error().unwrap_or(0) as u32,
+    })
 }
-
 /// A file or directory object pinned open on one kernel handle with reparse and canonical-path
 /// checks already applied. All ACL/security operations use this exact handle, avoiding path TOCTOU.
 pub struct PinnedFile {
@@ -690,11 +559,12 @@ fn open_pinned_handle(
     expect_directory: bool,
 ) -> Result<PinnedFile, PathBoundaryError> {
     validate_absolute_disk_path(path)?;
-    let wide = super::acl::wide_null(&path.to_string_lossy());
+    let wide = path_wide_null(path)?;
     let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
     if expect_directory {
         flags |= FILE_FLAG_BACKUP_SEMANTICS;
     }
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         let raw = CreateFileW(
             wide.as_ptr(),
@@ -705,7 +575,7 @@ fn open_pinned_handle(
             flags,
             ptr::null_mut(),
         );
-        if raw.is_null() || raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             let code = GetLastError();
             return Err(if code == 2 || code == 3 {
                 PathBoundaryError::NotFound(path.to_path_buf())
@@ -771,6 +641,7 @@ pub fn validate_ancestor_chain_by_handle(
     let mut chain: Vec<(PathBuf, AclSnapshot)> = Vec::new();
     for dir in ancestor_paths_through(target_dir)? {
         let pinned = open_pinned_handle(&dir, 0, true)?;
+        // SAFETY: handle is valid; DACL/owner pointers belong to live RAII guards that outlive the call.
         let snapshot = unsafe { read_file_handle_acl(pinned.handle()) }?;
         chain.push((dir, snapshot));
         pinned_dirs.push(pinned);
@@ -818,6 +689,7 @@ pub fn apply_protected_acl_by_handle(
 
     // Pre-check before any SetSecurityInfo: use the candidate DACL with the exact owner that
     // SetSecurityInfo will leave behind (explicit owner_sid, or unchanged current handle owner).
+    // SAFETY: handle comes from a live pinned File/handle guard with READ_CONTROL access and stays open for the call.
     let current_snapshot = unsafe { read_file_handle_acl(pinned.handle()) }?;
     candidate_snapshot.owner_sid = match owner_sid {
         Some(owner) => Some(owner.to_string()),
@@ -825,6 +697,7 @@ pub fn apply_protected_acl_by_handle(
     };
     evaluate_protected_acl(&candidate_snapshot, policy, target)?;
 
+    // SAFETY: handle comes from a live pinned File/handle guard with READ_CONTROL access and stays open for the call.
     unsafe {
         match owner_sid {
             Some(owner) => {
@@ -835,6 +708,7 @@ pub fn apply_protected_acl_by_handle(
             }
         }
     }
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     let snapshot = unsafe { read_file_handle_acl(pinned.handle()) }?;
     evaluate_protected_acl(&snapshot, policy, target)?;
     Ok(())
@@ -848,9 +722,11 @@ pub fn read_verified_protected_file(
     max_bytes: usize,
 ) -> Result<Vec<u8>, PathBoundaryError> {
     let pinned = open_pinned_handle(path, GENERIC_READ, false)?;
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     let acl = unsafe { read_file_handle_acl(pinned.handle()) }?;
     evaluate_protected_acl(&acl, policy, AclTarget::File)?;
 
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         let mut size: i64 = 0;
         if GetFileSizeEx(pinned.handle(), &mut size) == 0 {
@@ -901,10 +777,11 @@ pub fn read_verified_protected_file(
 }
 
 fn sha256_pinned_handle(handle: HANDLE) -> Result<String, PathBoundaryError> {
-    let mut hasher = CngSha256::new()?;
+    let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let mut read = 0u32;
+        // SAFETY: handle is a valid pinned file handle; buffer is writable for its full length and alive for the call.
         let ok = unsafe {
             ReadFile(
                 handle,
@@ -917,15 +794,16 @@ fn sha256_pinned_handle(handle: HANDLE) -> Result<String, PathBoundaryError> {
         if ok == 0 {
             return Err(PathBoundaryError::Io {
                 operation: "ReadFile(pinned)",
+                // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
                 code: unsafe { GetLastError() },
             });
         }
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read as usize])?;
+        hasher.update(&buffer[..read as usize]);
     }
-    Ok(hex_lower(&hasher.finish()?))
+    Ok(hex_lower(&hasher.finalize()))
 }
 
 fn same_file_identity(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
@@ -966,6 +844,7 @@ pub fn validate_service_binary(
     let mut chain = Vec::new();
     for dir in ancestor_paths_through(&paths.install_dir)? {
         let pinned = open_pinned_handle(&dir, 0, true)?;
+        // SAFETY: handle comes from a live pinned File/handle guard with READ_CONTROL access and stays open for the call.
         let snapshot = unsafe { read_file_handle_acl(pinned.handle()) }?;
         chain.push((dir, snapshot));
         pinned_dirs.push(pinned);
@@ -973,6 +852,7 @@ pub fn validate_service_binary(
     evaluate_ancestor_chain(&chain, &paths.program_files_root)?;
 
     let pinned_file = open_pinned_handle(candidate, GENERIC_READ, false)?;
+    // SAFETY: handle comes from a live pinned File/handle guard with READ_CONTROL access and stays open for the call.
     let file_acl = unsafe { read_file_handle_acl(pinned_file.handle()) }?;
     evaluate_protected_acl(&file_acl, ProtectedAclPolicy::default(), AclTarget::File)?;
     let actual_hash = sha256_pinned_handle(pinned_file.handle())?;

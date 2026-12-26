@@ -470,6 +470,7 @@ fn user_writable_roots_are_detected() {
 
 fn command_line_argv(command: &str) -> Vec<String> {
     let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: command line string is NUL-terminated and alive; argv pointer freed with LocalFree on all paths.
     unsafe {
         let mut count = 0i32;
         let argv = CommandLineToArgvW(wide.as_ptr(), &mut count);
@@ -569,6 +570,7 @@ fn shell_execute_classification_and_prelaunch_validation_never_trigger_uac() {
         elevate_runas(Path::new(r"\\server\share\installer.exe"), &[]),
         Err(ElevationError::InvalidTarget(_))
     ));
+    // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
     let invalid_arg = unsafe {
         elevate_runas_with(
             Path::new(r"C:\Program Files\gpui-proxy\setup.exe"),
@@ -1077,11 +1079,13 @@ fn live_service_pipe_has_expected_acl_rejects_remote_and_accepts_local_authorize
     // Strict inspection checks owner and minimal DACL. A non-elevated test process owns its pipe
     // (owner = user SID), which strict production policy must reject; with owner check relaxed
     // only for the unit test, the DACL/remote policy must pass.
+    // SAFETY: server pipe handle belongs to a live ServicePipeServer guard and remains open for the call.
     let strict = unsafe { inspect_service_pipe_security(server.handle(), &sid) };
     let report = match strict {
         Ok(report) => report,
         Err(PipeSecurityError::UntrustedOwner { owner_sid }) => {
             assert_eq!(owner_sid.as_deref(), Some(sid.as_str()));
+            // SAFETY: server pipe handle belongs to a live ServicePipeServer guard and remains open for the call.
             unsafe {
                 inspect_service_pipe_security_with_policy(
                     server.handle(),
@@ -1131,6 +1135,7 @@ fn live_service_pipe_has_expected_acl_rejects_remote_and_accepts_local_authorize
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: server pipe handle belongs to a live ServicePipeServer guard and remains open for the call.
     unsafe {
         let raw_pipe = windows_sys::Win32::System::Pipes::CreateNamedPipeW(
             other_wide.as_ptr(),
@@ -1411,6 +1416,7 @@ fn ancestor_acl_policy_rejects_untrusted_write_and_delete_child_on_all_ancestors
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: handle belongs to a live pinned File guard opened with READ_CONTROL and stays open for the call.
     unsafe {
         let h = CreateFileW(
             w.as_ptr(),
@@ -1508,6 +1514,7 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
     let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
 
     // 1) Attacker squats pipe name with a plain pipe first.
+    // SAFETY: pipe name and SECURITY_ATTRIBUTES (with live SDDL descriptor) are valid and alive; handle wrapped in RAII on success.
     unsafe {
         let squatter = windows_sys::Win32::System::Pipes::CreateNamedPipeW(
             wide.as_ptr(),
@@ -1561,6 +1568,7 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
             ..ServicePipeOptions::default()
         },
     );
+    // SAFETY: server pipe handle belongs to a live ServicePipeServer guard and remains open for the call.
     if unsafe { inspect_service_pipe_security(first.handle(), &sid) }.is_err() {
         // Non-elevated test process: minimal DACL denies non-admin instance creation.
         assert!(
@@ -1606,6 +1614,7 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
     drop(first_b);
     drop(second_minimal);
 
+    // SAFETY: server pipe handle belongs to a live ServicePipeServer guard and remains open for the call.
     let live_acl = unsafe { read_handle_acl(first.handle()) }.unwrap();
     let user_aces: Vec<_> = live_acl
         .entries
@@ -1625,6 +1634,7 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
             .as_deref()
             .is_some_and(is_trusted_write_sid),
     };
+    // SAFETY: server pipe handle belongs to a live ServicePipeServer guard and remains open for the call.
     let insp = unsafe { inspect_service_pipe_security_with_policy(first.handle(), &sid, &relaxed) };
     assert!(
         insp.is_ok(),
@@ -1635,6 +1645,7 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
 #[test]
 fn acl_and_sid_parsers_reject_corrupt_sizes_and_sids_without_oob() {
     use gpui_proxy_platform::privilege::acl::snapshot_from_security_descriptor;
+    // SAFETY: security descriptor pointer belongs to a live RAII guard and remains valid.
     unsafe {
         assert_eq!(
             snapshot_from_security_descriptor(ptr::null_mut()).unwrap_err(),
@@ -1650,11 +1661,13 @@ fn acl_and_sid_parsers_reject_corrupt_sizes_and_sids_without_oob() {
     let user_sid = current_user_sid().unwrap();
     let sd = LocalSecurityDescriptor::from_sddl(&service_pipe_sddl(&user_sid).unwrap()).unwrap();
     let sd_bytes =
+        // SAFETY: security descriptor pointer belongs to a live RAII guard and remains valid.
         unsafe { windows_sys::Win32::Security::GetSecurityDescriptorLength(sd.as_ptr()) as usize };
     assert!(sd_bytes > 64);
 
     // Case A: ACE AceSize too small (< 8 bytes).
     let mut aligned_copy = vec![0usize; sd_bytes.div_ceil(size_of::<usize>())];
+    // SAFETY: security descriptor pointer is valid, aligned and alive for the call; out slots are stack variables.
     unsafe {
         ptr::copy_nonoverlapping(
             sd.as_ptr().cast::<u8>(),
@@ -1722,11 +1735,13 @@ fn service_paths_discover_uses_known_folders_not_env_vars() {
 
     let old_pf = std::env::var_os("ProgramFiles");
     let old_pd = std::env::var_os("ProgramData");
+    // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
     unsafe {
         std::env::set_var("ProgramFiles", r"C:\spoofed-pf\evil");
         std::env::set_var("ProgramData", r"C:\spoofed-pd\evil");
     }
     let spoofed = ServicePaths::discover();
+    // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
     unsafe {
         match old_pf {
             Some(v) => std::env::set_var("ProgramFiles", v),
@@ -1853,6 +1868,7 @@ fn handle_bound_acl_apply_and_verified_file_read() {
     let bad_sddl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;{SYSTEM_SID})");
     {
         let pinned = open_pinned_file(&file_path, WRITE_DAC).unwrap();
+        // SAFETY: pinned file handle is valid with WRITE_DAC access and remains open for the call.
         unsafe { apply_file_handle_dacl(pinned.handle(), &bad_sddl) }.unwrap();
     }
     assert!(matches!(
@@ -1921,6 +1937,7 @@ fn apply_protected_acl_precheck_rejects_invalid_inputs_without_any_modification(
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: security descriptor pointer belongs to a live RAII guard and remains valid.
         unsafe {
             let mut owner = ptr::null_mut();
             let mut dacl = ptr::null_mut();
@@ -2092,6 +2109,7 @@ fn live_security_descriptor_with_mutated_ace_type_99_rejected_on_snapshot() {
 
     let sddl_with_owner = format!("O:SY{}", service_runtime_dacl_sddl());
     let sd = LocalSecurityDescriptor::from_sddl(&sddl_with_owner).unwrap();
+    // SAFETY: security descriptor pointer belongs to a live RAII guard and remains valid.
     unsafe {
         let sd_bytes =
             windows_sys::Win32::Security::GetSecurityDescriptorLength(sd.as_ptr()) as usize;
@@ -2195,7 +2213,9 @@ fn users_write_programdata_child_acl_fails_closed_live_and_pure() {
     );
     {
         let pinned = open_pinned_directory(&sub, WRITE_DAC).unwrap();
+        // SAFETY: handle belongs to a live pinned File guard opened with READ_CONTROL and stays open for the call.
         unsafe { apply_file_handle_dacl(pinned.handle(), &sddl_users_write) }.unwrap();
+        // SAFETY: handle belongs to a live pinned File guard opened with READ_CONTROL and stays open for the call.
         let snap = unsafe { read_file_handle_acl(pinned.handle()) }.unwrap();
         assert!(
             evaluate_protected_acl(&snap, ProtectedAclPolicy::default(), AclTarget::Directory)

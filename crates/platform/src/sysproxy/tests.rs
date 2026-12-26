@@ -262,6 +262,7 @@ fn reentrant_sysproxy_call_rejected_without_deadlock_or_interleave() {
             self.inner.set(key, value.clone());
             if !self.reentered {
                 self.reentered = true;
+                // SAFETY: test-only raw pointer was initialized from a live manager reference and remains valid during the callback.
                 let mgr = unsafe { &*self.manager_ptr };
                 let mut other = FakeBackend::new(self.inner.clone());
                 assert!(mgr.apply(&mut other, self.inner.clone()).is_err());

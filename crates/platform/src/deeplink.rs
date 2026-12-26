@@ -212,6 +212,24 @@ pub trait DeepLinkBackend {
     fn delete_key_if_empty(&mut self, subkey: &str) -> Result<()>;
 }
 
+impl<T: DeepLinkBackend + ?Sized> DeepLinkBackend for Box<T> {
+    fn read_value(&mut self, subkey: &str, value_name: &str) -> Result<Option<DeepLinkValue>> {
+        (**self).read_value(subkey, value_name)
+    }
+
+    fn write_sz_value(&mut self, subkey: &str, value_name: &str, data: &str) -> Result<()> {
+        (**self).write_sz_value(subkey, value_name, data)
+    }
+
+    fn delete_value(&mut self, subkey: &str, value_name: &str) -> Result<()> {
+        (**self).delete_value(subkey, value_name)
+    }
+
+    fn delete_key_if_empty(&mut self, subkey: &str) -> Result<()> {
+        (**self).delete_key_if_empty(subkey)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WindowsDeepLinkBackend;
 

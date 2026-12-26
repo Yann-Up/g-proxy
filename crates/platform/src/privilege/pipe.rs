@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io;
 use std::ptr;
+use std::time::Duration;
 
-use std::fs::File;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, IntoRawHandle};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_PIPE_BUSY, GENERIC_ALL, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -23,9 +24,9 @@ use windows_sys::Win32::System::Pipes::{
 use super::acl::{
     ACE_TYPE_ACCESS_ALLOWED, ADMINISTRATORS_SID, AclSnapshot, LocalSecurityDescriptor,
     SecurityDescriptorError, is_strict_sid_string, is_trusted_write_sid, read_handle_acl,
-    wide_null,
 };
 use crate::single_instance::validate_pipe_name;
+use crate::windows::{HandleGuard, wide_null};
 
 pub const SERVICE_PIPE_NAME: &str = r"\\.\pipe\gpui-proxy-service";
 const SERVICE_PIPE_MAX_FRAME_BUFFER: u32 = 64 * 1024 + 16;
@@ -305,30 +306,36 @@ impl Default for ServicePipeOptions {
 }
 
 pub struct ServicePipeServer {
-    handle: HANDLE,
+    handle: HandleGuard,
     pipe_name: String,
     pub sddl: String,
 }
 
-unsafe impl Send for ServicePipeServer {}
-
 impl ServicePipeServer {
     pub fn handle(&self) -> HANDLE {
-        self.handle
+        self.handle.as_raw()
     }
 
     pub fn pipe_name(&self) -> &str {
         &self.pipe_name
     }
+
+    /// Transfers ownership of the underlying server handle to the caller without closing or
+    /// duplicating it (caller closes or passes it to an owning wrapper such as `NamedPipeServer`).
+    pub fn into_raw_handle(self) -> HANDLE {
+        self.handle.into_raw()
+    }
 }
 
-impl Drop for ServicePipeServer {
-    fn drop(&mut self) {
-        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = CloseHandle(self.handle);
-            }
-        }
+impl std::os::windows::io::AsRawHandle for ServicePipeServer {
+    fn as_raw_handle(&self) -> std::os::windows::io::RawHandle {
+        self.handle.as_raw()
+    }
+}
+
+impl std::os::windows::io::IntoRawHandle for ServicePipeServer {
+    fn into_raw_handle(self) -> std::os::windows::io::RawHandle {
+        self.handle.into_raw()
     }
 }
 
@@ -412,7 +419,9 @@ fn create_pipe_with_sddl_inner(
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
     let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-    let name_w = wide_null(pipe_name);
+    let name_w = wide_null(pipe_name)
+        .map_err(|_| PipeSecurityError::InvalidPipeName("pipe name contains NUL"))?;
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         let handle = CreateNamedPipeW(
             name_w.as_ptr(),
@@ -431,23 +440,111 @@ fn create_pipe_with_sddl_inner(
             });
         }
         Ok(ServicePipeServer {
-            handle,
+            handle: HandleGuard::new(handle),
             pipe_name: pipe_name.to_string(),
             sddl: sddl_owned,
         })
     }
 }
 
+/// Owned client handle to a named pipe opened with `FILE_FLAG_OVERLAPPED`. Drop closes the handle
+/// once via `HandleGuard`; `into_raw_handle` transfers ownership without leaking or duplicating it.
+pub struct OverlappedPipeHandle(HandleGuard);
+
+impl OverlappedPipeHandle {
+    pub fn as_raw_handle(&self) -> HANDLE {
+        self.0.as_raw()
+    }
+
+    pub fn into_file(self) -> std::fs::File {
+        use std::os::windows::io::FromRawHandle;
+        // SAFETY: raw handle came from into_raw (ownership moved out of guard) and is valid; File takes sole ownership.
+        unsafe { std::fs::File::from_raw_handle(self.0.into_raw()) }
+    }
+
+    /// Wraps the overlapped pipe handle in Tokio's `NamedPipeClient`. Must be called from within a
+    /// Tokio runtime context with IO enabled. If no runtime context is active, returns `Err` without
+    /// panicking (and `self` closes the handle on drop). Once `from_raw_handle` is invoked, Tokio's
+    /// mio wrapper owns and closes the handle on both `Ok`, `Err` and unwind paths.
+    pub fn into_tokio_client(self) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(io::Error::other(
+                "into_tokio_client requires an active Tokio runtime context",
+            ));
+        }
+        let raw = self.0.into_raw();
+        // SAFETY: handle was opened with FILE_FLAG_OVERLAPPED; ownership moved to mio NamedPipe inside
+        // from_raw_handle, which closes it on drop (Err or unwind) and transfers to Tokio on Ok.
+        unsafe { tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(raw) }
+    }
+}
+
+impl std::fmt::Debug for OverlappedPipeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlappedPipeHandle")
+            .field("handle", &self.as_raw_handle())
+            .finish()
+    }
+}
+
+impl AsRawHandle for OverlappedPipeHandle {
+    fn as_raw_handle(&self) -> std::os::windows::io::RawHandle {
+        self.0.as_raw()
+    }
+}
+
+impl IntoRawHandle for OverlappedPipeHandle {
+    fn into_raw_handle(self) -> std::os::windows::io::RawHandle {
+        self.0.into_raw()
+    }
+}
+
+impl From<OverlappedPipeHandle> for std::fs::File {
+    fn from(value: OverlappedPipeHandle) -> Self {
+        value.into_file()
+    }
+}
+
+impl TryFrom<OverlappedPipeHandle> for tokio::net::windows::named_pipe::NamedPipeClient {
+    type Error = io::Error;
+
+    fn try_from(value: OverlappedPipeHandle) -> Result<Self, Self::Error> {
+        value.into_tokio_client()
+    }
+}
+
 /// Opens a local named pipe client with minimal explicit read/write data rights (`0x3`) and
 /// overlapped IO, avoiding `GENERIC_WRITE` mapping that includes `FILE_CREATE_PIPE_INSTANCE`.
-pub fn open_service_pipe_client(pipe_name: &str) -> Result<File, PipeSecurityError> {
+/// Returns `OverlappedPipeHandle` (which also implements `IntoRawHandle` for existing callers).
+pub fn open_service_pipe_client(
+    pipe_name: &str,
+) -> Result<OverlappedPipeHandle, PipeSecurityError> {
+    open_service_pipe_client_io(pipe_name).map_err(|err| {
+        if err.kind() == io::ErrorKind::InvalidInput {
+            PipeSecurityError::InvalidPipeName("invalid pipe name")
+        } else {
+            PipeSecurityError::Os {
+                operation: "CreateFileW(pipe client)",
+                code: err.raw_os_error().unwrap_or(0) as u32,
+            }
+        }
+    })
+}
+
+/// Low-level `io::Result` variant of `open_service_pipe_client` suitable for retry loops and
+/// `spawn_blocking` adapters that inspect `raw_os_error()` / `ErrorKind`.
+pub fn open_service_pipe_client_io(pipe_name: &str) -> io::Result<OverlappedPipeHandle> {
     validate_pipe_name(pipe_name).map_err(|err| {
-        PipeSecurityError::InvalidPipeName(match err {
+        let reason = match err {
             crate::single_instance::IpcError::InvalidPipeName(reason) => reason,
             _ => "invalid pipe name",
-        })
+        };
+        io::Error::new(io::ErrorKind::InvalidInput, reason)
     })?;
-    let name_w = wide_null(pipe_name);
+    let name_w = wide_null(pipe_name)?;
+    // SAFETY: name_w is NUL-terminated and alive for the call; returned raw handle is wrapped in
+    // HandleGuard immediately on success so it is closed exactly once.
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         let raw = CreateFileW(
             name_w.as_ptr(),
@@ -459,13 +556,74 @@ pub fn open_service_pipe_client(pipe_name: &str) -> Result<File, PipeSecurityErr
             ptr::null_mut(),
         );
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            return Err(PipeSecurityError::Os {
-                operation: "CreateFileW(pipe client)",
-                code: GetLastError(),
-            });
+            return Err(io::Error::from_raw_os_error(GetLastError() as i32));
         }
-        Ok(File::from_raw_handle(raw))
+        Ok(OverlappedPipeHandle(HandleGuard::new(raw)))
     }
+}
+
+/// Returns true for transient pipe-busy / instance-not-ready open errors worth retrying.
+pub fn is_retryable_pipe_client_open_error(err: &io::Error) -> bool {
+    const ERROR_SEM_TIMEOUT: i32 = 121;
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::TimedOut
+    ) || matches!(
+        err.raw_os_error(),
+        Some(code) if code == ERROR_PIPE_BUSY as i32 || code == 2 || code == ERROR_SEM_TIMEOUT
+    )
+}
+
+/// Async-safe named pipe client connect primitive: performs each blocking `CreateFileW` on
+/// `spawn_blocking` and sleeps via `tokio::time::sleep` between retries (never blocks an executor
+/// thread). Returns the open `OverlappedPipeHandle` (convert with `into_tokio_client` or `IntoRawHandle`).
+pub async fn connect_service_pipe_client(
+    pipe_name: &str,
+    timeout: Duration,
+) -> io::Result<OverlappedPipeHandle> {
+    validate_pipe_name(pipe_name).map_err(|err| {
+        let reason = match err {
+            crate::single_instance::IpcError::InvalidPipeName(reason) => reason,
+            _ => "invalid pipe name",
+        };
+        io::Error::new(io::ErrorKind::InvalidInput, reason)
+    })?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let owned_name = pipe_name.to_string();
+    loop {
+        let attempt_name = owned_name.clone();
+        let attempt =
+            tokio::task::spawn_blocking(move || open_service_pipe_client_io(&attempt_name))
+                .await
+                .map_err(|_| io::Error::other("pipe open worker task failed"))?;
+        match attempt {
+            Ok(handle) => return Ok(handle),
+            Err(err) => {
+                let now = tokio::time::Instant::now();
+                if !is_retryable_pipe_client_open_error(&err) || now >= deadline {
+                    return Err(err);
+                }
+                let remaining = deadline - now;
+                let delay = Duration::from_millis(25).min(remaining);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+}
+
+/// Async-safe connect + Tokio `NamedPipeClient` wrapper for direct injection into connectors.
+pub async fn connect_service_pipe_client_tokio(
+    pipe_name: &str,
+    timeout: Duration,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    connect_service_pipe_client(pipe_name, timeout)
+        .await?
+        .into_tokio_client()
 }
 
 /// Inspects a live pipe server handle for protected DACL, allowed principals, minimal user rights,
@@ -477,6 +635,7 @@ pub unsafe fn inspect_service_pipe_security(
     pipe_handle: HANDLE,
     authorized_user_sid: &str,
 ) -> Result<ServicePipeSecurityReport, PipeSecurityError> {
+    // SAFETY: pipe handle is a valid open pipe handle and out pointers point to live variables or null.
     unsafe {
         inspect_service_pipe_security_with_policy(
             pipe_handle,
@@ -499,6 +658,7 @@ pub unsafe fn inspect_service_pipe_security_with_policy(
             code: 6,
         });
     }
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
         let mut flags = 0u32;
         let ok = GetNamedPipeInfo(

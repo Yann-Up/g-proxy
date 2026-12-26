@@ -20,28 +20,8 @@ pub fn live_autolaunch_test_opted_in() -> bool {
 }
 
 pub fn quote_windows_arg(arg: &str) -> Result<String> {
-    if arg.chars().any(|c| c == '"' || c.is_control()) {
-        bail!("argument contains a double quote or control character");
-    }
-    let mut quoted = String::with_capacity(arg.len() + 2);
-    quoted.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else {
-            for _ in 0..backslashes {
-                quoted.push('\\');
-            }
-            backslashes = 0;
-            quoted.push(ch);
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        quoted.push('\\');
-    }
-    quoted.push('"');
-    Ok(quoted)
+    crate::command_line::quote_windows_arg_inner(arg, true, true)
+        .map_err(|reason| anyhow::anyhow!(reason))
 }
 
 pub fn format_autolaunch_command(exe_path: &Path) -> Result<String> {
@@ -68,6 +48,29 @@ pub trait AutoLaunchBackend {
     fn read_entry(&mut self, value_name: &str) -> Result<Option<RunValueEntry>>;
     fn write_sz_entry(&mut self, value_name: &str, data: &str) -> Result<()>;
     fn delete_entry(&mut self, value_name: &str) -> Result<()>;
+
+    /// Restores an exact prior entry (including non-`REG_SZ` value types when supported by the backend).
+    fn restore_entry(&mut self, value_name: &str, entry: &RunValueEntry) -> Result<()> {
+        self.write_sz_entry(value_name, &entry.data)
+    }
+}
+
+impl<T: AutoLaunchBackend + ?Sized> AutoLaunchBackend for Box<T> {
+    fn read_entry(&mut self, value_name: &str) -> Result<Option<RunValueEntry>> {
+        (**self).read_entry(value_name)
+    }
+
+    fn write_sz_entry(&mut self, value_name: &str, data: &str) -> Result<()> {
+        (**self).write_sz_entry(value_name, data)
+    }
+
+    fn delete_entry(&mut self, value_name: &str) -> Result<()> {
+        (**self).delete_entry(value_name)
+    }
+
+    fn restore_entry(&mut self, value_name: &str, entry: &RunValueEntry) -> Result<()> {
+        (**self).restore_entry(value_name, entry)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -92,6 +95,11 @@ impl AutoLaunchBackend for WindowsAutoLaunchBackend {
             return Ok(());
         };
         win_reg::delete_value(key.as_raw(), value_name)
+    }
+
+    fn restore_entry(&mut self, value_name: &str, entry: &RunValueEntry) -> Result<()> {
+        let key = win_reg::open_or_create_hkcu(RUN_KEY_PATH, KEY_SET_VALUE | KEY_QUERY_VALUE)?;
+        win_reg::write_typed_string_value(key.as_raw(), value_name, entry.reg_type, &entry.data)
     }
 }
 
