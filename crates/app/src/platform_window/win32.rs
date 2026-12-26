@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use std::{ffi::c_void, ptr};
 
 use gpui_kit::Window;
@@ -11,7 +13,8 @@ use windows_sys::Win32::{
     },
 };
 
-pub const ICON_RESOURCE_ID: u16 = 1;
+pub(crate) const ICON_RESOURCE_ID: u16 = 1;
+const SMALL_ICON_PX: i32 = 16;
 
 fn hwnd(window: &Window) -> Option<HWND> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -21,7 +24,7 @@ fn hwnd(window: &Window) -> Option<HWND> {
     }
 }
 
-pub fn set_icon(window: &Window) {
+pub(crate) fn set_icon(window: &Window) {
     let Some(hwnd) = hwnd(window) else {
         return;
     };
@@ -33,7 +36,7 @@ pub fn set_icon(window: &Window) {
         if instance.is_null() {
             return;
         }
-        let icon = LoadImageW(
+        let icon_big = LoadImageW(
             instance,
             ICON_RESOURCE_ID as *const u16,
             IMAGE_ICON,
@@ -41,21 +44,36 @@ pub fn set_icon(window: &Window) {
             0,
             LR_DEFAULTSIZE | LR_SHARED,
         );
-        if !icon.is_null() {
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+        if !icon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon_big as isize);
+        }
+        let icon_small = LoadImageW(
+            instance,
+            ICON_RESOURCE_ID as *const u16,
+            IMAGE_ICON,
+            SMALL_ICON_PX,
+            SMALL_ICON_PX,
+            LR_SHARED,
+        );
+        let icon_small = if icon_small.is_null() {
+            icon_big
+        } else {
+            icon_small
+        };
+        if !icon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_small as isize);
         }
     }
 }
 
-pub fn hide_to_tray(window: &mut Window) {
+pub(crate) fn hide_to_tray(window: &mut Window) {
     if let Some(hwnd) = hwnd(window) {
         // SAFETY: hwnd is a valid window handle obtained from the GPUI window on the UI thread; ShowWindow only borrows it.
         unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
 }
 
-pub fn show_and_activate(window: &mut Window) {
+pub(crate) fn show_and_activate(window: &mut Window) {
     if let Some(hwnd) = hwnd(window) {
         // SAFETY: hwnd is a valid window handle obtained from the GPUI window on the UI thread; IsIconic and ShowWindow only query/borrow it.
         unsafe {
@@ -69,7 +87,7 @@ pub fn show_and_activate(window: &mut Window) {
     window.activate_window();
 }
 
-pub fn toggle(window: &mut Window) {
+pub(crate) fn toggle(window: &mut Window) {
     if is_presentable(window) {
         hide_to_tray(window);
     } else {
@@ -77,7 +95,7 @@ pub fn toggle(window: &mut Window) {
     }
 }
 
-pub fn is_presentable(window: &Window) -> bool {
+pub(crate) fn is_presentable(window: &Window) -> bool {
     match hwnd(window) {
         // SAFETY: hwnd is a valid window handle obtained from the GPUI window; IsWindowVisible and IsIconic are read-only queries.
         Some(hwnd) => unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 },

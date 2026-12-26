@@ -2926,6 +2926,7 @@ dependencies = [
  "embed-resource",
  "gpui-kit",
  "gpui-proxy-app-service",
+ "gpui-proxy-core-manager",
  "gpui-proxy-platform",
  "image",
  "raw-window-handle",

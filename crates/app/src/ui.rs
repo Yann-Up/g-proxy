@@ -9,14 +9,14 @@ use std::{
 
 use crate::{
     p2::{
-        ConnectionNetworkFilter, ConnectionSort, LogLevelFilter, RuleSort, ShareLinkPreview,
-        filter_log_indices, format_rate, preview_share_links, reconcile_connection_selection,
-        traffic_stats,
+        ConnectionNetworkFilter, ConnectionSort, GeoResourceState, LogLevelFilter, RuleSort,
+        filter_log_indices, format_rate, reconcile_connection_selection, traffic_stats,
     },
     theme,
     tray::AppTray,
     tun::{self, ElevatedServiceAction, ElevationLauncher, ElevationUiState},
 };
+use core_manager::{ShareLinkPreview, preview_share_links};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
@@ -602,7 +602,7 @@ impl AppView {
             initial_env_core.as_deref(),
             &app_home_dir,
         );
-        let initial_window_visible = crate::window::is_presentable(window);
+        let initial_window_visible = crate::platform_window::is_presentable(window);
         let self_weak = cx.weak_entity();
         let initial_conn_rows = initial.connections.connections.clone();
         let initial_rule_rows = initial.rules.rules.clone();
@@ -911,7 +911,7 @@ impl AppView {
                 let step = this.update(cx, |this, cx| {
                     let shown = this
                         .window_handle
-                        .update(cx, |_, window, _| crate::window::is_presentable(window))
+                        .update(cx, |_, window, _| crate::platform_window::is_presentable(window))
                         .unwrap_or(true);
                     if shown != this.window_visible {
                         this.note_window_visibility_changed(shown, cx);
@@ -1909,7 +1909,7 @@ impl AppView {
                     this.shutdown_in_progress = false;
                     this.exit_failed = true;
                     let _ = this.window_handle.update(cx, |_, window, _| {
-                        crate::window::show_and_activate(window);
+                        crate::platform_window::show_and_activate(window);
                     });
                     this.note_window_visibility_changed(true, cx);
                     this.apply_status(status, NotificationLevel::Error, cx);
@@ -1925,27 +1925,34 @@ impl AppView {
     pub(crate) fn refresh_resource_status_async(&mut self, cx: &mut Context<Self>) {
         self.resource_status_seq = self.resource_status_seq.wrapping_add(1);
         let seq = self.resource_status_seq;
-        let custom_core = self.snapshot.settings.custom_core_path.clone();
-        let env_core = std::env::var_os("GPUI_PROXY_CORE_PATH")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from);
-        let app_home = self.app_home_dir.clone();
+        let actor = self.actor.clone();
         self.local_busy.insert("resource-check".to_owned());
-        self.resource_status.source_label = "正在后台检查…";
+        self.resource_status.source_label = "正在后台检查…".to_owned();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let status = cx
-                .background_executor()
-                .spawn(async move {
-                    compute_resource_status(custom_core.as_deref(), env_core.as_deref(), &app_home)
-                })
-                .await;
+            let result = actor.inspect_core_resources().await;
             let _ = this.update(cx, |this, cx| {
                 if this.resource_status_seq != seq {
                     return;
                 }
                 this.local_busy.remove("resource-check");
-                this.resource_status = status;
+                if let Ok(status) = result {
+                    this.resource_status = crate::p2::CoreResourceStatus {
+                        resolved_core: status.resolved_core,
+                        core_exists: status.core_exists,
+                        source_label: status.source_label,
+                        core_bytes: status.core_bytes,
+                        geodata: status
+                            .geodata
+                            .into_iter()
+                            .map(|geo| GeoResourceState {
+                                name: geo.name,
+                                present: geo.present,
+                                bytes: geo.bytes,
+                            })
+                            .collect(),
+                    };
+                }
                 cx.notify();
             });
         })
@@ -1955,22 +1962,11 @@ impl AppView {
     pub(crate) fn refresh_auto_launch_live(&mut self, cx: &mut Context<Self>) {
         self.auto_launch_read_seq = self.auto_launch_read_seq.wrapping_add(1);
         let seq = self.auto_launch_read_seq;
+        let actor = self.actor.clone();
         cx.spawn(async move |this, cx| {
-            let status = cx
-                .background_executor()
-                .spawn(async move {
-                    gpui_proxy_platform::autolaunch::AutoLaunchManager::for_current_user()
-                        .and_then(|mut mgr| mgr.status())
-                })
-                .await;
+            let result = actor.refresh_auto_launch_status().await;
             let _ = this.update(cx, |this, cx| {
-                if this.auto_launch_read_seq != seq {
-                    return;
-                }
-                if let Ok(status) = status {
-                    let desired = this.snapshot.auto_launch.desired;
-                    this.snapshot.auto_launch =
-                        auto_launch_snapshot_from_platform(&status, desired);
+                if this.auto_launch_read_seq == seq && result.is_ok() {
                     cx.notify();
                 }
             });
@@ -2088,7 +2084,7 @@ impl AppView {
                     return;
                 }
                 if close_to_tray.load(Ordering::SeqCst) {
-                    crate::window::hide_to_tray(window);
+                    crate::platform_window::hide_to_tray(window);
                     let _ = weak.update(app, |view, cx| {
                         view.note_window_visibility_changed(false, cx);
                     });
@@ -5103,30 +5099,6 @@ fn app_logo() -> Arc<Image> {
     .clone()
 }
 
-fn compute_resource_status(
-    custom_core: Option<&std::path::Path>,
-    env_core: Option<&std::path::Path>,
-    app_home: &std::path::Path,
-) -> crate::p2::CoreResourceStatus {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let repo_core = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("workspace root")
-        .join("resources/core/mihomo.exe");
-    crate::p2::inspect_core_resources(
-        custom_core,
-        env_core,
-        app_home,
-        exe_dir.as_deref(),
-        &cwd,
-        &repo_core,
-    )
-}
-
 pub(crate) fn core_path_editable(state: CoreLifecycleState) -> bool {
     !matches!(
         state,
@@ -5150,19 +5122,6 @@ pub(crate) fn effective_auto_launch_enabled(
     snap: &gpui_proxy_app_service::AutoLaunchSnapshot,
 ) -> bool {
     snap.enabled && snap.matches_current_exe
-}
-
-fn auto_launch_snapshot_from_platform(
-    status: &gpui_proxy_platform::autolaunch::AutoLaunchStatus,
-    desired: bool,
-) -> gpui_proxy_app_service::AutoLaunchSnapshot {
-    gpui_proxy_app_service::AutoLaunchSnapshot {
-        enabled: status.enabled,
-        entry_present: status.entry_present,
-        matches_current_exe: status.matches_current_exe,
-        desired,
-        expected_command: status.expected_command.clone(),
-    }
 }
 
 pub(crate) fn stream_status_text(status: &StreamConnectionStatus) -> String {

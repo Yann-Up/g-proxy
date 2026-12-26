@@ -14,13 +14,15 @@ use gpui_proxy_app_service::{
     StreamConnectionStatus, StreamKind, TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot,
 };
 
+use core_manager::preview_share_links;
+
 use crate::{
     p2::{
         ConnectionNetworkFilter, ConnectionSort, LogLevelFilter, RuleSort, chart_max_y,
         connection_chains, connection_process, connection_rule, filter_log_indices,
         filter_sort_connections, filter_sort_rules, format_rate, log_drop_stats_text,
-        log_snapshot_needs_ui_update, normalize_log_level, preview_share_links, rule_position,
-        series_points, traffic_stats,
+        log_snapshot_needs_ui_update, normalize_log_level, rule_position, series_points,
+        traffic_stats,
     },
     theme,
     ui::{
@@ -2815,7 +2817,6 @@ impl AppView {
                 this.local_busy.remove("auto-launch");
                 match result {
                     Ok(status) if status.enabled == enabled && status.entry_present == enabled => {
-                        this.snapshot.auto_launch = status;
                         this.apply_status(
                             format!(
                                 "开机自启已{}（Run 项实时回读一致）",
@@ -2825,8 +2826,7 @@ impl AppView {
                             cx,
                         );
                     }
-                    Ok(status) => {
-                        this.snapshot.auto_launch = status;
+                    Ok(_) => {
                         this.apply_status(
                             "开机自启状态实时回读与目标不一致，请检查安全软件拦截或外部篡改"
                                 .to_owned(),
@@ -2929,7 +2929,6 @@ impl AppView {
                 this.local_busy.remove("custom-core");
                 match result {
                     Ok(settings) => {
-                        this.snapshot.settings = settings.clone();
                         let display = settings
                             .custom_core_path
                             .as_ref()
@@ -3083,7 +3082,7 @@ impl AppView {
                     .gap_3()
                     .child(stat_card_accent(
                         "内核来源",
-                        status.source_label,
+                        status.source_label.as_str(),
                         core_detail,
                         IconName::Cpu,
                         if status.core_exists {
@@ -3199,8 +3198,8 @@ impl AppView {
     }
 
     fn open_directory_in_explorer(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        match std::process::Command::new("explorer.exe").arg(&dir).spawn() {
-            Ok(_) => self.apply_status(
+        match gpui_proxy_platform::shell::open_directory(&dir) {
+            Ok(()) => self.apply_status(
                 format!("已请求资源管理器打开目录 {}", dir.display()),
                 NotificationLevel::Info,
                 cx,

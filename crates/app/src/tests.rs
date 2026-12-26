@@ -656,12 +656,14 @@ use gpui_proxy_platform::autolaunch::AutoLaunchBackend;
 use gpui_proxy_platform::deeplink::DeepLinkBackend;
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
 
+use core_manager::preview_share_links;
+
 use crate::p2::{
     ConnectionNetworkFilter, ConnectionSort, LogLevelFilter, MemoryAutoLaunchBackend,
     MemoryDeepLinkBackend, MemoryProxyBackend, RuleSort, chart_max_y, filter_log_indices,
-    filter_sort_connections, filter_sort_rules, inspect_core_resources, log_drop_stats_text,
-    log_snapshot_needs_ui_update, normalize_log_level, preview_share_links,
-    reconcile_connection_selection, rule_position, series_points, traffic_stats,
+    filter_sort_connections, filter_sort_rules, log_drop_stats_text, log_snapshot_needs_ui_update,
+    normalize_log_level, reconcile_connection_selection, rule_position, series_points,
+    traffic_stats,
 };
 
 fn fixture_connection(index: usize) -> ConnectionEntry {
@@ -888,7 +890,7 @@ fn p2_share_link_preview_never_leaks_credentials_or_query() {
     let vmess_json =
         r#"{"ps":"VMess-Alpha","add":"127.0.0.1","port":443,"id":"fixture-uuid-secret-901"}"#;
     let text = format!(
-        "trojan://fixture-trojan-password@example.test:443?sni=x&token=fixture-query-token#Trojan%20Alpha\n\
+        "trojan://fixture-trojan-password@example.test:443?sni=fixture-query-token.example#Trojan%20Alpha\n\
          vless://fixture-uuid-secret-002@example.test:443?type=ws#VLESS-Node\n\
          ss://YWVzLTEyOC1nY206c2VjcmV0LXB3QDEyNy4wLjAuMTo4Mzgw#SS-Node\n\
          vmess://{}\n\
@@ -977,29 +979,6 @@ fn p2_memory_registry_backends_and_resource_inspection() {
         proxy.read_snapshot().unwrap().proxy_enable,
         empty.proxy_enable
     );
-
-    let base = temp_home("resource-status");
-    let _ = std::fs::remove_dir_all(&base);
-    let user_core = base.join("core");
-    std::fs::create_dir_all(&user_core).unwrap();
-    std::fs::write(user_core.join("mihomo.exe"), b"fixture-binary").unwrap();
-    std::fs::write(user_core.join("geoip.metadb"), vec![0u8; 1024]).unwrap();
-    let exe_dir = base.join("empty-bin");
-    let cwd = base.join("cwd");
-    let repo_core = base.join("repo-core").join("mihomo.exe");
-    let status = inspect_core_resources(None, None, &base, Some(&exe_dir), &cwd, &repo_core);
-    assert!(status.core_exists);
-    assert_eq!(status.source_label, "用户 Core 目录（安装器同步）");
-    assert!(status.geodata[0].present && status.geodata[0].bytes == 1024);
-    assert!(!status.geodata[1].present);
-
-    let custom = base.join("custom-mihomo.exe");
-    std::fs::write(&custom, b"custom-binary").unwrap();
-    let with_custom =
-        inspect_core_resources(Some(&custom), None, &base, Some(&exe_dir), &cwd, &repo_core);
-    assert_eq!(with_custom.source_label, "自定义内核路径");
-    assert_eq!(with_custom.resolved_core, custom);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 struct BlackholeServer {
@@ -1325,224 +1304,155 @@ fn percent_encode_url_for_test(raw: &str) -> String {
     out
 }
 
-fn actor_resolve_core_reference(
-    custom_core: Option<&std::path::Path>,
-    explicit_core: Option<&std::path::Path>,
-    app_home: &std::path::Path,
-    exe_dir: Option<&std::path::Path>,
-    cwd: &std::path::Path,
-    repo_core: &std::path::Path,
-) -> std::path::PathBuf {
-    let abs = |p: &std::path::Path| {
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            cwd.join(p)
-        }
-    };
-    if let Some(custom) = custom_core.filter(|p| !p.as_os_str().is_empty()) {
-        return abs(custom);
-    }
-    if let Some(explicit) = explicit_core {
-        return abs(explicit);
-    }
-    let mut candidates = vec![app_home.join("core").join("mihomo.exe")];
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("resources").join("core").join("mihomo.exe"));
-        candidates.push(dir.join("mihomo.exe"));
-    }
-    candidates.push(repo_core.to_path_buf());
-    candidates.push(abs(std::path::Path::new("resources/core/mihomo.exe")));
-    candidates
-        .iter()
-        .find(|p| p.exists())
-        .cloned()
-        .unwrap_or_else(|| candidates[0].clone())
+fn resource_test_actor_options(home: &std::path::Path) -> AppActorOptions {
+    AppActorOptions::default()
+        .with_paths(AppPaths::new(home))
+        .with_sysproxy_backend(MemoryProxyBackend::default())
+        .with_auto_launch_backend(MemoryAutoLaunchBackend::default())
+        .with_deep_link_backend(MemoryDeepLinkBackend::default())
 }
 
 #[test]
-fn core_resource_status_matches_actor_resolution_exhaustively() {
-    let base = temp_home("core-resolution-parity");
+fn actor_inspect_core_resources_via_handle_resolves_custom_explicit_and_user_core() {
+    let base = temp_home("actor-resource-inspect");
     let _ = std::fs::remove_dir_all(&base);
     let app_home = base.join("home");
-    let exe_dir = base.join("bin");
-    let cwd = base.join("work");
-    let repo_core = base
-        .join("checkout-repo")
-        .join("resources")
-        .join("core")
-        .join("mihomo.exe");
-    std::fs::create_dir_all(&app_home).unwrap();
-    std::fs::create_dir_all(&cwd).unwrap();
-
-    let user_core = app_home.join("core").join("mihomo.exe");
-    let exe_resources_core = exe_dir.join("resources").join("core").join("mihomo.exe");
-    let exe_sibling_core = exe_dir.join("mihomo.exe");
-    let cwd_core = cwd.join("resources").join("core").join("mihomo.exe");
-    let five_paths = [
-        &user_core,
-        &exe_resources_core,
-        &exe_sibling_core,
-        &repo_core,
-        &cwd_core,
-    ];
-
-    for mask in 0u32..32 {
-        for (i, p) in five_paths.iter().enumerate() {
-            if mask & (1 << i) != 0 {
-                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-                std::fs::write(p, b"fixture-mihomo").unwrap();
-            } else if p.exists() {
-                std::fs::remove_file(p).unwrap();
-            }
-        }
-        let expected =
-            actor_resolve_core_reference(None, None, &app_home, Some(&exe_dir), &cwd, &repo_core);
-        let got = inspect_core_resources(None, None, &app_home, Some(&exe_dir), &cwd, &repo_core);
-        assert_eq!(
-            got.resolved_core, expected,
-            "mask {mask:#07b} path mismatch"
-        );
-        if mask == 0 {
-            assert!(!got.core_exists);
-            assert_eq!(
-                got.resolved_core, user_core,
-                "all-missing falls back to actor candidates[0]"
-            );
-        } else {
-            assert!(got.core_exists, "mask {mask:#07b} expected found core");
-        }
-
-        let expected_no_exe =
-            actor_resolve_core_reference(None, None, &app_home, None, &cwd, &repo_core);
-        let got_no_exe = inspect_core_resources(None, None, &app_home, None, &cwd, &repo_core);
-        assert_eq!(
-            got_no_exe.resolved_core, expected_no_exe,
-            "exe_dir None mask {mask:#07b}"
-        );
-    }
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
-fn core_resource_status_missing_explicit_and_custom_never_fall_back() {
-    let base = temp_home("core-resolution-missing-explicit");
-    let _ = std::fs::remove_dir_all(&base);
-    let app_home = base.join("home");
-    let exe_dir = base.join("bin");
-    let cwd = base.join("work");
     let user_core = app_home.join("core").join("mihomo.exe");
     std::fs::create_dir_all(user_core.parent().unwrap()).unwrap();
-    std::fs::write(&user_core, b"valid-user-core").unwrap();
-    std::fs::create_dir_all(&cwd).unwrap();
-    let no_repo = base.join("nonexistent-repo-core.exe");
+    std::fs::write(&user_core, b"fixture-binary").unwrap();
+    std::fs::write(
+        user_core.parent().unwrap().join("geoip.metadb"),
+        vec![0u8; 1024],
+    )
+    .unwrap();
 
-    // Valid fallback exists in user core, but actor tries explicit path unconditionally.
+    let custom_core = base.join("custom-mihomo.exe");
+    std::fs::write(&custom_core, b"custom-binary").unwrap();
+    let existing_explicit = base.join("explicit-mihomo.exe");
+    std::fs::write(&existing_explicit, b"explicit-bin").unwrap();
     let missing_explicit = base.join("missing-explicit").join("mihomo.exe");
-    let st_explicit = inspect_core_resources(
-        None,
-        Some(&missing_explicit),
-        &app_home,
-        Some(&exe_dir),
-        &cwd,
-        &no_repo,
-    );
-    assert_eq!(st_explicit.resolved_core, missing_explicit);
-    assert_eq!(st_explicit.source_label, "环境变量指定内核");
-    assert!(
-        !st_explicit.core_exists,
-        "card must not report fallback ready when explicit path is missing"
-    );
-    assert_eq!(
-        st_explicit.resolved_core,
-        actor_resolve_core_reference(
-            None,
-            Some(&missing_explicit),
-            &app_home,
-            Some(&exe_dir),
-            &cwd,
-            &no_repo
-        )
-    );
 
-    // Relative explicit path is made absolute against cwd even when missing.
-    let rel_explicit = std::path::Path::new("rel-missing-mihomo.exe");
-    let st_rel = inspect_core_resources(
-        None,
-        Some(rel_explicit),
-        &app_home,
-        Some(&exe_dir),
-        &cwd,
-        &no_repo,
-    );
-    assert_eq!(st_rel.resolved_core, cwd.join("rel-missing-mihomo.exe"));
-    assert!(!st_rel.core_exists);
+    let runtime = AppRuntime::new(2).expect("create runtime");
+    let handle = runtime.handle();
+    handle.tokio_handle().block_on(async {
+        let mut options_missing = resource_test_actor_options(&app_home);
+        options_missing.core_path = Some(missing_explicit.clone());
+        let actor_missing = AppActor::spawn(&handle, options_missing).expect("spawn missing actor");
+        let st_missing = actor_missing
+            .inspect_core_resources()
+            .await
+            .expect("inspect missing explicit core");
+        assert_eq!(st_missing.resolved_core, missing_explicit);
+        assert_eq!(st_missing.source_label, "环境变量指定内核");
+        assert!(!st_missing.core_exists);
+        actor_missing
+            .shutdown()
+            .await
+            .expect("shutdown missing actor");
 
-    // Dot-dot relative explicit path matches std::path::absolute normalization under real cwd.
-    if let Ok(real_cwd) = std::env::current_dir() {
-        let dotdot_rel = std::path::Path::new("../fixture-missing-core.exe");
-        let st_dotdot = inspect_core_resources(
-            None,
-            Some(dotdot_rel),
-            &app_home,
-            Some(&exe_dir),
-            &real_cwd,
-            &no_repo,
-        );
+        let mut options1 = resource_test_actor_options(&app_home);
+        options1.core_path = Some(existing_explicit.clone());
+        let actor1 = AppActor::spawn(&handle, options1).expect("spawn actor1");
+
+        let st_explicit = actor1
+            .inspect_core_resources()
+            .await
+            .expect("inspect explicit core");
+        assert_eq!(st_explicit.resolved_core, existing_explicit);
+        assert_eq!(st_explicit.source_label, "环境变量指定内核");
+        assert!(st_explicit.core_exists);
+
+        actor1
+            .set_custom_core_path(Some(custom_core.clone()))
+            .await
+            .expect("set custom core path");
+        let st_custom = actor1
+            .inspect_core_resources()
+            .await
+            .expect("inspect custom core");
+        assert_eq!(st_custom.resolved_core, custom_core);
+        assert_eq!(st_custom.source_label, "自定义内核路径");
+        assert!(st_custom.core_exists);
+        assert_eq!(st_custom.core_bytes, b"custom-binary".len() as u64);
+
+        actor1
+            .set_custom_core_path(None)
+            .await
+            .expect("clear custom core path");
+        let st_cleared = actor1
+            .inspect_core_resources()
+            .await
+            .expect("inspect cleared custom core");
+        assert_eq!(st_cleared.resolved_core, existing_explicit);
+        assert!(st_cleared.core_exists);
+        actor1.shutdown().await.expect("shutdown actor1");
+
+        let actor2 =
+            AppActor::spawn(&handle, resource_test_actor_options(&app_home)).expect("spawn actor2");
+        let st_user = actor2
+            .inspect_core_resources()
+            .await
+            .expect("inspect user core");
+        assert_eq!(st_user.resolved_core, user_core);
+        assert_eq!(st_user.source_label, "用户 Core 目录（安装器同步）");
+        assert!(st_user.core_exists);
+        assert_eq!(st_user.core_bytes, b"fixture-binary".len() as u64);
+        assert_eq!(st_user.geodata.len(), 3);
+        assert!(st_user.geodata[0].present && st_user.geodata[0].bytes == 1024);
+        assert!(!st_user.geodata[1].present);
+        actor2.shutdown().await.expect("shutdown actor2");
+
+        let mut options3 = resource_test_actor_options(&base.join("home3"));
+        options3.core_path = Some(std::path::PathBuf::from("rel-missing-mihomo.exe"));
+        let actor3 = AppActor::spawn(&handle, options3).expect("spawn actor3");
+        let st_rel = actor3
+            .inspect_core_resources()
+            .await
+            .expect("inspect relative");
         assert_eq!(
-            st_dotdot.resolved_core,
-            std::path::absolute(dotdot_rel).unwrap()
+            st_rel.resolved_core,
+            std::path::absolute("rel-missing-mihomo.exe").unwrap()
         );
-    }
+        assert!(!st_rel.core_exists);
+        actor3.shutdown().await.expect("shutdown actor3");
+    });
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&base);
+}
 
-    // Missing custom path overrides valid explicit and existing user core.
-    let missing_custom = base.join("missing-custom").join("mihomo.exe");
-    let st_custom = inspect_core_resources(
-        Some(&missing_custom),
-        Some(&missing_explicit),
-        &app_home,
-        Some(&exe_dir),
-        &cwd,
-        &no_repo,
-    );
-    assert_eq!(st_custom.resolved_core, missing_custom);
-    assert_eq!(st_custom.source_label, "自定义内核路径");
-    assert!(!st_custom.core_exists);
+#[test]
+fn actor_refresh_auto_launch_status_updates_actor_snapshot_via_backend() {
+    use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, DEFAULT_AUTOLAUNCH_VALUE_NAME};
 
-    // Empty custom path is filtered out like actor, so explicit is used.
-    let st_empty_custom = inspect_core_resources(
-        Some(std::path::Path::new("")),
-        Some(&missing_explicit),
-        &app_home,
-        Some(&exe_dir),
-        &cwd,
-        &no_repo,
-    );
-    assert_eq!(st_empty_custom.resolved_core, missing_explicit);
-    assert_eq!(st_empty_custom.source_label, "环境变量指定内核");
+    let base = temp_home("actor-autolaunch-refresh");
+    let _ = std::fs::remove_dir_all(&base);
+    let mut backend = MemoryAutoLaunchBackend::default();
+    AutoLaunchBackend::write_sz_entry(
+        &mut backend,
+        DEFAULT_AUTOLAUNCH_VALUE_NAME,
+        "\"C:\\fixture\\gpui-proxy.exe\"",
+    )
+    .unwrap();
 
-    // Repository fallback label when only repo_core exists.
-    let repo_only_dir = base.join("repo-only-home");
-    let repo_only_cwd = base.join("repo-only-cwd");
-    let repo_only_exe = base.join("repo-only-exe");
-    let repo_core_file = base.join("repo-only").join("mihomo.exe");
-    std::fs::create_dir_all(&repo_only_cwd).unwrap();
-    std::fs::create_dir_all(&repo_only_exe).unwrap();
-    std::fs::create_dir_all(repo_core_file.parent().unwrap()).unwrap();
-    std::fs::write(&repo_core_file, b"repo-core").unwrap();
-    let repo_status = inspect_core_resources(
-        None,
-        None,
-        &repo_only_dir,
-        Some(&repo_only_exe),
-        &repo_only_cwd,
-        &repo_core_file,
-    );
-    assert_eq!(repo_status.resolved_core, repo_core_file);
-    assert_eq!(repo_status.source_label, "仓库内置资源");
-    assert!(repo_status.core_exists);
-
+    let runtime = AppRuntime::new(2).expect("create runtime");
+    let handle = runtime.handle();
+    handle.tokio_handle().block_on(async {
+        let options = AppActorOptions::default()
+            .with_paths(AppPaths::new(&base))
+            .with_sysproxy_backend(MemoryProxyBackend::default())
+            .with_auto_launch_backend(backend)
+            .with_deep_link_backend(MemoryDeepLinkBackend::default())
+            .with_platform_exe_path(r"C:\fixture\gpui-proxy.exe");
+        let actor = AppActor::spawn(&handle, options).expect("spawn autolaunch actor");
+        let status = actor
+            .refresh_auto_launch_status()
+            .await
+            .expect("refresh auto launch status");
+        assert!(status.entry_present && status.enabled && status.matches_current_exe);
+        assert_eq!(actor.snapshot().auto_launch, status);
+        actor.shutdown().await.expect("shutdown autolaunch actor");
+    });
+    drop(runtime);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1601,10 +1511,13 @@ fn invalid_only_log_batches_update_ui_gate_and_invalid_counter_text() {
 
 #[test]
 fn vmess_preview_decodes_utf8_and_json_unicode_escapes() {
-    let utf8_json = r#"{"ps":"香港 节点 🚀","add":"127.0.0.1","port":443}"#;
-    let escaped_json =
-        r#"{"ps":"\u9999\u6e2f\u8282\u70b9 \ud83d\ude80 A\"B\\C","name":"fallback"}"#;
-    let name_fallback = r#"{"ps":"  ","name":"备用名称"}"#;
+    let uuid = "11111111-1111-1111-1111-111111111111";
+    let utf8_json =
+        format!(r#"{{"ps":"香港 节点 🚀","add":"127.0.0.1","port":443,"id":"{uuid}"}}"#);
+    let escaped_json = format!(
+        r#"{{"ps":"\u9999\u6e2f\u8282\u70b9 \ud83d\ude80 A\"B\\C","add":"127.0.0.1","port":443,"id":"{uuid}"}}"#
+    );
+    let name_fallback = format!(r#"{{"ps":"  ","add":"127.0.0.1","port":443,"id":"{uuid}"}}"#);
     let text = format!(
         "vmess://{}\nvmess://{}\nvmess://{}",
         encode_base64_test(utf8_json.as_bytes()),
@@ -1616,7 +1529,7 @@ fn vmess_preview_decodes_utf8_and_json_unicode_escapes() {
     assert_eq!(preview.items.len(), 3);
     assert_eq!(preview.items[0].display_name, "香港 节点 🚀");
     assert_eq!(preview.items[1].display_name, "香港节点 🚀 A\"B\\C");
-    assert_eq!(preview.items[2].display_name, "备用名称");
+    assert_eq!(preview.items[2].display_name, "127.0.0.1:443");
 
     let invalid_utf8 = encode_base64_test(&[0xff, 0xfe, 0xfd]);
     let bad = preview_share_links(&format!("vmess://{invalid_utf8}"));

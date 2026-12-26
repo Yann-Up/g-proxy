@@ -21,8 +21,10 @@ pub(crate) const SERVICE_REFRESH_BUSY_KEY: &str = "service-refresh";
 pub(crate) const ELEVATION_BUSY_KEY: &str = "service-elevate";
 
 pub(crate) const TUN_STACKS: [&str; 3] = ["mixed", "system", "gvisor"];
+#[cfg(any(test, debug_assertions))]
 pub(crate) const SERVICE_INSTALLER_ENV: &str = "GPUI_PROXY_SERVICE_INSTALLER";
 pub(crate) const DEFAULT_SERVICE_INSTALLER_EXE: &str = "gpui-proxy-service-setup.exe";
+const ERROR_TIMEOUT: u32 = 1460;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ElevatedServiceAction {
@@ -93,10 +95,22 @@ pub(crate) struct ServiceElevationRequest {
     pub(crate) args: Vec<String>,
 }
 
+pub(crate) fn service_installer_env_override() -> Option<OsString> {
+    #[cfg(any(test, debug_assertions))]
+    {
+        std::env::var_os(SERVICE_INSTALLER_ENV)
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        None
+    }
+}
+
 pub(crate) fn resolve_service_installer_exe(
     env_override: Option<OsString>,
     current_exe: Option<&Path>,
 ) -> PathBuf {
+    #[cfg(any(test, debug_assertions))]
     if let Some(raw) = env_override {
         let text = raw.to_string_lossy();
         let trimmed = text.trim();
@@ -104,6 +118,8 @@ pub(crate) fn resolve_service_installer_exe(
             return PathBuf::from(trimmed);
         }
     }
+    #[cfg(not(any(test, debug_assertions)))]
+    drop(env_override);
     if let Some(dir) = current_exe.and_then(Path::parent) {
         return dir.join(DEFAULT_SERVICE_INSTALLER_EXE);
     }
@@ -181,9 +197,7 @@ pub(crate) struct WindowsElevationLauncher;
 impl ElevationLauncher for WindowsElevationLauncher {
     #[cfg(windows)]
     fn run(&self, request: &ServiceElevationRequest) -> Result<u32, ElevationError> {
-        use std::time::Duration;
-
-        use gpui_proxy_platform::privilege::elevate_runas_and_wait;
+        use gpui_proxy_platform::privilege::{DEFAULT_ELEVATION_TIMEOUT, elevate_runas_and_wait};
 
         validate_service_installer_exe(&request.exe)?;
         if !request.exe.is_file() {
@@ -196,7 +210,7 @@ impl ElevationLauncher for WindowsElevationLauncher {
             &request.args,
             None,
             None,
-            Duration::from_secs(30 * 60),
+            DEFAULT_ELEVATION_TIMEOUT,
         )
         .map_err(ElevationError::from)
     }
@@ -700,7 +714,7 @@ fn elevation_error_detail(err: &ElevationError) -> String {
             shell_error,
             os_error,
         } => {
-            if *shell_error == 0 && *os_error == windows_sys::Win32::Foundation::ERROR_TIMEOUT {
+            if *shell_error == 0 && *os_error == ERROR_TIMEOUT {
                 "等待提权安装器进程退出超时，未能确认安装结果。".to_owned()
             } else {
                 format!(

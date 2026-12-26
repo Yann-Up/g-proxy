@@ -12,9 +12,8 @@ use gpui_proxy_app_service::{
 
 use crate::theme;
 use crate::tun::{
-    self, BannerTone, ElevatedServiceAction, ElevationUiState, SERVICE_INSTALLER_ENV,
-    SERVICE_RECONNECT_BUSY_KEY, SERVICE_REFRESH_BUSY_KEY, TUN_BUSY_KEY, TUN_STACK_BUSY_KEY,
-    TUN_STACKS,
+    self, BannerTone, ElevatedServiceAction, ElevationUiState, SERVICE_RECONNECT_BUSY_KEY,
+    SERVICE_REFRESH_BUSY_KEY, TUN_BUSY_KEY, TUN_STACK_BUSY_KEY, TUN_STACKS,
 };
 use crate::ui::{AppView, card, pill, setting_row};
 
@@ -640,7 +639,7 @@ impl AppView {
 
         let request = match tun::build_service_elevation_request(
             action,
-            std::env::var_os(SERVICE_INSTALLER_ENV),
+            tun::service_installer_env_override(),
             std::env::current_exe().ok().as_deref(),
         ) {
             Ok(req) => req,
@@ -1635,7 +1634,7 @@ impl AppView {
         if let Some(action) = self.elevation_confirm {
             let req_preview = tun::build_service_elevation_request(
                 action,
-                std::env::var_os(SERVICE_INSTALLER_ENV),
+                tun::service_installer_env_override(),
                 std::env::current_exe().ok().as_deref(),
             );
             let (preview_text, sid_resolved) = match &req_preview {

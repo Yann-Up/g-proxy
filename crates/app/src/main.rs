@@ -3,12 +3,12 @@
 mod logging;
 mod p2;
 mod p2_views;
+mod platform_window;
 mod theme;
 mod tray;
 mod tun;
 mod tun_views;
 mod ui;
-mod window;
 
 #[cfg(test)]
 mod tests;
@@ -103,6 +103,34 @@ fn send_to_primary(command: &InstanceCommand, pipe_name: Option<&str>) -> Result
     })
 }
 
+pub(crate) fn pipe_name_env_override() -> Option<String> {
+    #[cfg(any(test, debug_assertions))]
+    {
+        std::env::var("GPUI_PROXY_PIPE_NAME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        None
+    }
+}
+
+pub(crate) fn service_pipe_env_override() -> Option<String> {
+    #[cfg(any(test, debug_assertions))]
+    {
+        std::env::var("GPUI_PROXY_SERVICE_PIPE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        None
+    }
+}
+
 fn main() -> Result<()> {
     let started_at = Instant::now();
     let raw_args: Vec<String> = std::env::args().collect();
@@ -129,10 +157,7 @@ fn main() -> Result<()> {
             None
         }
     };
-    let pipe_name_override = std::env::var("GPUI_PROXY_PIPE_NAME")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let pipe_name_override = pipe_name_env_override();
 
     let _instance_guard = match acquire_single_instance()? {
         InstanceStatus::Primary(guard) => {
@@ -170,11 +195,8 @@ fn main() -> Result<()> {
     {
         actor_options.core_path = Some(PathBuf::from(core_path));
     }
-    if let Ok(pipe) = std::env::var("GPUI_PROXY_SERVICE_PIPE") {
-        let pipe = pipe.trim().to_owned();
-        if !pipe.is_empty() {
-            actor_options = actor_options.with_service_pipe_name(pipe);
-        }
+    if let Some(pipe) = service_pipe_env_override() {
+        actor_options = actor_options.with_service_pipe_name(pipe);
     }
     if let Ok(exe) = std::env::current_exe() {
         actor_options = actor_options.with_platform_exe_path(exe);
@@ -260,7 +282,7 @@ fn main() -> Result<()> {
             let exit_done_for_window = exit_done.clone();
             let initial_import_for_view = initial_import_url.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
-                window::set_icon(window);
+                platform_window::set_icon(window);
                 let view = cx.new(|cx| {
                     AppView::new(
                         window,
@@ -299,7 +321,7 @@ fn main() -> Result<()> {
                         return true;
                     }
                     if close_to_tray_for_window.load(Ordering::SeqCst) {
-                        window::hide_to_tray(window);
+                        platform_window::hide_to_tray(window);
                         let _ = view_weak.update(app, |view, cx| {
                             view.note_window_visibility_changed(false, cx);
                         });
@@ -344,27 +366,27 @@ fn main() -> Result<()> {
                                 .update(cx, |view, cx| view.set_status(message, cx))
                                 .map(|_| ()),
                             UiEvent::HideWindow => window_handle.update(cx, |_, window, app| {
-                                window::hide_to_tray(window);
+                                platform_window::hide_to_tray(window);
                                 let _ = view_weak_events.update(app, |view, cx| {
                                     view.note_window_visibility_changed(false, cx);
                                 });
                             }),
                             UiEvent::ShowWindow => window_handle.update(cx, |_, window, app| {
-                                window::show_and_activate(window);
+                                platform_window::show_and_activate(window);
                                 let _ = view_weak_events.update(app, |view, cx| {
                                     view.note_window_visibility_changed(true, cx);
                                 });
                             }),
                             UiEvent::ToggleWindow => window_handle.update(cx, |_, window, app| {
-                                window::toggle(window);
-                                let shown = window::is_presentable(window);
+                                platform_window::toggle(window);
+                                let shown = platform_window::is_presentable(window);
                                 let _ = view_weak_events.update(app, |view, cx| {
                                     view.note_window_visibility_changed(shown, cx);
                                 });
                             }),
                             UiEvent::ExitRequested => {
                                 let _ = window_handle.update(cx, |_, window, _| {
-                                    window::show_and_activate(window);
+                                    platform_window::show_and_activate(window);
                                 });
                                 view_weak_events
                                     .update(cx, |view, cx| {
@@ -409,7 +431,7 @@ fn main() -> Result<()> {
                             match command {
                                 InstanceCommand::ImportUrl { url } => {
                                     let _ = window_handle_pipe.update(cx, |_, window, _| {
-                                        window::show_and_activate(window);
+                                        platform_window::show_and_activate(window);
                                     });
                                     let _ = view_weak_pipe.update(cx, |view, cx| {
                                         view.note_window_visibility_changed(true, cx);
@@ -418,7 +440,7 @@ fn main() -> Result<()> {
                                 }
                                 InstanceCommand::ShowWindow => {
                                     let _ = window_handle_pipe.update(cx, |_, window, _| {
-                                        window::show_and_activate(window);
+                                        platform_window::show_and_activate(window);
                                     });
                                     let _ = view_weak_pipe.update(cx, |view, cx| {
                                         view.note_window_visibility_changed(true, cx);
