@@ -10,6 +10,7 @@
 //! command-specific fields; non-canonical order is rejected with `FrameError::NonCanonicalFieldOrder`. After an IPC timeout or disconnect, callers must reconcile
 //! via `operation_status` / `status` before retrying an operation.
 
+pub mod config;
 pub mod envelope;
 pub mod error;
 pub mod framing;
@@ -20,6 +21,7 @@ pub mod stream;
 mod strict_json;
 pub mod types;
 
+pub use config::{SERVICE_CONFIG_VERSION, ServiceConfigFile};
 pub use envelope::{
     Envelope, EventEnvelope, EventFrame, ResponseEnvelope, ServerFrame, ServiceCommand,
     ServiceRequest, sha256_hex,
@@ -33,10 +35,15 @@ pub use framing::{
     decode_request_payload, decode_response_frame, decode_response_payload, decode_server_frame,
     decode_server_payload, encode_event_frame, encode_frame, encode_json_payload,
     encode_length_prefix, encode_request_frame, encode_request_payload, encode_response_frame,
-    encode_server_frame, read_config_request, read_frame_payload, read_normal_request,
-    read_request, read_response, read_server_frame, request_max_frame_bytes, write_event,
-    write_frame_payload, write_request, write_response, write_server_frame,
+    encode_server_frame, request_max_frame_bytes,
 };
+#[cfg(feature = "async-io")]
+pub use framing::{
+    read_config_request, read_frame_payload, read_normal_request, read_request, read_response,
+    read_server_frame, write_event, write_frame_payload, write_request, write_response,
+    write_server_frame,
+};
+
 pub use idempotency::{
     AdmissionDecision, AdmissionError, MAX_STORED_RESULT_BYTES, MAX_TRACKED_OPERATIONS,
     OperationJournal, OperationJournalSnapshot, OperationRecord, RestartRecovery,

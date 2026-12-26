@@ -755,8 +755,11 @@ try {
     if (-not $SkipBuild -and ([string]::IsNullOrWhiteSpace($BinaryPath))) {
         Invoke-CargoBuild -CargoExtraArgs @('-p', 'gpui-proxy', '--bin', 'gpui-proxy') -ManifestPath $cargoManifestPath -TargetDir $targetDir -Configuration $Configuration -RepoRoot $RepoRoot
     }
-    if (-not $SkipBuild -and ([string]::IsNullOrWhiteSpace($ServiceBinaryPath) -or [string]::IsNullOrWhiteSpace($ServiceSetupBinaryPath))) {
-        Invoke-CargoBuild -CargoExtraArgs @('-p', 'gpui-proxy-service', '--bin', 'gpui-proxy-service', '--bin', 'gpui-proxy-service-setup') -ManifestPath $cargoManifestPath -TargetDir $targetDir -Configuration $Configuration -RepoRoot $RepoRoot
+    if (-not $SkipBuild -and [string]::IsNullOrWhiteSpace($ServiceBinaryPath)) {
+        Invoke-CargoBuild -CargoExtraArgs @('-p', 'gpui-proxy-service', '--bin', 'gpui-proxy-service') -ManifestPath $cargoManifestPath -TargetDir $targetDir -Configuration $Configuration -RepoRoot $RepoRoot
+    }
+    if (-not $SkipBuild -and [string]::IsNullOrWhiteSpace($ServiceSetupBinaryPath)) {
+        Invoke-CargoBuild -CargoExtraArgs @('-p', 'gpui-proxy-service-setup', '--bin', 'gpui-proxy-service-setup') -ManifestPath $cargoManifestPath -TargetDir $targetDir -Configuration $Configuration -RepoRoot $RepoRoot
     }
 
     $appSource = if ($BinaryPath) { $BinaryPath } else { Join-Path $targetDir "$profileDir\gpui-proxy.exe" }
@@ -773,7 +776,7 @@ try {
 
     $svcSetupSource = if ($ServiceSetupBinaryPath) { $ServiceSetupBinaryPath } else { Join-Path $targetDir "$profileDir\gpui-proxy-service-setup.exe" }
     if (-not (Test-Path -LiteralPath $svcSetupSource -PathType Leaf)) {
-        throw "Expected gpui-proxy-service-setup.exe not found at $svcSetupSource (build gpui-proxy-service --bin gpui-proxy-service-setup or pass -ServiceSetupBinaryPath)."
+        throw "Expected gpui-proxy-service-setup.exe not found at $svcSetupSource (build gpui-proxy-service-setup --bin gpui-proxy-service-setup or pass -ServiceSetupBinaryPath)."
     }
     Copy-Item -LiteralPath $svcSetupSource -Destination $stageServiceSetupExe -Force
 

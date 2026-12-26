@@ -121,7 +121,6 @@ pub(crate) struct CoreHandle {
     status_tx: watch::Sender<ServiceStatus>,
     endpoint: Arc<RwLock<Option<RunningEndpoint>>>,
     logs: Arc<Mutex<LogSlot>>,
-    http: reqwest::Client,
     secret: Arc<ServiceSecret>,
     options: Arc<HostOptions>,
     state_store: Arc<ServiceStateStore>,
@@ -175,18 +174,12 @@ impl CoreHandle {
             core_generation: None,
             buffer: None,
         }));
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .build()
-            .map_err(|e| HostError::Core(format!("build no_proxy HTTP client failed: {e}")))?;
 
         let handle = Self {
             cmd_tx,
             status_tx: status_tx.clone(),
             endpoint: endpoint.clone(),
             logs: logs.clone(),
-            http,
             secret: secret.clone(),
             options: options.clone(),
             state_store: state_store.clone(),
@@ -376,82 +369,70 @@ impl CoreHandle {
             .with_status(self.status()));
         };
 
-        let url_str = format!(
-            "http://127.0.0.1:{}{}",
-            ep.controller_port,
-            validated.path_and_query()
-        );
-        let url = url::Url::parse(&url_str).map_err(|_| {
-            ServiceError::new(ServiceErrorCode::InvalidPath, "invalid core request URL")
-        })?;
+        let base_url = url::Url::parse(&format!("http://127.0.0.1:{}", ep.controller_port))
+            .map_err(|_| {
+                ServiceError::new(ServiceErrorCode::InvalidPath, "invalid core request URL")
+            })?;
+        let target = validated.path_and_query();
         let method = match cmd.method {
-            CoreMethod::Get => reqwest::Method::GET,
-            CoreMethod::Put => reqwest::Method::PUT,
-            CoreMethod::Post => reqwest::Method::POST,
-            CoreMethod::Patch => reqwest::Method::PATCH,
-            CoreMethod::Delete => reqwest::Method::DELETE,
-            CoreMethod::Head => reqwest::Method::HEAD,
-            CoreMethod::Options => reqwest::Method::OPTIONS,
+            CoreMethod::Get => "GET",
+            CoreMethod::Put => "PUT",
+            CoreMethod::Post => "POST",
+            CoreMethod::Patch => "PATCH",
+            CoreMethod::Delete => "DELETE",
+            CoreMethod::Head => "HEAD",
+            CoreMethod::Options => "OPTIONS",
         };
         let req_timeout =
             timeout_from_query(&validated.query).unwrap_or(self.options.request_timeout);
-        let mut req = self
-            .http
-            .request(method, url)
-            .timeout(req_timeout)
-            .bearer_auth(self.secret.as_str());
-        if let Some(body) = validated.body.as_ref() {
-            req = req.json(body);
-        }
-        let resp = req.send().await.map_err(|e| {
-            let err = e.without_url();
-            let code = if err.is_timeout() {
-                ServiceErrorCode::Timeout
+        let body_bytes = match validated.body.as_ref() {
+            Some(v) => serde_json::to_vec(v).map_err(|e| {
+                ServiceError::new(
+                    ServiceErrorCode::InvalidRequest,
+                    format!("core request body encode failed: {e}"),
+                )
+            })?,
+            None => Vec::new(),
+        };
+        let has_body = validated.body.is_some();
+        let resp = core_api::http1::send_loopback_request(core_api::http1::LoopbackRequest {
+            url: &base_url,
+            method,
+            path_and_query: &target,
+            bearer_secret: Some(self.secret.as_str()),
+            content_type: if has_body {
+                Some("application/json")
             } else {
-                ServiceErrorCode::CoreNotRunning
-            };
-            ServiceError::new(code, format!("core HTTP request failed: {err}"))
+                None
+            },
+            body: &body_bytes,
+            connect_timeout: self.options.request_timeout.min(Duration::from_secs(5)),
+            total_timeout: req_timeout,
+            success_max_bytes: MAX_CORE_HTTP_BODY_BYTES,
+            error_max_bytes: MAX_CORE_HTTP_BODY_BYTES,
+        })
+        .await
+        .map_err(|err| match err {
+            core_api::http1::HttpClientError::Timeout => ServiceError::new(
+                ServiceErrorCode::Timeout,
+                "core HTTP request failed: request timed out",
+            ),
+            core_api::http1::HttpClientError::Transport(detail) => {
+                let clean = service_ipc::redact::redact_log_line(&detail, &[self.secret.as_str()]);
+                ServiceError::new(
+                    ServiceErrorCode::CoreNotRunning,
+                    format!("core HTTP request failed: {clean}"),
+                )
+            }
         })?;
-        let status = resp.status().as_u16();
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_CORE_HTTP_BODY_BYTES as u64)
-        {
+        if resp.exceeded_limit {
             return Err(ServiceError::new(
                 ServiceErrorCode::Overloaded,
                 "core response body exceeded size limit",
             ));
         }
-        let mut resp = resp;
-        let mut bytes = Vec::new();
-        loop {
-            match timeout(self.options.request_timeout, resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    if chunk.len() > MAX_CORE_HTTP_BODY_BYTES.saturating_sub(bytes.len()) {
-                        return Err(ServiceError::new(
-                            ServiceErrorCode::Overloaded,
-                            "core response body exceeded size limit",
-                        ));
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(Ok(None)) => break,
-                Ok(Err(e)) => {
-                    let err = e.without_url();
-                    return Err(ServiceError::new(
-                        ServiceErrorCode::CoreNotRunning,
-                        format!("core response read failed: {err}"),
-                    ));
-                }
-                Err(_) => {
-                    return Err(ServiceError::new(
-                        ServiceErrorCode::Timeout,
-                        "core response body read timed out",
-                    ));
-                }
-            }
-        }
-
+        let status = resp.status;
+        let bytes = resp.body;
         let still_current = self
             .endpoint
             .read()
@@ -2078,7 +2059,6 @@ mod tests {
             ..ServiceStatus::default()
         });
         let (cmd_tx, _cmd_rx) = mpsc::channel(1);
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
         CoreHandle {
             cmd_tx,
             status_tx,
@@ -2092,7 +2072,6 @@ mod tests {
                 core_generation: None,
                 buffer: None,
             })),
-            http,
             secret,
             options: Arc::new(opts),
             state_store,

@@ -4,17 +4,16 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue};
-use reqwest::{Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::Transport;
 use crate::error::{ApiError, ApiErrorKind, bounded_summary, json_decode_detail, redact_text};
+use crate::http1::{self, HttpClientError};
 use crate::rest;
 use crate::types::{
-    ConnectionsResponse, DelayResponse, ProxiesResponse, ProxyProvidersResponse,
-    ReloadConfigRequest, RulesResponse, RuntimeConfigs, SelectProxyRequest, VersionInfo,
+    ConnectionsResponse, DelayResponse, ProxiesResponse, ProxyProvidersResponse, RulesResponse,
+    RuntimeConfigs, VersionInfo,
 };
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,7 +28,6 @@ const MAX_PROVIDER_PROXIES: usize = 65_536;
 
 #[derive(Clone)]
 pub struct LocalTransport {
-    client: reqwest::Client,
     pub(crate) base_url: url::Url,
     pub(crate) core_generation: Uuid,
     request_timeout: Duration,
@@ -75,31 +73,10 @@ impl LocalTransport {
     }
 
     fn build(base_url: url::Url, secret: String, timeout: Duration) -> Result<Self, ApiError> {
-        let mut default_headers = HeaderMap::new();
-        let mut auth_value = HeaderValue::from_str(&format!("Bearer {secret}"))
-            .map_err(|_| ApiError::from(ApiErrorKind::InvalidControllerUrl))?;
-        auth_value.set_sensitive(true);
-        default_headers.insert(reqwest::header::AUTHORIZATION, auth_value);
-
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            // Never follow redirects: 3xx targets could escape loopback, downgrade, or leak the Bearer token.
-            .redirect(reqwest::redirect::Policy::none())
-            // Fresh loopback TCP connection per request avoids reusing sockets closed by mihomo reload.
-            .pool_max_idle_per_host(0)
-            .default_headers(default_headers)
-            .connect_timeout(DEFAULT_CONNECT_TIMEOUT.min(timeout))
-            .timeout(timeout)
-            .build()
-            .map_err(|err| {
-                let err = err.without_url();
-                ApiError::new(ApiErrorKind::Transport {
-                    detail: err.to_string(),
-                })
-            })?;
-
+        if !http1::is_valid_header_secret(&secret) {
+            return Err(ApiErrorKind::InvalidControllerUrl.into());
+        }
         Ok(Self {
-            client,
             base_url,
             core_generation: Uuid::new_v4(),
             request_timeout: timeout,
@@ -125,8 +102,7 @@ impl LocalTransport {
     }
 
     pub async fn patch_configs(&self, body: &serde_json::Value) -> Result<(), ApiError> {
-        let url = self.url(&rest::configs_path(), "")?;
-        self.send_status(self.client.request(Method::PATCH, url).json(body))
+        self.send_status("PATCH", &rest::configs_path(), "", Some(body))
             .await
     }
 
@@ -143,66 +119,105 @@ impl LocalTransport {
         }
     }
 
+    fn map_http_err(&self, err: HttpClientError) -> ApiError {
+        let kind = match err {
+            HttpClientError::Timeout => ApiErrorKind::Timeout,
+            HttpClientError::Transport(detail) => ApiErrorKind::Transport {
+                detail: redact_text(&detail, &[&self.secret], 256),
+            },
+        };
+        self.tagged(ApiError::new(kind))
+    }
+
+    async fn execute(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: Option<&serde_json::Value>,
+        timeout_override: Option<Duration>,
+    ) -> Result<http1::LoopbackHttpResponse, ApiError> {
+        let url = self.url(path, query)?;
+        let payload = match body {
+            Some(value) => serde_json::to_vec(value).map_err(|e| {
+                self.tagged(ApiError::new(ApiErrorKind::Transport {
+                    detail: format!("request body encode failed: {e}"),
+                }))
+            })?,
+            None => Vec::new(),
+        };
+        let target = match url.query() {
+            Some(q) => format!("{}?{}", url.path(), q),
+            None => url.path().to_string(),
+        };
+        let total_timeout = timeout_override.unwrap_or(self.request_timeout);
+        http1::send_loopback_request(http1::LoopbackRequest {
+            url: &url,
+            method,
+            path_and_query: &target,
+            bearer_secret: Some(&self.secret),
+            content_type: if body.is_some() {
+                Some("application/json")
+            } else {
+                None
+            },
+            body: &payload,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT.min(total_timeout),
+            total_timeout,
+            success_max_bytes: MAX_JSON_BODY_BYTES,
+            error_max_bytes: MAX_ERROR_BODY_BYTES,
+        })
+        .await
+        .map_err(|e| self.map_http_err(e))
+    }
+
     async fn send_json<T: DeserializeOwned>(
         &self,
-        req: RequestBuilder,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: Option<&serde_json::Value>,
         timeout_override: Option<Duration>,
     ) -> Result<T, ApiError> {
-        let req = match timeout_override {
-            Some(t) => req.timeout(t),
-            None => req,
-        };
-        let resp = req.send().await.map_err(|e| self.map_reqwest(e))?;
-        if !resp.status().is_success() {
-            return Err(self.http_error(resp).await);
+        let resp = self
+            .execute(method, path, query, body, timeout_override)
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(self.http_error(&resp));
         }
-        let bytes = read_body_limited(
-            resp,
-            MAX_JSON_BODY_BYTES,
-            self.core_generation,
-            &self.secret,
-        )
-        .await?;
-        serde_json::from_slice(&bytes).map_err(|e| {
+        if resp.exceeded_limit {
+            return Err(self.tagged(ApiError::new(ApiErrorKind::ResponseTooLarge {
+                limit: MAX_JSON_BODY_BYTES,
+            })));
+        }
+        serde_json::from_slice(&resp.body).map_err(|e| {
             self.tagged(ApiError::new(ApiErrorKind::InvalidResponse {
                 detail: json_decode_detail(&e),
             }))
         })
     }
 
-    async fn send_status(&self, req: RequestBuilder) -> Result<(), ApiError> {
-        let resp = req.send().await.map_err(|e| self.map_reqwest(e))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(self.http_error(resp).await);
+    async fn send_status(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(), ApiError> {
+        let resp = self.execute(method, path, query, body, None).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(self.http_error(&resp));
         }
         Ok(())
     }
 
-    fn map_reqwest(&self, err: reqwest::Error) -> ApiError {
-        let err = err.without_url();
-        let kind = if err.is_timeout() {
-            ApiErrorKind::Timeout
-        } else {
-            ApiErrorKind::Transport {
-                detail: redact_text(&err.to_string(), &[&self.secret], 256),
-            }
-        };
-        self.tagged(ApiError::new(kind))
-    }
-
-    async fn http_error(&self, resp: Response) -> ApiError {
-        let status = resp.status().as_u16();
-        let body: Vec<u8> = read_body_limited(
-            resp,
-            MAX_ERROR_BODY_BYTES,
-            self.core_generation,
-            &self.secret,
-        )
-        .await
-        .unwrap_or_default();
-        let message = parse_error_message(&body, &self.secret);
-        self.tagged(ApiError::new(ApiErrorKind::HttpStatus { status, message }))
+    fn http_error(&self, resp: &http1::LoopbackHttpResponse) -> ApiError {
+        let body: &[u8] = if resp.exceeded_limit { &[] } else { &resp.body };
+        let message = parse_error_message(body, &self.secret);
+        self.tagged(ApiError::new(ApiErrorKind::HttpStatus {
+            status: resp.status,
+            message,
+        }))
     }
 
     fn invalid_limit(&self, what: &str, limit: usize) -> ApiError {
@@ -212,13 +227,13 @@ impl LocalTransport {
     }
 
     pub async fn version(&self) -> Result<VersionInfo, ApiError> {
-        let url = self.url(&rest::version_path(), "")?;
-        self.send_json(self.client.get(url), None).await
+        self.send_json("GET", &rest::version_path(), "", None, None)
+            .await
     }
 
     pub async fn configs(&self) -> Result<RuntimeConfigs, ApiError> {
-        let url = self.url(&rest::configs_path(), "")?;
-        self.send_json(self.client.get(url), None).await
+        self.send_json("GET", &rest::configs_path(), "", None, None)
+            .await
     }
 
     pub async fn reload_configs(&self, path: &Path, force: bool) -> Result<(), ApiError> {
@@ -226,23 +241,24 @@ impl LocalTransport {
             .to_str()
             .ok_or_else(|| self.tagged(ApiErrorKind::InvalidPathEncoding.into()))?
             .to_string();
-        let url = self.url(&rest::configs_path(), &rest::reload_configs_query(force))?;
         self.send_status(
-            self.client
-                .put(url)
-                .json(&ReloadConfigRequest { path: path_str }),
+            "PUT",
+            &rest::configs_path(),
+            &rest::reload_configs_query(force),
+            Some(&serde_json::json!({ "path": path_str })),
         )
         .await
     }
 
     pub async fn proxies(&self) -> Result<ProxiesResponse, ApiError> {
-        let url = self.url(&rest::proxies_path(), "")?;
-        self.send_json(self.client.get(url), None).await
+        self.send_json("GET", &rest::proxies_path(), "", None, None)
+            .await
     }
 
     pub async fn rules(&self) -> Result<RulesResponse, ApiError> {
-        let url = self.url(&rest::rules_path(), "")?;
-        let rules: RulesResponse = self.send_json(self.client.get(url), None).await?;
+        let rules: RulesResponse = self
+            .send_json("GET", &rest::rules_path(), "", None, None)
+            .await?;
         if rules.rules.len() > MAX_RULES {
             return Err(self.invalid_limit("rules", MAX_RULES));
         }
@@ -250,8 +266,9 @@ impl LocalTransport {
     }
 
     pub async fn connections(&self) -> Result<ConnectionsResponse, ApiError> {
-        let url = self.url(&rest::connections_path(), "")?;
-        let snapshot: ConnectionsResponse = self.send_json(self.client.get(url), None).await?;
+        let snapshot: ConnectionsResponse = self
+            .send_json("GET", &rest::connections_path(), "", None, None)
+            .await?;
         if snapshot.connections.len() > MAX_CONNECTIONS {
             return Err(self.invalid_limit("connections", MAX_CONNECTIONS));
         }
@@ -264,18 +281,18 @@ impl LocalTransport {
 
     pub async fn close_connection(&self, id: &str) -> Result<(), ApiError> {
         let path = rest::connection_path(id).map_err(|e| self.tagged(e))?;
-        let url = self.url(&path, "")?;
-        self.send_status(self.client.delete(url)).await
+        self.send_status("DELETE", &path, "", None).await
     }
 
     pub async fn close_all_connections(&self) -> Result<(), ApiError> {
-        let url = self.url(&rest::connections_path(), "")?;
-        self.send_status(self.client.delete(url)).await
+        self.send_status("DELETE", &rest::connections_path(), "", None)
+            .await
     }
 
     pub async fn proxy_providers(&self) -> Result<ProxyProvidersResponse, ApiError> {
-        let url = self.url(&rest::proxy_providers_path(), "")?;
-        let response: ProxyProvidersResponse = self.send_json(self.client.get(url), None).await?;
+        let response: ProxyProvidersResponse = self
+            .send_json("GET", &rest::proxy_providers_path(), "", None, None)
+            .await?;
         if response.providers.len() > MAX_PROXY_PROVIDERS {
             return Err(self.invalid_limit("proxy providers", MAX_PROXY_PROVIDERS));
         }
@@ -291,14 +308,12 @@ impl LocalTransport {
 
     pub async fn update_proxy_provider(&self, name: &str) -> Result<(), ApiError> {
         let path = rest::proxy_provider_path(name).map_err(|e| self.tagged(e))?;
-        let url = self.url(&path, "")?;
-        self.send_status(self.client.put(url)).await
+        self.send_status("PUT", &path, "", None).await
     }
 
     pub async fn proxy_provider_healthcheck(&self, name: &str) -> Result<(), ApiError> {
         let path = rest::proxy_provider_healthcheck_path(name).map_err(|e| self.tagged(e))?;
-        let url = self.url(&path, "")?;
-        self.send_status(self.client.get(url)).await
+        self.send_status("GET", &path, "", None).await
     }
 
     pub async fn healthcheck_proxy_provider(&self, name: &str) -> Result<(), ApiError> {
@@ -307,11 +322,8 @@ impl LocalTransport {
 
     pub async fn select_proxy(&self, group: &str, node: &str) -> Result<(), ApiError> {
         let path = rest::select_proxy_path(group).map_err(|e| self.tagged(e))?;
-        let url = self.url(&path, "")?;
-        self.send_status(self.client.put(url).json(&SelectProxyRequest {
-            name: node.to_string(),
-        }))
-        .await
+        self.send_status("PUT", &path, "", Some(&serde_json::json!({ "name": node })))
+            .await
     }
 
     pub async fn node_delay(
@@ -321,10 +333,15 @@ impl LocalTransport {
         timeout_ms: u32,
     ) -> Result<u32, ApiError> {
         let path = rest::node_delay_path(name).map_err(|e| self.tagged(e))?;
-        let url = self.url(&path, &rest::delay_query(test_url, timeout_ms))?;
         let http_timeout = delay_http_timeout(timeout_ms, self.request_timeout);
         let parsed: DelayResponse = self
-            .send_json(self.client.get(url), Some(http_timeout))
+            .send_json(
+                "GET",
+                &path,
+                &rest::delay_query(test_url, timeout_ms),
+                None,
+                Some(http_timeout),
+            )
             .await?;
         Ok(parsed.delay)
     }
@@ -336,10 +353,15 @@ impl LocalTransport {
         timeout_ms: u32,
     ) -> Result<BTreeMap<String, u32>, ApiError> {
         let path = rest::group_delay_path(group).map_err(|e| self.tagged(e))?;
-        let url = self.url(&path, &rest::delay_query(test_url, timeout_ms))?;
         let http_timeout = delay_http_timeout(timeout_ms, self.request_timeout);
-        self.send_json(self.client.get(url), Some(http_timeout))
-            .await
+        self.send_json(
+            "GET",
+            &path,
+            &rest::delay_query(test_url, timeout_ms),
+            None,
+            Some(http_timeout),
+        )
+        .await
     }
 }
 
@@ -366,43 +388,6 @@ fn parse_error_message(body: &[u8], secret: &str) -> Option<String> {
     } else {
         Some(summary)
     }
-}
-
-async fn read_body_limited(
-    mut resp: Response,
-    max_bytes: usize,
-    generation: Uuid,
-    secret: &str,
-) -> Result<Vec<u8>, ApiError> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        return Err(
-            ApiError::new(ApiErrorKind::ResponseTooLarge { limit: max_bytes })
-                .with_core_generation(generation),
-        );
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        let err = e.without_url();
-        let kind = if err.is_timeout() {
-            ApiErrorKind::Timeout
-        } else {
-            ApiErrorKind::Transport {
-                detail: redact_text(&err.to_string(), &[secret], 256),
-            }
-        };
-        ApiError::new(kind).with_core_generation(generation)
-    })? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(
-                ApiError::new(ApiErrorKind::ResponseTooLarge { limit: max_bytes })
-                    .with_core_generation(generation),
-            );
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
 }
 
 impl Transport for LocalTransport {

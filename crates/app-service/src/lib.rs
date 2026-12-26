@@ -205,9 +205,7 @@ pub use backend::{ServiceClient, ServiceFut, ServiceUnitFut};
 pub use command::{AppCommand, CommandKind, ProxyMode, SettingsPatch};
 pub use core_api::LogLevel;
 pub use core_manager::AppPaths;
-pub use core_manager::metadata::UserInfo;
 pub use core_manager::paths::GPUI_PROXY_HOME_ENV;
-pub use core_manager::profile::ProfileKind;
 pub use error::{AppError, AppErrorKind};
 pub use event::{
     AppEvent, AppNotification, CommandCompletion, CommandOutcome, ConnectionCloseResult,
@@ -228,6 +226,8 @@ pub use snapshot::{
     StreamKind, StreamStateSummary, StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot,
     TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
 };
+pub use subscription::metadata::UserInfo;
+pub use subscription::profile::ProfileKind;
 
 #[derive(Debug)]
 pub enum UiEvent {

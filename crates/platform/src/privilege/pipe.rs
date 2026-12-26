@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::ptr;
+#[cfg(feature = "async-pipe")]
 use std::time::Duration;
 
 use std::os::windows::io::{AsRawHandle, IntoRawHandle};
@@ -471,6 +472,7 @@ impl OverlappedPipeHandle {
     /// Tokio runtime context with IO enabled. If no runtime context is active, returns `Err` without
     /// panicking (and `self` closes the handle on drop). Once `from_raw_handle` is invoked, Tokio's
     /// mio wrapper owns and closes the handle on both `Ok`, `Err` and unwind paths.
+    #[cfg(feature = "async-pipe")]
     pub fn into_tokio_client(self) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(io::Error::other(
@@ -512,6 +514,7 @@ impl From<OverlappedPipeHandle> for std::fs::File {
     }
 }
 
+#[cfg(feature = "async-pipe")]
 impl TryFrom<OverlappedPipeHandle> for tokio::net::windows::named_pipe::NamedPipeClient {
     type Error = io::Error;
 
@@ -588,6 +591,7 @@ pub fn is_retryable_pipe_client_open_error(err: &io::Error) -> bool {
 /// Async-safe named pipe client connect primitive: performs each blocking `CreateFileW` on
 /// `spawn_blocking` and sleeps via `tokio::time::sleep` between retries (never blocks an executor
 /// thread). Returns the open `OverlappedPipeHandle` (convert with `into_tokio_client` or `IntoRawHandle`).
+#[cfg(feature = "async-pipe")]
 pub async fn connect_service_pipe_client(
     pipe_name: &str,
     timeout: Duration,
@@ -625,6 +629,7 @@ pub async fn connect_service_pipe_client(
 }
 
 /// Async-safe connect + Tokio `NamedPipeClient` wrapper for direct injection into connectors.
+#[cfg(feature = "async-pipe")]
 pub async fn connect_service_pipe_client_tokio(
     pipe_name: &str,
     timeout: Duration,

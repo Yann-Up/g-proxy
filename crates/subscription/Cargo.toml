@@ -1,0 +1,37 @@
+[package]
+name = "gpui-proxy-subscription"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "subscription"
+
+[dependencies]
+async-compression = { version = "=0.4.54", default-features = false, features = [
+    "tokio",
+    "gzip",
+    "brotli",
+    "zstd",
+] }
+base64.workspace = true
+core-manager = { package = "gpui-proxy-core-manager", path = "../core-manager" }
+futures-util.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+core-api = { package = "gpui-proxy-core-api", path = "../core-api" }
+flate2.workspace = true
+tempfile.workspace = true

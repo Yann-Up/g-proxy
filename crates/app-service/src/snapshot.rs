@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use core_api::{ConnectionInfo, RuleInfo};
 
-use core_manager::UserInfo;
-use core_manager::profile::{ProfileEntry, ProfileKind};
 use core_manager::settings::AppSettings;
 use core_manager::supervisor::{CoreState, CoreStatus};
+use subscription::UserInfo;
+use subscription::profile::{ProfileEntry, ProfileKind};
 
 use crate::command::{CommandKind, ProxyMode};
 use crate::error::AppErrorKind;

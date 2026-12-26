@@ -23,8 +23,6 @@ use crate::logs::{
 use crate::merge::{generate_semantic_candidate, inject_host_runtime};
 use crate::paths::{AppPaths, canonical_or_absolute};
 use crate::ports::{MAX_PORT_ATTEMPTS_LIMIT, next_free_port_with_retry, select_port_pair_async};
-use crate::profile::ProfileStore;
-use crate::service::ProfileService;
 use crate::settings::{AppSettings, CoreSettingsSnapshot, SettingsStore};
 use crate::subscription::ParseLimits;
 use crate::transaction::{
@@ -194,6 +192,9 @@ pub struct SupervisorFaultHooks {
 #[derive(Debug)]
 pub struct SupervisorFaultHooks;
 
+pub type ProfileReconcileHook =
+    Arc<dyn Fn(Option<&str>, Option<&str>) -> Result<bool, StoreError> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SupervisorOptions {
     pub core_path: PathBuf,
@@ -211,6 +212,7 @@ pub struct SupervisorOptions {
     pub hot_reload: bool,
     pub metadata_host: CommittedMetadataHost,
     pub reconcile_local_metadata_on_init: bool,
+    pub reconcile_profile: Option<ProfileReconcileHook>,
     #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     pub fault_hooks: Arc<SupervisorFaultHooks>,
 }
@@ -256,6 +258,7 @@ impl SupervisorOptions {
             hot_reload: true,
             metadata_host: CommittedMetadataHost::Local,
             reconcile_local_metadata_on_init: true,
+            reconcile_profile: None,
             #[cfg(any(test, debug_assertions, feature = "test-faults"))]
             fault_hooks: Arc::new(SupervisorFaultHooks::default()),
         }
@@ -511,7 +514,13 @@ impl CoreSupervisor {
         if options.metadata_host == CommittedMetadataHost::Local
             && options.reconcile_local_metadata_on_init
         {
-            reconcile_committed_metadata(&paths)?;
+            let profile_hook = options.reconcile_profile.clone();
+            reconcile_committed_metadata(&paths, move |profile_id, source_revision| {
+                match &profile_hook {
+                    Some(hook) => hook(profile_id, source_revision),
+                    None => Ok(false),
+                }
+            })?;
         }
 
         let runtime_store = RuntimeStore::from_paths(paths.clone());
@@ -761,16 +770,12 @@ impl CoreSupervisor {
         reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
     }
 
-    /// Uses existing `ProfileService`/`ProfileStore` APIs and commits `active_revision` only after
-    /// the core candidate has been applied, verified, and committed in `runtime/state.json`.
-    pub async fn apply_profile_revision(
+    pub async fn apply_profile_source(
         &self,
-        profile_service: &ProfileService,
         profile_id: &str,
         source_revision: &str,
+        source_yaml: String,
     ) -> Result<CoreStatus, SupervisorError> {
-        let store = profile_service.store().clone();
-        let source_yaml = store.read_source_revision(profile_id, source_revision)?;
         let merge_path = self.paths.merge_yaml(profile_id)?;
         let merge_yaml = match std::fs::read_to_string(&merge_path) {
             Ok(text) => Some(text),
@@ -792,16 +797,6 @@ impl CoreSupervisor {
             op_seq: 1,
         };
         self.apply_or_start(input).await
-    }
-
-    pub async fn start_profile_revision(
-        &self,
-        profile_service: &ProfileService,
-        profile_id: &str,
-        source_revision: &str,
-    ) -> Result<CoreStatus, SupervisorError> {
-        self.apply_profile_revision(profile_service, profile_id, source_revision)
-            .await
     }
 }
 
@@ -961,18 +956,6 @@ fn persist_committed_settings_blocking(
         .save(&settings)
         .map_err(|e| SupervisorError::Runtime(e.into()))?;
     Ok(applied)
-}
-
-fn reconcile_profile_entry_blocking(
-    root: &Path,
-    profile_id: Option<&str>,
-    source_revision: Option<&str>,
-) -> Result<(), SupervisorError> {
-    let store = ProfileStore::new(root.to_path_buf());
-    store
-        .reconcile_active_profile(profile_id, source_revision)
-        .map_err(|e| SupervisorError::Runtime(e.into()))?;
-    Ok(())
 }
 
 async fn run_supervisor_blocking<F, T>(op: F) -> Result<T, SupervisorError>
@@ -3274,7 +3257,7 @@ impl SupervisorInner {
         }
         let settings_store = self.settings_store.clone();
         let options = self.options.clone();
-        let root = self.paths.root().to_path_buf();
+        let profile_hook = self.options.reconcile_profile.clone();
         let paths_for_meta_err = self.paths.clone();
         let snapshot = meta.snapshot.clone();
         let actual_mixed = meta.actual_mixed;
@@ -3292,11 +3275,12 @@ impl SupervisorInner {
                         actual_mixed,
                         actual_ctrl,
                     );
-                let second = reconcile_profile_entry_blocking(
-                    &root,
-                    profile_id.as_deref(),
-                    source_revision.as_deref(),
-                );
+                let second = match &profile_hook {
+                    Some(hook) => hook(profile_id.as_deref(), source_revision.as_deref())
+                        .map(|_| ())
+                        .map_err(|e| SupervisorError::Runtime(e.into())),
+                    None => Ok(()),
+                };
                 (first, second)
             },
         )
@@ -3647,15 +3631,11 @@ mod token_order_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, feature = "test-support"))]
 mod reliability_tests {
     use super::*;
-    use crate::download::{DownloadOptions, SubscriptionDownloader};
     use crate::paths::AppPaths;
-    use crate::profile::ProfileStore;
-    use crate::service::ProfileService;
     use crate::settings::AppSettings;
-    use crate::subscription::ParseLimits;
     use crate::transaction::RuntimeStore;
     use std::sync::OnceLock;
 
@@ -3835,48 +3815,47 @@ mod reliability_tests {
         let home = tempfile::tempdir().unwrap();
         let paths = AppPaths::new(home.path());
         let s = settings_free();
-        let opts = make_options(&bin, &s).with_auto_restart(false);
+        let mut opts = make_options(&bin, &s).with_auto_restart(false);
+        type SeenProfiles = Vec<(Option<String>, Option<String>)>;
+        let seen: Arc<Mutex<SeenProfiles>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_hook = Arc::clone(&seen);
+        opts.reconcile_profile = Some(Arc::new(move |pid, rev| {
+            seen_for_hook
+                .lock()
+                .unwrap()
+                .push((pid.map(str::to_string), rev.map(str::to_string)));
+            Ok(true)
+        }));
         let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
 
-        let store = ProfileStore::new(paths.root());
-        let norm = crate::subscription::parse_subscription(
-            b"proxies:\n  - {name: N1, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [N1]}\nrules:\n  - MATCH,Proxy\n",
-            &ParseLimits::default(),
-        )
-        .unwrap();
-        let stored = store
-            .save_source_revision(
-                "11111111-2222-3333-4444-555555555555",
-                "P",
-                crate::profile::ProfileKind::Local,
-                None,
-                &norm,
-                &crate::metadata::SubscriptionMetadata::default(),
-            )
-            .unwrap();
-        let downloader = SubscriptionDownloader::new(DownloadOptions::default())
-            .expect("downloader options default");
-        let service = ProfileService::new(store.clone(), downloader);
+        let profile_id = "11111111-2222-3333-4444-555555555555";
+        let source_revision = "rev-1";
+        let source_yaml = "proxies:\n  - {name: N1, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [N1]}\nrules:\n  - MATCH,Proxy\n".to_string();
 
         let st1 = sup
-            .apply_profile_revision(&service, &stored.profile_id, &stored.source_revision)
+            .apply_profile_source(profile_id, source_revision, source_yaml.clone())
             .await
             .unwrap();
         assert!(matches!(st1.state, CoreState::Running { .. }));
         let pid1 = st1.pid;
 
         let st2 = sup
-            .apply_profile_revision(&service, &stored.profile_id, &stored.source_revision)
+            .apply_profile_source(profile_id, source_revision, source_yaml)
             .await
             .unwrap();
         assert!(matches!(st2.state, CoreState::Running { .. }));
         assert_eq!(st2.pid, pid1, "same port apply keeps running process");
 
-        let stored_profiles = store.load_profiles().unwrap();
-        assert_eq!(
-            stored_profiles.active_profile_id.as_deref(),
-            Some(stored.profile_id.as_str())
-        );
+        {
+            let guard = seen.lock().unwrap();
+            assert!(
+                guard.len() >= 2,
+                "profile reconcile hook invoked after commits"
+            );
+            assert!(guard.iter().all(|(pid, rev)| {
+                pid.as_deref() == Some(profile_id) && rev.as_deref() == Some(source_revision)
+            }));
+        }
         let rt = RuntimeStore::from_paths(paths.clone())
             .load_state()
             .unwrap();

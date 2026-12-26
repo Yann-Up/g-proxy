@@ -10,10 +10,7 @@ use core_manager::supervisor::{CandidateInput, CoreState, CoreSupervisor, Superv
 use core_manager::transaction::{
     CommittedMetadataHost, PendingOperation, RuntimeStore, reconcile_committed_metadata_for_host,
 };
-use core_manager::{
-    AppPaths, AppSettings, ParseLimits, ProfileKind, ProfileStore, SubscriptionMetadata,
-    parse_subscription,
-};
+use core_manager::{AppPaths, AppSettings};
 use serde_json::{Value, json};
 
 fn fake_binary() -> PathBuf {
@@ -174,34 +171,14 @@ async fn service_metadata_host_never_replays_local_state_into_global_files() {
     let home = tempfile::tempdir().unwrap();
     let paths = AppPaths::new(home.path());
     let s = settings_free();
-    let store = ProfileStore::new(home.path());
-    let norm = parse_subscription(base_yaml().as_bytes(), &ParseLimits::default()).unwrap();
-
-    let service_profile = uuid::Uuid::new_v4().to_string();
+    std::fs::write(
+        paths.profiles_json(),
+        br#"{"version":1,"active_profile_id":null,"profiles":[]}"#,
+    )
+    .unwrap();
     let local_profile = uuid::Uuid::new_v4().to_string();
-    let saved_service = store
-        .save_source_revision(
-            &service_profile,
-            "service-sub",
-            ProfileKind::Local,
-            None,
-            &norm,
-            &SubscriptionMetadata::default(),
-        )
-        .unwrap();
-    let saved_local = store
-        .save_source_revision(
-            &local_profile,
-            "local-sub",
-            ProfileKind::Local,
-            None,
-            &norm,
-            &SubscriptionMetadata::default(),
-        )
-        .unwrap();
-    store
-        .commit_active_revision(&service_profile, &saved_service.source_revision, true)
-        .unwrap();
+    let local_source_revision = "local-source-rev".to_string();
+    let reconciled_profile = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
 
     let settings_store = SettingsStore::new(home.path());
     let mut global_settings = settings_store.load().unwrap();
@@ -225,7 +202,7 @@ async fn service_metadata_host_never_replays_local_state_into_global_files() {
         previous_active: None,
         config_sha256: sha,
         profile_id: Some(local_profile.clone()),
-        source_revision: Some(saved_local.source_revision.clone()),
+        source_revision: Some(local_source_revision.clone()),
         settings_revision: 3,
         core_settings_snapshot: stale_snap,
         actual_mixed_port: 38001,
@@ -240,7 +217,10 @@ async fn service_metadata_host_never_replays_local_state_into_global_files() {
     let profiles_before = std::fs::read(paths.profiles_json()).unwrap();
 
     assert!(
-        !reconcile_committed_metadata_for_host(&paths, CommittedMetadataHost::Service).unwrap()
+        !reconcile_committed_metadata_for_host(&paths, CommittedMetadataHost::Service, |_, _| Ok(
+            false
+        ))
+        .unwrap()
     );
     assert_eq!(
         std::fs::read(paths.settings_json()).unwrap(),
@@ -282,15 +262,25 @@ async fn service_metadata_host_never_replays_local_state_into_global_files() {
     );
 
     // Local host replay still works when Local is confirmed.
-    assert!(reconcile_committed_metadata_for_host(&paths, CommittedMetadataHost::Local).unwrap());
-    let reloaded_store = ProfileStore::new(home.path());
+    let reconciled_cb = std::sync::Arc::clone(&reconciled_profile);
+    assert!(
+        reconcile_committed_metadata_for_host(
+            &paths,
+            CommittedMetadataHost::Local,
+            move |pid, _| {
+                *reconciled_cb.lock().unwrap() = pid.map(str::to_string);
+                Ok(true)
+            }
+        )
+        .unwrap()
+    );
     assert_eq!(
-        reloaded_store
-            .load_profiles()
-            .unwrap()
-            .active_profile_id
-            .as_deref(),
+        reconciled_profile.lock().unwrap().as_deref(),
         Some(local_profile.as_str())
+    );
+    assert_eq!(
+        std::fs::read(paths.profiles_json()).unwrap(),
+        profiles_before
     );
     assert_eq!(settings_store.load().unwrap().mode, "rule");
 }

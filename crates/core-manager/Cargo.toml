@@ -3,6 +3,7 @@ name = "gpui-proxy-core-manager"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lib]
 name = "core_manager"
@@ -10,31 +11,36 @@ name = "core_manager"
 [features]
 default = []
 test-faults = []
+test-support = []
+
+[[bin]]
+name = "fake-mihomo"
+path = "src/bin/fake-mihomo.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "core_recovery"
+path = "tests/core_recovery.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "supervisor_faults"
+path = "tests/supervisor_faults.rs"
+required-features = ["test-support"]
 
 [dependencies]
 async-channel.workspace = true
-async-compression = { version = "=0.4.54", default-features = false, features = [
-    "tokio",
-    "gzip",
-    "brotli",
-    "zstd",
-] }
-base64.workspace = true
 core-api = { package = "gpui-proxy-core-api", path = "../core-api" }
-futures-util.workspace = true
-percent-encoding.workspace = true
 rand.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
 service-ipc = { package = "gpui-proxy-service-ipc", path = "../service-ipc" }
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "io-util", "fs", "process"] }
-tokio-util = { workspace = true, features = ["io"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util", "fs", "process"] }
+tokio-util.workspace = true
 tracing.workspace = true
-url.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -45,5 +51,4 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-flate2 = "1"
-tempfile = "3"
+tempfile.workspace = true

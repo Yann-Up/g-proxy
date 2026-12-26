@@ -21,7 +21,9 @@ use std::time::Duration;
 use serde::Deserializer as _;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+#[cfg(feature = "async-io")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(feature = "async-io")]
 use tokio::time::timeout;
 
 use crate::envelope::{
@@ -659,6 +661,7 @@ impl FrameDecoder {
     }
 }
 
+#[cfg(feature = "async-io")]
 async fn read_length_prefix_bytes<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<[u8; 4], FrameError> {
@@ -701,6 +704,7 @@ fn command_type_frame_limit(command_type: &str) -> usize {
     }
 }
 
+#[cfg(feature = "async-io")]
 pub async fn read_frame_payload<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_frame_bytes: usize,
@@ -727,6 +731,7 @@ pub async fn read_frame_payload<R: AsyncRead + Unpin>(
         .unwrap_or(Err(FrameError::Timeout("read_frame")))
 }
 
+#[cfg(feature = "async-io")]
 pub async fn write_frame_payload<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
@@ -760,6 +765,7 @@ pub async fn write_frame_payload<W: AsyncWrite + Unpin>(
         .unwrap_or(Err(FrameError::Timeout("write_frame")))
 }
 
+#[cfg(feature = "async-io")]
 async fn write_full_encoded<W: AsyncWrite + Unpin>(
     writer: &mut W,
     encoded_frame: &[u8],
@@ -787,6 +793,7 @@ async fn write_full_encoded<W: AsyncWrite + Unpin>(
         .unwrap_or(Err(FrameError::Timeout("write_frame")))
 }
 
+#[cfg(feature = "async-io")]
 pub async fn read_normal_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
@@ -795,6 +802,7 @@ pub async fn read_normal_request<R: AsyncRead + Unpin>(
     decode_request_payload(&payload)
 }
 
+#[cfg(feature = "async-io")]
 pub async fn read_config_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
@@ -803,6 +811,7 @@ pub async fn read_config_request<R: AsyncRead + Unpin>(
     decode_request_payload(&payload)
 }
 
+#[cfg(feature = "async-io")]
 pub async fn read_response<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
@@ -816,6 +825,7 @@ pub async fn read_response<R: AsyncRead + Unpin>(
 /// 32 MiB config limit before allocating or reading the full payload, and fails fast on early
 /// duplicate keys visible in the probe. Non-canonical prefixes return `NonCanonicalFieldOrder`;
 /// oversized frames for their class return `FrameTooLarge` after the small prefix probe only.
+#[cfg(feature = "async-io")]
 pub async fn read_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
@@ -889,6 +899,7 @@ pub async fn read_request<R: AsyncRead + Unpin>(
     decode_request_payload(&payload)
 }
 
+#[cfg(feature = "async-io")]
 pub async fn write_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     request: &ServiceRequest,
@@ -898,6 +909,7 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
     write_full_encoded(writer, &frame, io_timeout).await
 }
 
+#[cfg(feature = "async-io")]
 pub async fn write_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     envelope: &ResponseEnvelope,
@@ -907,6 +919,7 @@ pub async fn write_response<W: AsyncWrite + Unpin>(
     write_full_encoded(writer, &frame, io_timeout).await
 }
 
+#[cfg(feature = "async-io")]
 pub async fn write_event<W: AsyncWrite + Unpin>(
     writer: &mut W,
     envelope: &EventEnvelope,
@@ -916,6 +929,7 @@ pub async fn write_event<W: AsyncWrite + Unpin>(
     write_full_encoded(writer, &frame, io_timeout).await
 }
 
+#[cfg(feature = "async-io")]
 pub async fn write_server_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &ServerFrame,
@@ -925,6 +939,7 @@ pub async fn write_server_frame<W: AsyncWrite + Unpin>(
     write_full_encoded(writer, &encoded, io_timeout).await
 }
 
+#[cfg(feature = "async-io")]
 pub async fn read_server_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
@@ -959,6 +974,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "async-io")]
     #[tokio::test]
     async fn response_frames_over_128kib_roundtrip_and_enforce_8mib_limit() {
         assert_eq!(MAX_NORMAL_FRAME_BYTES, 64 * 1024);
@@ -1021,6 +1037,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "async-io")]
     #[tokio::test]
     async fn server_frame_paths_keep_events_at_64kib() {
         let ev = EventEnvelope::new(

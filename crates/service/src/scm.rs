@@ -1,7 +1,7 @@
 //! Windows SCM service lifecycle for `gpui-proxy-service.exe` (design §10.4).
 //!
 //! This module never installs, registers, upgrades, or deletes a Windows service — installation and
-//! upgrades are performed by the elevated installer (`crate::setup` / `gpui-proxy-service-setup.exe`).
+//! upgrades are performed by the elevated installer (`gpui-proxy-service-setup.exe`).
 //! `StartServiceCtrlDispatcherW` runs the service main callback under SCM, registers control handling
 //! for STOP/SHUTDOWN, and performs a bounded graceful core/TUN stop on shutdown while preserving
 //! `desired_running`. Handler callbacks only touch process-lifetime statics (no context lifetime race).

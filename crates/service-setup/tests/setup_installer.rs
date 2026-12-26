@@ -8,7 +8,7 @@ use gpui_proxy_platform::privilege::{
     CreateServiceParams, ScmBackend, ServiceConfigInfo, ServicePaths, ServiceState,
     ServiceStatusInfo, sha256_file,
 };
-use service_host::setup::{
+use service_setup::{
     EXIT_ABORT_BEFORE_COMMIT, EXIT_CORE_STILL_RUNNING, EXIT_FOREIGN_SCM, EXIT_HASH_MISMATCH,
     EXIT_INVALID_ARGS, EXIT_LOCK_TIMEOUT, EXIT_OK, EXIT_ROLLED_BACK, EXIT_SCM_DELETE_FAILED,
     EXIT_UNINSTALL_FILES_FAILED, EXIT_UNINSTALL_STOP_FAILED, SetupAction, SetupContext,
@@ -551,7 +551,7 @@ fn real_setup_binary_rejects_invalid_cli_with_exit_64_without_elevation() {
     assert_eq!(out3.status.code(), Some(EXIT_INVALID_ARGS as i32));
 
     // Non-elevated direct invocation without --elevate must refuse with exit 70 and emit JSON.
-    if !service_host::setup::is_process_elevated() {
+    if !service_setup::is_process_elevated() {
         let tmp = tempfile::tempdir().unwrap();
         let result_path = tmp.path().join("result.json");
         let out4 = std::process::Command::new(bin)
@@ -864,7 +864,7 @@ fn remove_service_data_lock_failures_report_nonzero_and_per_path_truth() {
 
 #[test]
 fn string_sid_validation_requires_sidtypeuser_and_fails_closed_on_lookup_errors() {
-    use service_host::setup::validate_user_sid;
+    use service_setup::validate_user_sid;
 
     let cur = test_sid();
     assert_eq!(
@@ -912,7 +912,7 @@ fn string_sid_validation_requires_sidtypeuser_and_fails_closed_on_lookup_errors(
 
 #[test]
 fn token_source_sid_contract_supports_offline_users_and_rejects_non_user_sids() {
-    use service_host::setup::{validate_token_user_sid, validate_user_sid};
+    use service_setup::{validate_token_user_sid, validate_user_sid};
 
     let cur = test_sid();
     assert_eq!(validate_token_user_sid(&cur), Ok(()));
@@ -1000,7 +1000,7 @@ fn parse_args_and_run_setup_reject_non_user_or_unmapped_explicit_sids_before_cha
 
 #[test]
 fn authorized_sid_resolution_precedence_and_source_aware_fallback_rules() {
-    use service_host::setup::{resolve_authorized_sid_from_sources, validate_token_user_sid};
+    use service_setup::{resolve_authorized_sid_from_sources, validate_token_user_sid};
     use std::cell::Cell;
 
     let real_user_sid = test_sid();
@@ -1232,9 +1232,7 @@ fn authorized_sid_resolution_precedence_and_source_aware_fallback_rules() {
 
 #[test]
 fn result_path_rejects_reparse_and_protected_roots_without_writes() {
-    use service_host::setup::{
-        SetupReport, emit_report, validate_result_path, write_result_json_pinned,
-    };
+    use service_setup::{SetupReport, emit_report, validate_result_path, write_result_json_pinned};
 
     let fx = Fixture::new();
     let tmp = tempfile::tempdir().unwrap();
@@ -1446,9 +1444,7 @@ fn leftover_commit_and_restore_temp_files_cleaned_on_setup() {
 
 #[test]
 fn result_path_forward_slash_protected_roots_rejected_without_any_writes() {
-    use service_host::setup::{
-        SetupReport, emit_report, validate_result_path, write_result_json_pinned,
-    };
+    use service_setup::{SetupReport, emit_report, validate_result_path, write_result_json_pinned};
 
     let fx = Fixture::new();
     let tmp = tempfile::tempdir().unwrap();
@@ -1565,7 +1561,7 @@ fn result_path_forward_slash_protected_roots_rejected_without_any_writes() {
 
 #[test]
 fn rollback_after_unquoted_scm_repair_restores_exact_unquoted_prior_path() {
-    use service_host::setup::SetupFaultPoint;
+    use service_setup::SetupFaultPoint;
 
     for (action, fault_point) in [
         (SetupAction::Repair, SetupFaultPoint::AfterScmRegister),

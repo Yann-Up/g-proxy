@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::atomic_write::{BackedJsonStore, BackedLoad, atomic_write_bytes};
 use crate::error::StoreError;
 use crate::link_parse::SkippedEntry;
 use crate::metadata::{SubscriptionMetadata, UserInfo};
-use crate::paths::{AppPaths, validate_id};
-use crate::subscription::{NormalizedSubscription, SourceFormat};
+use crate::normalize::{NormalizedSubscription, SourceFormat};
+use core_manager::atomic_write::{BackedJsonStore, BackedLoad, atomic_write_bytes};
+use core_manager::paths::{AppPaths, validate_id};
 
 pub const PROFILES_VERSION: u32 = 1;
 
@@ -404,9 +404,9 @@ impl ProfileStore {
             }
         })?;
         let text = std::str::from_utf8(&bytes).map_err(|_| StoreError::InvalidRevisionYaml)?;
-        let value = crate::yaml_bounds::parse_yaml_value_bounded(
+        let value = core_manager::yaml_bounds::parse_yaml_value_bounded(
             text,
-            &crate::subscription::ParseLimits::default(),
+            &crate::normalize::ParseLimits::default(),
         )
         .map_err(|_| StoreError::InvalidRevisionYaml)?;
         if !value.is_mapping() {
@@ -548,8 +548,8 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::atomic_write::backup_path;
-    use crate::subscription::{ParseLimits, parse_subscription};
+    use crate::normalize::{ParseLimits, parse_subscription};
+    use core_manager::atomic_write::backup_path;
     use std::path::Path;
 
     fn sample_norm() -> NormalizedSubscription {

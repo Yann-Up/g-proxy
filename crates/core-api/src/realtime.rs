@@ -3,16 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use tokio::sync::watch;
-use tokio_tungstenite::MaybeTlsStream;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::connect_async_with_config;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::error::Error as WsError;
-use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -20,6 +11,7 @@ use crate::error::{ApiError, ApiErrorKind, bounded_summary, redact_text};
 use crate::rest;
 use crate::transport::local::LocalTransport;
 use crate::types::{GenerationEvent, LogEntry, LogLevel, MemorySample, TrafficSample};
+use crate::ws_client::{WsClient, WsClientError, WsEvent, connect_ws};
 
 pub const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -282,7 +274,6 @@ impl<T> Drop for RealtimeStream<T> {
     }
 }
 
-type WsStreamType = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type Decoder<T> = Arc<dyn Fn(&[u8]) -> Result<Option<T>, ()> + Send + Sync>;
 
 impl LocalTransport {
@@ -430,7 +421,7 @@ impl LocalTransport {
 }
 
 struct StreamTask<T> {
-    ws: WsStreamType,
+    ws: WsClient,
     ws_url: url::Url,
     secret: String,
     generation: Uuid,
@@ -459,24 +450,23 @@ async fn run_stream<T: Send + 'static>(mut task: StreamTask<T>) {
                 next = read_frame(&mut task.ws, task.options.read_timeout) => next,
             };
             match next {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    if !dispatch_bytes(&task, text.as_bytes()) {
+                Ok(Ok(WsEvent::Text(text))) => {
+                    if !dispatch_bytes(&task, &text) {
                         let _ = task.status_tx.send_replace(StreamStatus::Cancelled);
                         return;
                     }
                 }
-                Ok(Some(Ok(Message::Binary(bytes)))) => {
-                    if !dispatch_bytes(&task, bytes.as_ref()) {
+                Ok(Ok(WsEvent::Binary(bytes))) => {
+                    if !dispatch_bytes(&task, &bytes) {
                         let _ = task.status_tx.send_replace(StreamStatus::Cancelled);
                         return;
                     }
                 }
-                Ok(Some(Ok(Message::Close(_)))) => {
+                Ok(Ok(WsEvent::Close)) => {
                     prompt_reconnect = true;
                     break 'read closed_error(task.generation);
                 }
-                Ok(Some(Ok(_))) => {}
-                Ok(Some(Err(err))) => {
+                Ok(Err(err)) => {
                     break 'read map_ws_error(
                         err,
                         &task.secret,
@@ -484,7 +474,6 @@ async fn run_stream<T: Send + 'static>(mut task: StreamTask<T>) {
                         task.generation,
                     );
                 }
-                Ok(None) => break 'read closed_error(task.generation),
                 Err(()) => {
                     break 'read ApiError::new(ApiErrorKind::Timeout)
                         .with_core_generation(task.generation);
@@ -499,11 +488,7 @@ async fn run_stream<T: Send + 'static>(mut task: StreamTask<T>) {
 
         let mut failure = failure;
         if prompt_reconnect {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                futures_util::SinkExt::close(&mut task.ws),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_millis(200), task.ws.close()).await;
         }
         if session_started.elapsed() >= RECONNECT_RESET_AFTER {
             attempt = 0;
@@ -561,14 +546,14 @@ async fn run_stream<T: Send + 'static>(mut task: StreamTask<T>) {
 }
 
 async fn read_frame(
-    ws: &mut WsStreamType,
+    ws: &mut WsClient,
     timeout_duration: Option<Duration>,
-) -> Result<Option<Result<Message, WsError>>, ()> {
+) -> Result<Result<WsEvent, WsClientError>, ()> {
     match timeout_duration {
-        Some(duration) => tokio::time::timeout(duration, ws.next())
+        Some(duration) => tokio::time::timeout(duration, ws.read_event())
             .await
             .map_err(|_| ()),
-        None => Ok(ws.next().await),
+        None => Ok(ws.read_event().await),
     }
 }
 
@@ -656,35 +641,25 @@ async fn connect_socket(
     options: &StreamOptions,
     cancel: &CancellationToken,
     generation: Uuid,
-) -> Result<WsStreamType, ApiError> {
+) -> Result<WsClient, ApiError> {
     if cancel.is_cancelled() {
         return Err(cancelled_error(generation));
     }
-    let mut request = ws_url.as_str().into_client_request().map_err(|_| {
-        ApiError::new(ApiErrorKind::InvalidControllerUrl).with_core_generation(generation)
-    })?;
-    let mut auth = HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| {
-        ApiError::new(ApiErrorKind::InvalidControllerUrl).with_core_generation(generation)
-    })?;
-    auth.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, auth);
-
-    let ws_config = WebSocketConfig::default()
-        .read_buffer_size(16 * 1024)
-        .write_buffer_size(4 * 1024)
-        .max_write_buffer_size(64 * 1024)
-        .max_message_size(Some(options.max_message_bytes))
-        .max_frame_size(Some(options.max_message_bytes));
+    if !crate::http1::is_valid_header_secret(secret) {
+        return Err(
+            ApiError::new(ApiErrorKind::InvalidControllerUrl).with_core_generation(generation)
+        );
+    }
 
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(cancelled_error(generation)),
         result = tokio::time::timeout(
             options.handshake_timeout,
-            connect_async_with_config(request, Some(ws_config), true),
+            connect_ws(ws_url, secret, options.max_message_bytes),
         ) => {
             match result {
-                Ok(Ok((ws, _))) => Ok(ws),
+                Ok(Ok(ws)) => Ok(ws),
                 Ok(Err(err)) => Err(map_ws_error(err, secret, options.max_message_bytes, generation)),
                 Err(_) => Err(ApiError::new(ApiErrorKind::Timeout).with_core_generation(generation)),
             }
@@ -692,32 +667,22 @@ async fn connect_socket(
     }
 }
 
-fn map_ws_error(err: WsError, secret: &str, limit: usize, generation: Uuid) -> ApiError {
+fn map_ws_error(err: WsClientError, secret: &str, _limit: usize, generation: Uuid) -> ApiError {
     let kind = match err {
-        WsError::Http(resp) => {
-            let status = resp.status().as_u16();
-            let message = resp
-                .body()
-                .as_ref()
-                .and_then(|body| {
-                    if body.is_empty() {
-                        None
-                    } else {
-                        Some(bounded_summary(body, 256, &[secret]))
-                    }
-                })
-                .or_else(|| Some(format!("websocket upgrade rejected with HTTP {status}")));
+        WsClientError::Http { status, body } => {
+            let message = if body.is_empty() {
+                Some(format!("websocket upgrade rejected with HTTP {status}"))
+            } else {
+                Some(bounded_summary(&body, 256, &[secret]))
+            };
             ApiErrorKind::HttpStatus { status, message }
         }
-        WsError::Capacity(_) => ApiErrorKind::ResponseTooLarge { limit },
-        WsError::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
-            ApiErrorKind::Timeout
-        }
-        WsError::Url(_) => ApiErrorKind::Transport {
-            detail: "websocket endpoint could not be reached".to_string(),
-        },
-        other => ApiErrorKind::Transport {
-            detail: bounded_summary(other.to_string().as_bytes(), 256, &[secret]),
+        WsClientError::Capacity { limit } => ApiErrorKind::ResponseTooLarge { limit },
+        WsClientError::Timeout => ApiErrorKind::Timeout,
+        WsClientError::Closed => return closed_error(generation),
+        WsClientError::InvalidUrl => ApiErrorKind::InvalidControllerUrl,
+        WsClientError::Io(detail) => ApiErrorKind::Transport {
+            detail: bounded_summary(detail.as_bytes(), 256, &[secret]),
         },
     };
     ApiError::new(kind).with_core_generation(generation)
@@ -726,9 +691,11 @@ fn map_ws_error(err: WsError, secret: &str, limit: usize, generation: Uuid) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::SinkExt;
+    use futures_util::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn close_frame_triggers_immediate_reconnect_without_backoff_sleep() {

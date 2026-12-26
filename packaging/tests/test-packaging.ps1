@@ -767,7 +767,49 @@ Invoke-TestCase 'PackageScript: Get-AppVersion uses multiline section-scoped reg
     $codeOnly = @(Get-Content -LiteralPath $packageScript -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
     Assert-True ($codeOnly -match '--manifest-path') 'cargo invocation passes --manifest-path'
     Assert-True ($codeOnly -match 'gpui-proxy-service-setup') 'native service setup bin is built/packaged'
+    Assert-True ($codeOnly -match "'-p',\s*'gpui-proxy-service',\s*'--bin',\s*'gpui-proxy-service'") 'service payload is built from gpui-proxy-service package'
+    Assert-True ($codeOnly -match "'-p',\s*'gpui-proxy-service-setup',\s*'--bin',\s*'gpui-proxy-service-setup'") 'service setup is built from its own gpui-proxy-service-setup package'
     Assert-True ($codeOnly -notmatch 'gpui-proxy-service-setup\.nsi') 'NSIS wrapper is not used to fabricate gpui-proxy-service-setup.exe'
+}
+
+Invoke-TestCase 'WorkspaceTree: full normal+build trees exclude tokio from service-setup and base64/subscription from service' {
+    $cargoCmd = Get-Command cargo.exe -ErrorAction SilentlyContinue
+    if (-not $cargoCmd) { $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue }
+    Assert-True ($null -ne $cargoCmd) 'cargo found on PATH'
+    $cargoPath = if ($cargoCmd.Source) { $cargoCmd.Source } else { $cargoCmd.Path }
+    $cargoManifest = Join-Path $RepoRoot 'Cargo.toml'
+    $treeTmp = Join-Path $script:TempRoot 'cargo-tree-checks'
+    New-Item -ItemType Directory -Force -Path $treeTmp | Out-Null
+    $seq = 0
+    function Invoke-TreeCapture([string[]]$TreeArgs) {
+        $script:TreeSeq++
+        $outFile = Join-Path $treeTmp ("tree-{0}.log" -f $script:TreeSeq)
+        $quoted = ($TreeArgs | ForEach-Object { '"' + $_.Replace('"', '\"') + '"' }) -join ' '
+        $cmdLine = 'cd /d "' + $RepoRoot + '" && set GPUI_PROXY_TEST_CORE= && set GPUI_PROXY_TEST_CORE_PATH= && set GPUI_PROXY_CORE_PATH= && "' + $cargoPath + '" ' + $quoted + ' > "' + $outFile + '" 2>&1'
+        & $env:ComSpec /d /c $cmdLine | Out-Null
+        $code = $LASTEXITCODE
+        $text = if (Test-Path -LiteralPath $outFile) { Get-Content -LiteralPath $outFile -Raw } else { '' }
+        return [pscustomobject]@{ Code = $code; Text = $text }
+    }
+    $script:TreeSeq = $seq
+
+    $setupFull = Invoke-TreeCapture @('tree', '-p', 'gpui-proxy-service-setup', '-e', 'normal,build', '--locked', '--manifest-path', $cargoManifest)
+    Assert-Equal 0 $setupFull.Code "service-setup full cargo tree failed: $($setupFull.Text)"
+    Assert-True ($setupFull.Text -match 'gpui-proxy-service-setup') 'service-setup full tree output non-empty'
+    Assert-True (-not ($setupFull.Text -match 'tokio|reqwest|rustls|serde_norway')) 'service-setup full normal+build tree must contain no tokio/reqwest/rustls/serde_norway'
+
+    $setupInv = Invoke-TreeCapture @('tree', '-p', 'gpui-proxy-service-setup', '-e', 'normal,build', '--target', 'all', '--locked', '--manifest-path', $cargoManifest, '-i', 'tokio')
+    Assert-True ($setupInv.Text -notmatch 'tokio v\d+\.\d+') "inverse tokio query must list zero tokio package nodes: $($setupInv.Text)"
+
+    $svcFull = Invoke-TreeCapture @('tree', '-p', 'gpui-proxy-service', '-e', 'normal,build', '--locked', '--manifest-path', $cargoManifest)
+    Assert-Equal 0 $svcFull.Code "service full cargo tree failed: $($svcFull.Text)"
+    Assert-True ($svcFull.Text -match 'gpui-proxy-service') 'service full tree output non-empty'
+    Assert-True (-not ($svcFull.Text -match 'base64|subscription')) 'service full normal+build tree must contain no base64 or subscription'
+
+    foreach ($spec in @('base64', 'base64@0.22.1', 'base64@0.23.1')) {
+        $svcInv = Invoke-TreeCapture @('tree', '-p', 'gpui-proxy-service', '-e', 'normal,build', '--target', 'all', '--locked', '--manifest-path', $cargoManifest, '-i', $spec)
+        Assert-True ($svcInv.Text -notmatch 'base64 v\d+\.\d+') "inverse $spec query must list zero base64 package nodes: $($svcInv.Text)"
+    }
 }
 
 if ($resolvedCore) {

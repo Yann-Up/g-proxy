@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use core_manager::{
-    AppPaths, DownloadError, DownloadOptions, ParseError, ProfileKind, ProfileService,
-    ProfileStore, RemoteFetchRequest, SourceFormat, SubscriptionDownloader, SubscriptionError,
-    UserInfo,
-};
+use core_manager::AppPaths;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use subscription::{
+    DownloadError, DownloadOptions, ParseError, ProfileKind, ProfileService, ProfileStore,
+    RemoteFetchRequest, SourceFormat, SubscriptionDownloader, SubscriptionError, UserInfo,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -1742,7 +1742,7 @@ async fn unsupported_encodings_are_dedicated_nonretryable_and_never_reach_fallba
 
 #[test]
 fn extended_ipv6_ranges_blocked_by_public_helper() {
-    use core_manager::download::is_blocked_ipv6;
+    use subscription::download::is_blocked_ipv6;
     for s in [
         "64:ff9b::1",
         "64:ff9b:1::abcd",

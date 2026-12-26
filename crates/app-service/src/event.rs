@@ -12,7 +12,7 @@ use crate::snapshot::{
     DeepLinkRegistrationStatus, ProfileSummary, RulesSnapshot, ServiceSnapshot, StreamKind,
     StreamStateSummary, VisibilitySnapshot,
 };
-use core_manager::UserInfo;
+use subscription::UserInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationLevel {

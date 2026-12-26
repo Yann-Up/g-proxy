@@ -1054,8 +1054,8 @@ impl P2Env {
         AppActor::spawn(rt, opts).unwrap()
     }
 
-    fn profiles_file(&self) -> core_manager::profile::ProfilesFile {
-        core_manager::profile::ProfileStore::new(self.paths.root())
+    fn profiles_file(&self) -> subscription::profile::ProfilesFile {
+        subscription::profile::ProfileStore::new(self.paths.root())
             .load_profiles()
             .unwrap()
     }
@@ -1640,7 +1640,7 @@ fn scheduler_uses_persisted_intervals_and_refreshes_due_profile_serially() {
             assert!(report.clean_exit);
         }
 
-        let store = core_manager::profile::ProfileStore::new(env.paths.root());
+        let store = subscription::profile::ProfileStore::new(env.paths.root());
         let file = store.load_profiles().unwrap();
         assert_eq!(file.profiles[0].interval_override_hours, Some(6));
         assert_eq!(file.profiles[0].interval_hours, Some(6));
