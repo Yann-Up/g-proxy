@@ -2555,6 +2555,8 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
             "Tail failure Authorization: Digest username=\"alice\", response=deadbeef, malformedCommaTailSecret",
             r#"{"ctx":"Authorization: Bearer \"transportBearerSecret words\"", "keep":42}"#,
             r#"{"ctx":"Proxy-Authorization: Bearer \"transportProxyBearerSecret words\"", "keep":42}"#,
+            r#"{"ctx":"Proxy-Authorization:\tBearer\t\"transportTabBearerSecret words\"","keep":42}"#,
+            r#"Authorization: Digest username="alice", response=deadbeef, malformed"transportInnerQuoteSecret"#,
         ] {
             let req = conn.read_req_or_panic(Duration::from_secs(3)).await;
             let raw_err = ServiceError {
@@ -2577,6 +2579,8 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
         &["malformedCommaTailSecret", "deadbeef"][..],
         &["transportBearerSecret"][..],
         &["transportProxyBearerSecret"][..],
+        &["transportTabBearerSecret"][..],
+        &["transportInnerQuoteSecret"][..],
     ] {
         let err = client.version().await.unwrap_err();
         for rendered in [err.to_string(), format!("{err:?}")] {

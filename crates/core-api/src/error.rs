@@ -418,4 +418,102 @@ mod tests {
             assert_eq!(v["keep"], serde_json::json!(42));
         }
     }
+
+    #[test]
+    fn escaped_tab_whitespace_glued_and_inner_quote_matrix_in_both_helpers() {
+        let probe_tab = r#"{"ctx":"Authorization:\tBearer\t\"tabQuotedSecret words\"","keep":42}"#;
+        for out in [
+            redact_text(probe_tab, &[], 8192),
+            bounded_summary(probe_tab.as_bytes(), 8192, &[]),
+        ] {
+            assert_eq!(out, r#"{"ctx":"Authorization:\t<redacted>","keep":42}"#);
+        }
+
+        let probes = [
+            (
+                r#"{"ctx":"Authorization: Bearer \"firstSecret\"glued\"secondSecret tail","keep":42}"#,
+                &["firstSecret", "secondSecret"][..],
+            ),
+            (
+                r#"Authorization: Digest username="alice", response=deadbeef, malformed"secondSecret"#,
+                &["alice", "deadbeef", "secondSecret"][..],
+            ),
+            (
+                r#"Proxy-Authorization: AWS4-HMAC-SHA256 Credential=akSec/1, Signature=sgSec, malformed"secondAwsSecret"#,
+                &["akSec", "sgSec", "secondAwsSecret"][..],
+            ),
+        ];
+        for (input, forbidden) in probes {
+            for out in [
+                redact_text(input, &[], 8192),
+                bounded_summary(input.as_bytes(), 8192, &[]),
+            ] {
+                for bad in forbidden {
+                    assert!(!out.contains(bad), "{bad} leaked in {out}");
+                }
+                if input.starts_with('{') {
+                    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                    assert_eq!(v["keep"], serde_json::json!(42));
+                }
+            }
+        }
+
+        let schemes = [
+            "Basic",
+            "Bearer",
+            "Digest",
+            "Token",
+            "Negotiate",
+            "NTLM",
+            "AWS4-HMAC-SHA256",
+        ];
+        for scheme in schemes {
+            for key in ["Authorization", "Proxy-Authorization"] {
+                for w in [r"\t", r"\u00a0", r"\u2003"] {
+                    for val in [
+                        format!(r#"{scheme}{w}\"coreAlphaWsSecret{w}coreBetaWsSecret\""#),
+                        format!(
+                            r#"{scheme}{w}username=\"coreUserWsSecret\",{w}response=\"coreRespWsSecret\""#
+                        ),
+                    ] {
+                        let input = format!(r#"{{"ctx":"{key}:{w}{val}","keep":42}}"#);
+                        for out in [
+                            redact_text(&input, &[], 8192),
+                            bounded_summary(input.as_bytes(), 8192, &[]),
+                        ] {
+                            for bad in [
+                                "coreAlphaWsSecret",
+                                "coreBetaWsSecret",
+                                "coreUserWsSecret",
+                                "coreRespWsSecret",
+                            ] {
+                                assert!(!out.contains(bad), "{bad} leaked in {input} -> {out}");
+                            }
+                            let v: serde_json::Value = serde_json::from_str(&out)
+                                .unwrap_or_else(|e| panic!("bad JSON {out}: {e}"));
+                            assert_eq!(v["keep"], serde_json::json!(42));
+                        }
+                    }
+                }
+
+                for bad_header in [
+                    format!("{key}: {scheme} \"coreG1Secret\"gluedCoreG2Secret\"coreG3Secret"),
+                    format!("{key}: {scheme} \"coreG1Secret\", malformed\"coreG2Secret"),
+                    format!("{key}: {scheme} \"coreG1Secret\"\"coreG2Secret"),
+                ] {
+                    for out in [
+                        redact_text(&bad_header, &[], 8192),
+                        bounded_summary(bad_header.as_bytes(), 8192, &[]),
+                    ] {
+                        assert!(
+                            !out.contains("coreG1Secret")
+                                && !out.contains("coreG2Secret")
+                                && !out.contains("coreG3Secret"),
+                            "{bad_header} -> {out}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

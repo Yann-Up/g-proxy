@@ -858,5 +858,18 @@ mod tests {
             snap.last_error.as_deref(),
             Some(r#"{"ctx":"Authorization: <redacted>", "keep":42}"#)
         );
+
+        let tab = service_ipc::ServiceStatus {
+            last_error: Some(
+                r#"{"ctx":"Authorization:\tBearer\t\"snapTabSecret words\"","keep":42}"#
+                    .to_string(),
+            ),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&tab);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some(r#"{"ctx":"Authorization:\t<redacted>","keep":42}"#)
+        );
     }
 }
