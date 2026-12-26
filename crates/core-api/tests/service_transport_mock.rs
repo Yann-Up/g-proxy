@@ -2382,3 +2382,197 @@ async fn status_watermark_sync_prevents_first_request_stale_operation() {
     client.close().await;
     server_task.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_proxies_response_over_128kib_roundtrips_service_transport() {
+    let mut pipe = start_mock_pipe("large-proxies");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::connect_pipe(&pipe.name)
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let server_task = tokio::spawn(async move {
+        let mut conn = next_server(&mut pipe).await;
+        let req = conn.read_req_or_panic(Duration::from_secs(3)).await;
+        let ServiceCommand::CoreRequest(c) = &req.command else {
+            panic!("expected CoreRequest for /proxies");
+        };
+        assert_eq!(c.path, "/proxies");
+        assert_eq!(c.method, CoreMethod::Get);
+
+        let mut proxies = serde_json::Map::new();
+        for i in 0..300 {
+            let label = format!("节点-{i}-{}", "l".repeat(120));
+            proxies.insert(
+                format!("node-{i}"),
+                json!({
+                    "name": label,
+                    "type": "Shadowsocks",
+                    "all": [format!("member-{i}-1"), format!("member-{i}-2")],
+                    "history": [],
+                    "pad": "p".repeat(768),
+                }),
+            );
+        }
+        let body = json!({ "proxies": proxies });
+        let encoded_len = serde_json::to_vec(&body).unwrap().len();
+        assert!(encoded_len > 128 * 1024, "body only {encoded_len} bytes");
+        conn.send_resp(&core_result(&req, 200, body)).await;
+    });
+
+    let proxies = client.proxies().await.unwrap();
+    assert_eq!(proxies.proxies.len(), 300);
+    assert_eq!(
+        proxies.proxies["node-299"].name,
+        format!("节点-299-{}", "l".repeat(120))
+    );
+    assert_eq!(
+        proxies.proxies["node-0"]
+            .extra
+            .get("pad")
+            .and_then(Value::as_str),
+        Some("p".repeat(768).as_str())
+    );
+    client.close().await;
+    server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_and_operation_status_carry_512kib_results_over_service_transport() {
+    let mut pipe = start_mock_pipe("large-replay-status");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::connect_pipe(&pipe.name)
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+    let op_id = Uuid::new_v4();
+    let expected_result = ServiceResult::CoreRequest(CoreResponseResult {
+        status: 200,
+        body: Some(json!({
+            "marker": "big-idempotent-result",
+            "blob": "z".repeat(512 * 1024),
+        })),
+    });
+    let stored_value = serde_json::to_value(&expected_result).unwrap();
+    assert!(
+        serde_json::to_vec(&stored_value).unwrap().len()
+            < service_ipc::idempotency::MAX_STORED_RESULT_BYTES
+    );
+
+    let expected_for_server = expected_result.clone();
+    let server_task = tokio::spawn(async move {
+        let mut journal = OperationJournal::new();
+        let mut exec_count = 0usize;
+        let mut replay_count = 0usize;
+        let mut conn = next_server(&mut pipe).await;
+        for _ in 0..3 {
+            let req = conn.read_req_or_panic(Duration::from_secs(5)).await;
+            match &req.command {
+                ServiceCommand::CoreRequest(_) => match journal.admit_request(&req).unwrap() {
+                    Some(AdmissionDecision::Execute) => {
+                        exec_count += 1;
+                        journal
+                            .complete(
+                                op_id,
+                                Some(serde_json::to_value(&expected_for_server).unwrap()),
+                            )
+                            .unwrap();
+                        conn.send_resp(&req.ok_response(expected_for_server.clone()))
+                            .await;
+                    }
+                    Some(AdmissionDecision::Replay(record)) => {
+                        replay_count += 1;
+                        assert!(record.result.as_ref().is_some_and(|r| {
+                            serde_json::to_vec(r).map(|b| b.len()).unwrap_or(0) >= 512 * 1024
+                        }));
+                        let stored: ServiceResult =
+                            serde_json::from_value(record.result.unwrap()).unwrap();
+                        conn.send_resp(&req.ok_response(stored)).await;
+                    }
+                    other => panic!("unexpected journal decision: {other:?}"),
+                },
+                ServiceCommand::OperationStatus { operation_id } => {
+                    assert_eq!(*operation_id, op_id);
+                    let report = journal.operation_status(*operation_id);
+                    conn.send_resp(&req.ok_response(ServiceResult::OperationStatus(report)))
+                        .await;
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        assert_eq!(exec_count, 1, "explicit op_seq replay must not re-execute");
+        assert_eq!(replay_count, 1);
+    });
+
+    let make_cmd = || CoreRequestCommand {
+        operation_id: op_id,
+        op_seq: 42,
+        core_generation: core_gen,
+        method: CoreMethod::Get,
+        path: "/proxies".to_string(),
+        query: String::new(),
+        body: None,
+    };
+
+    let first = client.core_request(make_cmd()).await.unwrap();
+    let replay = client.core_request(make_cmd()).await.unwrap();
+    assert_eq!(first, replay);
+    assert!(first.body.as_ref().is_some_and(|b| {
+        b.get("blob")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.len() == 512 * 1024)
+    }));
+
+    let status = client.operation_status(op_id).await.unwrap();
+    assert_eq!(status.state, OperationState::Completed);
+    let status_result: ServiceResult =
+        serde_json::from_value(status.result.clone().unwrap()).unwrap();
+    assert_eq!(status_result, expected_result);
+
+    client.close().await;
+    server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_transport_error_paths_redact_wp03_credentials() {
+    let mut pipe = start_mock_pipe("wp03-error-redact");
+    let client = ServiceTransport::connect_pipe(&pipe.name)
+        .await
+        .unwrap()
+        .with_core_generation(Uuid::new_v4());
+
+    let server_task = tokio::spawn(async move {
+        let mut conn = next_server(&mut pipe).await;
+        for message in [
+            "upstream failed Authorization: Basic dXNlcjpwYXNz",
+            "upstream failed Proxy-Authorization: Token proxyTokenSecret789",
+            "node failed uuid=550e8400-e29b-41d4-a716-446655440000",
+            "auth failed Bearer\u{00A0}NbspCredentialSecret and Bearer\u{2003}EmspaceCredentialSecret",
+        ] {
+            let req = conn.read_req_or_panic(Duration::from_secs(3)).await;
+            let raw_err = ServiceError {
+                code: ServiceErrorCode::Internal,
+                message: message.to_string(),
+                status: None,
+            };
+            conn.send_resp(&req.error_response(raw_err)).await;
+        }
+    });
+
+    for forbidden in [
+        &["dXNlcjpwYXNz", "Basic"][..],
+        &["proxyTokenSecret789"][..],
+        &["550e8400-e29b-41d4-a716-446655440000"][..],
+        &["NbspCredentialSecret", "EmspaceCredentialSecret"][..],
+    ] {
+        let err = client.version().await.unwrap_err();
+        for rendered in [err.to_string(), format!("{err:?}")] {
+            for secret in forbidden {
+                assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+            }
+        }
+    }
+    client.close().await;
+    server_task.await.unwrap();
+}

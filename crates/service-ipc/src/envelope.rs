@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{self, MapAccess, Visitor};
-use serde::ser::SerializeMap;
+use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -11,8 +11,9 @@ use uuid::Uuid;
 use crate::error::ServiceError;
 use crate::route::ValidatedCoreRequest;
 use crate::types::{
-    ApplyConfigCommand, CoreRequestCommand, GetLogTailCommand, ServiceEvent, ServiceResult,
-    ServiceStatus, StartCoreCommand, SubscribeEventsCommand, UnsubscribeEventsCommand,
+    ApplyConfigCommand, CoreRequestCommand, CoreSettingsSnapshot, GetLogTailCommand, ServiceEvent,
+    ServiceResult, ServiceStatus, StartCoreCommand, SubscribeEventsCommand,
+    UnsubscribeEventsCommand,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -237,25 +238,98 @@ impl ServiceRequest {
     }
 }
 
+struct CanonicalSettingsSnapshot<'a>(&'a CoreSettingsSnapshot);
+
+impl Serialize for CanonicalSettingsSnapshot<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut st = serializer.serialize_struct("CoreSettingsSnapshot", 5)?;
+        st.serialize_field("allow_lan", &self.0.allow_lan)?;
+        st.serialize_field("controller_port", &self.0.controller_port)?;
+        st.serialize_field("log_level", &self.0.log_level)?;
+        st.serialize_field("mixed_port", &self.0.mixed_port)?;
+        st.serialize_field("mode", &self.0.mode)?;
+        st.end()
+    }
+}
+
 impl Serialize for ServiceRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let value = serde_json::to_value(&self.command).map_err(serde::ser::Error::custom)?;
-        let Value::Object(map) = value else {
-            return Err(serde::ser::Error::custom(
-                "command did not serialize as object",
-            ));
-        };
-        let type_value = map
-            .get("type")
-            .cloned()
-            .ok_or_else(|| serde::ser::Error::custom("command missing type tag"))?;
-        let mut serializer_map = serializer.serialize_map(Some(map.len() + 1))?;
-        serializer_map.serialize_entry("request_id", &self.request_id.to_string())?;
-        serializer_map.serialize_entry("type", &type_value)?;
-        for (k, v) in map.iter().filter(|(k, _)| k.as_str() != "type") {
-            serializer_map.serialize_entry(k, v)?;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("request_id", &self.request_id)?;
+        map.serialize_entry("type", self.command.kind_str())?;
+        match &self.command {
+            ServiceCommand::StartCore(c) => {
+                map.serialize_entry(
+                    "core_settings_snapshot",
+                    &CanonicalSettingsSnapshot(&c.core_settings_snapshot),
+                )?;
+                map.serialize_entry("op_seq", &c.op_seq)?;
+                map.serialize_entry("operation_id", &c.operation_id)?;
+                map.serialize_entry("profile_id", &c.profile_id)?;
+                map.serialize_entry("semantic_yaml", &c.semantic_yaml)?;
+                map.serialize_entry("settings_revision", &c.settings_revision)?;
+                map.serialize_entry("source_revision", &c.source_revision)?;
+            }
+            ServiceCommand::ApplyConfig(c) => {
+                map.serialize_entry(
+                    "core_settings_snapshot",
+                    &CanonicalSettingsSnapshot(&c.core_settings_snapshot),
+                )?;
+                map.serialize_entry("expected_core_generation", &c.expected_core_generation)?;
+                map.serialize_entry("op_seq", &c.op_seq)?;
+                map.serialize_entry("operation_id", &c.operation_id)?;
+                map.serialize_entry("profile_id", &c.profile_id)?;
+                map.serialize_entry("semantic_yaml", &c.semantic_yaml)?;
+                map.serialize_entry("settings_revision", &c.settings_revision)?;
+                map.serialize_entry("source_revision", &c.source_revision)?;
+            }
+            ServiceCommand::StopCore {
+                operation_id,
+                op_seq,
+            }
+            | ServiceCommand::RestartCore {
+                operation_id,
+                op_seq,
+            } => {
+                map.serialize_entry("op_seq", op_seq)?;
+                map.serialize_entry("operation_id", operation_id)?;
+            }
+            ServiceCommand::Status { operation_id } => {
+                if let Some(operation_id) = operation_id {
+                    map.serialize_entry("operation_id", operation_id)?;
+                }
+            }
+            ServiceCommand::OperationStatus { operation_id } => {
+                map.serialize_entry("operation_id", operation_id)?;
+            }
+            ServiceCommand::CoreRequest(c) => {
+                if let Some(body) = &c.body {
+                    map.serialize_entry("body", body)?;
+                }
+                map.serialize_entry("core_generation", &c.core_generation)?;
+                map.serialize_entry("method", &c.method)?;
+                map.serialize_entry("op_seq", &c.op_seq)?;
+                map.serialize_entry("operation_id", &c.operation_id)?;
+                map.serialize_entry("path", &c.path)?;
+                map.serialize_entry("query", &c.query)?;
+            }
+            ServiceCommand::SubscribeEvents(c) => {
+                map.serialize_entry("core_generation", &c.core_generation)?;
+                map.serialize_entry("op_seq", &c.op_seq)?;
+                map.serialize_entry("operation_id", &c.operation_id)?;
+                map.serialize_entry("streams", &c.streams)?;
+            }
+            ServiceCommand::UnsubscribeEvents(u) => {
+                map.serialize_entry("op_seq", &u.op_seq)?;
+                map.serialize_entry("operation_id", &u.operation_id)?;
+                map.serialize_entry("stream_id", &u.stream_id)?;
+            }
+            ServiceCommand::GetLogTail(g) => {
+                map.serialize_entry("core_generation", &g.core_generation)?;
+                map.serialize_entry("max_lines", &g.max_lines)?;
+            }
         }
-        serializer_map.end()
+        map.end()
     }
 }
 
@@ -526,3 +600,117 @@ pub fn status_result(status: ServiceStatus) -> ServiceResult {
 }
 
 pub type ValidatedCore = ValidatedCoreRequest;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::{decode_request_payload, encode_request_payload};
+    use crate::types::CoreMethod;
+
+    fn canonical_string(value: &Value) -> String {
+        let obj = value.as_object().expect("object value");
+        let rid = obj.get("request_id").unwrap();
+        let ty = obj.get("type").unwrap();
+        let mut out = format!(
+            "{{\"request_id\":{},\"type\":{}",
+            serde_json::to_string(rid).unwrap(),
+            serde_json::to_string(ty).unwrap()
+        );
+        for (k, v) in obj
+            .iter()
+            .filter(|(k, _)| k.as_str() != "request_id" && k.as_str() != "type")
+        {
+            out.push(',');
+            out.push_str(&serde_json::to_string(k).unwrap());
+            out.push(':');
+            out.push_str(&serde_json::to_string(v).unwrap());
+        }
+        out.push('}');
+        out
+    }
+
+    #[test]
+    fn streaming_service_request_serialization_is_canonical_and_roundtrips_all_variants() {
+        let core_gen = Uuid::new_v4();
+        let commands = vec![
+            ServiceCommand::StartCore(StartCoreCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: 3,
+                semantic_yaml: "proxies: []\n".repeat(20_000),
+                profile_id: Some("prof-1".to_string()),
+                source_revision: None,
+                settings_revision: 7,
+                core_settings_snapshot: CoreSettingsSnapshot::default(),
+            }),
+            ServiceCommand::ApplyConfig(ApplyConfigCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: 4,
+                expected_core_generation: core_gen,
+                semantic_yaml: "rules: []\n".to_string(),
+                profile_id: None,
+                source_revision: Some("rev".to_string()),
+                settings_revision: 8,
+                core_settings_snapshot: CoreSettingsSnapshot::default(),
+            }),
+            ServiceCommand::StopCore {
+                operation_id: Uuid::new_v4(),
+                op_seq: 5,
+            },
+            ServiceCommand::RestartCore {
+                operation_id: Uuid::new_v4(),
+                op_seq: 6,
+            },
+            ServiceCommand::Status { operation_id: None },
+            ServiceCommand::Status {
+                operation_id: Some(Uuid::new_v4()),
+            },
+            ServiceCommand::OperationStatus {
+                operation_id: Uuid::new_v4(),
+            },
+            ServiceCommand::CoreRequest(CoreRequestCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: 7,
+                core_generation: core_gen,
+                method: CoreMethod::Put,
+                path: "/proxies/G".to_string(),
+                query: String::new(),
+                body: Some(serde_json::json!({"name": "node-a"})),
+            }),
+            ServiceCommand::CoreRequest(CoreRequestCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: 8,
+                core_generation: core_gen,
+                method: CoreMethod::Get,
+                path: "/proxies".to_string(),
+                query: String::new(),
+                body: None,
+            }),
+            ServiceCommand::SubscribeEvents(SubscribeEventsCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: 9,
+                core_generation: core_gen,
+                streams: vec![crate::types::EventStreamSpec {
+                    kind: crate::types::EventStreamKind::Logs,
+                    level: Some(crate::types::LogLevel::Info),
+                }],
+            }),
+            ServiceCommand::UnsubscribeEvents(UnsubscribeEventsCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: 10,
+                stream_id: Uuid::new_v4(),
+            }),
+            ServiceCommand::GetLogTail(GetLogTailCommand {
+                core_generation: core_gen,
+                max_lines: 50,
+            }),
+        ];
+        for command in commands {
+            let req = ServiceRequest::new(command);
+            let bytes = encode_request_payload(&req).unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(bytes, canonical_string(&value).into_bytes());
+            let decoded = decode_request_payload(&bytes).unwrap();
+            assert_eq!(decoded, req);
+        }
+    }
+}

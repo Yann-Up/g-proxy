@@ -1,8 +1,9 @@
 //! Bounded 4-byte little-endian u32 length-prefixed JSON UTF-8 framing (design §10.4).
 //!
-//! - Normal frames: at most 64 KiB.
-//! - Configuration requests (`start_core` / `apply_config`): full JSON frame at most 32 MiB,
+//! - Normal request frames: at most 64 KiB.
+//! - Configuration request frames (`start_core` / `apply_config`): full JSON frame at most 32 MiB,
 //!   and `semantic_yaml` raw UTF-8 bytes checked separately against 5 MiB.
+//! - Response frames: at most 8 MiB; pushed event frames remain at most 64 KiB.
 //! - Length prefixes are validated before any payload allocation.
 //!
 //! Canonical request field order: request payloads MUST be JSON objects whose first two members
@@ -30,6 +31,8 @@ use crate::error::{ServiceError, ServiceErrorCode};
 
 pub const LENGTH_PREFIX_BYTES: usize = 4;
 pub const MAX_NORMAL_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_EVENT_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_RESPONSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SEMANTIC_YAML_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_CONFIG_FRAME_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -256,7 +259,6 @@ pub fn decode_request_payload(payload: &[u8]) -> Result<ServiceRequest, FrameErr
         });
     }
     let request: ServiceRequest = decode_json_payload(payload, limit)?;
-    request.validate().map_err(FrameError::RequestValidation)?;
     if let ServiceCommand::StartCore(c) = &request.command
         && c.semantic_yaml.len() > MAX_SEMANTIC_YAML_BYTES
     {
@@ -299,12 +301,12 @@ pub fn decode_request_frame(frame: &[u8]) -> Result<ServiceRequest, FrameError> 
 
 pub fn encode_response_frame(envelope: &ResponseEnvelope) -> Result<Vec<u8>, FrameError> {
     envelope.validate().map_err(FrameError::RequestValidation)?;
-    encode_frame(envelope, MAX_NORMAL_FRAME_BYTES)
+    encode_frame(envelope, MAX_RESPONSE_FRAME_BYTES)
 }
 
 pub fn encode_event_frame(envelope: &EventEnvelope) -> Result<Vec<u8>, FrameError> {
     envelope.validate().map_err(FrameError::RequestValidation)?;
-    encode_frame(envelope, MAX_NORMAL_FRAME_BYTES)
+    encode_frame(envelope, MAX_EVENT_FRAME_BYTES)
 }
 
 pub fn encode_server_frame(frame: &ServerFrame) -> Result<Vec<u8>, FrameError> {
@@ -315,36 +317,43 @@ pub fn encode_server_frame(frame: &ServerFrame) -> Result<Vec<u8>, FrameError> {
 }
 
 pub fn decode_response_payload(payload: &[u8]) -> Result<ResponseEnvelope, FrameError> {
-    decode_json_payload(payload, MAX_NORMAL_FRAME_BYTES)
+    decode_json_payload(payload, MAX_RESPONSE_FRAME_BYTES)
 }
 
 pub fn decode_event_payload(payload: &[u8]) -> Result<EventEnvelope, FrameError> {
-    let env: EventEnvelope = decode_json_payload(payload, MAX_NORMAL_FRAME_BYTES)?;
+    let env: EventEnvelope = decode_json_payload(payload, MAX_EVENT_FRAME_BYTES)?;
     env.validate().map_err(FrameError::RequestValidation)?;
     Ok(env)
 }
 
 pub fn decode_server_payload(payload: &[u8]) -> Result<ServerFrame, FrameError> {
-    decode_json_payload(payload, MAX_NORMAL_FRAME_BYTES)
+    let frame: ServerFrame = decode_json_payload(payload, MAX_RESPONSE_FRAME_BYTES)?;
+    if matches!(frame, ServerFrame::Event(_)) && payload.len() > MAX_EVENT_FRAME_BYTES {
+        return Err(FrameError::FrameTooLarge {
+            size: payload.len(),
+            limit: MAX_EVENT_FRAME_BYTES,
+        });
+    }
+    Ok(frame)
 }
 
 pub fn decode_response_frame(frame: &[u8]) -> Result<ResponseEnvelope, FrameError> {
-    decode_framed_normal(frame).and_then(decode_response_payload)
+    decode_framed_with_limit(frame, MAX_RESPONSE_FRAME_BYTES).and_then(decode_response_payload)
 }
 
 pub fn decode_event_frame(frame: &[u8]) -> Result<EventEnvelope, FrameError> {
-    decode_framed_normal(frame).and_then(decode_event_payload)
+    decode_framed_with_limit(frame, MAX_EVENT_FRAME_BYTES).and_then(decode_event_payload)
 }
 
 pub fn decode_server_frame(frame: &[u8]) -> Result<ServerFrame, FrameError> {
-    decode_framed_normal(frame).and_then(decode_server_payload)
+    decode_framed_with_limit(frame, MAX_RESPONSE_FRAME_BYTES).and_then(decode_server_payload)
 }
 
-fn decode_framed_normal(frame: &[u8]) -> Result<&[u8], FrameError> {
+fn decode_framed_with_limit(frame: &[u8], max_frame_bytes: usize) -> Result<&[u8], FrameError> {
     if frame.len() < LENGTH_PREFIX_BYTES {
         return Err(FrameError::InvalidLengthPrefix);
     }
-    let len = decode_length_prefix(&frame[..4], MAX_NORMAL_FRAME_BYTES)?;
+    let len = decode_length_prefix(&frame[..4], max_frame_bytes)?;
     if frame.len() - LENGTH_PREFIX_BYTES != len {
         return Err(FrameError::LengthMismatch {
             declared: len,
@@ -481,6 +490,10 @@ impl FrameDecoder {
 
     pub fn config() -> Self {
         Self::new(MAX_CONFIG_FRAME_BYTES)
+    }
+
+    pub fn server_frames() -> Self {
+        Self::for_server_frames(MAX_RESPONSE_FRAME_BYTES)
     }
 
     pub fn buffered_bytes(&self) -> usize {
@@ -794,7 +807,7 @@ pub async fn read_response<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
 ) -> Result<ResponseEnvelope, FrameError> {
-    let payload = read_frame_payload(reader, MAX_NORMAL_FRAME_BYTES, io_timeout).await?;
+    let payload = read_frame_payload(reader, MAX_RESPONSE_FRAME_BYTES, io_timeout).await?;
     decode_response_payload(&payload)
 }
 
@@ -916,6 +929,164 @@ pub async fn read_server_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     io_timeout: Duration,
 ) -> Result<ServerFrame, FrameError> {
-    let payload = read_frame_payload(reader, MAX_NORMAL_FRAME_BYTES, io_timeout).await?;
+    let payload = read_frame_payload(reader, MAX_RESPONSE_FRAME_BYTES, io_timeout).await?;
     decode_server_payload(&payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CoreResponseResult, LogLevel, ServiceEvent};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn large_response() -> ResponseEnvelope {
+        let mut nodes = serde_json::Map::new();
+        for i in 0..40 {
+            nodes.insert(
+                format!("node-{i}"),
+                json!({ "type": "Shadowsocks", "history": [], "udp": true }),
+            );
+        }
+        ResponseEnvelope::ok(
+            Some(Uuid::new_v4()),
+            Some(Uuid::new_v4()),
+            Some(7),
+            crate::types::ServiceResult::CoreRequest(CoreResponseResult {
+                status: 200,
+                body: Some(json!({ "proxies": nodes, "pad": "p".repeat(160 * 1024) })),
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn response_frames_over_128kib_roundtrip_and_enforce_8mib_limit() {
+        assert_eq!(MAX_NORMAL_FRAME_BYTES, 64 * 1024);
+        assert_eq!(MAX_CONFIG_FRAME_BYTES, 32 * 1024 * 1024);
+        assert_eq!(MAX_EVENT_FRAME_BYTES, 64 * 1024);
+        assert_eq!(MAX_RESPONSE_FRAME_BYTES, 8 * 1024 * 1024);
+
+        let env = large_response();
+        let frame = encode_response_frame(&env).unwrap();
+        assert!(frame.len() - LENGTH_PREFIX_BYTES > 128 * 1024);
+        assert_eq!(decode_response_frame(&frame).unwrap(), env);
+        assert_eq!(
+            decode_response_payload(&frame[LENGTH_PREFIX_BYTES..]).unwrap(),
+            env
+        );
+
+        let server = ServerFrame::Response(env.clone());
+        let sframe = encode_server_frame(&server).unwrap();
+        assert_eq!(decode_server_frame(&sframe).unwrap(), server);
+        assert_eq!(
+            decode_server_payload(&sframe[LENGTH_PREFIX_BYTES..]).unwrap(),
+            server
+        );
+
+        let (mut tx, mut rx) = tokio::io::duplex(256 * 1024);
+        let writer_env = env.clone();
+        let task = tokio::spawn(async move {
+            write_response(&mut tx, &writer_env, DEFAULT_IO_TIMEOUT).await?;
+            write_server_frame(
+                &mut tx,
+                &ServerFrame::Response(writer_env),
+                DEFAULT_IO_TIMEOUT,
+            )
+            .await
+        });
+        let got1 = read_server_frame(&mut rx, DEFAULT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(got1, ServerFrame::Response(env.clone()));
+        let got2 = read_response(&mut rx, DEFAULT_IO_TIMEOUT).await.unwrap();
+        assert_eq!(got2, env);
+        task.await.unwrap().unwrap();
+
+        let mut oversized = frame.clone();
+        let too_big = (MAX_RESPONSE_FRAME_BYTES + 1) as u32;
+        oversized[..4].copy_from_slice(&too_big.to_le_bytes());
+        assert_eq!(
+            decode_response_frame(&oversized),
+            Err(FrameError::FrameTooLarge {
+                size: MAX_RESPONSE_FRAME_BYTES + 1,
+                limit: MAX_RESPONSE_FRAME_BYTES,
+            })
+        );
+        assert_eq!(
+            decode_response_payload(&vec![b' '; MAX_RESPONSE_FRAME_BYTES + 1]),
+            Err(FrameError::FrameTooLarge {
+                size: MAX_RESPONSE_FRAME_BYTES + 1,
+                limit: MAX_RESPONSE_FRAME_BYTES,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn server_frame_paths_keep_events_at_64kib() {
+        let ev = EventEnvelope::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            ServiceEvent::Log {
+                level: LogLevel::Info,
+                payload: "l".repeat(MAX_EVENT_FRAME_BYTES + 1024),
+            },
+        );
+        assert_eq!(
+            encode_event_frame(&ev).unwrap_err(),
+            FrameError::FrameTooLarge {
+                size: serde_json::to_vec(&ev).unwrap().len(),
+                limit: MAX_EVENT_FRAME_BYTES,
+            }
+        );
+        assert_eq!(
+            encode_server_frame(&ServerFrame::Event(ev.clone())).unwrap_err(),
+            FrameError::FrameTooLarge {
+                size: serde_json::to_vec(&ev).unwrap().len(),
+                limit: MAX_EVENT_FRAME_BYTES,
+            }
+        );
+
+        let raw_payload = serde_json::to_vec(&ev).unwrap();
+        assert!(raw_payload.len() > MAX_EVENT_FRAME_BYTES);
+        assert_eq!(
+            decode_server_payload(&raw_payload),
+            Err(FrameError::FrameTooLarge {
+                size: raw_payload.len(),
+                limit: MAX_EVENT_FRAME_BYTES,
+            })
+        );
+
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(raw_payload.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&raw_payload);
+        assert_eq!(
+            decode_server_frame(&framed),
+            Err(FrameError::FrameTooLarge {
+                size: raw_payload.len(),
+                limit: MAX_EVENT_FRAME_BYTES,
+            })
+        );
+
+        let (mut tx, mut rx) = tokio::io::duplex(MAX_EVENT_FRAME_BYTES * 4);
+        let bytes = framed.clone();
+        let writer = tokio::spawn(async move { tx.write_all(&bytes).await.unwrap() });
+        assert_eq!(
+            read_server_frame(&mut rx, DEFAULT_IO_TIMEOUT).await,
+            Err(FrameError::FrameTooLarge {
+                size: raw_payload.len(),
+                limit: MAX_EVENT_FRAME_BYTES,
+            })
+        );
+        writer.await.unwrap();
+
+        let mut dec = FrameDecoder::server_frames();
+        dec.push(&framed).unwrap();
+        assert_eq!(
+            dec.next_server_frame(),
+            Err(FrameError::FrameTooLarge {
+                size: raw_payload.len(),
+                limit: MAX_EVENT_FRAME_BYTES,
+            })
+        );
+    }
 }

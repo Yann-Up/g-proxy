@@ -555,9 +555,15 @@ impl fmt::Debug for LastOperation {
     }
 }
 
+pub fn default_protocol_version() -> u32 {
+    1
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServiceStatus {
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
     pub state: ServiceCoreState,
     pub desired_running: bool,
     pub core_generation: Option<Uuid>,
@@ -582,6 +588,7 @@ pub struct ServiceStatus {
 impl Default for ServiceStatus {
     fn default() -> Self {
         Self {
+            protocol_version: default_protocol_version(),
             state: ServiceCoreState::Stopped,
             desired_running: false,
             core_generation: None,
@@ -604,6 +611,7 @@ impl Default for ServiceStatus {
 impl fmt::Debug for ServiceStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServiceStatus")
+            .field("protocol_version", &self.protocol_version)
             .field("state", &self.state)
             .field("desired_running", &self.desired_running)
             .field("core_generation", &self.core_generation)
@@ -893,5 +901,32 @@ impl fmt::Debug for ServiceEvent {
                 .field("reason", reason)
                 .finish(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_status_protocol_version_defaults_for_legacy_payloads() {
+        let legacy = serde_json::json!({
+            "state": "stopped",
+            "desired_running": false,
+            "highest_received_op_seq": 0,
+            "last_completed_op_seq": 0
+        });
+        let status: ServiceStatus = serde_json::from_value(legacy).unwrap();
+        assert_eq!(status.protocol_version, 1);
+        assert_eq!(ServiceStatus::default().protocol_version, 1);
+
+        let mut value = serde_json::to_value(&status).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("protocol_version")
+            .unwrap();
+        let without_explicit: ServiceStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(without_explicit.protocol_version, 1);
     }
 }

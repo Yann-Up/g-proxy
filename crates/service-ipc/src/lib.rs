@@ -1,9 +1,9 @@
 //! Shared platform-agnostic UI/service IPC protocol for P3 (design §10.4).
 //!
 //! This crate contains wire envelopes, typed commands/results/events/status/errors with redacted
-//! `Debug`, bounded 4-byte little-endian JSON framing (64 KiB normal, 32 MiB config JSON, 5 MiB raw
-//! semantic YAML checked separately), strict `core_request` route/method/path/query/body whitelist
-//! validation, and monotonic high-water + 64-entry idempotency journal semantics. It performs no
+//! `Debug`, bounded 4-byte little-endian JSON framing (64 KiB normal request, 32 MiB config request,
+//! 8 MiB response, 64 KiB event, 5 MiB raw semantic YAML checked separately), strict `core_request`
+//! route/method/path/query/body whitelist validation, and monotonic high-water + 64-entry idempotency journal semantics. It performs no
 //! Windows SCM, elevation, pipe ACL or installation operations and never accepts `exe_path`,
 //! `config_dir` or `config_path` from IPC. Request wire objects use a canonical type-first layout:
 //! `"request_id"` then `"type"` as their first two fields (JSON whitespace tolerated) before all
@@ -27,19 +27,19 @@ pub use envelope::{
 pub use error::{ServiceError, ServiceErrorCode};
 pub use framing::{
     DEFAULT_IO_TIMEOUT, FrameDecoder, FrameError, LENGTH_PREFIX_BYTES,
-    MAX_CANONICAL_REQUEST_PREFIX_BYTES, MAX_CONFIG_FRAME_BYTES, MAX_NORMAL_FRAME_BYTES,
-    MAX_SEMANTIC_YAML_BYTES, decode_event_frame, decode_event_payload, decode_json_payload,
-    decode_length_prefix, decode_request_frame, decode_request_payload, decode_response_frame,
-    decode_response_payload, decode_server_frame, decode_server_payload, encode_event_frame,
-    encode_frame, encode_json_payload, encode_length_prefix, encode_request_frame,
-    encode_request_payload, encode_response_frame, encode_server_frame, read_config_request,
-    read_frame_payload, read_normal_request, read_request, read_response, read_server_frame,
-    request_max_frame_bytes, write_event, write_frame_payload, write_request, write_response,
-    write_server_frame,
+    MAX_CANONICAL_REQUEST_PREFIX_BYTES, MAX_CONFIG_FRAME_BYTES, MAX_EVENT_FRAME_BYTES,
+    MAX_NORMAL_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, MAX_SEMANTIC_YAML_BYTES, decode_event_frame,
+    decode_event_payload, decode_json_payload, decode_length_prefix, decode_request_frame,
+    decode_request_payload, decode_response_frame, decode_response_payload, decode_server_frame,
+    decode_server_payload, encode_event_frame, encode_frame, encode_json_payload,
+    encode_length_prefix, encode_request_frame, encode_request_payload, encode_response_frame,
+    encode_server_frame, read_config_request, read_frame_payload, read_normal_request,
+    read_request, read_response, read_server_frame, request_max_frame_bytes, write_event,
+    write_frame_payload, write_request, write_response, write_server_frame,
 };
 pub use idempotency::{
-    AdmissionDecision, AdmissionError, MAX_TRACKED_OPERATIONS, OperationJournal,
-    OperationJournalSnapshot, OperationRecord, RestartRecovery,
+    AdmissionDecision, AdmissionError, MAX_STORED_RESULT_BYTES, MAX_TRACKED_OPERATIONS,
+    OperationJournal, OperationJournalSnapshot, OperationRecord, RestartRecovery,
 };
 pub use route::{CoreRoute, ValidatedCoreRequest, validate_core_request};
 pub use stream::EventStreamBuffer;

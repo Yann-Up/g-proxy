@@ -10,36 +10,45 @@ pub const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 pub const MAX_LOG_LINE_CHARS: usize = 2048;
 pub const REDACTED_PLACEHOLDER: &str = "<redacted>";
 
-const URL_SCHEMES: [&str; 17] = [
+const URL_SCHEMES: [&str; 23] = [
     "http://",
     "https://",
     "ws://",
     "wss://",
     "socks://",
+    "socks4://",
+    "socks4a://",
     "socks5://",
+    "socks5h://",
     "ss://",
     "ssr://",
     "vmess://",
     "vless://",
     "trojan://",
+    "hysteria://",
     "hysteria2://",
     "hy2://",
     "tuic://",
+    "anytls://",
     "snell://",
     "wg://",
+    "wireguard://",
     "clash://",
 ];
 
-const HTTP_FAMILY_SCHEMES: [&str; 6] = [
+const HTTP_FAMILY_SCHEMES: [&str; 9] = [
     "http://",
     "https://",
     "ws://",
     "wss://",
     "socks://",
+    "socks4://",
+    "socks4a://",
     "socks5://",
+    "socks5h://",
 ];
 
-const CREDENTIAL_KEYS: [&str; 17] = [
+const CREDENTIAL_KEYS: [&str; 23] = [
     "password",
     "passwd",
     "secret",
@@ -48,15 +57,31 @@ const CREDENTIAL_KEYS: [&str; 17] = [
     "refresh_token",
     "client_secret",
     "authorization",
+    "proxy-authorization",
     "private-key",
     "private_key",
     "api-key",
     "api_key",
     "apikey",
+    "x-api-key",
     "cookie",
     "auth",
     "pwd",
+    "uuid",
+    "psk",
+    "secret_key",
+    "shared_secret",
     "controller_secret",
+];
+
+const AUTH_SCHEMES: [&str; 7] = [
+    "basic",
+    "bearer",
+    "digest",
+    "token",
+    "negotiate",
+    "ntlm",
+    "aws4-hmac-sha256",
 ];
 
 pub fn redact_error_message(raw: &str) -> String {
@@ -207,8 +232,7 @@ fn safe_host_summary(raw_link: &str, require_port: bool) -> Option<String> {
 }
 
 fn skip_ws(text: &str, mut i: usize) -> usize {
-    while i < text.len() {
-        let ch = text[i..].chars().next().unwrap();
+    while let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) {
         if ch.is_whitespace() {
             i += ch.len_utf8();
         } else {
@@ -231,17 +255,23 @@ fn redact_bearer_tokens(text: &str) -> String {
         let bearer_pos = search + rel;
         search = bearer_pos + 6;
 
-        if bearer_pos > 0 {
-            let prev = text[..bearer_pos].chars().next_back().unwrap();
-            if prev.is_ascii_alphanumeric() || prev == '_' {
-                continue;
-            }
+        if bearer_pos > 0
+            && text[..bearer_pos]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| prev.is_ascii_alphanumeric() || prev == '_')
+        {
+            continue;
         }
         let ws_start = bearer_pos + 6;
         if ws_start >= text.len() {
             continue;
         }
-        if !text[ws_start..].chars().next().unwrap().is_whitespace() {
+        if !text[ws_start..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+        {
             continue;
         }
         let start = skip_ws(text, ws_start);
@@ -279,13 +309,52 @@ fn redact_bearer_tokens(text: &str) -> String {
     out
 }
 
+fn auth_value_end(text: &str, start: usize) -> Option<usize> {
+    let mut token_end = start;
+    for (off, ch) in text[start..].char_indices() {
+        if ch.is_whitespace() || matches!(ch, '&' | ',' | '}' | '"' | '\'' | ';' | ']' | ')') {
+            break;
+        }
+        token_end = start + off + ch.len_utf8();
+    }
+    if !AUTH_SCHEMES
+        .iter()
+        .any(|scheme| text[start..token_end].eq_ignore_ascii_case(scheme))
+    {
+        return None;
+    }
+    let payload_start = skip_ws(text, token_end);
+    if payload_start >= text.len() {
+        return Some(token_end);
+    }
+    let bytes = text.as_bytes();
+    if bytes[payload_start] == b'"' || bytes[payload_start] == b'\'' {
+        let quote = bytes[payload_start];
+        let close = quoted_close(bytes, payload_start + 1, quote);
+        return Some(if close < bytes.len() {
+            close + 1
+        } else {
+            close
+        });
+    }
+    let mut end = payload_start;
+    for (off, ch) in text[payload_start..].char_indices() {
+        if ch.is_whitespace() || matches!(ch, '&' | ',' | '}' | '"' | '\'' | ';' | ']' | ')') {
+            end = payload_start + off;
+            break;
+        }
+        end = payload_start + off + ch.len_utf8();
+    }
+    Some(end.max(token_end))
+}
+
 fn redact_assignments(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < text.len() {
-        let mut best: Option<(usize, usize)> = None;
+        let mut best: Option<(usize, usize, bool)> = None;
         for key in CREDENTIAL_KEYS {
             let mut search = cursor;
             while search <= lower.len() {
@@ -302,18 +371,28 @@ fn redact_assignments(text: &str) -> String {
                 q = skip_ws(text, q);
                 if boundary_ok && q < bytes.len() && (bytes[q] == b'=' || bytes[q] == b':') {
                     q = skip_ws(text, q + 1);
-                    if best.is_none_or(|(b, _)| pos < b) {
-                        best = Some((pos, q));
+                    if best.is_none_or(|(b, _, _)| pos < b) {
+                        let is_auth = matches!(key, "authorization" | "proxy-authorization");
+                        best = Some((pos, q, is_auth));
                     }
                     break;
                 }
                 search = pos + key.len();
             }
         }
-        let Some((_, mut p)) = best else {
+        let Some((_, mut p, is_auth)) = best else {
             break;
         };
         out.push_str(&text[cursor..p]);
+
+        if is_auth
+            && !(p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\''))
+            && let Some(end) = auth_value_end(text, p)
+        {
+            out.push_str(REDACTED_PLACEHOLDER);
+            cursor = end;
+            continue;
+        }
 
         if p < bytes.len() && (bytes[p] == b'"' || bytes[p] == b'\'') {
             let quote = bytes[p];
@@ -638,5 +717,80 @@ mod tests {
             qout.starts_with("pre notbearer ") && qout.ends_with(" post"),
             "quoted context lost: {qout}"
         );
+    }
+
+    #[test]
+    fn authorization_schemes_and_payloads_redact_together() {
+        for scheme in [
+            "Basic",
+            "bearer",
+            "Digest",
+            "TOKEN",
+            "Negotiate",
+            "ntlm",
+            "AWS4-HMAC-SHA256",
+        ] {
+            for sep in [" ", "\t", "\u{00A0}", "\u{2003}"] {
+                for key in [
+                    "Authorization",
+                    "proxy-authorization",
+                    "PROXY-AUTHORIZATION",
+                ] {
+                    let input =
+                        format!("before {key}:{sep}{scheme}{sep}CredentialPayloadSecret999 tail");
+                    let out = redact_text(&input, &[], 2048);
+                    assert!(
+                        !out.contains("CredentialPayloadSecret999")
+                            && !out.contains(scheme)
+                            && !out.contains("AWS4-HMAC"),
+                        "leaked credential/scheme in {out}"
+                    );
+                    assert_eq!(out, format!("before {key}:{sep}<redacted> tail"), "{input}");
+                }
+            }
+        }
+
+        let basic = redact_text("Authorization: Basic dXNlcjpwYXNz", &[], 600);
+        assert_eq!(basic, "Authorization: <redacted>");
+        let proxy = redact_text("Proxy-Authorization: Basic dXNlcjpwYXNz", &[], 600);
+        assert_eq!(proxy, "Proxy-Authorization: <redacted>");
+        let token = redact_text("Authorization: Token abc123xyz", &[], 600);
+        assert_eq!(token, "Authorization: <redacted>");
+
+        for key in ["uuid", "psk", "secret_key", "shared_secret", "x-api-key"] {
+            let out = redact_text(
+                &format!("{key}=550e8400-e29b-41d4-a716-446655440000 after"),
+                &[],
+                600,
+            );
+            assert_eq!(out, format!("{key}=<redacted> after"), "key {key}");
+        }
+    }
+
+    #[test]
+    fn new_url_schemes_never_leak_credentials_or_payloads() {
+        for link in [
+            "hysteria://hyPassSecret@example.com:443?auth=querySecret#frag",
+            "wireguard://wireguardPskSecret@example.com:51820",
+            "wireguard://opaqueWireguardBase64PayloadSecret",
+            "socks4://user:socks4PassSecret@127.0.0.1:1080",
+            "socks4a://user:socks4aPassSecret@127.0.0.1:1080",
+            "socks5h://user:socks5hPassSecret@127.0.0.1:1080",
+            "anytls://anyTlsPassSecret@example.com:8443?password=q#f",
+        ] {
+            let out = redact_text(&format!("pre {link} post"), &[], 600);
+            assert!(out.starts_with("pre ") && out.ends_with(" post"), "{out}");
+            for secret in [
+                "Secret",
+                "Pass",
+                "Payload",
+                "frag",
+                "?auth=",
+                "?password=",
+                "opaqueWireguard",
+            ] {
+                assert!(!out.contains(secret), "{link} leaked {secret} in {out}");
+            }
+        }
     }
 }

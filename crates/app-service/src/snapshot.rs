@@ -114,7 +114,7 @@ impl CoreStatusSnapshot {
             mixed_port: status.actual_mixed_port,
             controller_port: status.actual_controller_port,
             version: status.version.clone(),
-            last_error: status.last_error.clone(),
+            last_error: status.last_error.as_deref().map(|e| redact_text(e, &[])),
         }
     }
 
@@ -810,4 +810,27 @@ pub struct AppSnapshot {
     pub auto_update: AutoUpdateSnapshot,
     pub auto_launch: AutoLaunchSnapshot,
     pub deep_link: DeepLinkSnapshot,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_status_last_error_is_redacted_before_snapshot() {
+        let raw = "core failed Authorization: Basic dXNlcjpwYXNz password=hunter2\nBearer\u{00A0}tokenSecret";
+        let status = service_ipc::ServiceStatus {
+            last_error: Some(raw.to_string()),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&status);
+        let last_error = snap.last_error.expect("last_error");
+        for leaked in ["dXNlcjpwYXNz", "Basic", "hunter2", "tokenSecret"] {
+            assert!(
+                !last_error.contains(leaked),
+                "{leaked} leaked in {last_error}"
+            );
+        }
+        assert!(!last_error.contains('\n'));
+    }
 }
