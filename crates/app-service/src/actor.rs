@@ -12,6 +12,7 @@ use core_api::{
 };
 use core_manager::atomic_write::{atomic_write_bytes_with_backup, backup_path};
 use core_manager::download::{DownloadOptions, SubscriptionDownloader};
+use core_manager::merge::extract_group_names;
 use core_manager::profile::{ProfileKind, ProfileStore};
 use core_manager::service::{ProfileFetchOutcome, ProfileService, RemoteFetchRequest};
 use core_manager::settings::{AppSettings, CoreSettingsSnapshot, SettingsStore};
@@ -25,15 +26,15 @@ use core_manager::transaction::{
 use core_manager::{AppPaths, StoreError, SupervisorError};
 use gpui_proxy_platform::autolaunch::{
     AutoLaunchBackend, AutoLaunchManager, DEFAULT_AUTOLAUNCH_VALUE_NAME, RunValueEntry,
-    WindowsAutoLaunchBackend,
 };
 use gpui_proxy_platform::deeplink::{
-    CLASH_SCHEME, DeepLinkBackend, DeepLinkRegistrar, WindowsDeepLinkBackend,
-    parse_clash_deep_link, validate_subscription_url,
+    CLASH_SCHEME, DeepLinkBackend, DeepLinkRegistrar, parse_clash_deep_link,
+    validate_subscription_url,
 };
+use gpui_proxy_platform::privilege::PrivilegedServiceManager;
 use gpui_proxy_platform::sysproxy::{
     ApplyOutcome, ProxyBackend, ProxySnapshot, RecoveryOutcome, RestoreOutcome, SysproxyManager,
-    SysproxyOwnership, WindowsSystemProxy,
+    SysproxyOwnership,
 };
 use serde_json::{Map, Value, json};
 use service_ipc::{OperationState, ServiceCoreState, ServiceStatus, StartCoreCommand};
@@ -46,8 +47,7 @@ use crate::RuntimeHandle;
 use crate::backend::{
     AutoLaunchRestoreBackend, CoreBackend, DynProxyBackend, PlainAutoLaunchRestore, ServiceClient,
     ServiceCoreBackend, SharedAutoLaunchBackend, SharedDeepLinkBackend, SupervisorCoreBackend,
-    WindowsAutoLaunchRestoreBackend, core_status_from_service, service_client_from_transport,
-    status_core_generation,
+    core_status_from_service, service_client_from_transport, status_core_generation,
 };
 use crate::command::{AppCommand, ProxyMode, SettingsPatch};
 use crate::error::{AppError, AppErrorKind};
@@ -125,6 +125,7 @@ pub struct AppActorOptions {
     pub(crate) sysproxy_backend: Option<Box<dyn ProxyBackend + Send>>,
     pub(crate) auto_launch_backend: Option<Box<dyn AutoLaunchRestoreBackend + Send>>,
     pub(crate) deep_link_backend: Option<Box<dyn DeepLinkBackend + Send>>,
+    pub(crate) service_manager: Option<Arc<dyn PrivilegedServiceManager>>,
     #[cfg(test)]
     pub(crate) fail_next_settings_save: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -166,6 +167,7 @@ impl Default for AppActorOptions {
             sysproxy_backend: None,
             auto_launch_backend: None,
             deep_link_backend: None,
+            service_manager: None,
             #[cfg(test)]
             fail_next_settings_save: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -235,6 +237,11 @@ impl AppActorOptions {
         backend: B,
     ) -> Self {
         self.deep_link_backend = Some(Box::new(backend));
+        self
+    }
+
+    pub fn with_service_manager(mut self, manager: Arc<dyn PrivilegedServiceManager>) -> Self {
+        self.service_manager = Some(manager);
         self
     }
 
@@ -335,6 +342,7 @@ fn launch_actor(
     let command_capacity = options.command_capacity.max(1);
     let event_capacity = options.event_capacity.max(1);
     let (cmd_tx, cmd_rx) = async_channel::bounded::<Envelope>(command_capacity);
+    let (query_tx, query_rx) = async_channel::bounded::<ActorQuery>(command_capacity);
     let (event_tx, event_rx) = async_channel::bounded::<AppEvent>(event_capacity);
     let (snapshot_tx, snapshot_rx) = watch::channel(initial_placeholder_snapshot());
     let (streams_rt, stream_bus) = StreamsRuntime::new(options.log_flush_interval);
@@ -342,6 +350,7 @@ fn launch_actor(
     let handle = AppActorHandle {
         inner: Arc::new(HandleInner {
             cmd_tx,
+            query_tx,
             event_rx,
             snap_rx: snapshot_rx,
             traffic_rx: stream_bus.traffic,
@@ -374,7 +383,7 @@ fn launch_actor(
                 if auto_recover && let Err(err) = state.recover_startup_impl().await {
                     tracing::warn!(error = %err, "automatic startup recovery failed");
                 }
-                state.run_loop(cmd_rx).await;
+                state.run_loop(cmd_rx, query_rx).await;
             }
             Err(err) => on_init(Err(err)),
         }
@@ -436,8 +445,30 @@ fn initial_placeholder_snapshot() -> AppSnapshot {
 
 const DEFAULT_BYPASS_FOR_OPTIONS: &str = "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
 
+enum ActorQuery {
+    RefreshAutoLaunch(oneshot::Sender<Result<AutoLaunchSnapshot, AppError>>),
+    InspectCoreResources(oneshot::Sender<Result<CoreResourceStatus, AppError>>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeoResourceState {
+    pub name: String,
+    pub present: bool,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreResourceStatus {
+    pub resolved_core: PathBuf,
+    pub core_exists: bool,
+    pub source_label: String,
+    pub core_bytes: u64,
+    pub geodata: Vec<GeoResourceState>,
+}
+
 struct HandleInner {
     cmd_tx: async_channel::Sender<Envelope>,
+    query_tx: async_channel::Sender<ActorQuery>,
     event_rx: async_channel::Receiver<AppEvent>,
     snap_rx: watch::Receiver<AppSnapshot>,
     traffic_rx: watch::Receiver<TrafficSnapshot>,
@@ -480,6 +511,38 @@ impl AppActorHandle {
     /// Latest snapshot synchronously from a `watch` slot (never blocks the actor).
     pub fn snapshot(&self) -> AppSnapshot {
         self.inner.snap_rx.borrow().clone()
+    }
+
+    /// Re-reads auto-launch status through the actor's configured backend, updates the published
+    /// snapshot and returns the fresh status.
+    pub async fn refresh_auto_launch_status(&self) -> Result<AutoLaunchSnapshot, AppError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .query_tx
+            .send(ActorQuery::RefreshAutoLaunch(reply_tx))
+            .await
+            .map_err(|_| {
+                AppError::new(AppErrorKind::ActorClosed, "actor query channel is closed")
+            })?;
+        reply_rx
+            .await
+            .map_err(|_| AppError::new(AppErrorKind::ActorClosed, "actor dropped query response"))?
+    }
+
+    /// Inspects the resolved core binary and Geo data resources using the actor's current
+    /// custom/explicit core path settings.
+    pub async fn inspect_core_resources(&self) -> Result<CoreResourceStatus, AppError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .query_tx
+            .send(ActorQuery::InspectCoreResources(reply_tx))
+            .await
+            .map_err(|_| {
+                AppError::new(AppErrorKind::ActorClosed, "actor query channel is closed")
+            })?;
+        reply_rx
+            .await
+            .map_err(|_| AppError::new(AppErrorKind::ActorClosed, "actor dropped query response"))?
     }
 
     #[cfg(test)]
@@ -1273,6 +1336,7 @@ struct ActorState {
     stream_notices_rx: async_channel::Receiver<StreamNotice>,
     auto_launch_backend: Arc<Mutex<Box<dyn AutoLaunchRestoreBackend + Send>>>,
     deep_link_backend: Arc<Mutex<Box<dyn DeepLinkBackend + Send>>>,
+    service_manager: Arc<dyn PrivilegedServiceManager>,
     platform_exe_path: PathBuf,
     pending_deep_link: Option<(DeepLinkImportPrompt, String)>,
     active_host: HostKind,
@@ -1317,16 +1381,21 @@ impl ActorState {
             options
                 .sysproxy_backend
                 .take()
-                .unwrap_or_else(|| Box::new(WindowsSystemProxy::new())),
+                .unwrap_or_else(gpui_proxy_platform::default_proxy_backend),
         );
 
+        let service_manager = options
+            .service_manager
+            .clone()
+            .unwrap_or_else(gpui_proxy_platform::default_service_manager);
         let ui_state_path = sysproxy_mgr.store().path().to_path_buf();
         let ui_map = read_ui_state_map(&ui_state_path)?;
         let initial_host_switch = parse_host_switch(&ui_map)?;
         let injected_service_client = options.service_client.is_some();
         let service_installed = options.service_installed_override.unwrap_or_else(|| {
             injected_service_client
-                || gpui_proxy_platform::privilege::service_status()
+                || service_manager
+                    .query_status(gpui_proxy_platform::privilege::SERVICE_NAME)
                     .ok()
                     .flatten()
                     .is_some()
@@ -1384,25 +1453,23 @@ impl ActorState {
         } else {
             ServiceInstallRequirement::NotInstalled
         };
-        snapshot.auto_update.enabled = settings
-            .extra
-            .get("auto_update_subscriptions")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        snapshot.auto_update.enabled = settings.auto_update_subscriptions;
 
-        let auto_launch_backend: Box<dyn AutoLaunchRestoreBackend + Send> = options
-            .auto_launch_backend
-            .take()
-            .unwrap_or_else(|| Box::new(WindowsAutoLaunchRestoreBackend(WindowsAutoLaunchBackend)));
+        let auto_launch_backend: Box<dyn AutoLaunchRestoreBackend + Send> =
+            options.auto_launch_backend.take().unwrap_or_else(|| {
+                Box::new(PlainAutoLaunchRestore(
+                    gpui_proxy_platform::default_auto_launch_backend(),
+                ))
+            });
         let deep_link_backend: Box<dyn DeepLinkBackend + Send> = options
             .deep_link_backend
             .take()
-            .unwrap_or_else(|| Box::new(WindowsDeepLinkBackend));
+            .unwrap_or_else(gpui_proxy_platform::default_deep_link_backend);
         let platform_exe_path = options
             .platform_exe_path
             .clone()
             .or_else(|| std::env::current_exe().ok())
-            .unwrap_or_else(|| PathBuf::from("gpui-proxy.exe"));
+            .unwrap_or_else(|| PathBuf::from(gpui_proxy_platform::APP_BINARY_NAME));
         let next_auto_refresh_at = Some(
             TokioInstant::now()
                 + options
@@ -1447,6 +1514,7 @@ impl ActorState {
             stream_notices_rx,
             auto_launch_backend: Arc::new(Mutex::new(auto_launch_backend)),
             deep_link_backend: Arc::new(Mutex::new(deep_link_backend)),
+            service_manager,
             platform_exe_path,
             pending_deep_link: None,
             active_host: HostKind::Local,
@@ -1675,12 +1743,22 @@ impl ActorState {
         }
     }
 
-    async fn run_loop(&mut self, cmd_rx: async_channel::Receiver<Envelope>) {
+    async fn run_loop(
+        &mut self,
+        cmd_rx: async_channel::Receiver<Envelope>,
+        query_rx: async_channel::Receiver<ActorQuery>,
+    ) {
         let max_backlog = self.options.command_capacity.max(1);
         let mut pending: VecDeque<Envelope> = VecDeque::new();
         let open_done_rx = self.streams_rt.open_done_receiver();
 
         loop {
+            for _ in 0..32 {
+                match query_rx.try_recv() {
+                    Ok(query) => self.handle_actor_query(query).await,
+                    Err(_) => break,
+                }
+            }
             drain_bounded(&cmd_rx, &mut pending, max_backlog);
 
             if pending.is_empty() {
@@ -1749,6 +1827,12 @@ impl ActorState {
                             && self.apply_stream_notice(notice)
                         {
                             self.publish();
+                        }
+                        continue;
+                    }
+                    query = query_rx.recv(), if !query_rx.is_closed() => {
+                        if let Ok(query) = query {
+                            self.handle_actor_query(query).await;
                         }
                         continue;
                     }
@@ -2646,13 +2730,7 @@ impl ActorState {
 
     async fn disable_sysproxy_after_core_failure(&mut self) {
         self.reload_settings_best_effort();
-        if !self
-            .settings
-            .extra
-            .get("disable_system_proxy_on_core_failure")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-        {
+        if !self.settings.disable_system_proxy_on_core_failure {
             self.refresh_sysproxy_snapshot();
             return;
         }
@@ -2721,13 +2799,7 @@ impl ActorState {
             return;
         }
 
-        let bypass = self
-            .settings
-            .extra
-            .get("system_proxy_bypass")
-            .and_then(Value::as_str)
-            .unwrap_or(crate::snapshot::DEFAULT_BYPASS)
-            .to_string();
+        let bypass = self.settings.system_proxy_bypass.clone();
         let Ok(target) = ProxySnapshot::for_local_proxy(port, &bypass) else {
             self.refresh_sysproxy_snapshot();
             return;
@@ -4299,13 +4371,7 @@ impl ActorState {
                         "start the mihomo core before enabling system proxy",
                     )
                 })?;
-            let bypass = self
-                .settings
-                .extra
-                .get("system_proxy_bypass")
-                .and_then(Value::as_str)
-                .unwrap_or(crate::snapshot::DEFAULT_BYPASS)
-                .to_string();
+            let bypass = self.settings.system_proxy_bypass.clone();
             let target = ProxySnapshot::for_local_proxy(port, &bypass).map_err(|e| {
                 AppError::from_anyhow(AppErrorKind::SystemProxyFailed, &e, &[&secret])
             })?;
@@ -4849,13 +4915,72 @@ impl ActorState {
         }
     }
 
+    async fn handle_actor_query(&mut self, query: ActorQuery) {
+        match query {
+            ActorQuery::RefreshAutoLaunch(reply) => {
+                let res = self.refresh_auto_launch_status_now();
+                let _ = reply.send(res);
+            }
+            ActorQuery::InspectCoreResources(reply) => {
+                let status = self.inspect_core_resources_now();
+                let _ = reply.send(Ok(status));
+            }
+        }
+    }
+
+    fn refresh_auto_launch_status_now(&mut self) -> Result<AutoLaunchSnapshot, AppError> {
+        let desired = self.settings.auto_launch;
+        let secret = self.settings.controller_secret.clone();
+        let mut mgr = self.auto_launch_mgr()?;
+        let status = mgr
+            .status()
+            .map_err(|e| AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret]))?;
+        let snap = Self::auto_launch_snapshot_from(&status, desired);
+        self.snapshot.auto_launch = snap.clone();
+        self.publish();
+        Ok(snap)
+    }
+
+    fn inspect_core_resources_now(&self) -> CoreResourceStatus {
+        let (resolved_core, source_label) = resolve_core_selection(
+            self.options.core_path.as_deref(),
+            &self.settings,
+            &self.paths,
+        );
+        let user_core_dir = self.paths.core_data_dir();
+        let (mut core_bytes, mut core_is_file) = (0u64, false);
+        if let Ok(meta) = std::fs::metadata(&resolved_core) {
+            core_bytes = meta.len();
+            core_is_file = meta.is_file();
+        }
+
+        let mut geodata = Vec::new();
+        for name in ["geoip.metadb", "geosite.dat", "country.mmdb"] {
+            let in_user = user_core_dir.join(name);
+            let chosen = if std::fs::metadata(&in_user).is_ok_and(|m| m.is_file()) {
+                in_user
+            } else {
+                resolved_core.parent().unwrap_or(&user_core_dir).join(name)
+            };
+            let bytes = std::fs::metadata(&chosen).map(|m| m.len()).unwrap_or(0);
+            geodata.push(GeoResourceState {
+                name: name.to_string(),
+                present: bytes > 0,
+                bytes,
+            });
+        }
+
+        CoreResourceStatus {
+            core_exists: core_is_file && core_bytes > 0,
+            resolved_core,
+            source_label: source_label.to_string(),
+            core_bytes,
+            geodata,
+        }
+    }
+
     fn refresh_auto_launch_snapshot(&mut self) {
-        let desired = self
-            .settings
-            .extra
-            .get("auto_launch")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let desired = self.settings.auto_launch;
         if let Ok(mut mgr) = self.auto_launch_mgr()
             && let Ok(status) = mgr.status()
         {
@@ -4915,9 +5040,7 @@ impl ActorState {
                 .settings_store
                 .load()
                 .map_err(|e| AppError::from_store(&e, &secret))?;
-            settings
-                .extra
-                .insert("auto_launch".to_string(), Value::Bool(enabled));
+            settings.auto_launch = enabled;
             #[cfg(test)]
             if self
                 .options
@@ -5268,12 +5391,7 @@ impl ActorState {
         {
             return;
         }
-        let global_enabled = self
-            .settings
-            .extra
-            .get("auto_update_subscriptions")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let global_enabled = self.settings.auto_update_subscriptions;
         self.snapshot.auto_update.enabled = global_enabled;
         if !global_enabled {
             self.publish();
@@ -5777,26 +5895,16 @@ fn apply_non_core_patch(settings: &mut AppSettings, patch: &SettingsPatch) {
         settings.test_timeout_ms = timeout;
     }
     if let Some(bypass) = &patch.system_proxy_bypass {
-        settings.extra.insert(
-            "system_proxy_bypass".to_string(),
-            Value::String(bypass.clone()),
-        );
+        settings.system_proxy_bypass = bypass.clone();
     }
     if let Some(flag) = patch.disable_system_proxy_on_core_failure {
-        settings.extra.insert(
-            "disable_system_proxy_on_core_failure".to_string(),
-            Value::Bool(flag),
-        );
+        settings.disable_system_proxy_on_core_failure = flag;
     }
     if let Some(flag) = patch.auto_update_subscriptions {
-        settings
-            .extra
-            .insert("auto_update_subscriptions".to_string(), Value::Bool(flag));
+        settings.auto_update_subscriptions = flag;
     }
     if let Some(flag) = patch.close_to_tray {
-        settings
-            .extra
-            .insert("close_to_tray".to_string(), Value::Bool(flag));
+        settings.close_to_tray = flag;
     }
 }
 
@@ -5908,25 +6016,6 @@ fn make_node_snapshot(
     }
 }
 
-fn extract_group_names(yaml_text: &str) -> Option<Vec<String>> {
-    let value = core_manager::merge::parse_yaml_mapping(
-        yaml_text,
-        "source",
-        &core_manager::subscription::ParseLimits::default(),
-    )
-    .ok()?;
-    let seq = value.get("proxy-groups")?.as_sequence()?;
-    let mut names = Vec::new();
-    for item in seq {
-        if let Some(name) = item.get("name").and_then(|n| n.as_str())
-            && !names.iter().any(|existing: &String| existing == name)
-        {
-            names.push(name.to_string());
-        }
-    }
-    Some(names)
-}
-
 fn read_ui_state_map(path: &Path) -> Result<Map<String, Value>, AppError> {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Map<String, Value>>(&bytes) {
@@ -6018,10 +6107,7 @@ fn default_app_paths() -> AppPaths {
     if let Ok(paths) = AppPaths::from_env() {
         return paths;
     }
-    if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
-        return AppPaths::new(PathBuf::from(appdata).join("gpui-proxy"));
-    }
-    AppPaths::new("data")
+    AppPaths::new(gpui_proxy_platform::default_app_data_dir())
 }
 
 fn make_absolute(path: &Path) -> PathBuf {
@@ -6033,34 +6119,55 @@ fn make_absolute(path: &Path) -> PathBuf {
 }
 
 fn resolve_core_path(explicit: Option<&Path>, settings: &AppSettings, paths: &AppPaths) -> PathBuf {
+    resolve_core_selection(explicit, settings, paths).0
+}
+
+fn resolve_core_selection(
+    explicit: Option<&Path>,
+    settings: &AppSettings,
+    paths: &AppPaths,
+) -> (PathBuf, &'static str) {
     if let Some(custom) = settings
         .custom_core_path
         .as_deref()
         .filter(|p| !p.as_os_str().is_empty())
     {
-        return make_absolute(custom);
+        return (make_absolute(custom), "自定义内核路径");
     }
     if let Some(explicit) = explicit {
-        return make_absolute(explicit);
+        return (make_absolute(explicit), "环境变量指定内核");
     }
-    let mut candidates = vec![paths.core_data_dir().join("mihomo.exe")];
+    let core_name = gpui_proxy_platform::CORE_BINARY_NAME;
+    let mut candidates = vec![(
+        paths.core_data_dir().join(core_name),
+        "用户 Core 目录（安装器同步）",
+    )];
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("resources").join("core").join("mihomo.exe"));
-        candidates.push(dir.join("mihomo.exe"));
+        candidates.push((
+            dir.join("resources").join("core").join(core_name),
+            "安装程序资源目录",
+        ));
+        candidates.push((dir.join(core_name), "可执行文件同级目录"));
     }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("workspace root")
-            .join("resources/core/mihomo.exe"),
-    );
-    candidates.push(make_absolute(Path::new("resources/core/mihomo.exe")));
+    #[cfg(debug_assertions)]
+    if let Some(workspace_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) {
+        candidates.push((
+            workspace_root
+                .join("resources")
+                .join("core")
+                .join(core_name),
+            "仓库内置资源",
+        ));
+    }
+    candidates.push((
+        make_absolute(&Path::new("resources").join("core").join(core_name)),
+        "工作目录 resources/core",
+    ));
     candidates
         .iter()
-        .find(|p| p.exists())
+        .find(|(p, _)| p.exists())
         .cloned()
         .unwrap_or_else(|| candidates[0].clone())
 }
@@ -6164,4 +6271,147 @@ pub(crate) fn coalesce_select_queue_for_test(
         );
     }
     (retained, receivers)
+}
+
+#[cfg(test)]
+mod wp08a_boundary_tests {
+    use super::*;
+    use core_manager::settings::SettingsStore;
+    use gpui_proxy_platform::autolaunch::format_autolaunch_command;
+    use gpui_proxy_platform::privilege::{
+        PrivilegedServiceManager, ServiceError, ServiceStartType, ServiceStatusInfo, StartOutcome,
+        StopOutcome,
+    };
+    use gpui_proxy_platform::sysproxy::{ProxyKey, RegistryValue};
+
+    struct NoopProxy;
+
+    impl ProxyBackend for NoopProxy {
+        fn read_snapshot(&mut self) -> anyhow::Result<ProxySnapshot> {
+            Ok(ProxySnapshot::default())
+        }
+
+        fn write_value(&mut self, _: ProxyKey, _: &Option<RegistryValue>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn refresh(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MemAutoLaunch {
+        entry: Arc<std::sync::Mutex<Option<RunValueEntry>>>,
+    }
+
+    impl AutoLaunchBackend for MemAutoLaunch {
+        fn read_entry(&mut self, _: &str) -> anyhow::Result<Option<RunValueEntry>> {
+            Ok(self.entry.lock().unwrap().clone())
+        }
+
+        fn write_sz_entry(&mut self, _: &str, data: &str) -> anyhow::Result<()> {
+            *self.entry.lock().unwrap() = Some(RunValueEntry {
+                reg_type: 1,
+                data: data.to_string(),
+            });
+            Ok(())
+        }
+
+        fn delete_entry(&mut self, _: &str) -> anyhow::Result<()> {
+            *self.entry.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    struct MockServiceManager {
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PrivilegedServiceManager for MockServiceManager {
+        fn query_status(&self, _: &str) -> Result<Option<ServiceStatusInfo>, ServiceError> {
+            self.queries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+
+        fn query_config(
+            &self,
+            _: &str,
+        ) -> Result<Option<gpui_proxy_platform::privilege::ServiceConfigInfo>, ServiceError>
+        {
+            Ok(None)
+        }
+
+        fn start_service(&self, _: &str) -> Result<StartOutcome, ServiceError> {
+            Ok(StartOutcome::Started)
+        }
+
+        fn stop_service(&self, _: &str) -> Result<StopOutcome, ServiceError> {
+            Ok(StopOutcome::AlreadyStopped)
+        }
+
+        fn change_service_start_type(
+            &self,
+            _: &str,
+            _: ServiceStartType,
+        ) -> Result<(), ServiceError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actor_handle_exposes_auto_launch_refresh_and_core_resource_inspection() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("home"));
+        let mut settings = AppSettings::default();
+        let custom_core = temp.path().join("custom-core-bin.exe");
+        std::fs::write(&custom_core, b"MZ-custom-core").unwrap();
+        settings.custom_core_path = Some(custom_core.clone());
+        settings.system_proxy_bypass = "custom-bypass".to_string();
+        SettingsStore::from_paths(paths.clone())
+            .save(&settings)
+            .unwrap();
+
+        let exe_path = temp.path().join("gpui-proxy-test.exe");
+        let expected_cmd = format_autolaunch_command(&exe_path).unwrap();
+        let auto = MemAutoLaunch {
+            entry: Arc::new(std::sync::Mutex::new(Some(RunValueEntry {
+                reg_type: 1,
+                data: expected_cmd.clone(),
+            }))),
+        };
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opts = AppActorOptions {
+            paths: Some(paths.clone()),
+            service_installed_override: Some(false),
+            service_manager: Some(Arc::new(MockServiceManager {
+                queries: queries.clone(),
+            })),
+            auto_launch_backend: Some(Box::new(PlainAutoLaunchRestore(Box::new(auto.clone())))),
+            sysproxy_backend: Some(Box::new(NoopProxy)),
+            ..AppActorOptions::default()
+        };
+        let handle = AppActor::spawn_with_tokio_handle(
+            tokio::runtime::Handle::current(),
+            opts.with_platform_exe_path(exe_path),
+        )
+        .expect("spawn isolated actor");
+
+        let auto_snap = handle.refresh_auto_launch_status().await.unwrap();
+        assert!(auto_snap.entry_present && auto_snap.matches_current_exe);
+        assert_eq!(auto_snap.expected_command, expected_cmd);
+        assert_eq!(handle.snapshot().auto_launch, auto_snap);
+
+        let resources = handle.inspect_core_resources().await.unwrap();
+        assert_eq!(resources.resolved_core, custom_core);
+        assert!(resources.core_exists);
+        assert_eq!(resources.core_bytes, b"MZ-custom-core".len() as u64);
+        assert_eq!(resources.source_label, "自定义内核路径");
+        assert_eq!(resources.geodata.len(), 3);
+        assert!(resources.geodata.iter().all(|g| !g.present));
+
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = handle.force_shutdown().await;
+    }
 }

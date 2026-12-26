@@ -9,6 +9,33 @@ pub use crate::yaml_bounds::parse_yaml_value_bounded;
 pub const MAX_SEMANTIC_CANDIDATE_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_FINAL_YAML_BYTES: usize = 8 * 1024 * 1024;
 
+pub const TUN_DEFAULT_YAML: &str = r#"tun:
+  enable: true
+  stack: mixed
+  device: gpui-proxy-tun
+  auto-route: true
+  auto-detect-interface: true
+  dns-hijack:
+    - any:53
+  strict-route: false
+"#;
+
+pub const DNS_DEFAULT_YAML: &str = r#"dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - '*.lan'
+    - '*.local'
+    - localhost.ptlogin2.qq.com
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query
+"#;
+
 pub const EXTENSION_KEYS: [&str; 6] = [
     "prepend-rules",
     "append-rules",
@@ -620,6 +647,119 @@ pub fn rehost_final_yaml(
     write_host_yaml(map)
 }
 
+/// Builds the semantic candidate for a target host: ordinary local mode returns the base
+/// semantic merge, while service mode merges TUN/DNS defaults and forces TUN enable/stack and
+/// DNS enable without host-only controller or secret injection.
+pub fn generate_forward_semantic_candidate(
+    input: &crate::supervisor::CandidateInput,
+    target: crate::transaction::CommittedMetadataHost,
+    tun_stack: &str,
+) -> Result<String, ConfigError> {
+    let limits = ParseLimits::default();
+    let (base_yaml, _, _) = generate_semantic_candidate(
+        input.source_yaml.as_deref(),
+        input.merge_yaml.as_deref(),
+        &input.settings,
+        &limits,
+    )?;
+
+    if target == crate::transaction::CommittedMetadataHost::Local {
+        return Ok(base_yaml);
+    }
+
+    let mut root: Mapping = parse_yaml_mapping(&base_yaml, "semantic", &limits)?
+        .as_mapping()
+        .cloned()
+        .ok_or(ConfigError::NotMapping { layer: "semantic" })?;
+
+    let tun_defaults_doc = parse_yaml_value_bounded(TUN_DEFAULT_YAML, &limits)?;
+    let dns_defaults_doc = parse_yaml_value_bounded(DNS_DEFAULT_YAML, &limits)?;
+    let tun_key = Value::String("tun".to_string());
+    let dns_key = Value::String("dns".to_string());
+
+    let incoming_tun = match root.get(&tun_key) {
+        None | Some(Value::Null) => Value::Mapping(Mapping::new()),
+        Some(v @ Value::Mapping(_)) => v.clone(),
+        Some(_) => return Err(ConfigError::InvalidFieldType { field: "tun" }),
+    };
+    let mut tun_map = deep_merge(
+        tun_defaults_doc
+            .get("tun")
+            .unwrap_or(&Value::Mapping(Mapping::new())),
+        &incoming_tun,
+    )
+    .as_mapping()
+    .cloned()
+    .unwrap_or_default();
+    tun_map.insert(Value::String("enable".to_string()), Value::Bool(true));
+    let stack = if tun_stack.trim().is_empty() {
+        "mixed"
+    } else {
+        tun_stack
+    };
+    tun_map.insert(
+        Value::String("stack".to_string()),
+        Value::String(stack.to_string()),
+    );
+    let hijack_empty = tun_map
+        .get(Value::String("dns-hijack".to_string()))
+        .and_then(Value::as_sequence)
+        .map(|seq| seq.is_empty())
+        .unwrap_or(true);
+    if hijack_empty {
+        tun_map.insert(
+            Value::String("dns-hijack".to_string()),
+            Value::Sequence(vec![Value::String("any:53".to_string())]),
+        );
+    }
+
+    let incoming_dns = match root.get(&dns_key) {
+        None | Some(Value::Null) => Value::Mapping(Mapping::new()),
+        Some(v @ Value::Mapping(_)) => v.clone(),
+        Some(_) => return Err(ConfigError::InvalidFieldType { field: "dns" }),
+    };
+    let mut dns_map = deep_merge(
+        dns_defaults_doc
+            .get("dns")
+            .unwrap_or(&Value::Mapping(Mapping::new())),
+        &incoming_dns,
+    )
+    .as_mapping()
+    .cloned()
+    .unwrap_or_default();
+    dns_map.insert(Value::String("enable".to_string()), Value::Bool(true));
+
+    root.insert(tun_key, Value::Mapping(tun_map));
+    root.insert(dns_key, Value::Mapping(dns_map));
+    let value = Value::Mapping(root);
+    validate_static_config(&value)?;
+    let yaml = serde_norway::to_string(&value).map_err(|err| ParseError::InvalidYaml {
+        line: err.location().map(|l| l.line()),
+        column: err.location().map(|l| l.column()),
+    })?;
+    if yaml.len() > MAX_SEMANTIC_CANDIDATE_BYTES {
+        return Err(ConfigError::CandidateTooLarge {
+            size: yaml.len(),
+            limit: MAX_SEMANTIC_CANDIDATE_BYTES,
+        });
+    }
+    Ok(yaml)
+}
+
+pub fn extract_group_names(yaml_text: &str) -> Option<Vec<String>> {
+    let value = parse_yaml_mapping(yaml_text, "source", &ParseLimits::default()).ok()?;
+    let seq = value.get("proxy-groups")?.as_sequence()?;
+    let mut names = Vec::new();
+    for item in seq {
+        if let Some(name) = item.get("name").and_then(|n| n.as_str())
+            && !names.iter().any(|existing: &String| existing == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    Some(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -972,5 +1112,58 @@ tun:
         );
         assert!(rehost_final_yaml(stored, 80, 37891, "s").is_err());
         assert!(rehost_final_yaml(stored, 39091, 80, "s").is_err());
+    }
+
+    #[test]
+    fn forward_candidate_and_group_names_match_host_contract() {
+        use crate::settings::CoreSettingsSnapshot;
+        use crate::supervisor::CandidateInput;
+        use crate::transaction::CommittedMetadataHost;
+
+        let input = CandidateInput {
+            source_yaml: Some(
+                "tun:\n  stack: system\n  mtu: 9000\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [DIRECT]\n  - name: Media\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,Proxy\n"
+                    .to_string(),
+            ),
+            merge_yaml: None,
+            settings: CoreSettingsSnapshot::default(),
+            profile_id: None,
+            source_revision: None,
+            settings_revision: 0,
+            op_seq: 1,
+        };
+        assert_eq!(
+            extract_group_names(
+                "proxy-groups:\n  - {name: Proxy}\n  - {name: Proxy}\n  - {name: Media}\n"
+            )
+            .unwrap(),
+            vec!["Proxy".to_string(), "Media".to_string()]
+        );
+        let local =
+            generate_forward_semantic_candidate(&input, CommittedMetadataHost::Local, "gvisor")
+                .unwrap();
+        let local_v = parse_yaml_mapping(&local, "test", &ParseLimits::default()).unwrap();
+        assert_eq!(
+            local_v
+                .get("tun")
+                .and_then(|v| v.get("stack"))
+                .and_then(Value::as_str),
+            Some("system")
+        );
+
+        let service =
+            generate_forward_semantic_candidate(&input, CommittedMetadataHost::Service, "gvisor")
+                .unwrap();
+        let sv = parse_yaml_mapping(&service, "test", &ParseLimits::default()).unwrap();
+        let tun = sv.get("tun").unwrap();
+        assert_eq!(tun.get("enable").and_then(Value::as_bool), Some(true));
+        assert_eq!(tun.get("stack").and_then(Value::as_str), Some("gvisor"));
+        assert_eq!(tun.get("mtu").and_then(Value::as_u64), Some(9000));
+        assert_eq!(
+            sv.get("dns")
+                .and_then(|d| d.get("enable"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
     }
 }

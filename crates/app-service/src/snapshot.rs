@@ -231,8 +231,6 @@ pub struct SettingsSnapshot {
     pub tun_stack: String,
 }
 
-pub(crate) const DEFAULT_BYPASS: &str = "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
-
 impl SettingsSnapshot {
     pub(crate) fn from_settings(settings: &AppSettings, status: &CoreStatus) -> Self {
         Self {
@@ -244,34 +242,13 @@ impl SettingsSnapshot {
             mode: ProxyMode::from_setting(&settings.mode),
             log_level: settings.log_level.clone(),
             system_proxy_enabled: settings.system_proxy_enabled,
-            system_proxy_bypass: settings
-                .extra
-                .get("system_proxy_bypass")
-                .and_then(|v| v.as_str())
-                .unwrap_or(DEFAULT_BYPASS)
-                .to_string(),
-            disable_system_proxy_on_core_failure: settings
-                .extra
-                .get("disable_system_proxy_on_core_failure")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
+            system_proxy_bypass: settings.system_proxy_bypass.clone(),
+            disable_system_proxy_on_core_failure: settings.disable_system_proxy_on_core_failure,
             test_url: settings.test_url.clone(),
             test_timeout_ms: settings.test_timeout_ms,
-            auto_update_subscriptions: settings
-                .extra
-                .get("auto_update_subscriptions")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            close_to_tray: settings
-                .extra
-                .get("close_to_tray")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            auto_launch: settings
-                .extra
-                .get("auto_launch")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            auto_update_subscriptions: settings.auto_update_subscriptions,
+            close_to_tray: settings.close_to_tray,
+            auto_launch: settings.auto_launch,
             custom_core_path: settings.custom_core_path.clone(),
             tun_enabled: tun_enabled_setting(settings),
             tun_stack: tun_stack_setting(settings),

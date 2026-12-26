@@ -80,26 +80,28 @@ fn unique_pipe_name() -> String {
 
 #[cfg(windows)]
 fn pid_alive(pid: u32) -> bool {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
+    let Ok(output) = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
     }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    // SAFETY: OpenProcess with limited query access returns an owned process handle (or null, checked
-    // below); code points to a valid stack u32, and handle is closed exactly once with CloseHandle.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().any(|line| {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
             return false;
         }
-        let mut code = 0u32;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        let _ = CloseHandle(handle);
-        ok != 0 && code == 259
-    }
+        trimmed
+            .trim_matches('"')
+            .split("\",\"")
+            .nth(1)
+            .and_then(|field| field.parse::<u32>().ok())
+            == Some(pid)
+    })
 }
 
 #[cfg(not(windows))]

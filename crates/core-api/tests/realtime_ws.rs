@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -631,31 +630,51 @@ async fn cancellation_drop_cleanup_and_stale_generations() {
     .expect("server socket remained open after handle drop");
 }
 
-struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
-
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        for (key, value) in self.0.drain(..) {
-            // SAFETY: keys are fixed ASCII literals saved from the environment and value is either
-            // a previously stored OsString or None; ENV_LOCK is held for the test's lifetime.
-            unsafe {
-                match value {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-}
-
 #[tokio::test]
 async fn websocket_ignores_environment_proxy_settings() {
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = ENV_LOCK.lock().await;
+    const CHILD_PORT_ENV: &str = "GPUI_PROXY_WS_NO_PROXY_CHILD_PORT";
+    if let Some(port_str) = std::env::var_os(CHILD_PORT_ENV) {
+        let proxy_port: u16 = port_str.to_str().unwrap().parse().unwrap();
+        run_ws_no_proxy_env_checks(proxy_port).await;
+        return;
+    }
 
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "websocket_ignores_environment_proxy_settings",
+        "--nocapture",
+    ])
+    .env(CHILD_PORT_ENV, proxy_port.to_string());
+    for key in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        cmd.env(key, &proxy_url);
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        cmd.env(key, "");
+    }
+
+    let output = tokio::task::spawn_blocking(move || cmd.output())
+        .await
+        .unwrap()
+        .expect("spawn ws proxy-env test child");
+    assert!(
+        output.status.success(),
+        "child ws proxy-env test failed: {}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn run_ws_no_proxy_env_checks(proxy_port: u16) {
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", proxy_port)).unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let listener = TcpListener::from_std(std_listener).unwrap();
     let proxy_hits = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_port = listener.local_addr().unwrap().port();
     let hits = Arc::clone(&proxy_hits);
     let proxy_task = tokio::spawn(async move {
         loop {
@@ -673,28 +692,6 @@ async fn websocket_ignores_environment_proxy_settings() {
         }
     });
 
-    let keys = [
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    ];
-    let saved = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-    let restore = EnvRestore(saved);
-    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
-    // SAFETY: ENV_LOCK is held by _guard across all mutations in this process's proxy tests; keys are
-    // fixed ASCII literals and values contain no NUL; EnvRestore restores prior values on drop.
-    unsafe {
-        for key in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
-            std::env::set_var(key, &proxy_url);
-        }
-        for key in ["NO_PROXY", "no_proxy"] {
-            std::env::set_var(key, "");
-        }
-    }
-
     let server = spawn_ws_server(FAKE_SECRET, |_id, _uri, mut ws| {
         Box::pin(async move {
             send_json(&mut ws, r#"{"up":42,"down":24}"#.to_string()).await;
@@ -706,7 +703,6 @@ async fn websocket_ignores_environment_proxy_settings() {
     let stream = transport.traffic_stream().await.unwrap();
     let sample = recv_timeout(&stream, Duration::from_secs(2)).await.payload;
     proxy_task.abort();
-    drop(restore);
 
     assert_eq!((sample.up, sample.down), (42, 24));
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);

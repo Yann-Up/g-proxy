@@ -32,7 +32,10 @@ pub use error::{
     ConfigError, DownloadError, ParseError, RuntimeError, StoreError, SubscriptionError,
     SupervisorError, TimeoutKind,
 };
-pub use link_parse::{ShareLinkBatch, SkippedEntry, parse_share_links};
+pub use link_parse::{
+    ShareLinkBatch, ShareLinkPreview, ShareLinkPreviewItem, ShareLinkSkipItem, SkippedEntry,
+    parse_share_links, preview_share_links,
+};
 pub use metadata::{SubscriptionMetadata, UserInfo};
 pub use paths::{AppPaths, GPUI_PROXY_HOME_ENV};
 pub use ports::PortError;

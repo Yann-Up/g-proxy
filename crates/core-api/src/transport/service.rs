@@ -60,6 +60,42 @@ const ERROR_PIPE_BUSY: i32 = 231;
 type PipeReader = Box<dyn AsyncRead + Send + Unpin>;
 type PipeWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
+/// Duplex byte stream returned by an [`IpcConnector`].
+pub trait IpcPipeStream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> IpcPipeStream for T {}
+
+/// Boxed future returned by [`IpcConnector::connect`].
+pub type IpcConnectFut<'a> =
+    std::pin::Pin<Box<dyn Future<Output = std::io::Result<Box<dyn IpcPipeStream>>> + Send + 'a>>;
+
+/// Pluggable named-pipe connection seam so `ServiceTransport` owns no Win32 open/handle code.
+pub trait IpcConnector: Send + Sync {
+    fn connect<'a>(&'a self, pipe_name: &'a str) -> IpcConnectFut<'a>;
+}
+
+/// Default production connector: blocking open runs on `spawn_blocking` via the platform pipe
+/// primitive, and raw-handle ownership conversion into Tokio stays inside `crates/platform`.
+#[derive(Debug, Default)]
+pub struct PlatformIpcConnector;
+
+impl IpcConnector for PlatformIpcConnector {
+    fn connect<'a>(&'a self, pipe_name: &'a str) -> IpcConnectFut<'a> {
+        let owned_name = pipe_name.to_string();
+        Box::pin(async move {
+            let handle = tokio::task::spawn_blocking(move || {
+                gpui_proxy_platform::privilege::open_service_pipe_client_io(&owned_name)
+            })
+            .await
+            .map_err(|err| {
+                std::io::Error::other(format!("pipe open worker task failed: {err}"))
+            })??;
+            let client = handle.into_tokio_client()?;
+            Ok(Box::new(client) as Box<dyn IpcPipeStream>)
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServiceTransportOptions {
     pub pipe_name: String,
@@ -306,6 +342,7 @@ pub struct ServiceTransport {
 
 struct ServiceInner {
     options: ServiceTransportOptions,
+    connector: Arc<dyn IpcConnector>,
     core_generation: RwLock<Option<Uuid>>,
     next_op_seq: AtomicU64,
     conn: Mutex<Option<Arc<Connection>>>,
@@ -360,10 +397,18 @@ impl ServiceTransport {
     }
 
     pub fn with_options(options: ServiceTransportOptions) -> Result<Self, ApiError> {
+        Self::with_connector(options, Arc::new(PlatformIpcConnector))
+    }
+
+    pub fn with_connector(
+        options: ServiceTransportOptions,
+        connector: Arc<dyn IpcConnector>,
+    ) -> Result<Self, ApiError> {
         options.validate()?;
         Ok(Self {
             inner: Arc::new(ServiceInner {
                 options,
+                connector,
                 core_generation: RwLock::new(None),
                 next_op_seq: AtomicU64::new(1),
                 conn: Mutex::new(None),
@@ -414,68 +459,30 @@ impl ServiceTransport {
     }
 
     async fn open_pipe_stream(&self) -> Result<(PipeReader, PipeWriter), ApiError> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use std::os::windows::io::IntoRawHandle;
-            use tokio::net::windows::named_pipe::NamedPipeClient;
-
-            const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-            const SECURITY_IDENTIFICATION_SQOS: u32 = 0x0011_0000;
-            // FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | READ_CONTROL.
-            // Avoid GENERIC_READ/GENERIC_WRITE, which also request FILE_CREATE_PIPE_INSTANCE (0x4)
-            // and are rejected by the service pipe DACL for ordinary users.
-            const SERVICE_PIPE_ACCESS_MASK: u32 = 0x0012_0083;
-
-            fn open_client(name: &str) -> std::io::Result<NamedPipeClient> {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .access_mode(SERVICE_PIPE_ACCESS_MASK)
-                    .share_mode(0)
-                    .custom_flags(FILE_FLAG_OVERLAPPED)
-                    .security_qos_flags(SECURITY_IDENTIFICATION_SQOS)
-                    .open(name)?;
-                // SAFETY: file is an open overlapped named-pipe client opened with explicit access
-                // masks; into_raw_handle moves exclusive ownership out of File without closing it,
-                // and NamedPipeClient takes sole ownership (closed on its drop or construction error).
-                unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
-            }
-
-            let deadline = tokio::time::Instant::now() + self.inner.options.connect_timeout;
-            let name = &self.inner.options.pipe_name;
-            loop {
-                match open_client(name.as_str()) {
-                    Ok(client) => {
-                        let (r, w) = tokio::io::split(client);
-                        let r: PipeReader = Box::new(r);
-                        let w: PipeWriter = Box::new(w);
-                        return Ok((r, w));
-                    }
-                    Err(e)
-                        if is_retryable_pipe_open(&e) && tokio::time::Instant::now() < deadline =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                    Err(e) => {
-                        let kind = e.kind();
-                        return Err(ApiError::new(ApiErrorKind::Transport {
-                            detail: format!(
-                                "failed to open service pipe {} ({kind:?}, os={:?})",
-                                self.inner.options.pipe_name,
-                                e.raw_os_error()
-                            ),
-                        }));
-                    }
+        let deadline = tokio::time::Instant::now() + self.inner.options.connect_timeout;
+        let name = &self.inner.options.pipe_name;
+        loop {
+            match self.inner.connector.connect(name.as_str()).await {
+                Ok(stream) => {
+                    let (r, w) = tokio::io::split(stream);
+                    let r: PipeReader = Box::new(r);
+                    let w: PipeWriter = Box::new(w);
+                    return Ok((r, w));
+                }
+                Err(e) if is_retryable_pipe_open(&e) && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => {
+                    let kind = e.kind();
+                    return Err(ApiError::new(ApiErrorKind::Transport {
+                        detail: format!(
+                            "failed to open service pipe {} ({kind:?}, os={:?})",
+                            self.inner.options.pipe_name,
+                            e.raw_os_error()
+                        ),
+                    }));
                 }
             }
-        }
-        #[cfg(not(windows))]
-        {
-            Err(ApiError::new(ApiErrorKind::Transport {
-                detail: "Windows named-pipe service transport is unsupported on this platform"
-                    .to_string(),
-            }))
         }
     }
 
@@ -2708,5 +2715,43 @@ mod tests {
             .expect("run_ipc_stream exits")
             .unwrap();
         conn.close();
+    }
+
+    struct DeniedConnector(Arc<AtomicU64>);
+
+    impl IpcConnector for DeniedConnector {
+        fn connect<'a>(&'a self, _: &'a str) -> IpcConnectFut<'a> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied by test connector",
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_ipc_connector_drives_single_non_retryable_attempt() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let transport = ServiceTransport::with_connector(
+            ServiceTransportOptions {
+                pipe_name: r"\\.\pipe\gpui-proxy-wp08a-connector-test".to_string(),
+                ..ServiceTransportOptions::default()
+            },
+            Arc::new(DeniedConnector(calls.clone())),
+        )
+        .unwrap();
+        let err = transport.status().await.unwrap_err();
+        match &err.kind {
+            ApiErrorKind::Transport { detail } => {
+                assert!(
+                    detail.contains("failed to open service pipe"),
+                    "detail: {detail}"
+                );
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

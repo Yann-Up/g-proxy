@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use rand::RngCore;
 use rand::rngs::OsRng;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::atomic_write::{atomic_write_bytes, atomic_write_bytes_with_backup, backup_path};
@@ -17,6 +18,32 @@ pub const DEFAULT_MIXED_PORT: u16 = 7890;
 pub const DEFAULT_CONTROLLER_PORT: u16 = 19090;
 pub const DEFAULT_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 pub const DEFAULT_TEST_TIMEOUT_MS: u32 = 5000;
+pub const DEFAULT_SYSTEM_PROXY_BYPASS: &str =
+    "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
+pub const DEFAULT_TUN_STACK: &str = "mixed";
+
+const PROMOTED_EXTRA_KEYS: [&str; 8] = [
+    "system_proxy_bypass",
+    "disable_system_proxy_on_core_failure",
+    "auto_update_subscriptions",
+    "close_to_tray",
+    "auto_launch",
+    "tun_enabled",
+    "tun_stack",
+    "service_keep_running_on_ui_exit",
+];
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_system_proxy_bypass() -> String {
+    DEFAULT_SYSTEM_PROXY_BYPASS.to_string()
+}
+
+fn default_tun_stack() -> String {
+    DEFAULT_TUN_STACK.to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -64,7 +91,7 @@ impl CoreSettingsSnapshot {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub version: u32,
@@ -78,6 +105,22 @@ pub struct AppSettings {
     pub test_url: String,
     pub test_timeout_ms: u32,
     pub custom_core_path: Option<PathBuf>,
+    #[serde(default = "default_system_proxy_bypass")]
+    pub system_proxy_bypass: String,
+    #[serde(default = "default_true")]
+    pub disable_system_proxy_on_core_failure: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_subscriptions: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub auto_launch: bool,
+    #[serde(default)]
+    pub tun_enabled: bool,
+    #[serde(default = "default_tun_stack")]
+    pub tun_stack: String,
+    #[serde(default = "default_true")]
+    pub service_keep_running_on_ui_exit: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -96,8 +139,56 @@ impl Default for AppSettings {
             test_url: DEFAULT_TEST_URL.to_string(),
             test_timeout_ms: DEFAULT_TEST_TIMEOUT_MS,
             custom_core_path: None,
+            system_proxy_bypass: default_system_proxy_bypass(),
+            disable_system_proxy_on_core_failure: true,
+            auto_update_subscriptions: true,
+            close_to_tray: true,
+            auto_launch: false,
+            tun_enabled: false,
+            tun_stack: default_tun_stack(),
+            service_keep_running_on_ui_exit: true,
             extra: Map::new(),
         }
+    }
+}
+
+impl Serialize for AppSettings {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(20 + self.extra.len()))?;
+        map.serialize_entry("version", &self.version)?;
+        map.serialize_entry("mixed_port", &self.mixed_port)?;
+        map.serialize_entry("controller_port", &self.controller_port)?;
+        map.serialize_entry("controller_secret", &self.controller_secret)?;
+        map.serialize_entry("allow_lan", &self.allow_lan)?;
+        map.serialize_entry("mode", &self.mode)?;
+        map.serialize_entry("log_level", &self.log_level)?;
+        map.serialize_entry("system_proxy_enabled", &self.system_proxy_enabled)?;
+        map.serialize_entry("test_url", &self.test_url)?;
+        map.serialize_entry("test_timeout_ms", &self.test_timeout_ms)?;
+        map.serialize_entry("custom_core_path", &self.custom_core_path)?;
+        map.serialize_entry("system_proxy_bypass", &self.system_proxy_bypass)?;
+        map.serialize_entry(
+            "disable_system_proxy_on_core_failure",
+            &self.disable_system_proxy_on_core_failure,
+        )?;
+        map.serialize_entry("auto_update_subscriptions", &self.auto_update_subscriptions)?;
+        map.serialize_entry("close_to_tray", &self.close_to_tray)?;
+        map.serialize_entry("auto_launch", &self.auto_launch)?;
+        map.serialize_entry("tun_enabled", &self.tun_enabled)?;
+        map.serialize_entry("tun_stack", &self.tun_stack)?;
+        map.serialize_entry(
+            "service_keep_running_on_ui_exit",
+            &self.service_keep_running_on_ui_exit,
+        )?;
+        for (key, value) in &self.extra {
+            if !PROMOTED_EXTRA_KEYS.contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
     }
 }
 
@@ -113,6 +204,9 @@ impl fmt::Debug for AppSettings {
             .field("log_level", &self.log_level)
             .field("system_proxy_enabled", &self.system_proxy_enabled)
             .field("custom_core_path", &self.custom_core_path)
+            .field("tun_enabled", &self.tun_enabled)
+            .field("tun_stack", &self.tun_stack)
+            .field("auto_launch", &self.auto_launch)
             .finish()
     }
 }
@@ -190,9 +284,7 @@ impl SettingsStore {
         let bak_path = backup_path(&main_path);
         let bak_state = read_settings_file(&bak_path)?;
         if let SettingsReadState::Valid(settings) = bak_state {
-            let mut bytes =
-                serde_json::to_vec_pretty(&settings).map_err(StoreError::SerializeJson)?;
-            bytes.push(b'\n');
+            let bytes = serialize_settings_pretty(&settings)?;
             atomic_write_bytes(&main_path, &bytes)
                 .map_err(|e| StoreError::io("restore settings from .bak", &main_path, e))?;
             return Ok(*settings);
@@ -219,8 +311,7 @@ impl SettingsStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let target = self.paths.settings_json();
-        let mut bytes = serde_json::to_vec_pretty(settings).map_err(StoreError::SerializeJson)?;
-        bytes.push(b'\n');
+        let bytes = serialize_settings_pretty(settings)?;
         let previous = fs::read(&target).ok();
         let valid_previous = previous
             .as_deref()
@@ -235,6 +326,12 @@ enum SettingsReadState {
     Missing,
     Valid(Box<AppSettings>),
     Corrupt,
+}
+
+fn serialize_settings_pretty(settings: &AppSettings) -> Result<Vec<u8>, StoreError> {
+    let mut bytes = serde_json::to_vec_pretty(settings).map_err(StoreError::SerializeJson)?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 fn parse_valid_settings(bytes: &[u8]) -> Option<AppSettings> {
@@ -374,6 +471,93 @@ mod tests {
             store.save(&invalid_input),
             Err(StoreError::InvalidSettingsData(_))
         ));
+    }
+
+    #[test]
+    fn promoted_typed_fields_preserve_legacy_json_and_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("settings.json");
+        let secret = generate_local_secret();
+        let legacy = format!(
+            r#"{{"version":2,"mixed_port":17890,"controller_port":19091,"controller_secret":"{secret}","system_proxy_bypass":"<local>;custom-bypass","auto_launch":true,"close_to_tray":false,"tun_enabled":true,"tun_stack":"gvisor","service_keep_running_on_ui_exit":false,"custom_unknown":"keep-me"}}"#
+        );
+        fs::write(&main, legacy).unwrap();
+
+        let store = SettingsStore::new(dir.path());
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.system_proxy_bypass, "<local>;custom-bypass");
+        assert!(loaded.auto_launch && loaded.tun_enabled);
+        assert!(!loaded.close_to_tray && !loaded.service_keep_running_on_ui_exit);
+        assert_eq!(loaded.tun_stack, "gvisor");
+        assert_eq!(
+            loaded.extra.get("custom_unknown").and_then(Value::as_str),
+            Some("keep-me")
+        );
+        assert!(loaded.extra.get("auto_launch").is_none());
+        assert!(!format!("{loaded:?}").contains(&secret));
+
+        store.save(&loaded).unwrap();
+        let raw = String::from_utf8(fs::read(&main).unwrap()).unwrap();
+        let obj: serde_json::Map<String, Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(obj.len(), 20);
+        for key in PROMOTED_EXTRA_KEYS {
+            assert!(obj.contains_key(key), "missing promoted key {key}");
+        }
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.system_proxy_bypass, loaded.system_proxy_bypass);
+        assert_eq!(reloaded.tun_stack, loaded.tun_stack);
+        assert_eq!(reloaded.controller_secret, secret);
+    }
+
+    #[test]
+    fn all_eight_promoted_fields_typed_mutation_wins_on_save_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let seed = AppSettings::default();
+        store.save(&seed).unwrap();
+
+        let mut s = store.load().unwrap();
+        assert!(s.extra.is_empty());
+        s.system_proxy_bypass = "typed-bypass".to_string();
+        s.disable_system_proxy_on_core_failure = false;
+        s.auto_update_subscriptions = false;
+        s.close_to_tray = false;
+        s.auto_launch = true;
+        s.tun_enabled = true;
+        s.tun_stack = "gvisor".to_string();
+        s.service_keep_running_on_ui_exit = false;
+        s.extra.insert(
+            "custom_unknown".to_string(),
+            Value::String("roundtrip-me".to_string()),
+        );
+        s.extra
+            .insert("auto_launch".to_string(), Value::Bool(false));
+        store.save(&s).unwrap();
+
+        let raw = String::from_utf8(fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+        for key in PROMOTED_EXTRA_KEYS {
+            assert_eq!(
+                raw.matches(&format!("\"{key}\"")).count(),
+                1,
+                "key {key} must appear exactly once in serialized settings.json"
+            );
+        }
+
+        let r = store.load().unwrap();
+        assert_eq!(r.system_proxy_bypass, "typed-bypass");
+        assert!(!r.disable_system_proxy_on_core_failure);
+        assert!(!r.auto_update_subscriptions);
+        assert!(!r.close_to_tray);
+        assert!(r.auto_launch);
+        assert!(r.tun_enabled);
+        assert_eq!(r.tun_stack, "gvisor");
+        assert!(!r.service_keep_running_on_ui_exit);
+        assert_eq!(
+            r.extra.get("custom_unknown").and_then(Value::as_str),
+            Some("roundtrip-me")
+        );
+        assert_eq!(r.extra.len(), 1);
+        assert!(r.extra.get("auto_launch").is_none());
     }
 
     #[test]
