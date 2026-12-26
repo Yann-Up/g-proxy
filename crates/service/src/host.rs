@@ -58,13 +58,10 @@ pub struct ServiceHost {
 }
 
 impl ServiceHost {
-    pub async fn open(mut options: HostOptions) -> Result<Self, HostError> {
+    pub async fn open(options: HostOptions) -> Result<Self, HostError> {
         options.validate()?;
-        options.paths.prepare(options.enforce_protected_acl)?;
-        if options.enforce_binary_boundary || options.enforce_protected_acl {
-            options.core_exe = canonical_path(&options.core_exe)?;
-        }
         options.verify_runtime_core_boundary()?;
+        options.paths.prepare(options.enforce_protected_acl)?;
 
         ServiceSecret::migrate_legacy_to_control(
             &options.paths.legacy_secret_file,
@@ -80,7 +77,7 @@ impl ServiceHost {
             &options.paths.service_state_file,
             Some(&options.paths.legacy_service_state_file),
             options.enforce_protected_acl,
-            options.shared_fault_hooks(),
+            options.fault_hooks_option(),
         )?);
 
         // Corrupt runtime/state.json is fail-closed: never silently reset active/pending state.
@@ -691,15 +688,42 @@ fn replay_response(
     }
 }
 
-fn canonical_path(path: &std::path::Path) -> Result<std::path::PathBuf, HostError> {
-    let canon = std::fs::canonicalize(path).map_err(|e| HostError::ProtectedPath {
-        path: path.to_path_buf(),
-        detail: format!("canonicalize path: {e}"),
-    })?;
-    let s = canon.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        Ok(std::path::PathBuf::from(stripped))
-    } else {
-        Ok(canon)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_after_persist_failure_never_leaks_real_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = HostOptions::for_testing(
+            tmp.path(),
+            tmp.path().join("absent-core.exe"),
+            "gpui-proxy-host-reconcile-test-pipe",
+            "S-1-5-18",
+        );
+        let host = ServiceHost::open(opts).await.unwrap();
+        let real_secret = std::fs::read_to_string(host.secret_file_path()).unwrap();
+        assert_eq!(real_secret.len(), 64);
+
+        let detail = format!(
+            "injected write failure: controller_secret={real_secret}; authorization=Bearer {real_secret}; password=topsecretpass {}",
+            "x".repeat(6000)
+        );
+        let op_id = Uuid::new_v4();
+        let err = host.reconcile_after_persist_failure(op_id, &detail);
+        assert_eq!(err.code, ServiceErrorCode::Internal);
+        assert!(!err.message.contains(&real_secret));
+        assert!(!err.message.contains(&real_secret[..32]));
+        assert!(!err.message.contains("topsecretpass"));
+
+        if let Some(last_err) = &host.status().last_error {
+            assert!(!last_err.contains(&real_secret));
+            assert!(!last_err.contains(&real_secret[..32]));
+        }
+        let control_text =
+            std::fs::read_to_string(host.paths().service_state_file.clone()).unwrap_or_default();
+        assert!(!control_text.contains(&real_secret));
+
+        host.shutdown_for_service_stop().await.unwrap();
     }
 }

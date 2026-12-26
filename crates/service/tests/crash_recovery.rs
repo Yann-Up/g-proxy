@@ -156,7 +156,7 @@ async fn crash_mid_apply_and_non_pending_in_progress_recovered_from_persisted_fi
 
     // Inject InProgress records and high watermarks into persisted service-state.json journal,
     // plus desired_running=true to test desired-restore on committed LKG only.
-    let state_file = dir.join("runtime").join("service-state.json");
+    let state_file = dir.join("control").join("service-state.json");
     let mut ps: PersistedServiceState =
         serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
     ps.desired_running = true;
@@ -179,6 +179,10 @@ async fn crash_mid_apply_and_non_pending_in_progress_recovered_from_persisted_fi
         error: None,
     });
     std::fs::write(&state_file, serde_json::to_vec_pretty(&ps).unwrap()).unwrap();
+    assert!(
+        !dir.join("runtime").join("service-state.json").exists(),
+        "state store must never create legacy runtime/service-state.json"
+    );
 
     let host2 = ServiceHost::open(loopback_opts(&dir, &unique_pipe_name("sim-post")))
         .await
@@ -373,7 +377,7 @@ async fn real_service_binary_crash_recovery_watermarks_and_reconnect() {
 
     // Persisted last_exit_clean=false while running after crash (and watermarks >= 10 persisted).
     let persisted: PersistedServiceState =
-        serde_json::from_slice(&std::fs::read(dir.join("runtime/service-state.json")).unwrap())
+        serde_json::from_slice(&std::fs::read(dir.join("control/service-state.json")).unwrap())
             .unwrap();
     assert!(
         !persisted.last_exit_clean,

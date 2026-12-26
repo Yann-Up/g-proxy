@@ -68,7 +68,7 @@ fn strict_owner_policy_rejects_user_owned_objects_and_core() {
             HostOptions::for_testing(tmp.path(), &core_copy, unique_pipe_name("own"), test_sid())
                 .with_enforce_binary_boundary(true)
                 .with_enforce_acl(true);
-        assert!(opts.verify_core_boundary().is_err());
+        assert!(opts.verify_runtime_core_boundary().is_err());
     }
 
     // Trusted owner accepted; untrusted write ACE rejected even with trusted owner.

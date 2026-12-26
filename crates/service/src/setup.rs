@@ -2231,8 +2231,21 @@ fn cleanup_stale_install_artifacts(install_dir: &Path) -> Vec<String> {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
-            let _ = fs::remove_file(&p);
+        let is_reparse = fs::symlink_metadata(&p)
+            .map(|m| {
+                use std::os::windows::fs::MetadataExt;
+                m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            })
+            .unwrap_or(false);
+        if is_reparse || ft.is_symlink() {
+            // Never recurse through directory symlinks or junctions: remove_dir deletes the link or
+            // junction reparse point itself on Windows; remove_file handles file symlinks.
+            if fs::remove_dir(&p).is_err()
+                && fs::remove_file(&p).is_err()
+                && (fs::symlink_metadata(&p).is_ok())
+            {
+                errors.push(format!("remove leftover reparse point {name} failed"));
+            }
         } else if ft.is_dir() && !is_file_temp {
             if let Err(e) = fs::remove_dir_all(&p) {
                 errors.push(format!("remove leftover dir {name}: {e}"));
@@ -3089,8 +3102,9 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
     rep
 }
 
-/// Validates settings.json via a pinned handle (reparse, final path, ACL in strict mode) and JSON
-/// schema sanity before `--remove-service-data` deletes it. Refuses links or locked/unreadable files.
+/// Validates settings.json via a pinned handle (reparse, final path, bounded readable content and
+/// ACL in strict mode) before `--remove-service-data` deletes it. Refuses links or locked/unreadable
+/// files, while allowing removal when the verified file's JSON content is corrupt.
 fn validate_settings_before_delete(path: &Path, strict_acl: bool) -> Result<(), String> {
     if path.parent().is_none() {
         return Err("settings.json is a drive root path".to_string());
@@ -3099,12 +3113,11 @@ fn validate_settings_before_delete(path: &Path, strict_acl: bool) -> Result<(), 
     let pinned =
         open_pinned_file(path, GENERIC_READ).map_err(|e| format!("pin settings.json: {e}"))?;
     if strict_acl {
-        assert_acl(
-            path,
-            ProtectedAclPolicy::default(),
-            AclTarget::File,
-            strict_acl,
-        )?;
+        // SAFETY: `pinned` holds a valid open file handle with READ_CONTROL for the call.
+        let acl = unsafe { read_file_handle_acl(pinned.handle()) }
+            .map_err(|e| format!("read pinned settings ACL: {e}"))?;
+        evaluate_protected_acl(&acl, ProtectedAclPolicy::default(), AclTarget::File)
+            .map_err(|e| format!("settings pinned ACL policy: {e}"))?;
     }
     let mut file = pinned.into_file();
     let mut bytes = Vec::new();
@@ -3114,14 +3127,6 @@ fn validate_settings_before_delete(path: &Path, strict_acl: bool) -> Result<(), 
         .map_err(|e| format!("read settings.json pinned handle: {e}"))?;
     if bytes.len() > 64 * 1024 {
         return Err("settings.json exceeds 64 KiB bound".to_string());
-    }
-    let v: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("parse settings.json before delete: {e}"))?;
-    let obj = v
-        .as_object()
-        .ok_or_else(|| "settings.json is not a JSON object".to_string())?;
-    if !obj.contains_key("version") {
-        return Err("settings.json missing version field".to_string());
     }
     Ok(())
 }
@@ -3316,5 +3321,56 @@ mod r2_tests {
                 "temp leftovers after {fail_at:?} failure: {parent_entries:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wave1_fixup_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_but_pinned_and_reparse_clean_settings_allowed_for_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = tmp.path().join("settings.json");
+        fs::write(&settings, b"{not-valid-json-corrupt").unwrap();
+        assert!(validate_settings_before_delete(&settings, false).is_ok());
+        fs::write(&settings, vec![b'x'; 65 * 1024]).unwrap();
+        assert!(validate_settings_before_delete(&settings, false).is_err());
+        fs::write(&settings, b"{also-corrupt").unwrap();
+        assert!(validate_settings_before_delete(&settings, false).is_ok());
+
+        let target = tmp.path().join("other.json");
+        fs::write(&target, b"{}").unwrap();
+        let link = tmp.path().join("link-settings.json");
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            assert!(validate_settings_before_delete(&link, false).is_err());
+            assert!(target.exists());
+        }
+    }
+
+    #[test]
+    fn stale_staging_junction_removed_with_remove_dir_without_touching_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("install");
+        let target = tmp.path().join("target-dir");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"important").unwrap();
+
+        let junction = install.join(".staging-junction");
+        let out = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let errors = cleanup_stale_install_artifacts(&install);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(fs::symlink_metadata(&junction).is_err());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"important");
     }
 }

@@ -439,13 +439,13 @@ impl HostOptions {
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-faults"))]
-    pub(crate) fn shared_fault_hooks(&self) -> Arc<ServiceFaultHooks> {
-        self.fault_hooks.clone()
+    pub(crate) fn fault_hooks_option(&self) -> Option<Arc<ServiceFaultHooks>> {
+        Some(self.fault_hooks.clone())
     }
 
     #[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
-    pub(crate) fn shared_fault_hooks(&self) -> Arc<ServiceFaultHooks> {
-        ServiceFaultHooks::shared()
+    pub(crate) fn fault_hooks_option(&self) -> Option<Arc<ServiceFaultHooks>> {
+        None
     }
 
     pub fn with_force_tun(mut self, force_tun: bool) -> Self {
@@ -518,10 +518,6 @@ impl HostOptions {
             }
         }
         Ok(())
-    }
-
-    pub fn verify_core_boundary(&self) -> Result<(), HostError> {
-        self.verify_runtime_core_boundary()
     }
 
     pub fn verify_core_hash(&self) -> Result<(), HostError> {

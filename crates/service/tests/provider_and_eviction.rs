@@ -352,12 +352,12 @@ fn binary_boundary_hash_and_user_writable_rejection() {
     let err = opts.validate().unwrap_err();
     assert!(err.to_string().contains("user-writable"));
 
-    // With boundary enforcement off in validate() but hash expectation set, verify_core_boundary checks hash.
+    // With boundary enforcement off in validate() but hash expectation set, verify_runtime_core_boundary checks hash.
     let mut hash_opts =
         HostOptions::for_testing(tmp.path(), &copied, unique_pipe_name("bin2"), test_sid());
     hash_opts.enforce_binary_boundary = true;
     assert!(
-        hash_opts.verify_core_boundary().is_err(),
+        hash_opts.verify_runtime_core_boundary().is_err(),
         "user-writable core path rejected"
     );
     hash_opts.expected_core_sha256 = Some("0".repeat(64));

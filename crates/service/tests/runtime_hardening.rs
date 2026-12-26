@@ -335,7 +335,11 @@ async fn control_dir_secret_migration_and_corrupt_runtime_state_fail_closed() {
         paths.service_state_file,
         paths.control_dir.join("service-state.json")
     );
-    assert!(paths.legacy_service_state_file.exists());
+    assert!(
+        !paths.legacy_service_state_file.exists(),
+        "legacy runtime/service-state.json must not be created"
+    );
+    assert!(!paths.runtime_dir.join("service-state.json.bak").exists());
     host.shutdown_for_service_stop().await.unwrap();
 
     // Fresh directory with corrupt runtime/state.json and corrupt .bak must fail closed at open.
@@ -418,4 +422,229 @@ fn one_mib_stored_results_and_large_core_responses_fit_response_frames() {
     let replay_frame = encode_response_frame(&replay_env).unwrap();
     assert!(replay_frame.len() > MAX_NORMAL_FRAME_BYTES);
     assert!(replay_frame.len() < MAX_RESPONSE_FRAME_BYTES);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_boundary_rejects_junction_and_symlink_dir_before_prepare() {
+    async fn assert_reparse_rejected_before_prepare(
+        opts: HostOptions,
+        data_dir: &Path,
+        canonical_core: &Path,
+        label: &str,
+    ) {
+        assert!(
+            !gpui_proxy_platform::privilege::is_user_writable_location(&opts.core_exe),
+            "{label}: core path must not be under user-writable env roots: {}",
+            opts.core_exe.display()
+        );
+        assert!(
+            !gpui_proxy_platform::privilege::is_user_writable_location(canonical_core),
+            "{label}: canonical target must also avoid user-writable env roots: {}",
+            canonical_core.display()
+        );
+        let err = match ServiceHost::open(opts).await {
+            Ok(_) => panic!(
+                "{label}: ServiceHost::open silently followed reparse link and opened core through junction/symlink"
+            ),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            matches!(err, service_host::HostError::CoreBoundary(_))
+                && msg.contains("core reparse check")
+                && msg.contains("reparse point is not allowed"),
+            "{label}: expected specific core reparse boundary rejection, got: {msg}"
+        );
+        assert!(
+            !data_dir.exists(),
+            "{label}: boundary rejection must happen before paths.prepare creates data dir"
+        );
+    }
+
+    // Fixture lives directly under a drive root, outside APPDATA/LOCALAPPDATA/USERPROFILE/TEMP/TMP,
+    // so HostOptions::validate() passes and ServiceHost::open itself reaches boundary verification.
+    let tmp = tempfile::Builder::new()
+        .prefix("gpui-m45-boundary-")
+        .tempdir_in(r"C:\")
+        .or_else(|_| {
+            tempfile::Builder::new()
+                .prefix("gpui-m45-boundary-")
+                .tempdir_in(r"D:\")
+        })
+        .expect("create drive-root fixture outside user-writable env roots");
+    let real_dir = tmp.path().join("real-core-dir");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let real_core = real_dir.join("mihomo.exe");
+    std::fs::copy(common::workspace_core_path().unwrap(), &real_core).unwrap();
+
+    let junction = tmp.path().join("junction-core-dir");
+    let out = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&junction)
+        .arg(&real_dir)
+        .output()
+        .expect("run mklink /J");
+    assert!(
+        out.status.success(),
+        "NTFS junction creation failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let data_junction = tmp.path().join("data-junction");
+    let junction_opts = HostOptions::for_testing(
+        &data_junction,
+        junction.join("mihomo.exe"),
+        unique_pipe_name("core-junction"),
+        test_sid(),
+    )
+    .with_enforce_binary_boundary(true);
+    assert_reparse_rejected_before_prepare(junction_opts, &data_junction, &real_core, "junction")
+        .await;
+    std::fs::remove_dir(&junction).unwrap();
+
+    let symlink_dir = tmp.path().join("symlink-core-dir");
+    match std::os::windows::fs::symlink_dir(&real_dir, &symlink_dir) {
+        Ok(()) => {
+            let data_symlink = tmp.path().join("data-symlink");
+            let opts = HostOptions::for_testing(
+                &data_symlink,
+                symlink_dir.join("mihomo.exe"),
+                unique_pipe_name("core-symlink"),
+                test_sid(),
+            )
+            .with_enforce_binary_boundary(true);
+            assert_reparse_rejected_before_prepare(opts, &data_symlink, &real_core, "symlink")
+                .await;
+            std::fs::remove_dir(&symlink_dir).unwrap();
+        }
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            eprintln!(
+                "skipping symlink-dir arm: SeCreateSymbolicLinkPrivilege not held (Win32 1314)"
+            );
+        }
+        Err(e) => panic!("symlink_dir creation failed unexpectedly: {e}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_state_one_time_migration_and_no_subsequent_runtime_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = service_host::HostPaths::from_data_dir(tmp.path());
+    paths.prepare(false).unwrap();
+
+    let mut legacy = service_host::PersistedServiceState {
+        desired_running: false,
+        last_exit_clean: true,
+        ..Default::default()
+    };
+    legacy.journal.highest_received_op_seq = 7;
+    legacy.journal.last_completed_op_seq = 7;
+    std::fs::write(
+        &paths.legacy_service_state_file,
+        serde_json::to_vec_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+    let legacy_bak = paths.runtime_dir.join("service-state.json.bak");
+    std::fs::write(&legacy_bak, b"stale-corrupt-backup").unwrap();
+
+    let opts = HostOptions::for_testing(
+        tmp.path(),
+        tmp.path().join("absent-core.exe"),
+        unique_pipe_name("state-migrate"),
+        test_sid(),
+    );
+    let host = ServiceHost::open(opts).await.unwrap();
+    assert!(paths.service_state_file.exists());
+    assert!(!paths.legacy_service_state_file.exists());
+    assert!(!legacy_bak.exists());
+    assert_eq!(host.status().highest_received_op_seq, 7);
+
+    // Subsequent journal/persist writes must touch control/service-state.json(.bak) only.
+    let stop = host
+        .handle_request(ServiceRequest::new(ServiceCommand::StopCore {
+            operation_id: Uuid::new_v4(),
+            op_seq: 8,
+        }))
+        .await;
+    assert!(stop.error.is_none(), "stop failed: {:?}", stop.error);
+    assert!(host.status().highest_received_op_seq >= 8);
+    assert!(!paths.legacy_service_state_file.exists());
+    assert!(!legacy_bak.exists());
+    assert!(!paths.runtime_dir.join("service-state.json.bak").exists());
+    assert!(paths.service_state_file.exists());
+    host.shutdown_for_service_stop().await.unwrap();
+    assert!(!paths.legacy_service_state_file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn valid_control_state_wins_over_newer_legacy_and_cleans_residual_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = service_host::HostPaths::from_data_dir(tmp.path());
+    paths.prepare(false).unwrap();
+
+    let control_secret =
+        service_host::ServiceSecret::load_or_create(&paths.secret_file, false).unwrap();
+    std::fs::write(&paths.legacy_secret_file, "f".repeat(64)).unwrap();
+    assert_ne!(
+        control_secret.as_str(),
+        std::fs::read_to_string(&paths.legacy_secret_file).unwrap()
+    );
+
+    let mut control = service_host::PersistedServiceState {
+        desired_running: false,
+        last_exit_clean: true,
+        ..Default::default()
+    };
+    control.journal.highest_received_op_seq = 42;
+    std::fs::write(
+        &paths.service_state_file,
+        serde_json::to_vec_pretty(&control).unwrap(),
+    )
+    .unwrap();
+
+    let mut stale_legacy = control.clone();
+    stale_legacy.desired_running = true;
+    stale_legacy.journal.highest_received_op_seq = 999;
+    std::fs::write(
+        &paths.legacy_service_state_file,
+        serde_json::to_vec_pretty(&stale_legacy).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        paths.runtime_dir.join("service-state.json.bak"),
+        serde_json::to_vec_pretty(&stale_legacy).unwrap(),
+    )
+    .unwrap();
+    let future = std::time::SystemTime::now() + Duration::from_secs(3600);
+    for p in [
+        paths.legacy_service_state_file.clone(),
+        paths.runtime_dir.join("service-state.json.bak"),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+    }
+
+    let opts = HostOptions::for_testing(
+        tmp.path(),
+        tmp.path().join("absent-core.exe"),
+        unique_pipe_name("ctrl-wins"),
+        test_sid(),
+    );
+    let host = ServiceHost::open(opts).await.unwrap();
+    assert_eq!(host.status().highest_received_op_seq, 42);
+    assert!(!host.desired_running());
+    assert!(!paths.legacy_service_state_file.exists());
+    assert!(!paths.runtime_dir.join("service-state.json.bak").exists());
+    assert!(!paths.legacy_secret_file.exists());
+    assert_eq!(
+        std::fs::read_to_string(&paths.secret_file).unwrap(),
+        control_secret.as_str()
+    );
+    host.shutdown_for_service_stop().await.unwrap();
 }
