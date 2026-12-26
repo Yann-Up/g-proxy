@@ -188,7 +188,49 @@ async fn core_file_tampered_after_stop_fails_boundary_check_before_next_spawn() 
         }))
         .await;
     assert!(stop.error.is_none());
-    std::fs::write(&core_copy, b"tampered-not-a-valid-mihomo-binary").unwrap();
+    assert_eq!(host.status().state, ServiceCoreState::Stopped);
+    assert!(host.status().pid.is_none(), "core pid cleared after stop");
+
+    // DiagTrack/telemetry on Windows can briefly hold a non-write-shared handle and an image
+    // mapping after process exit: truncating in place then fails with 1224 even after 32 clears.
+    // Unlink the stopped image first, then write fresh bytes; retry only Win32 32 within a deadline.
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const REPLACE_DEADLINE: Duration = Duration::from_secs(5);
+    let replace_start = std::time::Instant::now();
+    loop {
+        match std::fs::remove_file(&core_copy) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && replace_start.elapsed() < REPLACE_DEADLINE =>
+            {
+                assert_eq!(host.status().state, ServiceCoreState::Stopped);
+                assert!(host.status().pid.is_none());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("failed to unlink stopped core binary: {e}"),
+        }
+    }
+    loop {
+        match std::fs::write(&core_copy, b"tampered-not-a-valid-mihomo-binary") {
+            Ok(()) => break,
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && replace_start.elapsed() < REPLACE_DEADLINE =>
+            {
+                assert_eq!(host.status().state, ServiceCoreState::Stopped);
+                assert!(host.status().pid.is_none());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("failed to write tampered core binary: {e}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(&core_copy).unwrap(),
+        b"tampered-not-a-valid-mihomo-binary",
+        "core binary must be replaced with tampered content"
+    );
 
     let start_again = host
         .handle_request(ServiceRequest::new(start_cmd(
@@ -201,9 +243,14 @@ async fn core_file_tampered_after_stop_fails_boundary_check_before_next_spawn() 
             core_snapshot(ports[0], ports[1]),
         )))
         .await;
+    let start_err = start_again.error.expect("tampered core binary must fail");
     assert!(
-        start_again.error.is_some(),
-        "tampered core binary must fail pre-spawn hash check"
+        start_err
+            .message
+            .contains("boundary verification before spawn failed")
+            && start_err.message.contains("core SHA-256 mismatch"),
+        "expected pre-spawn hash boundary rejection, got: {}",
+        start_err.message
     );
     assert_ne!(host.status().state, ServiceCoreState::Running);
     assert!(host.status().pid.is_none(), "no tampered process spawned");
