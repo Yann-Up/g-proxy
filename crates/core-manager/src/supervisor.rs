@@ -155,6 +155,28 @@ fn note_spawn_attempt(options: &SupervisorOptions) {
 #[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
 fn note_spawn_attempt(_options: &SupervisorOptions) {}
 
+#[cfg(test)]
+type CandidatePrepCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default, Clone)]
+pub struct CandidatePrepProbe(pub Arc<std::sync::Mutex<Option<CandidatePrepCallback>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for CandidatePrepProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CandidatePrepProbe").finish()
+    }
+}
+
+#[cfg(test)]
+fn invoke_candidate_prep_probe(probe: &CandidatePrepProbe) {
+    let f = probe.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(f) = f {
+        f();
+    }
+}
+
 #[cfg(any(test, debug_assertions, feature = "test-faults"))]
 #[derive(Debug, Default)]
 pub struct SupervisorFaultHooks {
@@ -164,6 +186,8 @@ pub struct SupervisorFaultHooks {
     pub next_prune_failures: AtomicUsize,
     pub spawn_attempts: AtomicUsize,
     pub next_state_commit_failures: AtomicUsize,
+    #[cfg(test)]
+    pub candidate_prep_probe: CandidatePrepProbe,
 }
 
 #[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
@@ -914,6 +938,60 @@ async fn token_cancelled_opt(token: Option<CancellationToken>) {
     }
 }
 
+fn persist_committed_settings_blocking(
+    settings_store: &SettingsStore,
+    options: &SupervisorOptions,
+    snapshot: &CoreSettingsSnapshot,
+    actual_mixed: u16,
+    actual_ctrl: u16,
+) -> Result<CoreSettingsSnapshot, SupervisorError> {
+    if fault_counter_hit(options, CounterKind::MetadataWriteFailures) {
+        return Err(SupervisorError::Unhealthy {
+            detail: "injected metadata write failure (test fault hook)".to_string(),
+        });
+    }
+    let mut settings = settings_store
+        .load()
+        .map_err(|e| SupervisorError::Runtime(e.into()))?;
+    let mut applied = snapshot.clone();
+    applied.mixed_port = actual_mixed;
+    applied.controller_port = actual_ctrl;
+    settings.apply_core_settings_snapshot(&applied);
+    settings_store
+        .save(&settings)
+        .map_err(|e| SupervisorError::Runtime(e.into()))?;
+    Ok(applied)
+}
+
+fn reconcile_profile_entry_blocking(
+    root: &Path,
+    profile_id: Option<&str>,
+    source_revision: Option<&str>,
+) -> Result<(), SupervisorError> {
+    let store = ProfileStore::new(root.to_path_buf());
+    store
+        .reconcile_active_profile(profile_id, source_revision)
+        .map_err(|e| SupervisorError::Runtime(e.into()))?;
+    Ok(())
+}
+
+async fn run_supervisor_blocking<F, T>(op: F) -> Result<T, SupervisorError>
+where
+    F: FnOnce() -> Result<T, SupervisorError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(op).await.map_err(|err| {
+        tracing::warn!(error = %err, "supervisor candidate blocking task failed");
+        SupervisorError::ChannelClosed
+    })?
+}
+
+async fn load_runtime_state_off(
+    runtime_store: RuntimeStore,
+) -> Result<crate::transaction::RuntimeState, SupervisorError> {
+    run_supervisor_blocking(move || Ok(runtime_store.load_state()?)).await
+}
+
 async fn run_actor(mut inner: SupervisorInner) {
     loop {
         let event = {
@@ -1507,7 +1585,7 @@ impl SupervisorInner {
             .settings
             .validate()
             .map_err(ConfigError::InvalidSettings)?;
-        let state = self.runtime_store.load_state()?;
+        let state = load_runtime_state_off(self.runtime_store.clone()).await?;
         let previous_active = state.active_config_generation.clone();
         let prev_meta = state.committed_metadata.clone();
         let operation_id = Uuid::new_v4().to_string();
@@ -1570,33 +1648,51 @@ impl SupervisorInner {
         let mut attempt_settings = input.settings.clone();
         attempt_settings.mixed_port = mixed_port;
         attempt_settings.controller_port = ctrl_port;
-        let (semantic, _notices, merge_hash) = generate_semantic_candidate(
-            input.source_yaml.as_deref(),
-            input.merge_yaml.as_deref(),
-            &attempt_settings,
-            &ParseLimits::default(),
-        )?;
-        let final_bytes = inject_host_runtime(&semantic, ctrl_port, &self.local_secret)?;
-        let (config_gen, final_path, sha) = self
-            .runtime_store
-            .prepare_generation_files(&semantic, &final_bytes)?;
-
-        let pending = PendingOperation {
-            operation_id: operation_id.clone(),
-            op_seq: input.op_seq,
-            config_generation: config_gen.clone(),
-            previous_active: previous_active.clone(),
-            config_sha256: sha,
-            profile_id: input.profile_id.clone(),
-            source_revision: input.source_revision.clone(),
-            settings_revision: input.settings_revision,
-            core_settings_snapshot: input.settings.clone(),
-            actual_mixed_port: mixed_port,
-            actual_controller_port: ctrl_port,
-            merge_hash,
-            recovery_error: None,
-        };
-        self.runtime_store.begin_applying(pending)?;
+        let source_yaml = input.source_yaml.clone();
+        let merge_yaml = input.merge_yaml.clone();
+        let runtime_store = self.runtime_store.clone();
+        let local_secret = self.local_secret.clone();
+        let pending_op_id = operation_id.clone();
+        let prev_active_for_task = previous_active.clone();
+        let profile_id_for_task = input.profile_id.clone();
+        let source_rev_for_task = input.source_revision.clone();
+        let settings_rev_for_task = input.settings_revision;
+        let op_seq_for_task = input.op_seq;
+        let settings_snap_for_pending = input.settings.clone();
+        #[cfg(test)]
+        let probe_hook = self.options.fault_hooks.candidate_prep_probe.clone();
+        let (config_gen, final_path) =
+            run_supervisor_blocking(move || -> Result<(String, PathBuf), SupervisorError> {
+                let (semantic, _notices, merge_hash) = generate_semantic_candidate(
+                    source_yaml.as_deref(),
+                    merge_yaml.as_deref(),
+                    &attempt_settings,
+                    &ParseLimits::default(),
+                )?;
+                let final_bytes = inject_host_runtime(&semantic, ctrl_port, &local_secret)?;
+                let (config_gen, final_path, sha) =
+                    runtime_store.prepare_generation_files(&semantic, &final_bytes)?;
+                let pending = PendingOperation {
+                    operation_id: pending_op_id,
+                    op_seq: op_seq_for_task,
+                    config_generation: config_gen.clone(),
+                    previous_active: prev_active_for_task,
+                    config_sha256: sha,
+                    profile_id: profile_id_for_task,
+                    source_revision: source_rev_for_task,
+                    settings_revision: settings_rev_for_task,
+                    core_settings_snapshot: settings_snap_for_pending,
+                    actual_mixed_port: mixed_port,
+                    actual_controller_port: ctrl_port,
+                    merge_hash,
+                    recovery_error: None,
+                };
+                runtime_store.begin_applying(pending)?;
+                #[cfg(test)]
+                invoke_candidate_prep_probe(&probe_hook);
+                Ok((config_gen, final_path))
+            })
+            .await?;
 
         let before_fp = self.runtime_fingerprint(&client).await;
 
@@ -1662,7 +1758,7 @@ impl SupervisorInner {
                         )
                         .await;
                 }
-                let committed = match self.commit_candidate_active(&config_gen) {
+                let committed = match self.commit_candidate_active(&config_gen).await {
                     Ok(c) => c,
                     Err(e) => {
                         return self
@@ -1696,7 +1792,8 @@ impl SupervisorInner {
                     profile_id: input.profile_id.as_deref(),
                     source_revision: input.source_revision.as_deref(),
                     prune_warning,
-                });
+                })
+                .await;
                 Ok(self.read_status())
             }
             HotApplyOutcome::Cancelled => {
@@ -1910,23 +2007,28 @@ impl SupervisorInner {
         expected_core_gen: Uuid,
         cancel: &CancellationToken,
     ) -> Result<Uuid, SupervisorError> {
-        let prev_state = self.runtime_store.load_state()?;
-        let prev_active = prev_state
-            .active_config_generation
-            .clone()
-            .ok_or(SupervisorError::NotRunning)?;
-        let prev_sha = prev_state.active_config_sha256.clone().unwrap_or_default();
-        let prev_meta = prev_state
-            .committed_metadata
-            .clone()
-            .ok_or(SupervisorError::Runtime(
-                crate::error::RuntimeError::PendingMismatch,
-            ))?;
+        let runtime_store_for_rollback = self.runtime_store.clone();
+        let (prev_active, prev_meta, prev_path) = run_supervisor_blocking(
+            move || -> Result<(String, crate::transaction::CommittedMetadata, PathBuf), SupervisorError> {
+                let prev_state = runtime_store_for_rollback.load_state()?;
+                let prev_active = prev_state
+                    .active_config_generation
+                    .clone()
+                    .ok_or(SupervisorError::NotRunning)?;
+                let prev_sha = prev_state.active_config_sha256.clone().unwrap_or_default();
+                let prev_meta = prev_state
+                    .committed_metadata
+                    .clone()
+                    .ok_or(SupervisorError::Runtime(
+                        crate::error::RuntimeError::PendingMismatch,
+                    ))?;
+                let prev_path = runtime_store_for_rollback.verify_generation(&prev_active, &prev_sha)?;
+                Ok((prev_active, prev_meta, prev_path))
+            },
+        )
+        .await?;
         let prev_mixed = prev_meta.actual_mixed_port;
         let prev_ctrl = prev_meta.actual_controller_port;
-        let prev_path = self
-            .runtime_store
-            .verify_generation(&prev_active, &prev_sha)?;
 
         let can_reload_in_place = self.check_child_alive(expected_core_gen).is_ok()
             && self
@@ -2010,7 +2112,7 @@ impl SupervisorInner {
                 Ok(pair) => pair,
                 Err(e) => {
                     let msg = format!("port selection failed: {e}");
-                    if let Ok(st) = self.runtime_store.load_state()
+                    if let Ok(st) = load_runtime_state_off(self.runtime_store.clone()).await
                         && let Some(p) = st.pending
                     {
                         let _ = self
@@ -2025,36 +2127,51 @@ impl SupervisorInner {
             let mut attempt_settings = input.settings.clone();
             attempt_settings.mixed_port = mixed_port;
             attempt_settings.controller_port = ctrl_port;
-            let (semantic, _notices, merge_hash) = match generate_semantic_candidate(
-                input.source_yaml.as_deref(),
-                input.merge_yaml.as_deref(),
-                &attempt_settings,
-                &ParseLimits::default(),
-            ) {
-                Ok(v) => v,
-                Err(e) => return Err(e.into()),
-            };
-            let final_bytes = inject_host_runtime(&semantic, ctrl_port, &self.local_secret)?;
-            let (config_gen, final_path, sha) = self
-                .runtime_store
-                .prepare_generation_files(&semantic, &final_bytes)?;
-
-            let pending = PendingOperation {
-                operation_id: operation_id.clone(),
-                op_seq: input.op_seq,
-                config_generation: config_gen.clone(),
-                previous_active: previous_active.clone(),
-                config_sha256: sha,
-                profile_id: input.profile_id.clone(),
-                source_revision: input.source_revision.clone(),
-                settings_revision: input.settings_revision,
-                core_settings_snapshot: input.settings.clone(),
-                actual_mixed_port: mixed_port,
-                actual_controller_port: ctrl_port,
-                merge_hash: merge_hash.clone(),
-                recovery_error: None,
-            };
-            self.runtime_store.begin_applying(pending)?;
+            let source_yaml = input.source_yaml.clone();
+            let merge_yaml = input.merge_yaml.clone();
+            let runtime_store = self.runtime_store.clone();
+            let local_secret = self.local_secret.clone();
+            let pending_op_id = operation_id.clone();
+            let prev_active_for_task = previous_active.clone();
+            let profile_id_for_task = input.profile_id.clone();
+            let source_rev_for_task = input.source_revision.clone();
+            let settings_rev_for_task = input.settings_revision;
+            let op_seq_for_task = input.op_seq;
+            let settings_snap_for_pending = input.settings.clone();
+            #[cfg(test)]
+            let probe_hook = self.options.fault_hooks.candidate_prep_probe.clone();
+            let (config_gen, final_path) =
+                run_supervisor_blocking(move || -> Result<(String, PathBuf), SupervisorError> {
+                    let (semantic, _notices, merge_hash) = generate_semantic_candidate(
+                        source_yaml.as_deref(),
+                        merge_yaml.as_deref(),
+                        &attempt_settings,
+                        &ParseLimits::default(),
+                    )?;
+                    let final_bytes = inject_host_runtime(&semantic, ctrl_port, &local_secret)?;
+                    let (config_gen, final_path, sha) =
+                        runtime_store.prepare_generation_files(&semantic, &final_bytes)?;
+                    let pending = PendingOperation {
+                        operation_id: pending_op_id,
+                        op_seq: op_seq_for_task,
+                        config_generation: config_gen.clone(),
+                        previous_active: prev_active_for_task,
+                        config_sha256: sha,
+                        profile_id: profile_id_for_task,
+                        source_revision: source_rev_for_task,
+                        settings_revision: settings_rev_for_task,
+                        core_settings_snapshot: settings_snap_for_pending,
+                        actual_mixed_port: mixed_port,
+                        actual_controller_port: ctrl_port,
+                        merge_hash,
+                        recovery_error: None,
+                    };
+                    runtime_store.begin_applying(pending)?;
+                    #[cfg(test)]
+                    invoke_candidate_prep_probe(&probe_hook);
+                    Ok((config_gen, final_path))
+                })
+                .await?;
 
             if let Err(e) = self.stop_running_internal().await {
                 let msg = e.to_string();
@@ -2110,7 +2227,7 @@ impl SupervisorInner {
                         self.mark_crashed(core_gen, &msg);
                         return Err(SupervisorError::Crashed { detail: msg });
                     }
-                    let committed = match self.commit_candidate_active(&config_gen) {
+                    let committed = match self.commit_candidate_active(&config_gen).await {
                         Ok(c) => c,
                         Err(e) => {
                             return self.handle_pre_commit_failure(&config_gen, inst, e).await;
@@ -2134,7 +2251,8 @@ impl SupervisorInner {
                         profile_id: input.profile_id.as_deref(),
                         source_revision: input.source_revision.as_deref(),
                         prune_warning,
-                    });
+                    })
+                    .await;
                     return Ok(self.read_status());
                 }
                 Err(err) => {
@@ -2281,9 +2399,8 @@ impl SupervisorInner {
         &mut self,
         cancel: CancellationToken,
     ) -> Result<CoreStatus, SupervisorError> {
-        let has_active = self
-            .runtime_store
-            .load_state()?
+        let has_active = load_runtime_state_off(self.runtime_store.clone())
+            .await?
             .active_config_generation
             .is_some();
         if has_active {
@@ -2321,14 +2438,22 @@ impl SupervisorInner {
             });
             return Err(e);
         }
-        let state = self.runtime_store.load_state()?;
-        let Some(active_gen) = state.active_config_generation.clone() else {
-            return Err(SupervisorError::NotRunning);
-        };
-        let sha = state.active_config_sha256.clone().unwrap_or_default();
-        let active_path = self.runtime_store.verify_generation(&active_gen, &sha)?;
-        let committed_bytes = self.runtime_store.read_generation(&active_gen)?;
-        let meta = state.committed_metadata.clone();
+        let runtime_store_for_restart = self.runtime_store.clone();
+        let (active_gen, active_path, committed_bytes, meta) = run_supervisor_blocking(
+            move || -> Result<(String, PathBuf, Vec<u8>, Option<crate::transaction::CommittedMetadata>), SupervisorError> {
+                let state = runtime_store_for_restart.load_state()?;
+                let active_gen = state
+                    .active_config_generation
+                    .clone()
+                    .ok_or(SupervisorError::NotRunning)?;
+                let sha = state.active_config_sha256.clone().unwrap_or_default();
+                let active_path = runtime_store_for_restart.verify_generation(&active_gen, &sha)?;
+                let committed_bytes = runtime_store_for_restart.read_generation(&active_gen)?;
+                let meta = state.committed_metadata.clone();
+                Ok((active_gen, active_path, committed_bytes, meta))
+            },
+        )
+        .await?;
         let requested_mixed = meta
             .as_ref()
             .map(|m| m.actual_mixed_port)
@@ -2368,36 +2493,52 @@ impl SupervisorInner {
             let (gen_for_spawn, final_path, is_new_config) = if ports_unchanged {
                 (active_gen.clone(), active_path.clone(), false)
             } else {
-                let (semantic, final_bytes) = final_bytes_with_ports(
-                    &committed_bytes,
-                    mixed_port,
-                    ctrl_port,
-                    &self.local_secret,
-                )?;
-                let (new_gen, path, new_sha) = self
-                    .runtime_store
-                    .prepare_generation_files(&semantic, &final_bytes)?;
-                // Port-only recovery preserves all prior committed identity metadata.
-                let port_op_id = Uuid::new_v4().to_string();
-                let pending = PendingOperation {
-                    operation_id: port_op_id.clone(),
-                    op_seq: meta.as_ref().map(|m| m.op_seq).unwrap_or(1),
-                    config_generation: new_gen.clone(),
-                    previous_active: Some(active_gen.clone()),
-                    config_sha256: new_sha,
-                    profile_id: meta.as_ref().and_then(|m| m.profile_id.clone()),
-                    source_revision: meta.as_ref().and_then(|m| m.source_revision.clone()),
-                    settings_revision: meta.as_ref().map(|m| m.settings_revision).unwrap_or(0),
-                    core_settings_snapshot: meta
-                        .as_ref()
-                        .map(|m| m.core_settings_snapshot.clone())
-                        .unwrap_or_else(|| expected_snapshot.clone()),
-                    actual_mixed_port: mixed_port,
-                    actual_controller_port: ctrl_port,
-                    merge_hash: meta.as_ref().and_then(|m| m.merge_hash.clone()),
-                    recovery_error: None,
-                };
-                self.runtime_store.begin_applying(pending)?;
+                let runtime_store_for_port = self.runtime_store.clone();
+                let committed_for_port = committed_bytes.clone();
+                let secret_for_port = self.local_secret.clone();
+                let meta_for_port = meta.clone();
+                let active_for_port = active_gen.clone();
+                let expected_for_port = expected_snapshot.clone();
+                let (port_op_id, new_gen, path) = run_supervisor_blocking(
+                    move || -> Result<(String, String, PathBuf), SupervisorError> {
+                        let (semantic, final_bytes) = final_bytes_with_ports(
+                            &committed_for_port,
+                            mixed_port,
+                            ctrl_port,
+                            &secret_for_port,
+                        )?;
+                        let (new_gen, path, new_sha) = runtime_store_for_port
+                            .prepare_generation_files(&semantic, &final_bytes)?;
+                        // Port-only recovery preserves all prior committed identity metadata.
+                        let port_op_id = Uuid::new_v4().to_string();
+                        let pending = PendingOperation {
+                            operation_id: port_op_id.clone(),
+                            op_seq: meta_for_port.as_ref().map(|m| m.op_seq).unwrap_or(1),
+                            config_generation: new_gen.clone(),
+                            previous_active: Some(active_for_port),
+                            config_sha256: new_sha,
+                            profile_id: meta_for_port.as_ref().and_then(|m| m.profile_id.clone()),
+                            source_revision: meta_for_port
+                                .as_ref()
+                                .and_then(|m| m.source_revision.clone()),
+                            settings_revision: meta_for_port
+                                .as_ref()
+                                .map(|m| m.settings_revision)
+                                .unwrap_or(0),
+                            core_settings_snapshot: meta_for_port
+                                .as_ref()
+                                .map(|m| m.core_settings_snapshot.clone())
+                                .unwrap_or(expected_for_port),
+                            actual_mixed_port: mixed_port,
+                            actual_controller_port: ctrl_port,
+                            merge_hash: meta_for_port.as_ref().and_then(|m| m.merge_hash.clone()),
+                            recovery_error: None,
+                        };
+                        runtime_store_for_port.begin_applying(pending)?;
+                        Ok((port_op_id, new_gen, path))
+                    },
+                )
+                .await?;
                 pending_op = Some((port_op_id, new_gen.clone()));
                 (new_gen, path, true)
             };
@@ -2456,7 +2597,7 @@ impl SupervisorInner {
                     inst.mixed_port = mixed_port;
                     inst.controller_port = ctrl_port;
                     if is_new_config {
-                        let committed = match self.commit_candidate_active(&gen_for_spawn) {
+                        let committed = match self.commit_candidate_active(&gen_for_spawn).await {
                             Ok(c) => c,
                             Err(e) => {
                                 return self
@@ -2475,9 +2616,10 @@ impl SupervisorInner {
                                 .as_ref()
                                 .and_then(|m| m.source_revision.as_deref()),
                             prune_warning,
-                        });
+                        })
+                        .await;
                     } else {
-                        let committed = self.runtime_store.load_state()?;
+                        let committed = load_runtime_state_off(self.runtime_store.clone()).await?;
                         self.install_running_instance(inst, &committed, true);
                         self.apply_post_commit_metadata(PostCommitMeta {
                             snapshot: &expected_snapshot,
@@ -2488,7 +2630,8 @@ impl SupervisorInner {
                                 .as_ref()
                                 .and_then(|m| m.source_revision.as_deref()),
                             prune_warning: None,
-                        });
+                        })
+                        .await;
                     }
                     return Ok(self.read_status());
                 }
@@ -2851,22 +2994,36 @@ impl SupervisorInner {
         status
     }
 
-    fn commit_candidate_active(
-        &self,
+    async fn commit_candidate_active(
+        &mut self,
         config_generation: &str,
     ) -> Result<crate::transaction::RuntimeState, crate::error::RuntimeError> {
-        if fault_counter_hit(&self.options, CounterKind::StateCommitFailures) {
-            return Err(crate::error::RuntimeError::Store(
-                crate::error::StoreError::io(
-                    "write runtime state.json (injected pre-atomic-commit failure)",
-                    self.paths.runtime_state_json(),
-                    std::io::Error::other("injected pre-atomic-commit failure (test hook)"),
-                ),
-            ));
-        }
-        let inject_prune = fault_counter_hit(&self.options, CounterKind::PruneFailures);
-        self.runtime_store
-            .commit_active_with_fault(config_generation, inject_prune)
+        let options = self.options.clone();
+        let paths = self.paths.clone();
+        let paths_for_err = paths.clone();
+        let runtime_store = self.runtime_store.clone();
+        let config_gen = config_generation.to_string();
+        tokio::task::spawn_blocking(move || -> Result<_, crate::error::RuntimeError> {
+            if fault_counter_hit(&options, CounterKind::StateCommitFailures) {
+                return Err(crate::error::RuntimeError::Store(
+                    crate::error::StoreError::io(
+                        "write runtime state.json (injected pre-atomic-commit failure)",
+                        paths.runtime_state_json(),
+                        std::io::Error::other("injected pre-atomic-commit failure (test hook)"),
+                    ),
+                ));
+            }
+            let inject_prune = fault_counter_hit(&options, CounterKind::PruneFailures);
+            runtime_store.commit_active_with_fault(&config_gen, inject_prune)
+        })
+        .await
+        .map_err(|err| {
+            crate::error::RuntimeError::Store(crate::error::StoreError::io(
+                "join candidate commit task",
+                paths_for_err.runtime_state_json(),
+                std::io::Error::other(err.to_string()),
+            ))
+        })?
     }
 
     async fn handle_pre_commit_failure(
@@ -2962,7 +3119,7 @@ impl SupervisorInner {
         }
     }
 
-    fn apply_post_commit_metadata(&self, meta: PostCommitMeta<'_>) {
+    async fn apply_post_commit_metadata(&mut self, meta: PostCommitMeta<'_>) {
         if self.options.metadata_host == CommittedMetadataHost::Service {
             if let Some(pw) = meta
                 .prune_warning
@@ -2977,17 +3134,60 @@ impl SupervisorInner {
             }
             return;
         }
-        let mut first_err: Option<String> = None;
-        if let Err(e) =
-            self.persist_committed_settings(meta.snapshot, meta.actual_mixed, meta.actual_ctrl)
-        {
-            first_err = Some(e.to_string());
+        let settings_store = self.settings_store.clone();
+        let options = self.options.clone();
+        let root = self.paths.root().to_path_buf();
+        let paths_for_meta_err = self.paths.clone();
+        let snapshot = meta.snapshot.clone();
+        let actual_mixed = meta.actual_mixed;
+        let actual_ctrl = meta.actual_ctrl;
+        let profile_id = meta.profile_id.map(str::to_string);
+        let source_revision = meta.source_revision.map(str::to_string);
+
+        let (settings_res, profile_res) = tokio::task::spawn_blocking(
+            move || -> (Result<CoreSettingsSnapshot, SupervisorError>, Result<(), SupervisorError>) {
+                let first: Result<CoreSettingsSnapshot, SupervisorError> =
+                    persist_committed_settings_blocking(
+                        &settings_store,
+                        &options,
+                        &snapshot,
+                        actual_mixed,
+                        actual_ctrl,
+                    );
+                let second = reconcile_profile_entry_blocking(
+                    &root,
+                    profile_id.as_deref(),
+                    source_revision.as_deref(),
+                );
+                (first, second)
+            },
+        )
+        .await
+        .unwrap_or_else(|err| {
+            (
+                Err(SupervisorError::Runtime(
+                    crate::error::RuntimeError::Store(crate::error::StoreError::io(
+                        "join post-commit metadata task",
+                        paths_for_meta_err.runtime_state_json(),
+                        std::io::Error::other(err.to_string()),
+                    )),
+                )),
+                Ok(()),
+            )
+        });
+
+        if let Ok(applied) = &settings_res {
+            *self
+                .settings_slot
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = applied.clone();
         }
-        if let Err(e) = self.reconcile_profile_entry(meta.profile_id, meta.source_revision)
-            && first_err.is_none()
-        {
-            first_err = Some(e.to_string());
-        }
+        let first_err = settings_res.err().map(|e| e.to_string());
+        let first_err = if profile_res.is_err() && first_err.is_none() {
+            profile_res.err().map(|e| e.to_string())
+        } else {
+            first_err
+        };
         let prune_clean = meta
             .prune_warning
             .as_ref()
@@ -3012,47 +3212,6 @@ impl SupervisorInner {
         self.update_status(|s| {
             s.last_error = Some(note);
         });
-    }
-
-    fn persist_committed_settings(
-        &self,
-        snapshot: &CoreSettingsSnapshot,
-        actual_mixed: u16,
-        actual_ctrl: u16,
-    ) -> Result<(), SupervisorError> {
-        if fault_counter_hit(&self.options, CounterKind::MetadataWriteFailures) {
-            return Err(SupervisorError::Unhealthy {
-                detail: "injected metadata write failure (test fault hook)".to_string(),
-            });
-        }
-        let mut settings = self
-            .settings_store
-            .load()
-            .map_err(|e| SupervisorError::Runtime(e.into()))?;
-        let mut applied = snapshot.clone();
-        applied.mixed_port = actual_mixed;
-        applied.controller_port = actual_ctrl;
-        settings.apply_core_settings_snapshot(&applied);
-        self.settings_store
-            .save(&settings)
-            .map_err(|e| SupervisorError::Runtime(e.into()))?;
-        *self
-            .settings_slot
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = applied;
-        Ok(())
-    }
-
-    fn reconcile_profile_entry(
-        &self,
-        profile_id: Option<&str>,
-        source_revision: Option<&str>,
-    ) -> Result<(), SupervisorError> {
-        let store = ProfileStore::new(self.paths.root().to_path_buf());
-        store
-            .reconcile_active_profile(profile_id, source_revision)
-            .map_err(|e| SupervisorError::Runtime(e.into()))?;
-        Ok(())
     }
 
     fn mark_crashed(&mut self, core_gen: Uuid, detail: &str) {
@@ -3614,5 +3773,202 @@ mod reliability_tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "geo tmp residue: {leftovers:?}");
+    }
+
+    fn large_local_yaml_input(s: &AppSettings, op_seq: u64, tag: &str) -> CandidateInput {
+        let mut yaml = String::with_capacity(800_000);
+        yaml.push_str("proxies:\n");
+        for i in 0..12_000 {
+            yaml.push_str(&format!("  - {{name: local-node-{i}, type: direct}}\n"));
+        }
+        yaml.push_str("proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n");
+        for i in 0..12_000 {
+            yaml.push_str(&format!("      - local-node-{i}\n"));
+        }
+        yaml.push_str("rules:\n");
+        for i in 0..4_000 {
+            yaml.push_str(&format!("  - DOMAIN-SUFFIX,example-{i}.com,Proxy\n"));
+        }
+        yaml.push_str("  - MATCH,Proxy\n");
+        let merge = format!(
+            "rules:\n  - DOMAIN-SUFFIX,unique-{tag}-{op_seq}.example,Proxy\n  - MATCH,Proxy\n"
+        );
+        CandidateInput {
+            source_yaml: Some(yaml),
+            merge_yaml: Some(merge),
+            settings: s.core_settings_snapshot(),
+            profile_id: None,
+            source_revision: None,
+            settings_revision: op_seq,
+            op_seq,
+        }
+    }
+
+    fn fake_puts(paths: &AppPaths) -> u64 {
+        std::fs::read_to_string(paths.core_data_dir().join("fake-stats.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("puts").and_then(|p| p.as_u64()))
+            .unwrap_or(0)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn local_spawn_and_hot_apply_offload_merge_and_candidate_files_off_worker() {
+        let bin = fake_core_binary();
+        assert!(bin.exists(), "fake core binary missing");
+        let home = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(home.path());
+        let s = settings_free();
+        let mut opts = make_options(&bin, &s)
+            .with_auto_restart(false)
+            .with_timeouts(
+                Duration::from_secs(20),
+                Duration::from_millis(50),
+                Duration::from_secs(20),
+            );
+        opts.hot_reload = true;
+        opts.max_port_attempts = 3;
+        write_behavior(&paths, r#"{"mode":"normal"}"#);
+
+        let probe = CandidatePrepProbe::default();
+        Arc::get_mut(&mut opts.fault_hooks)
+            .unwrap()
+            .candidate_prep_probe = probe.clone();
+        let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_inner = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_millis(1)).await;
+                ticks_inner.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let spawn_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let calls = spawn_calls.clone();
+            let out = spawn_ticks.clone();
+            let t = ticks.clone();
+            *probe.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
+                out.store(
+                    t.load(std::sync::atomic::Ordering::SeqCst),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        let st1 = tokio::time::timeout(
+            Duration::from_secs(30),
+            sup.start(large_local_yaml_input(&s, 1, "spawn")),
+        )
+        .await
+        .expect("local spawn candidate finished within timeout")
+        .expect("local spawn candidate succeeded");
+        assert!(st1.pid.is_some());
+        assert_eq!(
+            spawn_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "spawn candidate merge/prepare/begin_applying ran exactly once"
+        );
+        let spawn_tick_count = spawn_ticks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            spawn_tick_count >= 5,
+            "ticker ran during local spawn YAML merge and candidate writes; ticks={spawn_tick_count}"
+        );
+
+        let active_gen_1 = RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .active_config_generation
+            .clone()
+            .expect("spawn committed active generation");
+        let pid_1 = st1.pid.unwrap();
+        let puts_before = fake_puts(&paths);
+
+        let hot_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hot_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let calls = hot_calls.clone();
+            let out = hot_ticks.clone();
+            let t = ticks.clone();
+            *probe.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
+                out.store(
+                    t.load(std::sync::atomic::Ordering::SeqCst),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        let st2 = tokio::time::timeout(
+            Duration::from_secs(30),
+            sup.apply(large_local_yaml_input(&s, 2, "hot")),
+        )
+        .await
+        .expect("local hot apply finished within timeout")
+        .expect("local hot apply succeeded");
+        assert_eq!(st2.pid, Some(pid_1), "hot reload kept same core process");
+        assert!(
+            matches!(st2.state, CoreState::Running { .. }),
+            "status running after hot apply"
+        );
+        assert_eq!(
+            hot_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "hot candidate merge/prepare/begin_applying ran exactly once"
+        );
+        let hot_tick_count = hot_ticks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            hot_tick_count >= 5,
+            "ticker ran during local hot apply YAML merge and candidate writes; ticks={hot_tick_count}"
+        );
+        assert_eq!(
+            fake_puts(&paths),
+            puts_before + 1,
+            "exactly one PUT /configs reload executed"
+        );
+        let active_gen_2 = RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap()
+            .active_config_generation
+            .clone()
+            .expect("hot committed active generation");
+        assert_ne!(
+            active_gen_1, active_gen_2,
+            "hot apply committed new config generation"
+        );
+
+        let bad_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let calls = bad_calls.clone();
+            *probe.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        let mut bad_input = large_local_yaml_input(&s, 3, "bad");
+        bad_input.source_yaml = Some("tun: [unclosed\n".to_string());
+        let bad_err = sup.apply(bad_input).await.unwrap_err();
+        assert!(
+            matches!(bad_err, SupervisorError::Config(_)),
+            "local merge error mapping preserved: {bad_err:?}"
+        );
+        assert_eq!(bad_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let after_bad = RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap();
+        assert_eq!(
+            after_bad.active_config_generation.as_deref(),
+            Some(active_gen_2.as_str()),
+            "failed candidate generation did not replace committed LKG"
+        );
+        assert_eq!(
+            sup.status().pid,
+            Some(pid_1),
+            "failed merge left running LKG untouched"
+        );
+
+        ticker.abort();
+        sup.shutdown().await.unwrap();
     }
 }
