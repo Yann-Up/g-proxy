@@ -1,28 +1,16 @@
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_proxy_platform::privilege::{
-    ANCESTOR_UNSAFE_MASK, AclSnapshot, AclTarget, AclViolation, CREATOR_OWNER_SID,
-    PathBoundaryError, ProtectedAclPolicy, SERVICE_NAME, ServicePaths, ancestor_paths_through,
-    apply_protected_dacl, evaluate_os_ancestor_acl, evaluate_protected_acl, is_strict_sid_string,
-    is_trusted_os_root_owner, paths_lexically_equal, read_file_handle_acl,
-    service_runtime_dacl_sddl, validate_absolute_disk_path, validate_protected_directory_acl,
-    verify_no_reparse_points,
+    AclTarget, PathBoundaryError, ProtectedAclPolicy, ProtectedRootKind, SERVICE_NAME,
+    ServicePaths, ancestor_paths_through, apply_protected_acl_by_handle, is_strict_sid_string,
+    open_pinned_directory, read_verified_protected_file, service_runtime_dacl_sddl,
+    validate_absolute_disk_path, validate_ancestor_chain_by_handle,
+    validate_protected_directory_acl, verify_no_reparse_points,
 };
 use serde::{Deserialize, Serialize};
 use service_ipc::SERVICE_PIPE_NAME;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile,
-    VOLUME_NAME_DOS,
-};
 
 use crate::error::HostError;
 use crate::faults::ServiceFaultHooks;
@@ -35,6 +23,7 @@ pub fn service_runtime_acl_policy() -> ProtectedAclPolicy {
         require_protected_dacl: true,
     }
 }
+
 const SERVICE_CONFIG_FILE_NAME: &str = "settings.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,243 +92,141 @@ impl ServiceConfigFile {
             }
         })?;
         if apply_acl {
-            apply_runtime_dacl(path)?;
+            apply_runtime_acl(path, AclTarget::File)?;
         }
         Ok(())
     }
 }
 
-const MAX_SETTINGS_FILE_BYTES: u64 = 64 * 1024;
-const ERROR_FILE_NOT_FOUND: u32 = 2;
-const ERROR_PATH_NOT_FOUND: u32 = 3;
+const MAX_SETTINGS_FILE_BYTES: usize = 64 * 1024;
 
-struct PinnedHandle(HANDLE);
-
-impl Drop for PinnedHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
+fn map_path_err(path: &Path, context: &str, err: PathBoundaryError) -> HostError {
+    HostError::ProtectedPath {
+        path: path.to_path_buf(),
+        detail: format!("{context}: {err}"),
     }
 }
 
-fn wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+pub(crate) fn apply_runtime_acl(path: &Path, target: AclTarget) -> Result<(), HostError> {
+    apply_protected_acl_by_handle(
+        path,
+        &service_runtime_dacl_sddl(),
+        None,
+        service_runtime_acl_policy(),
+        target,
+    )
+    .map_err(|e| HostError::Acl(format!("apply protected DACL on {}: {e}", path.display())))
 }
 
-fn final_path_for_handle(handle: HANDLE) -> Result<String, PathBoundaryError> {
-    unsafe {
-        let mut buf = vec![0u16; 1024];
-        let len = GetFinalPathNameByHandleW(
-            handle,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
-        );
-        if len == 0 || (len as usize) >= buf.len() {
-            return Err(PathBoundaryError::Io {
-                operation: "GetFinalPathNameByHandleW",
-                code: GetLastError(),
-            });
-        }
-        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
-        Ok(resolved
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&resolved)
-            .to_string())
-    }
+fn normalized_lower(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
-fn open_pinned_directory(path: &Path) -> Result<PinnedHandle, PathBoundaryError> {
-    let wide = wide_null(&path.to_string_lossy());
-    unsafe {
-        let raw = CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES | READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            ptr::null_mut(),
-        );
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            let code = GetLastError();
-            return Err(
-                if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
-                    PathBoundaryError::NotFound(path.to_path_buf())
-                } else {
-                    PathBoundaryError::Io {
-                        operation: "CreateFileW(dir)",
-                        code,
-                    }
-                },
-            );
-        }
-        let guard = PinnedHandle(raw);
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(guard.0, &mut info) == 0 {
-            return Err(PathBoundaryError::Io {
-                operation: "GetFileInformationByHandle",
-                code: GetLastError(),
-            });
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(PathBoundaryError::ReparsePoint(path.to_path_buf()));
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(PathBoundaryError::Io {
-                operation: "pinned directory object type",
-                code: 267,
-            });
-        }
-        let resolved = final_path_for_handle(guard.0)?;
-        if resolved.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(&resolved), path) {
-            return Err(PathBoundaryError::CanonicalPathMismatch {
-                expected: path.to_path_buf(),
-                resolved,
-            });
-        }
-        Ok(guard)
-    }
+fn is_under_or_equal(path: &Path, root: &Path) -> bool {
+    let p = normalized_lower(path);
+    let r = normalized_lower(root);
+    p == r
+        || p.strip_prefix(&r)
+            .is_some_and(|rest| rest.starts_with('\\') && !r.is_empty())
 }
 
-const BUILTIN_USERS_SID: &str = "S-1-5-32-545";
-const ACE_FLAG_INHERIT_ONLY: u8 = 8;
+/// Creates `target` (including missing ancestors) one directory level at a time with pinned-handle
+/// reparse and canonical-path checks on every ancestor BEFORE any child directory is created. Never
+/// calls `create_dir_all` before reparse validation. In ACL mode (`enforce_acl`) every service data
+/// directory from `ProgramData\gpui-proxy` through `target` receives `service_runtime_dacl_sddl` via
+/// a pinned handle and the full chain is verified with `ProtectedRootKind::ProgramData`.
+pub(crate) fn ensure_service_dir_tree(target: &Path, enforce_acl: bool) -> Result<(), HostError> {
+    validate_absolute_disk_path(target)
+        .map_err(|e| map_path_err(target, "target is not a safe absolute disk path", e))?;
 
-fn evaluate_service_os_ancestor_acl(snapshot: &AclSnapshot) -> Result<(), AclViolation> {
-    if evaluate_os_ancestor_acl(snapshot).is_ok() {
-        return Ok(());
-    }
-    // Stock C:\ProgramData grants BUILTIN\Users FILE_WRITE_DATA (0x2) to create new entries in
-    // ProgramData root; that cannot replace an existing child whose own DACL/owner are pinned and
-    // strict-verified. Still reject non-trusted owners, NULL DACLs, delete-child, DELETE and ACL rights.
-    match snapshot.owner_sid.as_deref() {
-        Some(owner) if is_trusted_os_root_owner(owner) => {}
-        Some(owner) => {
-            return Err(AclViolation::UntrustedOwner {
-                owner_sid: owner.to_string(),
-            });
-        }
-        None => return Err(AclViolation::OwnerMissing),
-    }
-    if !snapshot.dacl_present {
-        return Err(AclViolation::DaclMissingOrNull);
-    }
-    for ace in &snapshot.entries {
-        if ace.is_deny() || ace.access_mask & ANCESTOR_UNSAFE_MASK == 0 {
-            continue;
-        }
-        if !matches!(ace.ace_type, 0 | 4 | 5 | 9 | 11) || ace.ace_flags & ACE_FLAG_INHERIT_ONLY != 0
-        {
-            continue;
-        }
-        if ace.ace_type != 0 {
-            return Err(AclViolation::UnsupportedAllowAce {
-                ace_type: ace.ace_type,
-                access_mask: ace.access_mask,
-            });
-        }
-        if ace.sid.eq_ignore_ascii_case(CREATOR_OWNER_SID) || is_trusted_os_root_owner(&ace.sid) {
-            continue;
-        }
-        if ace.sid.eq_ignore_ascii_case(BUILTIN_USERS_SID)
-            && ace.access_mask & (ANCESTOR_UNSAFE_MASK & !FILE_WRITE_DATA) == 0
-        {
-            continue;
-        }
-        return Err(AclViolation::UntrustedWriteAce {
-            sid: ace.sid.clone(),
-            access_mask: ace.access_mask,
-        });
-    }
-    Ok(())
-}
-
-fn verify_pinned_dir_acl(
-    handle: &PinnedHandle,
-    strict: bool,
-    enforce_acl: bool,
-) -> Result<(), PathBoundaryError> {
-    if !enforce_acl {
-        return Ok(());
-    }
-    let snapshot = unsafe { read_file_handle_acl(handle.0) }.map_err(PathBoundaryError::Acl)?;
-    if strict {
-        evaluate_protected_acl(
-            &snapshot,
-            service_runtime_acl_policy(),
-            AclTarget::Directory,
-        )?;
-    } else {
-        evaluate_service_os_ancestor_acl(&snapshot)?;
-    }
-    Ok(())
-}
-
-fn ensure_tree_dir(target: &Path, root: &Path, enforce_acl: bool) -> Result<(), HostError> {
-    if !target.is_absolute() || validate_absolute_disk_path(target).is_err() {
-        if enforce_acl {
+    let program_data_root = if enforce_acl {
+        let sp = ServicePaths::discover()
+            .map_err(|e| map_path_err(target, "discover ProgramData root failed", e))?;
+        if !is_under_or_equal(target, &sp.program_data_root) {
             return Err(HostError::ProtectedPath {
                 path: target.to_path_buf(),
-                detail: "protected directory target is not a valid absolute disk path".to_string(),
+                detail: format!(
+                    "strict protected runtime directory must be under ProgramData root {}",
+                    sp.program_data_root.display()
+                ),
             });
         }
-        std::fs::create_dir_all(target).map_err(|e| HostError::ProtectedPath {
-            path: target.to_path_buf(),
-            detail: format!("create directory: {e}"),
-        })?;
-        return Ok(());
-    }
-    let chain = ancestor_paths_through(target).map_err(|e| HostError::ProtectedPath {
-        path: target.to_path_buf(),
-        detail: format!("ancestor chain build failed: {e}"),
-    })?;
-    let mut pinned: Vec<PinnedHandle> = Vec::new();
+        Some(sp.program_data_root)
+    } else {
+        None
+    };
+
+    let data_root = program_data_root.as_ref().map(|pd| pd.join("gpui-proxy"));
+    let chain = ancestor_paths_through(target)
+        .map_err(|e| map_path_err(target, "ancestor chain enumeration failed", e))?;
+
+    let mut pinned_ancestors = Vec::new();
     for anc in &chain {
-        let is_strict = anc.starts_with(root);
-        match open_pinned_directory(anc) {
-            Ok(handle) => {
-                verify_pinned_dir_acl(&handle, is_strict, enforce_acl).map_err(|e| {
-                    HostError::ProtectedPath {
-                        path: anc.clone(),
-                        detail: format!("pre-create directory ACL/reparse validation failed: {e}"),
-                    }
-                })?;
-                pinned.push(handle);
+        match open_pinned_directory(anc, 0) {
+            Ok(pinned) => {
+                if let (Some(_), Some(data_root)) = (&program_data_root, &data_root)
+                    && is_under_or_equal(anc, data_root)
+                {
+                    apply_runtime_acl(anc, AclTarget::Directory).map_err(|e| {
+                        HostError::ProtectedPath {
+                            path: anc.clone(),
+                            detail: format!("apply pinned directory DACL: {e}"),
+                        }
+                    })?;
+                    // Re-open pinned handle so final handle checks below observe updated DACL.
+                    drop(pinned);
+                    let reopened = open_pinned_directory(anc, 0)
+                        .map_err(|e| map_path_err(anc, "reopen after ACL failed", e))?;
+                    pinned_ancestors.push(reopened);
+                    continue;
+                }
+                pinned_ancestors.push(pinned);
             }
             Err(PathBoundaryError::NotFound(_)) => {
-                match std::fs::create_dir(anc) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => {
-                        return Err(HostError::ProtectedPath {
-                            path: anc.clone(),
-                            detail: format!("create single-level directory: {e}"),
-                        });
-                    }
-                }
-                if enforce_acl {
-                    apply_runtime_dacl(anc)?;
-                }
-                let handle = open_pinned_directory(anc).map_err(|e| HostError::ProtectedPath {
+                // Parent chain entries are visited root-first and already pinned above.
+                std::fs::create_dir(anc).map_err(|e| HostError::ProtectedPath {
                     path: anc.clone(),
-                    detail: format!("open newly created directory: {e}"),
+                    detail: format!("create single-level directory failed: {e}"),
                 })?;
-                verify_pinned_dir_acl(&handle, true, enforce_acl).map_err(|e| {
-                    HostError::ProtectedPath {
-                        path: anc.clone(),
-                        detail: format!("post-create directory ACL/reparse validation failed: {e}"),
-                    }
-                })?;
-                pinned.push(handle);
+                if enforce_acl
+                    && data_root
+                        .as_ref()
+                        .is_some_and(|dr| is_under_or_equal(anc, dr))
+                {
+                    apply_runtime_acl(anc, AclTarget::Directory)?;
+                }
+                let pinned = open_pinned_directory(anc, 0)
+                    .map_err(|e| map_path_err(anc, "open newly created directory failed", e))?;
+                pinned_ancestors.push(pinned);
             }
             Err(e) => {
-                return Err(HostError::ProtectedPath {
-                    path: anc.clone(),
-                    detail: format!("open ancestor directory for validation: {e}"),
-                });
+                return Err(map_path_err(
+                    anc,
+                    "pre-create pinned ancestor validation failed",
+                    e,
+                ));
             }
         }
+    }
+    drop(pinned_ancestors);
+
+    if let Some(pd_root) = program_data_root {
+        validate_ancestor_chain_by_handle(
+            target,
+            &pd_root,
+            ProtectedRootKind::ProgramData,
+            service_runtime_acl_policy(),
+        )
+        .map_err(|e| {
+            map_path_err(
+                target,
+                "pinned ProgramData ancestor chain validation failed",
+                e,
+            )
+        })?;
     }
     Ok(())
 }
@@ -351,97 +238,28 @@ fn read_settings_protected(path: &Path) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "settings path has no parent directory".to_string())?;
     validate_absolute_disk_path(parent).map_err(|e| format!("invalid parent path: {e}"))?;
     verify_no_reparse_points(parent).map_err(|e| format!("settings parent reparse check: {e}"))?;
-
-    let chain = ancestor_paths_through(parent).map_err(|e| e.to_string())?;
-    let mut pinned_dirs: Vec<PinnedHandle> = Vec::new();
-    let last_idx = chain.len().saturating_sub(1);
-    for (idx, dir) in chain.iter().enumerate() {
-        let handle =
-            open_pinned_directory(dir).map_err(|e| format!("pin ancestor {dir:?}: {e}"))?;
-        let snapshot = unsafe { read_file_handle_acl(handle.0) }.map_err(|e| e.to_string())?;
-        if idx == last_idx {
-            evaluate_protected_acl(
-                &snapshot,
-                service_runtime_acl_policy(),
-                AclTarget::Directory,
-            )
+    if let Ok(sp) = ServicePaths::discover()
+        && is_under_or_equal(parent, &sp.program_data_root)
+    {
+        validate_ancestor_chain_by_handle(
+            parent,
+            &sp.program_data_root,
+            ProtectedRootKind::ProgramData,
+            service_runtime_acl_policy(),
+        )
+        .map_err(|e| format!("settings parent ancestor chain rejected: {e}"))?;
+    } else {
+        validate_protected_directory_acl(parent, service_runtime_acl_policy())
             .map_err(|e| format!("settings parent directory ACL rejected: {e}"))?;
-        } else {
-            evaluate_service_os_ancestor_acl(&snapshot)
-                .map_err(|e| format!("settings ancestor {dir:?} ACL rejected: {e}"))?;
-        }
-        pinned_dirs.push(handle);
     }
 
-    let wide = wide_null(&path.to_string_lossy());
-    unsafe {
-        let raw = CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
-            ptr::null_mut(),
-        );
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "CreateFileW(settings) failed with OS error {}",
-                GetLastError()
-            ));
-        }
-        let file_handle = PinnedHandle(raw);
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(file_handle.0, &mut info) == 0 {
-            return Err("GetFileInformationByHandle failed".to_string());
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("settings.json is a reparse point".to_string());
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            return Err("settings.json is a directory".to_string());
-        }
-        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-        if size == 0 || size > MAX_SETTINGS_FILE_BYTES {
-            return Err(format!("settings.json size {size} outside allowed bounds"));
-        }
-        let resolved = final_path_for_handle(file_handle.0).map_err(|e| e.to_string())?;
-        if resolved.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(&resolved), path) {
-            return Err(format!(
-                "settings.json final path mismatch: resolved {resolved}"
-            ));
-        }
-        let snapshot = read_file_handle_acl(file_handle.0).map_err(|e| e.to_string())?;
-        evaluate_protected_acl(&snapshot, service_runtime_acl_policy(), AclTarget::File)
-            .map_err(|e| format!("settings.json file ACL rejected: {e}"))?;
-
-        let mut bytes = Vec::with_capacity(size as usize);
-        let mut chunk = [0u8; 8192];
-        loop {
-            if bytes.len() as u64 >= MAX_SETTINGS_FILE_BYTES {
-                return Err("settings.json exceeded maximum size during read".to_string());
-            }
-            let mut read = 0u32;
-            let ok = ReadFile(
-                file_handle.0,
-                chunk.as_mut_ptr(),
-                chunk.len() as u32,
-                &mut read,
-                ptr::null_mut(),
-            );
-            if ok == 0 {
-                return Err(format!("ReadFile(settings) failed: {}", GetLastError()));
-            }
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..read as usize]);
-        }
-        if bytes.len() as u64 != size {
-            return Err("settings.json size changed while reading pinned handle".to_string());
-        }
-        Ok(bytes)
+    let bytes =
+        read_verified_protected_file(path, service_runtime_acl_policy(), MAX_SETTINGS_FILE_BYTES)
+            .map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err("settings.json is empty".to_string());
     }
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,23 +269,30 @@ pub struct HostPaths {
     pub providers_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub core_home_dir: PathBuf,
+    pub control_dir: PathBuf,
     pub settings_file: PathBuf,
     pub secret_file: PathBuf,
     pub service_state_file: PathBuf,
+    pub legacy_secret_file: PathBuf,
+    pub legacy_service_state_file: PathBuf,
 }
 
 impl HostPaths {
     pub fn from_data_dir(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let runtime_dir = root.join("runtime");
+        let control_dir = root.join("control");
         Self {
-            secret_file: runtime_dir.join("secret"),
-            service_state_file: runtime_dir.join("service-state.json"),
+            secret_file: control_dir.join("secret"),
+            service_state_file: control_dir.join("service-state.json"),
+            legacy_secret_file: runtime_dir.join("secret"),
+            legacy_service_state_file: runtime_dir.join("service-state.json"),
+            control_dir,
             providers_dir: root.join("providers"),
             logs_dir: root.join("logs"),
             // Isolated mihomo -d home subdirectory so relative cache/geo writes never
-            // share the root containing settings.json and runtime/secret. runtime/ and
-            // providers/ remain reachable via the SAFE_PATHS set by core spawn.
+            // share the root containing settings.json, control/secret or runtime/state.json.
+            // Only providers/, runtime/generations and runtime/launch are in SAFE_PATHS.
             core_home_dir: root.join("core-home"),
             settings_file: root.join(SERVICE_CONFIG_FILE_NAME),
             root,
@@ -482,6 +307,7 @@ impl HostPaths {
     pub fn prepare(&self, enforce_acl: bool) -> Result<(), HostError> {
         let mut dirs: Vec<&PathBuf> = vec![
             &self.root,
+            &self.control_dir,
             &self.runtime_dir,
             &self.providers_dir,
             &self.logs_dir,
@@ -490,27 +316,10 @@ impl HostPaths {
         dirs.sort();
         dirs.dedup();
         for dir in dirs {
-            ensure_tree_dir(dir, &self.root, enforce_acl)?;
-            if enforce_acl {
-                verify_no_reparse_points(dir).map_err(|e| HostError::ProtectedPath {
-                    path: dir.clone(),
-                    detail: format!("reparse check: {e}"),
-                })?;
-                validate_protected_directory_acl(dir, service_runtime_acl_policy())
-                    .map_err(|e| HostError::Acl(format!("dir {} ACL: {e}", dir.display())))?;
-            }
+            ensure_service_dir_tree(dir, enforce_acl)?;
         }
         Ok(())
     }
-}
-
-fn apply_runtime_dacl(path: &Path) -> Result<(), HostError> {
-    apply_protected_dacl(
-        path,
-        windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT,
-        &service_runtime_dacl_sddl(),
-    )
-    .map_err(|e| HostError::Acl(format!("apply protected DACL on {}: {e}", path.display())))
 }
 
 #[derive(Debug, Clone)]
@@ -538,6 +347,7 @@ pub struct HostOptions {
     pub max_restarts_per_minute: usize,
     pub log_max_file_bytes: u64,
     pub log_max_backups: usize,
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     pub fault_hooks: Arc<ServiceFaultHooks>,
 }
 
@@ -576,6 +386,7 @@ impl HostOptions {
             max_restarts_per_minute: 5,
             log_max_file_bytes: core_manager::logs::DEFAULT_CORE_LOG_MAX_BYTES,
             log_max_backups: core_manager::logs::DEFAULT_CORE_LOG_BACKUPS,
+            #[cfg(any(test, debug_assertions, feature = "test-faults"))]
             fault_hooks: ServiceFaultHooks::shared(),
         })
     }
@@ -616,13 +427,25 @@ impl HostOptions {
             max_restarts_per_minute: 5,
             log_max_file_bytes: core_manager::logs::DEFAULT_CORE_LOG_MAX_BYTES,
             log_max_backups: core_manager::logs::DEFAULT_CORE_LOG_BACKUPS,
+            #[cfg(any(test, debug_assertions, feature = "test-faults"))]
             fault_hooks: ServiceFaultHooks::shared(),
         }
     }
 
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     pub fn with_fault_hooks(mut self, hooks: Arc<ServiceFaultHooks>) -> Self {
         self.fault_hooks = hooks;
         self
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
+    pub(crate) fn shared_fault_hooks(&self) -> Arc<ServiceFaultHooks> {
+        self.fault_hooks.clone()
+    }
+
+    #[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
+    pub(crate) fn shared_fault_hooks(&self) -> Arc<ServiceFaultHooks> {
+        ServiceFaultHooks::shared()
     }
 
     pub fn with_force_tun(mut self, force_tun: bool) -> Self {
@@ -666,9 +489,18 @@ impl HostOptions {
                 "max_streams must be in 1..=4096".to_string(),
             ));
         }
-        if self.paths.root != self.paths.runtime_dir.parent().unwrap_or(Path::new("")) {
+        if self.paths.runtime_dir.parent() != Some(self.paths.root.as_path()) {
             return Err(HostError::InvalidConfig(
                 "runtime_dir must be directly under data root".to_string(),
+            ));
+        }
+        if self.paths.control_dir.parent() != Some(self.paths.root.as_path())
+            || self.paths.secret_file.parent() != Some(self.paths.control_dir.as_path())
+            || self.paths.service_state_file.parent() != Some(self.paths.control_dir.as_path())
+        {
+            return Err(HostError::InvalidConfig(
+                "control_dir must be directly under data root and hold secret/service-state.json"
+                    .to_string(),
             ));
         }
         if self.paths.core_home_dir.parent() != Some(self.paths.root.as_path()) {
@@ -689,50 +521,7 @@ impl HostOptions {
     }
 
     pub fn verify_core_boundary(&self) -> Result<(), HostError> {
-        if !self.core_exe.exists() {
-            return Err(HostError::CoreBoundary(format!(
-                "core executable not found: {}",
-                self.core_exe.display()
-            )));
-        }
-        if !self.enforce_binary_boundary {
-            return Ok(());
-        }
-        verify_no_reparse_points(&self.core_exe)
-            .map_err(|e| HostError::CoreBoundary(format!("core reparse check: {e}")))?;
-        if gpui_proxy_platform::privilege::is_user_writable_location(&self.core_exe) {
-            return Err(HostError::CoreBoundary(
-                "core executable is in a user-writable location".to_string(),
-            ));
-        }
-        if self.enforce_protected_acl {
-            let snapshot = gpui_proxy_platform::privilege::read_path_acl(&self.core_exe)
-                .map_err(|e| HostError::CoreBoundary(format!("core ACL read: {e}")))?;
-            gpui_proxy_platform::privilege::evaluate_protected_acl(
-                &snapshot,
-                service_runtime_acl_policy(),
-                gpui_proxy_platform::privilege::AclTarget::File,
-            )
-            .map_err(|e| HostError::CoreBoundary(format!("core ACL policy: {e}")))?;
-            if let Some(hash) = self.expected_core_sha256.as_deref()
-                && let Ok(sp) = ServicePaths::discover()
-                && gpui_proxy_platform::privilege::paths_lexically_equal(
-                    &self.core_exe,
-                    &sp.core_exe,
-                )
-            {
-                gpui_proxy_platform::privilege::validate_service_binary(
-                    &sp,
-                    gpui_proxy_platform::privilege::ServiceBinaryKind::CoreExecutable,
-                    &self.core_exe,
-                    hash,
-                )
-                .map_err(|e| {
-                    HostError::CoreBoundary(format!("pinned core binary validation: {e}"))
-                })?;
-            }
-        }
-        self.verify_core_hash()
+        self.verify_runtime_core_boundary()
     }
 
     pub fn verify_core_hash(&self) -> Result<(), HostError> {
@@ -758,6 +547,12 @@ mod tests {
         assert_eq!(paths.core_home_dir.parent(), Some(paths.root.as_path()));
         assert_eq!(paths.core_home_dir.file_name().unwrap(), "core-home");
         assert_eq!(paths.providers_dir, paths.root.join("providers"));
+        assert_eq!(paths.control_dir, paths.root.join("control"));
+        assert_eq!(paths.secret_file, paths.control_dir.join("secret"));
+        assert_eq!(
+            paths.service_state_file,
+            paths.control_dir.join("service-state.json")
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let mut opts = HostOptions::for_testing(
@@ -834,29 +629,80 @@ mod tests {
         paths.prepare(false).unwrap();
         assert!(paths.runtime_dir.is_dir());
         assert!(paths.core_home_dir.is_dir());
+        assert!(paths.control_dir.is_dir());
         assert_ne!(paths.core_home_dir, paths.root);
     }
 
     #[test]
-    fn stock_programdata_ancestor_acl_accepted_but_delete_child_rejected() {
+    fn programdata_chain_policy_allows_stock_root_and_rejects_users_write_child() {
+        use gpui_proxy_platform::privilege::{
+            AceEntry, AclSnapshot, ProtectedRootKind, SYSTEM_SID, TRUSTED_INSTALLER_SID,
+            evaluate_ancestor_chain_with_policy, evaluate_program_data_root_acl,
+        };
         let bu = "S-1-5-32-545";
-        let mut snap = AclSnapshot {
-            owner_sid: Some(gpui_proxy_platform::privilege::TRUSTED_INSTALLER_SID.to_string()),
+        let mut root_snap = AclSnapshot {
+            owner_sid: Some(TRUSTED_INSTALLER_SID.to_string()),
             dacl_present: true,
-            dacl_protected: true,
+            dacl_protected: false,
             dacl_defaulted: false,
             entries: vec![
-                gpui_proxy_platform::privilege::AceEntry::allowed("S-1-5-18", 0x1f01ff),
-                gpui_proxy_platform::privilege::AceEntry::allowed("S-1-5-32-544", 0x1f01ff),
-                gpui_proxy_platform::privilege::AceEntry::allowed(bu, 0x0000_0116),
+                AceEntry::allowed("S-1-5-18", 0x1f01ff),
+                AceEntry::allowed("S-1-5-32-544", 0x1f01ff),
+                AceEntry::allowed(bu, 0x0000_0116),
             ],
         };
-        assert!(evaluate_service_os_ancestor_acl(&snap).is_ok());
-        snap.entries
-            .push(gpui_proxy_platform::privilege::AceEntry::allowed(
-                bu,
-                0x0001_0000 | 64,
-            ));
-        assert!(evaluate_service_os_ancestor_acl(&snap).is_err());
+        assert!(evaluate_program_data_root_acl(&root_snap).is_ok());
+        root_snap
+            .entries
+            .push(AceEntry::allowed(bu, 0x0001_0000 | 64));
+        assert!(evaluate_program_data_root_acl(&root_snap).is_err());
+
+        let pd = PathBuf::from(r"C:\ProgramData");
+        let app = PathBuf::from(r"C:\ProgramData\gpui-proxy");
+        let chain = vec![
+            (
+                PathBuf::from(r"C:\"),
+                AclSnapshot {
+                    owner_sid: Some(SYSTEM_SID.to_string()),
+                    dacl_present: true,
+                    dacl_protected: false,
+                    dacl_defaulted: false,
+                    entries: vec![AceEntry::allowed(SYSTEM_SID, 0x1f01ff)],
+                },
+            ),
+            (
+                pd.clone(),
+                AclSnapshot {
+                    owner_sid: Some(SYSTEM_SID.to_string()),
+                    dacl_present: true,
+                    dacl_protected: false,
+                    dacl_defaulted: false,
+                    entries: vec![AceEntry::allowed(bu, 0x116)],
+                },
+            ),
+            (
+                app,
+                AclSnapshot {
+                    owner_sid: Some(SYSTEM_SID.to_string()),
+                    dacl_present: true,
+                    dacl_protected: true,
+                    dacl_defaulted: false,
+                    entries: vec![
+                        AceEntry::allowed(SYSTEM_SID, 0x1f01ff),
+                        AceEntry::allowed(bu, 0x120089 | 0x2),
+                    ],
+                },
+            ),
+        ];
+        assert!(
+            evaluate_ancestor_chain_with_policy(
+                &chain,
+                &pd,
+                ProtectedRootKind::ProgramData,
+                service_runtime_acl_policy(),
+            )
+            .is_err(),
+            "Users write ACE on ProgramData\\gpui-proxy must fail closed"
+        );
     }
 }

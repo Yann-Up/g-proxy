@@ -63,6 +63,7 @@ impl MockScm {
 
 fn make_ctx<'a>(paths: ServicePaths, scm: &'a MockScm, exe_dir: PathBuf) -> SetupContext<'a> {
     let shared = scm.inner.clone();
+    let shared_bp = scm.inner.clone();
     SetupContext {
         update_start_type: Some(Arc::new(move |st| {
             let mut s = shared.lock().unwrap();
@@ -70,6 +71,11 @@ fn make_ctx<'a>(paths: ServicePaths, scm: &'a MockScm, exe_dir: PathBuf) -> Setu
                 return Err(5);
             }
             s.start_type = st;
+            Ok(())
+        })),
+        update_binary_path: Some(Arc::new(move |bp: &str| {
+            let mut s = shared_bp.lock().unwrap();
+            s.binary_path = bp.to_string();
             Ok(())
         })),
         ..SetupContext::for_test(paths, scm, exe_dir)
@@ -1211,4 +1217,218 @@ fn authorized_sid_resolution_precedence_and_source_aware_fallback_rules() {
         .is_err(),
         "extra-subauthority current token SID is rejected"
     );
+}
+
+#[test]
+fn result_path_rejects_reparse_and_protected_roots_without_writes() {
+    use service_host::setup::{
+        SetupReport, emit_report, validate_result_path, write_result_json_pinned,
+    };
+
+    let fx = Fixture::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = ServicePaths::discover().unwrap();
+
+    let protected_targets = vec![
+        sp.program_files_root.join("wp05-result-test.json"),
+        sp.program_data_root
+            .join("gpui-proxy")
+            .join("wp05-result.json"),
+        sp.program_data_root
+            .join("gpui-proxy")
+            .join("service")
+            .join("result.json"),
+        sp.program_data_root
+            .parent()
+            .unwrap()
+            .join("Windows")
+            .join("wp05-result.json"),
+        PathBuf::from(r"C:\Windows\System32\wp05-result.json"),
+    ];
+
+    for target in protected_targets {
+        assert!(
+            validate_result_path(&target).is_err(),
+            "must reject protected result path {}",
+            target.display()
+        );
+        assert!(
+            !target.exists(),
+            "protected target must not exist after rejection"
+        );
+    }
+
+    // Also verify run_setup rejects a protected result path before touching SCM or binaries.
+    let protected_rp = sp.program_files_root.join("wp05-protected-out.json");
+    let mut opts = fx.opts(SetupAction::Install);
+    opts.result_path = Some(protected_rp.clone());
+    let scm = MockScm::new();
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let rep = run_setup(&opts, &ctx);
+    assert_eq!(rep.exit_code, EXIT_INVALID_ARGS);
+    assert!(!protected_rp.exists());
+    assert!(!scm.inner.lock().unwrap().exists);
+
+    // Relative / traversal result paths rejected at argument parse and write helper level.
+    assert!(validate_result_path(PathBuf::from("relative-result.json").as_path()).is_err());
+    assert!(
+        write_result_json_pinned(&tmp.path().join("sub").join(r"..\evil.json"), b"{}").is_err()
+    );
+    assert!(!tmp.path().join("sub").exists());
+
+    // Directory junction ancestor: --result-path must be rejected with zero writes through the link.
+    let real_dir = tmp.path().join("real-parent");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let junction = tmp.path().join("junction-parent");
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&real_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run mklink /J");
+    assert!(out.success());
+
+    let via_junction = junction.join("result.json");
+    assert!(validate_result_path(&via_junction).is_err());
+    assert!(write_result_json_pinned(&via_junction, b"{\"x\":1}").is_err());
+    assert!(!real_dir.join("result.json").exists());
+
+    // emit_report (called by CLI after run_setup) independently refuses unsafe result paths.
+    let rep = SetupReport {
+        exit_code: EXIT_OK,
+        value: serde_json::json!({"status": "succeeded"}),
+    };
+    emit_report(&rep, Some(&via_junction));
+    assert!(!real_dir.join("result.json").exists());
+    assert!(fs::read_dir(&real_dir).unwrap().next().is_none());
+
+    // run_setup with reparse-ancestor result_path returns EXIT_INVALID_ARGS and never touches target dir.
+    let mut opts2 = fx.opts(SetupAction::Install);
+    opts2.result_path = Some(via_junction.clone());
+    let rep2 = run_setup(&opts2, &ctx);
+    assert_eq!(rep2.exit_code, EXIT_INVALID_ARGS);
+    assert!(fs::read_dir(&real_dir).unwrap().next().is_none());
+
+    // Safe temp result path still writes and is readable JSON.
+    let safe_path = tmp.path().join("safe-result.json");
+    assert!(validate_result_path(&safe_path).is_ok());
+    write_result_json_pinned(&safe_path, br#"{"ok":true}"#).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&safe_path).unwrap())
+            .unwrap()["ok"],
+        serde_json::json!(true)
+    );
+}
+
+#[test]
+fn unquoted_scm_path_repaired_by_repair_and_upgrade() {
+    for action in [SetupAction::Repair, SetupAction::Upgrade] {
+        let fx = Fixture::new();
+        let scm = MockScm::new();
+        seed_old_target_and_scm(&fx, &scm, false);
+        let unquoted = fx.paths.service_exe.to_string_lossy().to_string();
+        scm.inner.lock().unwrap().binary_path = unquoted.clone();
+
+        let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+        let rep = run_setup(&fx.opts(action), &ctx);
+        assert_eq!(
+            rep.exit_code,
+            EXIT_OK,
+            "action {action:?}: {}",
+            rep.json_compact()
+        );
+        let s = scm.inner.lock().unwrap();
+        let expected_quoted = format!("\"{}\"", fx.paths.service_exe.display());
+        assert_eq!(s.binary_path, expected_quoted);
+        assert_eq!(
+            s.binary_path,
+            rep.get_str("binaryPath").unwrap().to_string()
+        );
+    }
+
+    // Repair with a foreign unquoted path must still refuse as foreign SCM registration.
+    let fx = Fixture::new();
+    let scm = MockScm::new();
+    seed_old_target_and_scm(&fx, &scm, false);
+    scm.inner.lock().unwrap().binary_path = r"C:\evil\unquoted-service.exe".to_string();
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let rep = run_setup(&fx.opts(SetupAction::Repair), &ctx);
+    assert_eq!(rep.exit_code, EXIT_FOREIGN_SCM);
+    assert_eq!(
+        scm.inner.lock().unwrap().binary_path,
+        r"C:\evil\unquoted-service.exe"
+    );
+}
+
+#[test]
+fn remove_service_data_clears_all_listed_dirs_and_settings() {
+    let fx = Fixture::new();
+    let scm = MockScm::new();
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    assert_eq!(
+        run_setup(&fx.opts(SetupAction::Install), &ctx).exit_code,
+        EXIT_OK
+    );
+
+    let core_home = fx.paths.data_dir.join("core-home");
+    let control = fx.paths.data_dir.join("control");
+    for dir in [
+        &fx.paths.runtime_dir,
+        &fx.paths.providers_dir,
+        &core_home,
+        &fx.paths.logs_dir,
+        &control,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("marker.bin"), b"service data").unwrap();
+    }
+    assert!(fx.paths.settings_file.exists());
+
+    let mut opts = fx.opts(SetupAction::Uninstall);
+    opts.remove_service_data = true;
+    let rep = run_setup(&opts, &ctx);
+    assert_eq!(rep.exit_code, EXIT_OK, "{}", rep.json_compact());
+    assert_eq!(rep.value["serviceDataPreserved"], serde_json::json!(false));
+    for dir in [
+        &fx.paths.runtime_dir,
+        &fx.paths.providers_dir,
+        &core_home,
+        &fx.paths.logs_dir,
+        &control,
+    ] {
+        assert!(!dir.exists(), "dir should be removed: {}", dir.display());
+    }
+    assert!(!fx.paths.settings_file.exists());
+    assert!(!scm.inner.lock().unwrap().exists);
+}
+
+#[test]
+fn leftover_commit_and_restore_temp_files_cleaned_on_setup() {
+    let fx = Fixture::new();
+    let scm = MockScm::new();
+    seed_old_target_and_scm(&fx, &scm, false);
+    fs::write(
+        fx.paths.install_dir.join(".commit-deadbeef.tmp"),
+        b"stale commit temp",
+    )
+    .unwrap();
+    fs::write(
+        fx.paths.install_dir.join(".restore-deadbeef.tmp"),
+        b"stale restore temp",
+    )
+    .unwrap();
+
+    let ctx = make_ctx(fx.paths.clone(), &scm, fx.exe_dir.clone());
+    let rep = run_setup(&fx.opts(SetupAction::Repair), &ctx);
+    assert_eq!(rep.exit_code, EXIT_OK);
+    let leftovers: Vec<String> = fs::read_dir(&fx.paths.install_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(".commit-") || n.starts_with(".restore-"))
+        .collect();
+    assert!(leftovers.is_empty(), "stale temp files left: {leftovers:?}");
 }

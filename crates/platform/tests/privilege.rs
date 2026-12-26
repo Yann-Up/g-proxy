@@ -2034,3 +2034,173 @@ fn apply_protected_acl_precheck_rejects_invalid_inputs_without_any_modification(
         }
     }
 }
+
+#[test]
+fn unknown_ace_type_99_fails_closed_across_acl_policies() {
+    use gpui_proxy_platform::privilege::evaluate_program_data_root_acl;
+
+    let unknown_ace = AceEntry {
+        sid: SYSTEM_SID.to_string(),
+        access_mask: 0, // even zero-mask or read-only unknown ACE types must fail closed
+        ace_type: 99,
+        ace_flags: 0,
+    };
+    let snap = clean_acl(SYSTEM_SID, vec![unknown_ace.clone()]);
+    assert_eq!(
+        evaluate_protected_acl(&snap, ProtectedAclPolicy::default(), AclTarget::File),
+        Err(AclViolation::UnknownAceType { ace_type: 99 })
+    );
+    assert_eq!(
+        evaluate_protected_acl(&snap, ProtectedAclPolicy::default(), AclTarget::Directory),
+        Err(AclViolation::UnknownAceType { ace_type: 99 })
+    );
+
+    let mut os_root = snap.clone();
+    os_root.owner_sid = Some(TRUSTED_INSTALLER_SID.to_string());
+    os_root.dacl_protected = false;
+    assert_eq!(
+        evaluate_os_ancestor_acl(&os_root),
+        Err(AclViolation::UnknownAceType { ace_type: 99 })
+    );
+    assert_eq!(
+        evaluate_program_data_root_acl(&os_root),
+        Err(AclViolation::UnknownAceType { ace_type: 99 })
+    );
+
+    // Explicitly whitelisted SACL/audit/mandatory-label ACE types 2|3|7|8|13..=19 are skipped safely.
+    let audit_types = [2u8, 3, 7, 8, 13, 14, 15, 16, 17, 18, 19];
+    for t in audit_types {
+        let audit_entry = AceEntry {
+            sid: "<audit-ace>".to_string(),
+            access_mask: 0x001F_01FF,
+            ace_type: t,
+            ace_flags: 0,
+        };
+        let snap = clean_acl(SYSTEM_SID, vec![audit_entry]);
+        assert!(
+            evaluate_protected_acl(&snap, ProtectedAclPolicy::default(), AclTarget::Directory)
+                .is_ok(),
+            "whitelisted audit ACE type {t} must be skipped in DACL checks"
+        );
+    }
+}
+
+#[test]
+fn live_security_descriptor_with_mutated_ace_type_99_rejected_on_snapshot() {
+    use gpui_proxy_platform::privilege::acl::snapshot_from_security_descriptor;
+    use windows_sys::Win32::Security::{ACL, GetAce, GetSecurityDescriptorDacl};
+
+    let sddl_with_owner = format!("O:SY{}", service_runtime_dacl_sddl());
+    let sd = LocalSecurityDescriptor::from_sddl(&sddl_with_owner).unwrap();
+    unsafe {
+        let sd_bytes =
+            windows_sys::Win32::Security::GetSecurityDescriptorLength(sd.as_ptr()) as usize;
+        let mut aligned = vec![0usize; sd_bytes.div_ceil(size_of::<usize>())];
+        ptr::copy_nonoverlapping(
+            sd.as_ptr().cast::<u8>(),
+            aligned.as_mut_ptr().cast::<u8>(),
+            sd_bytes,
+        );
+        let sd_ptr = aligned.as_mut_ptr().cast::<std::ffi::c_void>();
+        let mut present = 0i32;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = 0i32;
+        assert_ne!(
+            GetSecurityDescriptorDacl(sd_ptr, &mut present, &mut dacl, &mut defaulted),
+            0
+        );
+        let mut ace_ptr: *mut std::ffi::c_void = ptr::null_mut();
+        assert_ne!(GetAce(dacl, 0, &mut ace_ptr), 0);
+        // SAFETY: ace_ptr points inside our aligned owned copy and AceType is the first byte of ACE_HEADER.
+        *(ace_ptr as *mut u8) = 99;
+
+        let snapshot = snapshot_from_security_descriptor(sd_ptr).unwrap();
+        assert_eq!(snapshot.entries[0].ace_type, 99);
+        assert_eq!(
+            evaluate_protected_acl(
+                &snapshot,
+                ProtectedAclPolicy::default(),
+                AclTarget::Directory
+            ),
+            Err(AclViolation::UnknownAceType { ace_type: 99 })
+        );
+    }
+}
+
+#[test]
+fn users_write_programdata_child_acl_fails_closed_live_and_pure() {
+    use gpui_proxy_platform::privilege::acl::apply_file_handle_dacl;
+    use gpui_proxy_platform::privilege::{
+        evaluate_ancestor_chain_with_policy, read_file_handle_acl, validate_protected_directory_acl,
+    };
+
+    // Pure chain: C:\ProgramData\gpui-proxy is strictly below ProgramData root and must reject Users write.
+    let pd = PathBuf::from(r"C:\ProgramData");
+    let app = PathBuf::from(r"C:\ProgramData\gpui-proxy");
+    let pd_root = AclSnapshot {
+        owner_sid: Some(SYSTEM_SID.to_string()),
+        dacl_present: true,
+        dacl_protected: false,
+        dacl_defaulted: false,
+        entries: vec![
+            AceEntry::allowed(SYSTEM_SID, 0x1F01FF),
+            AceEntry::allowed(ADMINISTRATORS_SID, 0x1F01FF),
+            AceEntry::allowed(USERS_SID, 0x120089),
+            AceEntry::allowed(USERS_SID, 0x116),
+        ],
+    };
+    let app_users_write = AclSnapshot {
+        owner_sid: Some(ADMINISTRATORS_SID.to_string()),
+        dacl_present: true,
+        dacl_protected: true,
+        dacl_defaulted: false,
+        entries: vec![
+            AceEntry::allowed(SYSTEM_SID, 0x1F01FF),
+            AceEntry::allowed(ADMINISTRATORS_SID, 0x1F01FF),
+            AceEntry::allowed(USERS_SID, 0x0000_0002), // FILE_WRITE_DATA on ProgramData\gpui-proxy
+        ],
+    };
+    let drive_root = AclSnapshot {
+        owner_sid: Some(SYSTEM_SID.to_string()),
+        dacl_present: true,
+        dacl_protected: false,
+        dacl_defaulted: false,
+        entries: vec![AceEntry::allowed(SYSTEM_SID, 0x1F01FF)],
+    };
+    let chain = vec![
+        (PathBuf::from(r"C:\"), drive_root),
+        (pd.clone(), pd_root),
+        (app.clone(), app_users_write),
+    ];
+    assert!(matches!(
+        evaluate_ancestor_chain_with_policy(
+            &chain,
+            &pd,
+            ProtectedRootKind::ProgramData,
+            ProtectedAclPolicy::default(),
+        ),
+        Err(PathBoundaryError::AclViolation(
+            AclViolation::UntrustedWriteAce { .. }
+        ))
+    ));
+
+    // Live pinned-handle test on an isolated temp directory (never touches real ProgramData):
+    // a directory granting Users write is rejected by strict protected ACL verification; applying
+    // service_runtime_dacl_sddl removes Users access so the pinned chain verification passes policy.
+    let temp = TempDir::new("wp05-users-write-dir");
+    let sub = temp.path.join("child");
+    std::fs::create_dir_all(&sub).unwrap();
+    let sddl_users_write = format!(
+        "D:P(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINISTRATORS_SID})(A;OICI;GW;;;{USERS_SID})"
+    );
+    {
+        let pinned = open_pinned_directory(&sub, WRITE_DAC).unwrap();
+        unsafe { apply_file_handle_dacl(pinned.handle(), &sddl_users_write) }.unwrap();
+        let snap = unsafe { read_file_handle_acl(pinned.handle()) }.unwrap();
+        assert!(
+            evaluate_protected_acl(&snap, ProtectedAclPolicy::default(), AclTarget::Directory)
+                .is_err()
+        );
+    }
+    assert!(validate_protected_directory_acl(&sub, ProtectedAclPolicy::default()).is_err());
+}

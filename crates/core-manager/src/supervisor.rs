@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -116,6 +117,45 @@ impl CoreRuntimeEvent {
     }
 }
 
+enum CounterKind {
+    StopWaitTimeouts,
+    JobAssignmentFailures,
+    StateCommitFailures,
+    PruneFailures,
+    MetadataWriteFailures,
+}
+
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
+fn fault_counter_hit(options: &SupervisorOptions, kind: CounterKind) -> bool {
+    let counter = match kind {
+        CounterKind::StopWaitTimeouts => &options.fault_hooks.next_stop_wait_timeouts,
+        CounterKind::JobAssignmentFailures => &options.fault_hooks.next_job_assignment_failures,
+        CounterKind::StateCommitFailures => &options.fault_hooks.next_state_commit_failures,
+        CounterKind::PruneFailures => &options.fault_hooks.next_prune_failures,
+        CounterKind::MetadataWriteFailures => &options.fault_hooks.next_metadata_write_failures,
+    };
+    counter
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+#[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
+fn fault_counter_hit(_options: &SupervisorOptions, _kind: CounterKind) -> bool {
+    false
+}
+
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
+fn note_spawn_attempt(options: &SupervisorOptions) {
+    options
+        .fault_hooks
+        .spawn_attempts
+        .fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
+fn note_spawn_attempt(_options: &SupervisorOptions) {}
+
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
 #[derive(Debug, Default)]
 pub struct SupervisorFaultHooks {
     pub next_stop_wait_timeouts: AtomicUsize,
@@ -125,6 +165,10 @@ pub struct SupervisorFaultHooks {
     pub spawn_attempts: AtomicUsize,
     pub next_state_commit_failures: AtomicUsize,
 }
+
+#[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
+#[derive(Debug)]
+pub struct SupervisorFaultHooks;
 
 #[derive(Clone)]
 pub struct SupervisorOptions {
@@ -143,6 +187,7 @@ pub struct SupervisorOptions {
     pub hot_reload: bool,
     pub metadata_host: CommittedMetadataHost,
     pub reconcile_local_metadata_on_init: bool,
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     pub fault_hooks: Arc<SupervisorFaultHooks>,
 }
 
@@ -187,6 +232,7 @@ impl SupervisorOptions {
             hot_reload: true,
             metadata_host: CommittedMetadataHost::Local,
             reconcile_local_metadata_on_init: true,
+            #[cfg(any(test, debug_assertions, feature = "test-faults"))]
             fault_hooks: Arc::new(SupervisorFaultHooks::default()),
         }
     }
@@ -400,6 +446,7 @@ pub struct CoreSupervisor {
     tokens: LifecycleTokens,
     logs_slot: Arc<Mutex<Option<LogBuffer>>>,
     settings_slot: Arc<RwLock<CoreSettingsSnapshot>>,
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     fault_hooks: Arc<SupervisorFaultHooks>,
     actor_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
@@ -451,6 +498,7 @@ impl CoreSupervisor {
         let logs_slot = Arc::new(Mutex::new(None));
         let settings_slot = Arc::new(RwLock::new(initial_snapshot.clone()));
 
+        #[cfg(any(test, debug_assertions, feature = "test-faults"))]
         let fault_hooks = options.fault_hooks.clone();
         let runtime_store_clone_for_handle = runtime_store.clone();
         let inner = SupervisorInner {
@@ -481,6 +529,7 @@ impl CoreSupervisor {
             tokens,
             logs_slot,
             settings_slot,
+            #[cfg(any(test, debug_assertions, feature = "test-faults"))]
             fault_hooks,
             actor_task: Arc::new(tokio::sync::Mutex::new(Some(task))),
         })
@@ -497,6 +546,7 @@ impl CoreSupervisor {
         self.events.clone()
     }
 
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     pub fn fault_hooks(&self) -> Arc<SupervisorFaultHooks> {
         self.fault_hooks.clone()
     }
@@ -1257,13 +1307,7 @@ impl SupervisorInner {
         if matches!(inst.child.try_wait(), Ok(Some(_))) {
             return kill_and_wait(inst, self.options.stop_timeout).await;
         }
-        if self
-            .options
-            .fault_hooks
-            .next_stop_wait_timeouts
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if fault_counter_hit(&self.options, CounterKind::StopWaitTimeouts) {
             return Err(SupervisorError::CleanupFailed {
                 detail: "injected stop wait timeout (test fault hook)".to_string(),
             });
@@ -2475,10 +2519,7 @@ impl SupervisorInner {
             ))
         })?;
         let pid = child.id().unwrap_or(0);
-        self.options
-            .fault_hooks
-            .spawn_attempts
-            .fetch_add(1, Ordering::SeqCst);
+        note_spawn_attempt(&self.options);
 
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -2509,13 +2550,7 @@ impl SupervisorInner {
 
         #[cfg(windows)]
         let assign_result: std::io::Result<()> = (|| {
-            if self
-                .options
-                .fault_hooks
-                .next_job_assignment_failures
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            if fault_counter_hit(&self.options, CounterKind::JobAssignmentFailures) {
                 return Err(std::io::Error::other(
                     "injected job assignment failure (test hook)",
                 ));
@@ -2710,13 +2745,7 @@ impl SupervisorInner {
         &self,
         config_generation: &str,
     ) -> Result<crate::transaction::RuntimeState, crate::error::RuntimeError> {
-        if self
-            .options
-            .fault_hooks
-            .next_state_commit_failures
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if fault_counter_hit(&self.options, CounterKind::StateCommitFailures) {
             return Err(crate::error::RuntimeError::Store(
                 crate::error::StoreError::io(
                     "write runtime state.json (injected pre-atomic-commit failure)",
@@ -2725,12 +2754,7 @@ impl SupervisorInner {
                 ),
             ));
         }
-        let inject_prune = self
-            .options
-            .fault_hooks
-            .next_prune_failures
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
+        let inject_prune = fault_counter_hit(&self.options, CounterKind::PruneFailures);
         self.runtime_store
             .commit_active_with_fault(config_generation, inject_prune)
     }
@@ -2886,13 +2910,7 @@ impl SupervisorInner {
         actual_mixed: u16,
         actual_ctrl: u16,
     ) -> Result<(), SupervisorError> {
-        if self
-            .options
-            .fault_hooks
-            .next_metadata_write_failures
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        if fault_counter_hit(&self.options, CounterKind::MetadataWriteFailures) {
             return Err(SupervisorError::Unhealthy {
                 detail: "injected metadata write failure (test fault hook)".to_string(),
             });
