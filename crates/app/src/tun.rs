@@ -8,8 +8,8 @@ use gpui_proxy_app_service::{
     RecoverableErrorSnapshot, ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot,
 };
 use gpui_proxy_platform::privilege::{
-    ElevationError, ServicePaths, is_elevation_user_cancel, is_strict_sid_string,
-    quote_windows_args, sha256_file, shell_error_description,
+    ElevationError, ServicePaths, is_elevation_user_cancel, is_strict_sid_string, sha256_file,
+    shell_error_description,
 };
 
 use crate::theme;
@@ -181,37 +181,9 @@ pub(crate) struct WindowsElevationLauncher;
 impl ElevationLauncher for WindowsElevationLauncher {
     #[cfg(windows)]
     fn run(&self, request: &ServiceElevationRequest) -> Result<u32, ElevationError> {
-        use std::{
-            mem, ptr,
-            time::{Duration, Instant},
-        };
-        use windows_sys::Win32::{
-            Foundation::{
-                CloseHandle, ERROR_CANCELLED, ERROR_TIMEOUT, GetLastError, HANDLE, WAIT_OBJECT_0,
-                WAIT_TIMEOUT,
-            },
-            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
-            UI::{
-                Shell::{
-                    SE_ERR_ACCESSDENIED, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-                    ShellExecuteExW,
-                },
-                WindowsAndMessaging::SW_SHOWNORMAL,
-            },
-        };
+        use std::time::Duration;
 
-        struct ProcessGuard(HANDLE);
-        impl Drop for ProcessGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-
-        fn wide_null(value: &str) -> Vec<u16> {
-            value.encode_utf16().chain(std::iter::once(0)).collect()
-        }
+        use gpui_proxy_platform::privilege::elevate_runas_and_wait;
 
         validate_service_installer_exe(&request.exe)?;
         if !request.exe.is_file() {
@@ -219,81 +191,14 @@ impl ElevationLauncher for WindowsElevationLauncher {
                 "service installer executable was not found beside the application",
             ));
         }
-        let exe_str = request.exe.to_str().ok_or(ElevationError::InvalidTarget(
-            "service installer path must be UTF-8",
-        ))?;
-        if exe_str.contains('\0') || exe_str.contains('"') {
-            return Err(ElevationError::InvalidTarget(
-                "service installer path contains NUL or quote",
-            ));
-        }
-        let params = quote_windows_args(request.args.iter().map(String::as_str))?;
-        let file_w = wide_null(exe_str);
-        let params_w = wide_null(&params);
-        let verb_w = wide_null("runas");
-
-        let mut info: SHELLEXECUTEINFOW = unsafe { mem::zeroed() };
-        info.cbSize = mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
-        info.lpVerb = verb_w.as_ptr();
-        info.lpFile = file_w.as_ptr();
-        info.lpParameters = if params.is_empty() {
-            ptr::null()
-        } else {
-            params_w.as_ptr()
-        };
-        info.nShow = SW_SHOWNORMAL;
-
-        let ok = unsafe { ShellExecuteExW(&mut info) };
-        if ok == 0 {
-            let os_error = unsafe { GetLastError() };
-            let hinst = info.hInstApp as isize;
-            if os_error == ERROR_CANCELLED || hinst == SE_ERR_ACCESSDENIED as isize {
-                return Err(ElevationError::UserCancelled);
-            }
-            return Err(ElevationError::Failed {
-                shell_error: if (0..=32).contains(&hinst) {
-                    hinst as u32
-                } else {
-                    0
-                },
-                os_error,
-            });
-        }
-        if info.hProcess.is_null() {
-            return Err(ElevationError::Failed {
-                shell_error: 0,
-                os_error: 0,
-            });
-        }
-        let process = ProcessGuard(info.hProcess);
-        let started = Instant::now();
-        let max_wait = Duration::from_secs(30 * 60);
-        loop {
-            let rc = unsafe { WaitForSingleObject(process.0, 1000) };
-            if rc == WAIT_OBJECT_0 {
-                let mut exit_code = 0u32;
-                if unsafe { GetExitCodeProcess(process.0, &mut exit_code) } != 0 {
-                    return Ok(exit_code);
-                }
-                return Err(ElevationError::Failed {
-                    shell_error: 0,
-                    os_error: unsafe { GetLastError() },
-                });
-            }
-            if rc != WAIT_TIMEOUT {
-                return Err(ElevationError::Failed {
-                    shell_error: 0,
-                    os_error: unsafe { GetLastError() },
-                });
-            }
-            if started.elapsed() >= max_wait {
-                return Err(ElevationError::Failed {
-                    shell_error: 0,
-                    os_error: ERROR_TIMEOUT,
-                });
-            }
-        }
+        elevate_runas_and_wait(
+            &request.exe,
+            &request.args,
+            None,
+            None,
+            Duration::from_secs(30 * 60),
+        )
+        .map_err(ElevationError::from)
     }
 
     #[cfg(not(windows))]

@@ -12,6 +12,7 @@ use gpui_proxy_platform::privilege::{
     create_service_pipe_server, create_service_pipe_server_with_sddl,
     inspect_service_pipe_security, read_handle_acl,
 };
+use gpui_proxy_platform::windows::{HandleGuard, LocalFreeGuard, wide_null};
 use service_ipc::{
     FrameError, ResponseEnvelope, ServerFrame, ServiceCommand, ServiceError, ServiceErrorCode,
     ServiceRequest, StreamEndReason, write_server_frame,
@@ -22,16 +23,14 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
     CheckTokenMembership, GetTokenInformation, PSID, RevertToSelf, SID_AND_ATTRIBUTES,
     TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenThreadToken};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use crate::config::HostOptions;
 use crate::error::HostError;
@@ -41,7 +40,6 @@ const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
 const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
-const DUPLICATE_SAME_ACCESS_FLAG: u32 = 0x0000_0002;
 const ACCEPT_BACKOFF_INIT: Duration = Duration::from_millis(25);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 // 4-byte frame length prefix plus 160 bytes of JSON head: canonical request_id string is fully
@@ -392,34 +390,13 @@ fn map_pipe_sec_err(err: PipeSecurityError) -> HostError {
 }
 
 fn into_tokio_pipe(p: ServicePipeServer) -> Result<NamedPipeServer, HostError> {
-    let mut dup: HANDLE = ptr::null_mut();
-    unsafe {
-        let proc = GetCurrentProcess();
-        if DuplicateHandle(
-            proc,
-            p.handle(),
-            proc,
-            &mut dup,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS_FLAG,
-        ) == 0
-            || dup.is_null()
-            || dup == INVALID_HANDLE_VALUE
-        {
-            return Err(HostError::PipeIo(format!(
-                "DuplicateHandle for pipe instance failed: OS error {}",
-                GetLastError()
-            )));
-        }
-    }
-    // Duplicate handle targets the exact same kernel pipe file object (preserving overlapped flag,
-    // DACL and pipe instance identity). `p` is dropped normally on every path below so its original
-    // handle is closed once and its owned strings are freed without `mem::forget`.
-    drop(p);
-    // tokio owns `dup` on both Ok and Err returns of from_raw_handle (mio wrapper is moved into
-    // PollEvented before error propagation), so we never close `dup` manually after this call.
-    unsafe { NamedPipeServer::from_raw_handle(dup) }
+    // Transfer the exact overlapped pipe instance handle out of ServicePipeServer without closing or
+    // duplicating it; p's other fields (name/SDDL strings) drop normally afterwards.
+    let raw = p.into_raw_handle();
+    // SAFETY: raw is the live overlapped pipe server handle moved out of ServicePipeServer::into_raw_handle
+    // with exclusive ownership; NamedPipeServer::from_raw_handle takes ownership on Ok and its internal
+    // RAII wrapper closes raw on Err before returning, so raw is never closed manually here.
+    unsafe { NamedPipeServer::from_raw_handle(raw) }
         .map_err(|e| HostError::PipeIo(format!("wrap pipe handle in tokio: {e}")))
 }
 
@@ -498,18 +475,6 @@ impl Drop for RevertToSelfGuard {
     }
 }
 
-struct LocalFreeGuard(*mut std::ffi::c_void);
-
-impl Drop for LocalFreeGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = LocalFree(self.0);
-            }
-        }
-    }
-}
-
 fn group_grants_enabled_admin(attributes: u32) -> bool {
     (attributes & SE_GROUP_ENABLED) != 0 && (attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
 }
@@ -551,187 +516,192 @@ fn sid_len_in_buffer(sid: PSID, buf_start: usize, buf_end: usize) -> Result<usiz
 }
 
 fn token_user_sid(token: HANDLE) -> Result<String, String> {
-    unsafe {
-        let mut needed: u32 = 0;
-        // SAFETY: documented size query with null buffer and zero buffer length.
-        let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        if (needed as usize) < size_of::<TOKEN_USER>() {
-            return Err("GetTokenInformation(TokenUser) size query failed".to_string());
-        }
-        let (mut buf, capacity_bytes) = aligned_token_buffer(needed as usize)?;
-        let mut returned: u32 = 0;
-        // SAFETY: Vec<usize> guarantees pointer-size alignment; capacity_bytes matches allocated bytes.
-        if GetTokenInformation(
+    let mut needed: u32 = 0;
+    // SAFETY: documented size query with null buffer and zero buffer length on a caller-supplied live
+    // token handle; &mut needed is a valid writable u32 out-pointer.
+    let _ = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
+    if (needed as usize) < size_of::<TOKEN_USER>() {
+        return Err("GetTokenInformation(TokenUser) size query failed".to_string());
+    }
+    let (mut buf, capacity_bytes) = aligned_token_buffer(needed as usize)?;
+    let mut returned: u32 = 0;
+    // SAFETY: token is a live token handle borrowed for this call; Vec<usize> guarantees pointer-size
+    // alignment and capacity_bytes matches the allocated byte length; &mut returned is valid.
+    if unsafe {
+        GetTokenInformation(
             token,
             TokenUser,
             buf.as_mut_ptr().cast(),
             capacity_bytes as u32,
             &mut returned,
-        ) == 0
-        {
-            return Err(format!(
-                "GetTokenInformation TokenUser failed: {}",
-                GetLastError()
-            ));
-        }
-        if (returned as usize) < size_of::<TOKEN_USER>() || returned as usize > capacity_bytes {
-            return Err("GetTokenInformation TokenUser returned inconsistent length".to_string());
-        }
-        // SAFETY: returned >= size_of::<TOKEN_USER>() so header read is fully inside allocated buffer.
-        let token_user = ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
-        let buf_start = buf.as_ptr() as usize;
-        let buf_end = buf_start + returned as usize;
-        sid_len_in_buffer(token_user.User.Sid, buf_start, buf_end)?;
-        // SAFETY: full SID byte range verified inside [buf_start, buf_end).
-        sid_to_string(token_user.User.Sid).map_err(|e| e.to_string())
+        )
+    } == 0
+    {
+        // SAFETY: GetTokenInformation just failed on this thread; GetLastError is thread-local.
+        let code = unsafe { GetLastError() };
+        return Err(format!("GetTokenInformation TokenUser failed: {code}"));
     }
+    if (returned as usize) < size_of::<TOKEN_USER>() || returned as usize > capacity_bytes {
+        return Err("GetTokenInformation TokenUser returned inconsistent length".to_string());
+    }
+    // SAFETY: returned >= size_of::<TOKEN_USER>() and <= capacity_bytes, so the header read is fully
+    // inside the initialized portion of the allocated buffer.
+    let token_user = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start + returned as usize;
+    sid_len_in_buffer(token_user.User.Sid, buf_start, buf_end)?;
+    // SAFETY: full SID byte range verified inside [buf_start, buf_end) and SID length validated above.
+    unsafe { sid_to_string(token_user.User.Sid) }.map_err(|e| e.to_string())
 }
 
 fn token_groups_have_enabled_admin(token: HANDLE) -> Result<bool, String> {
-    unsafe {
-        let mut needed: u32 = 0;
-        // SAFETY: documented size query with null buffer and zero buffer length.
-        let _ = GetTokenInformation(token, TokenGroups, ptr::null_mut(), 0, &mut needed);
-        let header_size = std::mem::offset_of!(TOKEN_GROUPS, Groups);
-        if (needed as usize) < header_size || needed == 0 {
-            return Ok(false);
-        }
-        let (mut buf, capacity_bytes) = aligned_token_buffer(needed as usize)?;
-        let mut returned: u32 = 0;
-        // SAFETY: Vec<usize> guarantees pointer-size alignment; capacity_bytes matches allocated bytes.
-        if GetTokenInformation(
+    let mut needed: u32 = 0;
+    // SAFETY: documented size query with null buffer and zero buffer length on a caller-supplied live
+    // token handle; &mut needed is a valid writable u32 out-pointer.
+    let _ = unsafe { GetTokenInformation(token, TokenGroups, ptr::null_mut(), 0, &mut needed) };
+    let header_size = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    if (needed as usize) < header_size || needed == 0 {
+        return Ok(false);
+    }
+    let (mut buf, capacity_bytes) = aligned_token_buffer(needed as usize)?;
+    let mut returned: u32 = 0;
+    // SAFETY: token is a live token handle borrowed for this call; Vec<usize> guarantees pointer-size
+    // alignment and capacity_bytes matches the allocated byte length; &mut returned is valid.
+    if unsafe {
+        GetTokenInformation(
             token,
             TokenGroups,
             buf.as_mut_ptr().cast(),
             capacity_bytes as u32,
             &mut returned,
-        ) == 0
-        {
-            return Err(format!(
-                "GetTokenInformation TokenGroups failed: {}",
-                GetLastError()
-            ));
-        }
-        if (returned as usize) < header_size || returned as usize > capacity_bytes {
-            return Err("TokenGroups returned byte count outside buffer capacity".to_string());
-        }
-        let valid_bytes = returned as usize;
-        // SAFETY: valid_bytes >= header_size covers the GroupCount prefix.
-        let count = ptr::read_unaligned(buf.as_ptr().cast::<u32>()) as usize;
-        let stride = size_of::<SID_AND_ATTRIBUTES>();
-        let total_bytes = header_size
-            .checked_add(
-                count
-                    .checked_mul(stride)
-                    .ok_or_else(|| "TokenGroups count overflows byte range".to_string())?,
-            )
-            .ok_or_else(|| "TokenGroups byte range overflow".to_string())?;
-        if total_bytes > valid_bytes {
-            return Err("TokenGroups buffer length inconsistent with GroupCount".to_string());
-        }
-        let buf_bytes = buf.as_ptr().cast::<u8>();
-        let buf_start = buf_bytes as usize;
-        let buf_end = buf_start + valid_bytes;
-        for i in 0..count {
-            // Byte offset computed on *const u8 so .add() advances in BYTES, not usize elements.
-            // SAFETY: total_bytes <= valid_bytes so each SID_AND_ATTRIBUTES entry is in bounds.
-            let entry: SID_AND_ATTRIBUTES =
-                ptr::read_unaligned(buf_bytes.add(header_size + i * stride).cast());
-            if !group_grants_enabled_admin(entry.Attributes) || entry.Sid.is_null() {
-                continue;
-            }
-            // Require each SID to live in the variable SID tail after the Groups array and to be
-            // fully inside the returned byte count before validating or converting it.
-            let sid_addr = entry.Sid as usize;
-            if sid_addr < buf_start + total_bytes {
-                continue;
-            }
-            if sid_len_in_buffer(entry.Sid, buf_start, buf_end).is_err() {
-                continue;
-            }
-            // SAFETY: full SID byte range verified inside [buf_start, buf_end).
-            if let Ok(s) = sid_to_string(entry.Sid)
-                && s.eq_ignore_ascii_case(gpui_proxy_platform::privilege::ADMINISTRATORS_SID)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        )
+    } == 0
+    {
+        // SAFETY: GetTokenInformation just failed on this thread; GetLastError is thread-local.
+        let code = unsafe { GetLastError() };
+        return Err(format!("GetTokenInformation TokenGroups failed: {code}"));
     }
+    if (returned as usize) < header_size || returned as usize > capacity_bytes {
+        return Err("TokenGroups returned byte count outside buffer capacity".to_string());
+    }
+    let valid_bytes = returned as usize;
+    // SAFETY: valid_bytes >= header_size >= size_of::<u32>() covers the GroupCount prefix and buf is
+    // pointer-size aligned for unaligned u32 read.
+    let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+    let stride = size_of::<SID_AND_ATTRIBUTES>();
+    let total_bytes = header_size
+        .checked_add(
+            count
+                .checked_mul(stride)
+                .ok_or_else(|| "TokenGroups count overflows byte range".to_string())?,
+        )
+        .ok_or_else(|| "TokenGroups byte range overflow".to_string())?;
+    if total_bytes > valid_bytes {
+        return Err("TokenGroups buffer length inconsistent with GroupCount".to_string());
+    }
+    let buf_bytes = buf.as_ptr().cast::<u8>();
+    let buf_start = buf_bytes as usize;
+    let buf_end = buf_start + valid_bytes;
+    for i in 0..count {
+        // Byte offset computed on *const u8 so .add() advances in BYTES, not usize elements.
+        // SAFETY: total_bytes <= valid_bytes so each SID_AND_ATTRIBUTES entry is in bounds of the
+        // allocated buffer and read via read_unaligned into an owned value.
+        let entry: SID_AND_ATTRIBUTES =
+            unsafe { ptr::read_unaligned(buf_bytes.add(header_size + i * stride).cast()) };
+        if !group_grants_enabled_admin(entry.Attributes) || entry.Sid.is_null() {
+            continue;
+        }
+        // Require each SID to live in the variable SID tail after the Groups array and to be
+        // fully inside the returned byte count before validating or converting it.
+        let sid_addr = entry.Sid as usize;
+        if sid_addr < buf_start + total_bytes {
+            continue;
+        }
+        if sid_len_in_buffer(entry.Sid, buf_start, buf_end).is_err() {
+            continue;
+        }
+        // SAFETY: full SID byte range verified inside [buf_start, buf_end) and length validated above.
+        if let Ok(s) = unsafe { sid_to_string(entry.Sid) }
+            && s.eq_ignore_ascii_case(gpui_proxy_platform::privilege::ADMINISTRATORS_SID)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn check_token_membership_admin(token: HANDLE) -> Result<bool, String> {
     let admin_str = gpui_proxy_platform::privilege::ADMINISTRATORS_SID;
-    let wide: Vec<u16> = admin_str.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let mut psid: PSID = ptr::null_mut();
-        if ConvertStringSidToSidW(wide.as_ptr(), &mut psid) == 0 || psid.is_null() {
-            return Err(format!(
-                "ConvertStringSidToSidW(admin) failed: {}",
-                GetLastError()
-            ));
-        }
-        let _guard = LocalFreeGuard(psid);
-        let mut member: i32 = 0;
-        let ok = CheckTokenMembership(token, psid, &mut member);
-        if ok == 0 {
-            return Err(format!("CheckTokenMembership failed: {}", GetLastError()));
-        }
-        Ok(member != 0)
+    let wide = wide_null(admin_str).map_err(|e| format!("encode admin SID failed: {e}"))?;
+    let mut psid: PSID = ptr::null_mut();
+    // SAFETY: wide is a NUL-terminated UTF-16 string alive for the call and &mut psid is a valid
+    // out-pointer receiving a fresh LocalAlloc binary SID on success (checked non-null below).
+    if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut psid) } == 0 || psid.is_null() {
+        // SAFETY: ConvertStringSidToSidW just failed on this thread; GetLastError is thread-local.
+        let code = unsafe { GetLastError() };
+        return Err(format!("ConvertStringSidToSidW(admin) failed: {code}"));
     }
+    // SAFETY: psid is a non-null LocalAlloc binary SID allocation owned exclusively by this guard
+    // and freed once with LocalFree on drop; psid remains valid while borrowed below.
+    let _guard = unsafe { LocalFreeGuard::from_raw_handle(psid) };
+    let mut member: i32 = 0;
+    // SAFETY: token is a caller-supplied live access token handle, psid is a valid SID kept alive by
+    // _guard, and member is a valid stack BOOL out-pointer.
+    let ok = unsafe { CheckTokenMembership(token, psid, &mut member) };
+    if ok == 0 {
+        // SAFETY: CheckTokenMembership just failed on this thread; GetLastError is thread-local.
+        let code = unsafe { GetLastError() };
+        return Err(format!("CheckTokenMembership failed: {code}"));
+    }
+    Ok(member != 0)
 }
 
 fn query_pipe_client_principal(pipe: HANDLE) -> Result<(String, bool), String> {
     if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
         return Err("invalid pipe handle".to_string());
     }
-    unsafe {
-        if ImpersonateNamedPipeClient(pipe) == 0 {
-            return Err(format!(
-                "ImpersonateNamedPipeClient failed with OS error {}",
-                GetLastError()
-            ));
+    // SAFETY: pipe is checked non-null/non-INVALID and borrowed from caller (kept open for this call);
+    // ImpersonateNamedPipeClient impersonates the connected client's token on this thread only.
+    if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+        // SAFETY: ImpersonateNamedPipeClient just failed on this thread; GetLastError is thread-local.
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "ImpersonateNamedPipeClient failed with OS error {code}"
+        ));
+    }
+    let revert_guard = RevertToSelfGuard { active: true };
+    let token_result = (|| -> Result<(String, bool), String> {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: GetCurrentThread() is a borrowed thread pseudo-handle; OpenThreadToken writes an
+        // owned token handle into token on success (null checked below) and closes nothing else.
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut token) } == 0
+            || token.is_null()
+        {
+            // SAFETY: OpenThreadToken just failed on this thread; GetLastError is thread-local.
+            let code = unsafe { GetLastError() };
+            return Err(format!("OpenThreadToken failed with OS error {code}"));
         }
-        let revert_guard = RevertToSelfGuard { active: true };
-        let token_result = (|| -> Result<(String, bool), String> {
-            let mut token: HANDLE = ptr::null_mut();
-            if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut token) == 0
-                || token.is_null()
-            {
-                return Err(format!(
-                    "OpenThreadToken failed with OS error {}",
-                    GetLastError()
-                ));
+        // SAFETY: OpenThreadToken succeeded with a fresh owned token handle in non-null token;
+        // exclusive ownership transfers to this HandleGuard (closed once on drop).
+        let token_guard = unsafe { HandleGuard::from_raw_handle(token) };
+        let sid = token_user_sid(token_guard.as_raw())?;
+        let groups_admin = token_groups_have_enabled_admin(token_guard.as_raw())?;
+        // CheckTokenMembership enforces enabled-group semantics itself; combine it with
+        // the explicit SE_GROUP_ENABLED / deny-only check so neither path can grant a
+        // disabled or deny-only Administrators SID. Some identification-level tokens
+        // reject CheckTokenMembership; the explicit TokenGroups check still governs.
+        let ctm_admin = check_token_membership_admin(token_guard.as_raw());
+        let is_admin = match ctm_admin {
+            Ok(ctm) => ctm && groups_admin,
+            Err(e) => {
+                tracing::debug!(error = %e, "CheckTokenMembership unavailable; using token group check");
+                groups_admin
             }
-            let token_guard = HandleGuard(token);
-            let sid = token_user_sid(token_guard.0)?;
-            let groups_admin = token_groups_have_enabled_admin(token_guard.0)?;
-            // CheckTokenMembership enforces enabled-group semantics itself; combine it with
-            // the explicit SE_GROUP_ENABLED / deny-only check so neither path can grant a
-            // disabled or deny-only Administrators SID. Some identification-level tokens
-            // reject CheckTokenMembership; the explicit TokenGroups check still governs.
-            let ctm_admin = check_token_membership_admin(token_guard.0);
-            let is_admin = match ctm_admin {
-                Ok(ctm) => ctm && groups_admin,
-                Err(e) => {
-                    tracing::debug!(error = %e, "CheckTokenMembership unavailable; using token group check");
-                    groups_admin
-                }
-            };
-            Ok((sid, is_admin))
-        })();
-        revert_guard.finish()?;
-        token_result
-    }
-}
-
-struct HandleGuard(HANDLE);
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
+        };
+        Ok((sid, is_admin))
+    })();
+    revert_guard.finish()?;
+    token_result
 }
 
 async fn run_client_connection(host: ServiceHost, pipe: NamedPipeServer, cfg: PipeServerConfig) {
@@ -1245,6 +1215,8 @@ mod tests {
         let file_client = gpui_proxy_platform::privilege::open_service_pipe_client(&pipe_name)
             .expect("open_service_pipe_client with minimal 0x3 rights");
         let raw_client = file_client.into_raw_handle();
+        // SAFETY: raw_client is an owned overlapped pipe client handle from into_raw_handle (no other
+        // owner); NamedPipeClient takes sole ownership of closing it once.
         let client_pipe = unsafe {
             tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(raw_client)
         }
@@ -1261,6 +1233,9 @@ mod tests {
 
         // Must have reverted to process token before returning (thread no longer impersonating).
         let mut t: HANDLE = ptr::null_mut();
+        // SAFETY: GetCurrentThread() is a borrowed thread pseudo-handle; &mut t is a valid stack
+        // out-pointer. Since RevertToSelf already ran, call must fail with ERROR_NO_TOKEN and leave
+        // t unset (no handle ownership created or leaked); if unexpected success occurred, assert fails.
         let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut t) };
         assert_eq!(opened, 0, "thread token still present after RevertToSelf");
         drop(client_pipe);
@@ -1354,6 +1329,8 @@ rules:
         let open_client = || {
             let f = gpui_proxy_platform::privilege::open_service_pipe_client(&pipe_name).unwrap();
             let raw = f.into_raw_handle();
+            // SAFETY: raw is an owned pipe client handle moved out via into_raw_handle; exclusive
+            // ownership transfers to NamedPipeClient which closes it once on drop or construction failure.
             unsafe { tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(raw) }
                 .unwrap()
         };
@@ -1507,6 +1484,8 @@ mod wp05_tests {
         let file_client = gpui_proxy_platform::privilege::open_service_pipe_client(&pipe_name)
             .expect("open client pipe");
         let raw_client = file_client.into_raw_handle();
+        // SAFETY: raw_client is an owned pipe client handle moved out via into_raw_handle; NamedPipeClient
+        // becomes sole owner and closes it once (never manually closed here).
         let mut client_pipe = unsafe {
             tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(raw_client)
         }
@@ -1557,18 +1536,20 @@ mod wp05_tests {
         // SAFETY: opens current process token with TOKEN_QUERY; handle owned and closed by HandleGuard.
         let ok = unsafe {
             windows_sys::Win32::System::Threading::OpenProcessToken(
-                GetCurrentProcess(),
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
                 TOKEN_QUERY,
                 &mut token,
             )
         };
         assert_ne!(ok, 0, "OpenProcessToken must succeed on current process");
         assert!(!token.is_null());
-        let guard = HandleGuard(token);
-        let sid = token_user_sid(guard.0).expect("token_user_sid via aligned Vec<usize>");
+        // SAFETY: token is a fresh non-null token handle from OpenProcessToken above, exclusively
+        // transferred to this HandleGuard (closed once via CloseHandle on drop).
+        let guard = unsafe { HandleGuard::from_raw_handle(token) };
+        let sid = token_user_sid(guard.as_raw()).expect("token_user_sid via aligned Vec<usize>");
         let expected = gpui_proxy_platform::current_user_sid().unwrap();
         assert_eq!(sid.to_ascii_lowercase(), expected.to_ascii_lowercase());
-        let _admin = token_groups_have_enabled_admin(guard.0)
+        let _admin = token_groups_have_enabled_admin(guard.as_raw())
             .expect("token_groups_have_enabled_admin via aligned Vec<usize>");
     }
 }

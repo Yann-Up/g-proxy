@@ -25,6 +25,9 @@ pub fn set_icon(window: &Window) {
     let Some(hwnd) = hwnd(window) else {
         return;
     };
+    // SAFETY: hwnd comes from a live GPUI window handle on the UI thread; GetModuleHandleW(NULL)
+    // borrows the current module handle without ownership; LoadImageW uses LR_SHARED (no handle to
+    // destroy) with resource id 1 as MAKEINTRESOURCE, and SendMessageW runs synchronously on hwnd.
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         if instance.is_null() {
@@ -47,12 +50,14 @@ pub fn set_icon(window: &Window) {
 
 pub fn hide_to_tray(window: &mut Window) {
     if let Some(hwnd) = hwnd(window) {
+        // SAFETY: hwnd is a valid window handle obtained from the GPUI window on the UI thread; ShowWindow only borrows it.
         unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
 }
 
 pub fn show_and_activate(window: &mut Window) {
     if let Some(hwnd) = hwnd(window) {
+        // SAFETY: hwnd is a valid window handle obtained from the GPUI window on the UI thread; IsIconic and ShowWindow only query/borrow it.
         unsafe {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
@@ -74,6 +79,7 @@ pub fn toggle(window: &mut Window) {
 
 pub fn is_presentable(window: &Window) -> bool {
     match hwnd(window) {
+        // SAFETY: hwnd is a valid window handle obtained from the GPUI window; IsWindowVisible and IsIconic are read-only queries.
         Some(hwnd) => unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 },
         None => window.is_visible(),
     }

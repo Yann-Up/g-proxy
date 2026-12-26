@@ -63,6 +63,8 @@ where
         let _ = sup.stop().await;
         let _ = sup.shutdown().await;
     }
+    // SAFETY: removes a fixed ASCII environment key containing no NUL after the spawned supervisor
+    // has been stopped and shut down above, restoring the default home lookup for later tests.
     unsafe {
         std::env::remove_var(core_manager::paths::GPUI_PROXY_HOME_ENV);
     }
@@ -167,6 +169,8 @@ async fn live_subscription_proxy_lifecycle() -> Result<(), Box<dyn std::error::E
         .join(format!("mihomo-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&home_dir)?;
 
+    // SAFETY: key is a fixed ASCII literal and home_dir is a freshly created unique path containing
+    // no NUL; set before AppPaths::from_env reads it and removed again in cleanup above.
     unsafe {
         std::env::set_var(core_manager::paths::GPUI_PROXY_HOME_ENV, &home_dir);
     }

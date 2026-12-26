@@ -20,6 +20,7 @@ use gpui_proxy_platform::privilege::{
     evaluate_protected_acl, open_pinned_directory, paths_lexically_equal, read_file_handle_acl,
     service_runtime_dacl_sddl, validate_absolute_disk_path,
 };
+use gpui_proxy_platform::windows::{final_path_for_handle, wide_null};
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
@@ -32,7 +33,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_ALWAYS, VOLUME_NAME_DOS,
+    GetFileInformationByHandle, OPEN_ALWAYS,
 };
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
@@ -60,10 +61,6 @@ fn process_stop_token() -> Arc<CancellationToken> {
         .clone()
 }
 
-fn wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn report_status(
     handle: SERVICE_STATUS_HANDLE,
     current_state: u32,
@@ -84,8 +81,11 @@ fn report_status(
         dwCheckPoint: checkpoint,
         dwWaitHint: wait_hint,
     };
+    // SAFETY: handle is a non-null SERVICE_STATUS_HANDLE registered by this process's service main
+    // and status points to an initialized stack SERVICE_STATUS valid for the synchronous call.
     let ok = unsafe { SetServiceStatus(handle, &status) };
     if ok == 0 {
+        // SAFETY: SetServiceStatus just failed on this thread; GetLastError has no preconditions.
         let code = unsafe { GetLastError() };
         record_scm_error(
             "SetServiceStatus",
@@ -174,13 +174,17 @@ fn append_scm_error_line_inner(path: &Path, line: &str, strict_acl: bool) -> boo
     {
         return false;
     }
-    let wide = wide_null(&path.to_string_lossy());
-    unsafe {
-        // FILE_FLAG_OPEN_REPARSE_POINT opens any symlink/junction object itself rather than its
-        // target, so a pre-planted link is detected on this exact handle and never followed.
-        // WRITE_DAC | READ_CONTROL lets SetSecurityInfo/ACL checks run on the same pinned handle;
-        // FILE_APPEND_DATA forces writes to append on the pinned file object.
-        let handle: HANDLE = CreateFileW(
+    let Ok(wide) = wide_null(path.as_os_str()) else {
+        return false;
+    };
+    // FILE_FLAG_OPEN_REPARSE_POINT opens any symlink/junction object itself rather than its
+    // target, so a pre-planted link is detected on this exact handle and never followed.
+    // WRITE_DAC | READ_CONTROL lets SetSecurityInfo/ACL checks run on the same pinned handle;
+    // FILE_APPEND_DATA forces writes to append on the pinned file object.
+    // SAFETY: wide is NUL-terminated and alive for the call; CreateFileW returns a fresh owned
+    // handle or INVALID_HANDLE_VALUE (checked before transfer into File).
+    let handle: HANDLE = unsafe {
+        CreateFileW(
             wide.as_ptr(),
             FILE_APPEND_DATA | 0x0002_0000 | 0x0004_0000,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -188,47 +192,55 @@ fn append_scm_error_line_inner(path: &Path, line: &str, strict_acl: bool) -> boo
             OPEN_ALWAYS,
             FILE_FLAG_OPEN_REPARSE_POINT,
             ptr::null_mut(),
-        );
-        let open_last_err = GetLastError();
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return false;
-        }
-        let already_exists = open_last_err == ERROR_ALREADY_EXISTS;
-        let mut file = std::fs::File::from_raw_handle(handle);
-        let raw = file.as_raw_handle() as HANDLE;
+        )
+    };
+    // SAFETY: GetLastError reads thread-local last-error immediately after CreateFileW and before
+    // any intervening FFI call that could overwrite it.
+    let open_last_err = unsafe { GetLastError() };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let already_exists = open_last_err == ERROR_ALREADY_EXISTS;
+    // SAFETY: handle is a fresh non-null, non-INVALID file handle exclusively owned by us; File
+    // takes ownership once and closes it on every early return below.
+    let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let raw = file.as_raw_handle() as HANDLE;
 
-        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-        if GetFileInformationByHandle(raw, &mut info) == 0 {
-            return false;
-        }
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return false;
-        }
+    // SAFETY: zeroed BY_HANDLE_FILE_INFORMATION is valid output storage for GetFileInformationByHandle.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: raw is a live open file handle borrowed from file (kept alive below) and &mut info is a
+    // valid writable out-pointer of the matching structure size.
+    if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
+        return false;
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return false;
+    }
 
-        let mut buf = vec![0u16; 1024];
-        let len =
-            GetFinalPathNameByHandleW(raw, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS);
-        if len == 0 || (len as usize) >= buf.len() {
-            return false;
-        }
-        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
-        let resolved_clean = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
-        if !paths_lexically_equal(Path::new(resolved_clean), path) {
-            return false;
-        }
+    // SAFETY: raw is a live open file handle owned by file and kept open across this borrow; the
+    // returned string is heap-allocated and does not reference Win32 memory.
+    let resolved_clean = match unsafe { final_path_for_handle(raw) } {
+        Ok(resolved) => resolved,
+        Err(_) => return false,
+    };
+    if !paths_lexically_equal(Path::new(&resolved_clean), path) {
+        return false;
+    }
 
-        if strict_acl {
-            if !already_exists {
-                // Only apply DACL on a file we just created on this pinned handle; never mutate ACLs
-                // of pre-existing files (their existing owner/DACL must pass policy below).
-                let Ok(sd) = LocalSecurityDescriptor::from_sddl(&service_runtime_dacl_sddl())
-                else {
-                    return false;
-                };
-                let Ok(dacl) = sd.dacl_ptr() else {
-                    return false;
-                };
-                let rc = SetSecurityInfo(
+    if strict_acl {
+        if !already_exists {
+            // Only apply DACL on a file we just created on this pinned handle; never mutate ACLs
+            // of pre-existing files (their existing owner/DACL must pass policy below).
+            let Ok(sd) = LocalSecurityDescriptor::from_sddl(&service_runtime_dacl_sddl()) else {
+                return false;
+            };
+            let Ok(dacl) = sd.dacl_ptr() else {
+                return false;
+            };
+            // SAFETY: raw is an open file handle with WRITE_DAC access (0x0004_0000) owned by file;
+            // sd and its dacl pointer remain alive for the synchronous SetSecurityInfo call.
+            let rc = unsafe {
+                SetSecurityInfo(
                     raw,
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
@@ -236,31 +248,40 @@ fn append_scm_error_line_inner(path: &Path, line: &str, strict_acl: bool) -> boo
                     ptr::null_mut(),
                     dacl,
                     ptr::null(),
-                );
-                if rc != 0 {
-                    return false;
-                }
-            }
-            let Ok(snapshot) = read_file_handle_acl(raw) else {
-                return false;
+                )
             };
-            let policy = crate::config::service_runtime_acl_policy();
-            if evaluate_protected_acl(&snapshot, policy, AclTarget::File).is_err() {
+            if rc != 0 {
                 return false;
             }
         }
-
-        if file.seek(SeekFrom::End(0)).is_err() {
+        // SAFETY: raw is a live open file handle with READ_CONTROL access (0x0002_0000), borrowed
+        // read-only without taking ownership.
+        let Ok(snapshot) = (unsafe { read_file_handle_acl(raw) }) else {
+            return false;
+        };
+        let policy = crate::config::service_runtime_acl_policy();
+        if evaluate_protected_acl(&snapshot, policy, AclTarget::File).is_err() {
             return false;
         }
-        file.write_all(line.as_bytes()).is_ok()
     }
+
+    if file.seek(SeekFrom::End(0)).is_err() {
+        return false;
+    }
+    file.write_all(line.as_bytes()).is_ok()
 }
 
 fn report_scm_error_eventlog(context: &str, detail: &str) {
-    let source = wide_null("gpui-proxy-service");
-    let context_w = wide_null(context);
-    let detail_w = wide_null(detail);
+    let (Ok(source), Ok(context_w), Ok(detail_w)) = (
+        wide_null("gpui-proxy-service"),
+        wide_null(context),
+        wide_null(detail),
+    ) else {
+        return;
+    };
+    // SAFETY: source, context_w and detail_w are NUL-terminated UTF-16 buffers alive for the block;
+    // non-null event source handle from RegisterEventSourceW is closed once via DeregisterEventSource
+    // (its matching release API, not CloseHandle) and strings points to 2 valid string pointers.
     unsafe {
         let ev = RegisterEventSourceW(ptr::null(), source.as_ptr());
         if ev.is_null() || ev == INVALID_HANDLE_VALUE {
@@ -307,11 +328,17 @@ unsafe extern "system" fn service_main_proc(
     _service_args: *mut windows_sys::core::PWSTR,
 ) {
     let stop_token = process_stop_token();
-    let name_w = wide_null(SERVICE_NAME);
+    let Ok(name_w) = wide_null(SERVICE_NAME) else {
+        record_scm_error("wide_null", "service name contained an embedded NUL");
+        return;
+    };
+    // SAFETY: name_w is NUL-terminated and alive for the call; control_handler is an extern "system"
+    // fn with matching signature touching only process-lifetime statics; context pointer is null.
     let handle = unsafe {
         RegisterServiceCtrlHandlerExW(name_w.as_ptr(), Some(control_handler), ptr::null())
     };
     if handle.is_null() {
+        // SAFETY: RegisterServiceCtrlHandlerExW just returned null on this thread; GetLastError has no preconditions.
         let code = unsafe { GetLastError() };
         record_scm_error(
             "RegisterServiceCtrlHandlerExW",
@@ -423,7 +450,8 @@ async fn run_service_body(handle: SERVICE_STATUS_HANDLE, stop_token: &Cancellati
 }
 
 pub fn run_scm_dispatcher() -> Result<(), HostError> {
-    let mut service_name = wide_null(SERVICE_NAME);
+    let mut service_name = wide_null(SERVICE_NAME)
+        .map_err(|e| HostError::Scm(format!("service name wide encode failed: {e}")))?;
     let table = [
         SERVICE_TABLE_ENTRYW {
             lpServiceName: service_name.as_mut_ptr(),
@@ -434,8 +462,12 @@ pub fn run_scm_dispatcher() -> Result<(), HostError> {
             lpServiceProc: None,
         },
     ];
+    // SAFETY: table is a stack array of SERVICE_TABLE_ENTRYW terminated by a {null, None} sentinel
+    // entry; service_name is NUL-terminated and both remain alive and unmodified for the entire
+    // blocking dispatcher call.
     unsafe {
         if StartServiceCtrlDispatcherW(table.as_ptr()) == 0 {
+            // SAFETY: StartServiceCtrlDispatcherW just failed on this thread; GetLastError is thread-local.
             let code = GetLastError();
             let detail = format!(
                 "StartServiceCtrlDispatcherW failed with Win32 error {code} (1063=ERROR_FAILED_SERVICE_CONTROLLER_CONNECT not started by SCM)"

@@ -245,6 +245,8 @@ async fn crash_mid_apply_and_non_pending_in_progress_recovered_from_persisted_fi
 fn force_kill_pid(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY: OpenProcess(PROCESS_TERMINATE) returns an owned non-null handle (asserted); TerminateProcess
+    // borrows it and CloseHandle closes that exact handle once on the asserted success path.
     unsafe {
         let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
         assert!(!h.is_null(), "OpenProcess for terminate failed");

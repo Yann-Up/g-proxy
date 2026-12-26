@@ -436,6 +436,9 @@ impl ServiceTransport {
                     .custom_flags(FILE_FLAG_OVERLAPPED)
                     .security_qos_flags(SECURITY_IDENTIFICATION_SQOS)
                     .open(name)?;
+                // SAFETY: file is an open overlapped named-pipe client opened with explicit access
+                // masks; into_raw_handle moves exclusive ownership out of File without closing it,
+                // and NamedPipeClient takes sole ownership (closed on its drop or construction error).
                 unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
             }
 
