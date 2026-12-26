@@ -17,6 +17,16 @@ const ERROR_LOCK_VIOLATION: i32 = 33;
 const RENAME_RETRY_BUDGET: Duration = Duration::from_millis(300);
 const RENAME_RETRY_STEP: Duration = Duration::from_millis(20);
 
+static TEMP_WRITE_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Process-wide lock covering every temp file's create..rename/hardlink/unlink lifetime, so
+/// concurrent pruning in this process never unlinks an in-flight temporary file.
+pub(crate) fn temp_write_lock() -> MutexGuard<'static, ()> {
+    TEMP_WRITE_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn temp_sibling(path: &Path) -> PathBuf {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
@@ -87,6 +97,7 @@ fn atomic_write_bytes_inner(
 ) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
+    let _temp_guard = temp_write_lock();
     let tmp = temp_sibling(path);
 
     let write_result = (|| -> io::Result<()> {
@@ -341,18 +352,29 @@ mod tests {
         let target = dir.path().join("locked.json");
         atomic_write_bytes(&target, b"before").unwrap();
 
-        // Open without FILE_SHARE_DELETE: rename replacement fails with ERROR_SHARING_VIOLATION.
-        let blocking = OpenOptions::new().read(true).open(&target).unwrap();
-        let target_for_thread = target.clone();
+        // Open without FILE_SHARE_DELETE: rename replacement fails with sharing/access errors
+        // until this handle is dropped 90ms later.
+        use std::os::windows::fs::OpenOptionsExt;
+        let blocking = OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001 | 0x0000_0002)
+            .open(&target)
+            .unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let released_flag = Arc::clone(&released);
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(90));
             drop(blocking);
-            atomic_write_bytes(&target_for_thread, b"after")
+            released_flag.store(true, Ordering::SeqCst);
         });
 
         atomic_write_bytes(&target, b"replacement").unwrap();
-        handle.join().unwrap().unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"after");
+        handle.join().unwrap();
+        assert!(
+            released.load(Ordering::SeqCst),
+            "rename must wait until lock handle is released"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"replacement");
     }
 
     #[test]

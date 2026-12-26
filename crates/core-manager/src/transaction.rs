@@ -1,13 +1,15 @@
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::atomic_write::{BackedJsonStore, BackedLoad, backup_path};
+use crate::atomic_write::{BackedJsonStore, BackedLoad, backup_path, temp_write_lock};
 use crate::error::{ConfigError, RuntimeError, StoreError};
 use crate::merge::{MAX_FINAL_YAML_BYTES, MAX_SEMANTIC_CANDIDATE_BYTES, sha256_hex};
 use crate::paths::{AppPaths, validate_id};
@@ -15,6 +17,9 @@ use crate::profile::ProfileStore;
 use crate::settings::{CoreSettingsSnapshot, SettingsStore};
 
 pub const RUNTIME_STATE_VERSION: u32 = 1;
+/// Cross-process guard: only hidden `.{name}.{uuid}.tmp` files untouched for at least this long
+/// are treated as orphan residue (in-process active writes are also excluded by `temp_write_lock`).
+pub const ORPHAN_TMP_MIN_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -490,7 +495,8 @@ impl RuntimeStore {
 
     /// Runs reference-safe pruning against current state.json.
     pub fn prune_now(&self) -> Result<(), RuntimeError> {
-        let state = self.load_state()?;
+        let _guard = self.json.lock();
+        let state = self.load_state_locked()?;
         self.prune_unreferenced(&state)
     }
 
@@ -503,24 +509,35 @@ impl RuntimeStore {
     }
 
     fn prune_orphan_tmp_in(&self, dir: &Path) -> Result<(), RuntimeError> {
+        let _temp_guard = temp_write_lock();
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(StoreError::io("list runtime temp files", dir, e).into()),
         };
+        let now = SystemTime::now();
         for entry in entries {
             let entry = entry.map_err(|e| StoreError::io("read dir entry", dir, e))?;
             let file_type = entry
                 .file_type()
                 .map_err(|e| StoreError::io("read dir entry type", entry.path(), e))?;
-            if !file_type.is_file() {
+            if !file_type.is_file() || !is_own_temp_name(&entry.file_name()) {
                 continue;
             }
             let path = entry.path();
-            if path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
-            {
+            let metadata = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StoreError::io("read temp metadata", &path, e).into()),
+            };
+            let modified = metadata
+                .modified()
+                .map_err(|e| StoreError::io("read temp mtime", &path, e))?;
+            let stale = now
+                .duration_since(modified)
+                .map(|age| age >= ORPHAN_TMP_MIN_AGE)
+                .unwrap_or(false);
+            if stale {
                 self.remove_prune_entry(&path)?;
             }
         }
@@ -580,11 +597,17 @@ impl RuntimeStore {
     }
 }
 
+fn is_own_temp_name(name: &OsStr) -> bool {
+    let s = name.to_string_lossy();
+    s.starts_with('.') && s.ends_with(".tmp") && s.len() > ".tmp".len() + 1
+}
+
 /// Atomic create-if-absent in the target directory: write temp + sync_all + hard_link, then unlink temp.
 /// Existing targets are never replaced or deleted first (design §5.4, §11.10).
 pub fn write_new_immutable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
+    let _temp_guard = temp_write_lock();
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -813,14 +836,133 @@ mod tests {
         let state_tmp = store.paths().runtime_dir().join(".state.json.deadbeef.tmp");
         for tmp in [&gen_tmp, &cand_tmp, &state_tmp] {
             fs::write(tmp, b"partial").unwrap();
+            backdate_file(tmp, ORPHAN_TMP_MIN_AGE.as_secs() * 5);
         }
+        let fresh_tmp = store
+            .paths()
+            .runtime_dir()
+            .join(".state.json.fresh0000.tmp");
+        fs::write(&fresh_tmp, b"active-or-cross-process-fresh").unwrap();
 
         store.prune_now().unwrap();
         for tmp in [&gen_tmp, &cand_tmp, &state_tmp] {
-            assert!(!tmp.exists(), "orphan tmp left behind: {tmp:?}");
+            assert!(!tmp.exists(), "stale orphan tmp left behind: {tmp:?}");
         }
+        assert!(
+            fresh_tmp.exists(),
+            "fresh tmp must never be removed by age-blind prune"
+        );
         assert!(path.exists(), "active generation must not be pruned");
         assert_eq!(fs::read(&path).unwrap(), b"a: 1\n");
+    }
+
+    fn backdate_file(path: &Path, secs_ago: u64) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        let when = SystemTime::now() - Duration::from_secs(secs_ago);
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(when)
+                .set_accessed(when),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn prune_waits_on_shared_write_lock_and_preserves_renamed_active_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::new(dir.path());
+        fs::create_dir_all(store.paths().runtime_dir()).unwrap();
+        let tmp = store
+            .paths()
+            .runtime_dir()
+            .join(format!(".state.json.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let target = store.paths().runtime_dir().join("committed-state.json");
+        fs::write(&tmp, b"active-temporary-payload").unwrap();
+
+        let guard = temp_write_lock();
+        let store_for_prune = store.clone();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_flag = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            let res = store_for_prune.prune_now();
+            finished_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            res
+        });
+
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::SeqCst),
+            "prune must not run while an in-process writer holds the temp-write lock"
+        );
+        assert!(
+            tmp.exists(),
+            "active temp must survive while write is in flight"
+        );
+        fs::rename(&tmp, &target).unwrap();
+        drop(guard);
+
+        handle.join().unwrap().unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"active-temporary-payload");
+    }
+
+    #[test]
+    fn concurrent_prune_and_atomic_or_immutable_writes_never_race_live_temps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::new(dir.path());
+        store.save_state(&RuntimeState::default()).unwrap();
+        let runtime_dir = store.paths().runtime_dir();
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        let stale_tmp = runtime_dir.join(format!(
+            ".{}.stale{}.tmp",
+            "state.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::write(&stale_tmp, b"old-orphan").unwrap();
+        backdate_file(&stale_tmp, ORPHAN_TMP_MIN_AGE.as_secs() + 600);
+
+        const WRITERS: usize = 6;
+        const ROUNDS: usize = 30;
+        let finished = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for w in 0..WRITERS {
+            let runtime_dir = runtime_dir.clone();
+            let finished_flag = Arc::clone(&finished);
+            let handle = std::thread::spawn(move || {
+                for r in 0..ROUNDS {
+                    let target = runtime_dir.join(format!("target-{w}-{r}.json"));
+                    let payload = format!("payload-{w}-{r}-{}", "x".repeat(4096));
+                    if w % 2 == 0 {
+                        crate::atomic_write::atomic_write_bytes(&target, payload.as_bytes())
+                            .unwrap();
+                    } else {
+                        write_new_immutable(&target, payload.as_bytes()).unwrap();
+                    }
+                    assert_eq!(fs::read(&target).unwrap(), payload.as_bytes());
+                }
+                finished_flag.fetch_add(1, Ordering::SeqCst);
+            });
+            handles.push(handle);
+        }
+
+        while finished.load(Ordering::SeqCst) < WRITERS {
+            store.prune_now().unwrap();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert!(!stale_tmp.exists(), "stale orphan tmp was not cleaned");
+        for w in 0..WRITERS {
+            for r in 0..ROUNDS {
+                let target = runtime_dir.join(format!("target-{w}-{r}.json"));
+                let expected = format!("payload-{w}-{r}-{}", "x".repeat(4096));
+                assert_eq!(fs::read(&target).unwrap(), expected.as_bytes());
+            }
+        }
     }
 
     #[test]

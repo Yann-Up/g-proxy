@@ -146,9 +146,15 @@ impl RotatingFile {
             }
             Ok(())
         })();
+        if let Err(err) = rename_result {
+            let on_disk = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            self.current_size = self.current_size.max(on_disk);
+            self.writer = Self::open_writer(&self.path).ok();
+            return Err(err);
+        }
         self.current_size = 0;
-        let reopen_result = Self::open_writer(&self.path).map(|w| self.writer = Some(w));
-        rename_result.and(reopen_result)
+        self.writer = Some(Self::open_writer(&self.path)?);
+        Ok(())
     }
 }
 
@@ -615,5 +621,63 @@ mod tests {
         assert_eq!(tasks.buffer.tail(2000).len(), MAX_MEMORY_LOG_LINES);
         assert!(tasks.buffer.summary(200).contains("<redacted>"));
         assert!(!tasks.buffer.summary(200).contains("s3cr3t-value"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_rotation_preserves_size_retries_next_write_and_bounds_disk() {
+        use crate::atomic_write::is_sharing_or_lock_violation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rot = RotatingFile::new(dir.path(), "core.log", 4096, 1).unwrap();
+        let line = format!("{}\n", "a".repeat(900));
+        for _ in 0..4 {
+            rot.write_line(line.trim_end_matches('\n')).unwrap();
+        }
+        rot.flush().unwrap();
+        let base = dir.path().join("core.log");
+        let size_before = fs::metadata(&base).unwrap().len();
+        assert_eq!(size_before, rot.current_size);
+        assert!(size_before > 0 && size_before < 4096);
+
+        // Deny FILE_SHARE_DELETE while permitting read/write: rename of core.log fails with
+        // ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED while append remains possible.
+        use std::os::windows::fs::OpenOptionsExt;
+        let reader_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x0000_0001 | 0x0000_0002)
+            .open(&base)
+            .unwrap();
+
+        let next_line = format!("{}\n", "b".repeat(900));
+        let next_line_no_nl = next_line.trim_end_matches('\n');
+        for _ in 0..2 {
+            let err = rot.write_line(next_line_no_nl).unwrap_err();
+            assert!(
+                is_sharing_or_lock_violation(&err) || err.kind() == io::ErrorKind::PermissionDenied,
+                "unexpected rotation error: {err:?}"
+            );
+            assert!(
+                rot.current_size >= size_before,
+                "failed rotation must not reset size counter: {}",
+                rot.current_size
+            );
+            assert_eq!(
+                fs::metadata(&base).unwrap().len(),
+                size_before,
+                "core.log grew while rotation was failing"
+            );
+            assert!(!dir.path().join("core.log.1").exists());
+        }
+
+        drop(reader_lock);
+        rot.write_line(next_line_no_nl).unwrap();
+        rot.flush().unwrap();
+        assert_eq!(
+            fs::metadata(dir.path().join("core.log.1")).unwrap().len(),
+            size_before
+        );
+        assert_eq!(fs::metadata(&base).unwrap().len(), next_line.len() as u64);
     }
 }
