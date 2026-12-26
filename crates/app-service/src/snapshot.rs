@@ -884,5 +884,16 @@ mod tests {
             snap.last_error.as_deref(),
             Some(r#"{"ctx":"Proxy-Authorization: <redacted>","keep":42}"#)
         );
+
+        let no_tok = service_ipc::ServiceStatus {
+            last_error: Some(r#"{"ctx":"trailing Bearer ","keep":42}"#.to_string()),
+            ..service_ipc::ServiceStatus::default()
+        };
+        assert_eq!(
+            CoreStatusSnapshot::from_service_status(&no_tok)
+                .last_error
+                .as_deref(),
+            Some(r#"{"ctx":"trailing Bearer ","keep":42}"#)
+        );
     }
 }

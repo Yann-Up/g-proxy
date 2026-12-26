@@ -617,4 +617,92 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn round7_standalone_depth_no_token_and_idempotence_both_helpers() {
+        for w_esc in [r"\t", r"\u00a0", r"\u2003"] {
+            for sp in ["Bearer", r"Be\u0061rer"] {
+                for quoted in [false, true] {
+                    let secret_core = if quoted {
+                        r#"\"CoreNestStandSec words\""#
+                    } else {
+                        "CoreNestStandPlainSec"
+                    };
+                    let doc1 =
+                        format!(r#"{{"ctx":"pre {sp}{w_esc}{secret_core} suffixKeep","keep":42}}"#);
+                    let mut doc = doc1;
+                    for depth in 1..=6usize {
+                        if depth > 1 {
+                            doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                        }
+                        for out in [
+                            redact_text(&doc, &[], 32768),
+                            bounded_summary(doc.as_bytes(), 32768, &[]),
+                        ] {
+                            assert!(!out.contains("CoreNestStand"), "depth {depth} leak: {out}");
+                            assert!(!out.contains("words\""), "depth {depth} tail leak: {out}");
+                            assert!(
+                                out.contains("suffixKeep"),
+                                "suffix lost depth {depth}: {out}"
+                            );
+                            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                            assert_eq!(v["keep"], serde_json::json!(42));
+                        }
+                    }
+                }
+            }
+
+            for (sp, w2) in [
+                ("Bearer", " "),
+                ("Bearer", w_esc),
+                (r"Bearer", " "),
+                (r"Bearer", w_esc),
+            ] {
+                let doc1 = format!(r#"{{"ctx":"trailing {sp}{w2}","keep":42}}"#);
+                let mut doc = doc1;
+                for depth in 1..=6usize {
+                    if depth > 1 {
+                        doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                    }
+                    for out in [
+                        redact_text(&doc, &[], 16384),
+                        bounded_summary(doc.as_bytes(), 16384, &[]),
+                    ] {
+                        assert_eq!(out, doc, "no-token altered input at depth {depth}");
+                    }
+                }
+            }
+        }
+
+        let p1 = r#"{"ctx":"trailing Bearer ","keep":42}"#;
+        assert_eq!(redact_text(p1, &[], 8192), p1);
+        assert_eq!(bounded_summary(p1.as_bytes(), 8192, &[]), p1);
+
+        let schemes = seven_schemes_for_escape();
+        for scheme in schemes {
+            for key in ["Authorization", "Proxy-Authorization"] {
+                let input = format!("{key}: {scheme} Round7CredSecret status=200 tailKeep");
+                let once = redact_text(&input, &[], 8192);
+                assert!(!once.contains("Round7CredSecret"));
+                assert!(once.contains("status=200") && once.contains("tailKeep"));
+                assert_eq!(redact_text(&once, &[], 8192), once);
+                assert_eq!(
+                    bounded_summary(once.as_bytes(), 8192, &[]),
+                    once,
+                    "bounded_summary must also be idempotent on clean once output"
+                );
+
+                let j_input = format!(
+                    "{{\"ctx\":{},\"keep\":42}}",
+                    serde_json::to_string(&input).unwrap()
+                );
+                let j_once = redact_text(&j_input, &[], 8192);
+                assert_eq!(redact_text(&j_once, &[], 8192), j_once);
+                assert_eq!(bounded_summary(j_once.as_bytes(), 8192, &[]), j_once);
+                assert!(!j_once.contains("Round7CredSecret") && j_once.contains("status=200"));
+                let v: serde_json::Value = serde_json::from_str(&j_once).unwrap();
+                assert_eq!(v["keep"], serde_json::json!(42));
+            }
+        }
+    }
 }

@@ -784,18 +784,282 @@ fn auth_value_end(text: &str, start: usize) -> Option<usize> {
     Some(end.max(scheme_end))
 }
 
-fn redact_bearer_tokens(text: &str) -> String {
-    use std::collections::VecDeque;
+type LocalUnit = (char, usize, usize);
 
-    const NEEDLE: [char; 6] = ['b', 'e', 'a', 'r', 'e', 'r'];
+const MAX_LOCAL_RAW_BYTES: usize = 16 * 1024;
+const MAX_BEARER_NESTED_LAYERS: usize = 6;
+
+fn build_initial_local_units(text: &str, start: usize, in_json: bool) -> Vec<LocalUnit> {
+    let mut units = Vec::new();
+    let mut pos = start;
+    while pos < text.len() && pos - start < MAX_LOCAL_RAW_BYTES {
+        if !in_json {
+            if let Some(ch) = text.get(pos..).and_then(|rest| rest.chars().next()) {
+                let end = pos + ch.len_utf8();
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                units.push((ch, pos, end));
+                pos = end;
+                continue;
+            }
+            break;
+        }
+        let Some(u) = raw_unit(text, pos, true) else {
+            break;
+        };
+        if is_hard_boundary(true, u) {
+            break;
+        }
+        units.push((u.ch, u.start, u.end));
+        pos = u.end;
+    }
+    units
+}
+
+fn local_hex4(units: &[LocalUnit], at: usize) -> Option<u32> {
+    let mut val = 0u32;
+    for i in 0..4 {
+        let ch = units.get(at + i)?.0;
+        let d = ch.to_digit(16)?;
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn decode_local_layer(units: &[LocalUnit]) -> Vec<LocalUnit> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0usize;
+    while i < units.len() {
+        let (ch, rs, re) = units[i];
+        if ch != '\\' || i + 1 >= units.len() {
+            out.push((ch, rs, re));
+            i += 1;
+            continue;
+        }
+        let next = units[i + 1].0;
+        let simple = match next {
+            't' => Some('\t'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            'b' => Some('\u{8}'),
+            'f' => Some('\u{c}'),
+            '\\' => Some('\\'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            '/' => Some('/'),
+            _ => None,
+        };
+        if let Some(sc) = simple {
+            out.push((sc, rs, units[i + 1].2));
+            i += 2;
+            continue;
+        }
+        if next == 'u'
+            && let Some(code) = local_hex4(units, i + 2)
+        {
+            if (0xD800..0xDC00).contains(&code)
+                && i + 12 <= units.len()
+                && units[i + 6].0 == '\\'
+                && units[i + 7].0 == 'u'
+                && let Some(low) = local_hex4(units, i + 8).filter(|l| (0xDC00..0xE000).contains(l))
+                && let Some(combined) =
+                    char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
+            {
+                out.push((combined, rs, units[i + 11].2));
+                i += 12;
+                continue;
+            }
+            if !(0xD800..0xE000).contains(&code)
+                && let Some(decoded) = char::from_u32(code)
+            {
+                out.push((decoded, rs, units[i + 5].2));
+                i += 6;
+                continue;
+            }
+        }
+        out.push((ch, rs, re));
+        i += 1;
+    }
+    out
+}
+
+fn local_is_hard_unit(ch: char) -> bool {
+    is_line_break(ch)
+}
+
+fn local_skip_hspace(units: &[LocalUnit], mut idx: usize) -> usize {
+    while idx < units.len() && is_hspace_char(units[idx].0) {
+        idx += 1;
+    }
+    idx
+}
+
+fn local_quoted_end(units: &[LocalUnit], start_idx: usize) -> (usize, bool) {
+    let quote = units[start_idx].0;
+    let mut i = start_idx + 1;
+    while i < units.len() {
+        let ch = units[i].0;
+        if local_is_hard_unit(ch) {
+            return (i, false);
+        }
+        if ch == '\\' {
+            i += 1;
+            if i < units.len() && !local_is_hard_unit(units[i].0) {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == quote {
+            return (i + 1, true);
+        }
+        i += 1;
+    }
+    (units.len(), false)
+}
+
+fn local_simple_value_end_idx(units: &[LocalUnit], payload_idx: usize) -> usize {
+    if payload_idx >= units.len() {
+        return units.len();
+    }
+    let ch0 = units[payload_idx].0;
+    if ch0 == '"' || ch0 == '\'' {
+        let (end_q, closed) = local_quoted_end(units, payload_idx);
+        if !closed {
+            return end_q;
+        }
+        let after_ws = local_skip_hspace(units, end_q);
+        if after_ws >= units.len() || local_is_hard_unit(units[after_ws].0) {
+            return end_q;
+        }
+        if units[after_ws].0 == ',' {
+            return units.len();
+        }
+        if after_ws == end_q {
+            return units.len();
+        }
+        return end_q;
+    }
+
+    let mut i = payload_idx;
+    let mut clean = true;
+    while i < units.len() {
+        let ch = units[i].0;
+        if local_is_hard_unit(ch) || is_hspace_char(ch) || matches!(ch, ',' | '&' | ';') {
+            break;
+        }
+        if ch == '\\' || matches!(ch, '"' | '\'') {
+            clean = false;
+        }
+        i += 1;
+    }
+    if !clean {
+        return units.len();
+    }
+    let after_ws = local_skip_hspace(units, i);
+    if after_ws >= units.len() || local_is_hard_unit(units[after_ws].0) {
+        return i;
+    }
+    if units[after_ws].0 == ',' {
+        return units.len();
+    }
+    i
+}
+
+fn try_local_bearer_at(units: &[LocalUnit]) -> Option<usize> {
+    if units.len() < 7 {
+        return None;
+    }
+    const B: [char; 6] = ['b', 'e', 'a', 'r', 'e', 'r'];
+    for i in 0..6 {
+        if !units[i].0.eq_ignore_ascii_case(&B[i]) {
+            return None;
+        }
+    }
+    if !is_hspace_char(units[6].0) {
+        return None;
+    }
+    Some(local_skip_hspace(units, 6))
+}
+
+fn try_standalone_bearer_match(text: &str, pos: usize, in_json: bool) -> Option<(usize, usize)> {
+    let mut layer = build_initial_local_units(text, pos, in_json);
+    let max_layers = if in_json { MAX_BEARER_NESTED_LAYERS } else { 1 };
+    for depth in 1..=max_layers {
+        if let Some(token_idx) = try_local_bearer_at(&layer) {
+            if token_idx >= layer.len() {
+                return None;
+            }
+            let initial_token_start = layer[token_idx].1;
+            let mut tail_view: Vec<LocalUnit> = layer[token_idx..].to_vec();
+            let max_extra = max_layers.saturating_sub(depth);
+            for extra in 0..=max_extra {
+                let ti = local_skip_hspace(&tail_view, 0);
+                if ti >= tail_view.len() {
+                    return None;
+                }
+                let ch = tail_view[ti].0;
+                if ch == '\\' {
+                    if extra < max_extra {
+                        tail_view = decode_local_layer(&tail_view);
+                        continue;
+                    }
+                    let end = fail_closed_tail_end(text, in_json, initial_token_start)
+                        .max(initial_token_start);
+                    return Some((initial_token_start, end));
+                }
+                if matches!(ch, ',' | '&' | ';' | '}' | ']' | ')') {
+                    return None;
+                }
+                if ch == '"' || ch == '\'' {
+                    let after_open = local_skip_hspace(&tail_view, ti + 1);
+                    let struct_close = if after_open >= tail_view.len() {
+                        true
+                    } else {
+                        matches!(tail_view[after_open].0, ',' | ':' | '}' | ']')
+                    };
+                    if struct_close {
+                        return None;
+                    }
+                }
+                let end_idx = local_simple_value_end_idx(&tail_view, ti);
+                if end_idx <= ti {
+                    return None;
+                }
+                let token_start_raw = tail_view[ti].1;
+                let end_raw = if end_idx >= tail_view.len() {
+                    tail_view.last().map_or(token_start_raw, |u| u.2)
+                } else {
+                    tail_view[end_idx - 1].2
+                };
+                if end_raw <= token_start_raw {
+                    return None;
+                }
+                return Some((token_start_raw, end_raw));
+            }
+            return None;
+        }
+        if depth < max_layers {
+            layer = decode_local_layer(&layer);
+            if layer.is_empty() {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn redact_bearer_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     let mut pos = 0usize;
     let mut in_json = false;
-    let mut before_window: Option<char> = None;
-    let mut last6: VecDeque<char> = VecDeque::with_capacity(6);
+    let mut prev_char: Option<char> = None;
 
-    while let Some(u) = raw_unit(text, pos, in_json) {
+    while pos < text.len() {
+        let Some(u) = raw_unit(text, pos, in_json) else {
+            break;
+        };
         if !u.escaped && u.ch == '"' {
             in_json = !in_json;
         }
@@ -803,49 +1067,60 @@ fn redact_bearer_tokens(text: &str) -> String {
             in_json = false;
         }
 
-        last6.push_back(u.ch);
-        if last6.len() > 6 {
-            before_window = last6.pop_front();
+        let is_candidate = !u.escaped
+            && (u.ch == 'b' || u.ch == 'B')
+            && prev_char.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+
+        if is_candidate
+            && let Some((token_start_raw, end_raw)) =
+                try_standalone_bearer_match(text, u.start, in_json)
+        {
+            out.push_str(&text[cursor..token_start_raw]);
+            out.push_str(REDACTED_PLACEHOLDER);
+            cursor = end_raw;
+            pos = end_raw;
+            prev_char = Some(' ');
+            continue;
         }
 
-        let mut is_bearer = false;
-        if last6.len() == 6 {
-            let prev_ok = before_window.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-            if prev_ok {
-                let mut chars6 = ['\0'; 6];
-                for (i, c) in last6.iter().enumerate() {
-                    chars6[i] = *c;
-                }
-                is_bearer = (0..6).all(|i| chars6[i].eq_ignore_ascii_case(&NEEDLE[i]));
-            }
-        }
-
-        if is_bearer {
-            let ws_start = u.end;
-            let next_is_hspace =
-                raw_unit(text, ws_start, in_json).is_some_and(|nu| is_hspace_char(nu.ch));
-            if next_is_hspace {
-                let start = skip_hspace_from(text, in_json, ws_start);
-                let token_present =
-                    raw_unit(text, start, in_json).is_some_and(|tu| !is_line_break(tu.ch));
-                if token_present {
-                    out.push_str(&text[cursor..start]);
-                    let end = simple_value_end(text, in_json, start).max(start);
-                    let end = advance_after_value(text, in_json, start, end);
-                    out.push_str(REDACTED_PLACEHOLDER);
-                    cursor = end;
-                    pos = end;
-                    before_window = Some(' ');
-                    last6.clear();
-                    continue;
-                }
-            }
-        }
-
+        prev_char = Some(u.ch);
         pos = u.end;
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+fn placeholder_value_end(text: &str, in_json: bool, p: usize) -> Option<usize> {
+    let rest = text.get(p..)?;
+    if !rest.starts_with(REDACTED_PLACEHOLDER) {
+        return None;
+    }
+    let ph_end = p + REDACTED_PLACEHOLDER.len();
+    let after_ws = skip_hspace_from(text, in_json, ph_end);
+    let Some(ua) = raw_unit(text, after_ws, in_json) else {
+        return Some(ph_end);
+    };
+    if is_hard_boundary(in_json, ua) || is_outer_close_delim(in_json, ua.ch) {
+        return Some(ph_end);
+    }
+    if ua.ch == ',' {
+        return if comma_is_outer_boundary(text, in_json, after_ws) {
+            Some(ph_end)
+        } else {
+            Some(fail_closed_tail_end(text, in_json, ph_end))
+        };
+    }
+    if after_ws == ph_end {
+        return Some(fail_closed_tail_end(text, in_json, ph_end));
+    }
+    if let Some(auth_end) = auth_value_end(text, after_ws) {
+        return Some(auth_end.max(ph_end));
+    }
+    if ua.ch == '\\' || ua.escaped || ua.ch == '"' || ua.ch == '\'' {
+        let end = simple_value_end(text, in_json, after_ws).max(ph_end);
+        return Some(end);
+    }
+    Some(ph_end)
 }
 
 fn redact_assignments(text: &str) -> String {
@@ -885,6 +1160,12 @@ fn redact_assignments(text: &str) -> String {
         };
         out.push_str(&text[cursor..p]);
         let in_json = inside_json_string(text, p);
+
+        if is_auth && let Some(ph_end) = placeholder_value_end(text, in_json, p) {
+            out.push_str(REDACTED_PLACEHOLDER);
+            cursor = advance_after_value(text, in_json, p, ph_end);
+            continue;
+        }
 
         if let Some(u0) = raw_unit(text, p, in_json) {
             if !is_outer_json_quote(in_json, u0) && (u0.ch == '"' || u0.ch == '\'') {
@@ -1887,6 +2168,158 @@ mod tests {
                 let bv: serde_json::Value = serde_json::from_str(&bad_out).unwrap();
                 assert_eq!(bv["keep"], serde_json::json!(42));
             }
+        }
+    }
+
+    #[test]
+    fn round7_nested_standalone_depth_2_to_6_no_token_and_idempotence() {
+        let schemes_ws = [
+            (r"\t", '\t'),
+            (r"\u00a0", '\u{00A0}'),
+            (r"\u2003", '\u{2003}'),
+        ];
+        for (w_esc, _w_char) in schemes_ws {
+            for sp in ["Bearer", r"Be\u0061rer"] {
+                for quoted in [false, true] {
+                    let secret_core = if quoted {
+                        r#"\"NestStandAlpha wordsBeta\""#
+                    } else {
+                        "NestStandAlphaPlain"
+                    };
+                    let doc1 = format!(
+                        r#"{{"ctx":"prefix {sp}{w_esc}{secret_core} suffixKeep","keep":42}}"#
+                    );
+                    assert!(serde_json::from_str::<serde_json::Value>(&doc1).is_ok());
+                    let mut doc = doc1;
+                    for depth in 1..=6usize {
+                        if depth > 1 {
+                            doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                        }
+                        let out = redact_text(&doc, &[], 32768);
+                        assert!(
+                            !out.contains("NestStandAlpha"),
+                            "depth {depth} leaked token: {out}"
+                        );
+                        assert!(
+                            !out.contains("wordsBeta"),
+                            "depth {depth} leaked quoted tail: {out}"
+                        );
+                        assert!(
+                            out.contains("suffixKeep"),
+                            "depth {depth} lost suffix: {out}"
+                        );
+                        let v: serde_json::Value = serde_json::from_str(&out)
+                            .unwrap_or_else(|e| panic!("depth {depth} bad JSON {out}: {e}"));
+                        assert_eq!(v["keep"], serde_json::json!(42));
+                        assert_eq!(
+                            redact_text(&out, &[], 32768),
+                            out,
+                            "depth {depth} non-idempotent"
+                        );
+                    }
+                }
+            }
+        }
+
+        for plain in [
+            "trailing Bearer ",
+            "trailing Bearer\t",
+            "trailing Bearer\u{00A0}",
+            "trailing Bearer\u{2003}",
+            r"trailing Be\u0061rer ",
+            r"trailing Be\u0061rer\u00a0",
+        ] {
+            assert_eq!(
+                redact_text(plain, &[], 8192),
+                plain,
+                "plain tokenless changed"
+            );
+        }
+
+        for sp in ["Bearer", r"Be\u0061rer"] {
+            for w_esc in [" ", r"\t", r"\u00a0", r"\u2003"] {
+                let doc1 = format!(r#"{{"ctx":"trailing {sp}{w_esc}","keep":42}}"#);
+                assert!(serde_json::from_str::<serde_json::Value>(&doc1).is_ok());
+                let mut doc = doc1;
+                for depth in 1..=6usize {
+                    if depth > 1 {
+                        doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                    }
+                    let out = redact_text(&doc, &[], 16384);
+                    assert_eq!(out, doc, "tokenless depth {depth} altered input");
+                    assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+                }
+            }
+        }
+
+        let exact_no_tok = r#"{"ctx":"trailing Bearer ","keep":42}"#;
+        assert_eq!(redact_text(exact_no_tok, &[], 8192), exact_no_tok);
+        let exact_nested = r#"{"ctx":"{\"ctx\":\"prefix Bearer\\tStandaloneNestedTabSecret suffix\",\"keep\":42}","keep":42}"#;
+        let out_nested = redact_text(exact_nested, &[], 16384);
+        assert!(!out_nested.contains("StandaloneNestedTabSecret"));
+        assert!(out_nested.contains("suffix"));
+        assert!(serde_json::from_str::<serde_json::Value>(&out_nested).is_ok());
+
+        for scheme in all_seven_schemes() {
+            for key in ["Authorization", "Proxy-Authorization"] {
+                for tail in [" status=200 tailKeep", " keepField=42", " tailKeep", ""] {
+                    let input = format!("{key}: {scheme} OpaqueCredSecretXYZ{tail}");
+                    let once = redact_text(&input, &[], 8192);
+                    assert!(!once.contains("OpaqueCredSecretXYZ"), "{once}");
+                    assert_eq!(
+                        redact_text(&once, &[], 8192),
+                        once,
+                        "twice mismatch: {input}"
+                    );
+                    assert_eq!(
+                        redact_text(&once, &[], 8192),
+                        redact_text(&redact_text(&once, &[], 8192), &[], 8192)
+                    );
+                    if tail.contains("status")
+                        || tail.contains("keepField")
+                        || tail.contains("tailKeep")
+                    {
+                        for field in ["status=200", "keepField=42", "tailKeep"] {
+                            if tail.contains(field) {
+                                assert!(once.contains(field), "{field} lost in {once}");
+                            }
+                        }
+                    }
+                }
+
+                let json_input = format!(
+                    "{{\"ctx\":{},\"keep\":42}}",
+                    serde_json::to_string(&format!(
+                        "{key}: {scheme} JsonCredSecret status=200 tailKeep"
+                    ))
+                    .unwrap()
+                );
+                let j_once = redact_text(&json_input, &[], 8192);
+                assert!(
+                    !j_once.contains("JsonCredSecret")
+                        && j_once.contains("status=200")
+                        && j_once.contains("tailKeep")
+                );
+                assert_eq!(redact_text(&j_once, &[], 8192), j_once);
+                assert!(serde_json::from_str::<serde_json::Value>(&j_once).is_ok());
+            }
+        }
+
+        let st1 = redact_text("prefix Bearer StandaloneIdemSecret suffix", &[], 8192);
+        assert_eq!(redact_text(&st1, &[], 8192), st1);
+        assert!(!st1.contains("StandaloneIdemSecret"));
+
+        for bypass in [
+            "Authorization: <redacted> Bearer fakeBypassBearerSec status=200",
+            r#"Authorization: <redacted> "fakeBypassQuotedSec words" status=200"#,
+            r#"Authorization: <redacted> \"fakeBypassEscSec words\" status=200"#,
+        ] {
+            let out = redact_text(bypass, &[], 8192);
+            assert!(
+                !out.contains("fakeBypass"),
+                "placeholder bypass leaked: {out}"
+            );
+            assert!(out.contains("<redacted>"), "{out}");
         }
     }
 }
