@@ -30,6 +30,7 @@ pub(crate) enum WsEvent {
     Close,
 }
 
+#[derive(Debug)]
 pub(crate) struct WsClient {
     stream: TcpStream,
     left: Vec<u8>,
@@ -169,6 +170,16 @@ pub(crate) async fn connect_ws(
             "missing Upgrade websocket header".to_string(),
         ));
     }
+    let connection_ok = headers.iter().any(|(k, v)| {
+        k == "connection"
+            && v.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    if !connection_ok {
+        return Err(WsClientError::Io(
+            "missing Connection Upgrade header token".to_string(),
+        ));
+    }
 
     Ok(WsClient {
         stream,
@@ -271,6 +282,11 @@ impl WsClient {
         }
         let opcode = b0 & 0x0f;
         let masked = (b1 & 0x80) != 0;
+        if masked {
+            return Err(WsClientError::Io(
+                "masked server frame rejected: RFC 6455 server frames must be unmasked".to_string(),
+            ));
+        }
         let mut hdr_len = 2usize;
         let len7 = b1 & 0x7f;
         let payload_len: u64 = match len7 {
@@ -297,9 +313,6 @@ impl WsClient {
         if opcode >= 0x8 && (!fin || payload_len > 125) {
             return Err(WsClientError::Io("invalid control frame".to_string()));
         }
-        if masked {
-            hdr_len += 4;
-        }
         let plen = usize::try_from(payload_len).map_err(|_| WsClientError::Capacity {
             limit: self.max_message_bytes,
         })?;
@@ -309,24 +322,9 @@ impl WsClient {
             });
         }
         self.fill(hdr_len + plen).await?;
-        let mask: [u8; 4] = if masked {
-            [
-                self.left[hdr_len - 4],
-                self.left[hdr_len - 3],
-                self.left[hdr_len - 2],
-                self.left[hdr_len - 1],
-            ]
-        } else {
-            [0; 4]
-        };
-        let mut payload = self.left[hdr_len..hdr_len + plen].to_vec();
+        let payload = self.left[hdr_len..hdr_len + plen].to_vec();
         let consumed = hdr_len + plen;
         self.left.drain(..consumed);
-        if masked {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i % 4];
-            }
-        }
         Ok((fin, opcode, payload))
     }
 
@@ -469,6 +467,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StreamStatus;
 
     fn hex_lower(bytes: &[u8]) -> String {
         let mut s = String::new();
@@ -571,5 +570,172 @@ mod tests {
             other => panic!("expected text event, got {other:?}"),
         }
         server.await.unwrap();
+    }
+    async fn raw_101_server(
+        connection_header: Option<&'static str>,
+        tail: Vec<u8>,
+        drop_listener_immediately: bool,
+        hold_after_ms: u64,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            if drop_listener_immediately {
+                drop(listener);
+            }
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                tokio::io::AsyncReadExt::read_exact(&mut stream, &mut byte)
+                    .await
+                    .unwrap();
+                head.push(byte[0]);
+            }
+            let key_line = String::from_utf8_lossy(&head)
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
+                .unwrap()
+                .split_once(':')
+                .unwrap()
+                .1
+                .trim()
+                .to_string();
+            let mut resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n",
+                websocket_accept(&key_line)
+            );
+            if let Some(ch) = connection_header {
+                resp.push_str(&format!("Connection: {ch}\r\n"));
+            }
+            resp.push_str("\r\n");
+            let mut wire = resp.into_bytes();
+            wire.extend_from_slice(&tail);
+            tokio::io::AsyncWriteExt::write_all(&mut stream, &wire)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(hold_after_ms)).await;
+        });
+        (port, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handshake_101_rejects_missing_or_non_upgrade_connection_token() {
+        for conn in [None, Some("keep-alive, close"), Some("upgrades, close")] {
+            let (port, server) = raw_101_server(conn, Vec::new(), false, 500).await;
+            let ws_url = Url::parse(&format!("ws://127.0.0.1:{port}/traffic")).unwrap();
+            let res = timeout(Duration::from_secs(2), connect_ws(&ws_url, "secret", 1024))
+                .await
+                .expect("101 response returned promptly");
+            assert!(
+                matches!(res, Err(WsClientError::Io(_))),
+                "expected handshake rejection for {conn:?}, got {res:?}"
+            );
+            server.abort();
+        }
+
+        let (port, server) = raw_101_server(None, Vec::new(), true, 100).await;
+        let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let transport = crate::LocalTransport::with_base_url(base, "secret").unwrap();
+        let err = timeout(Duration::from_secs(2), transport.traffic_stream())
+            .await
+            .unwrap()
+            .expect_err("traffic_stream must fail on 101 missing Connection: Upgrade");
+        assert!(
+            matches!(err.kind, crate::ApiErrorKind::Transport { .. }),
+            "protocol handshake failure must keep original Transport mapping, got {err:?}"
+        );
+        assert!(err.core_generation.is_some());
+        assert_eq!(err.status(), None);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handshake_101_accepts_connection_token_list_and_delivers_unmasked_text() {
+        let tail = vec![0x81, 5, b'h', b'e', b'l', b'l', b'o'];
+        let (port, server) = raw_101_server(
+            Some("  keep-alive ,  UpGrAdE  , chunked "),
+            tail,
+            false,
+            200,
+        )
+        .await;
+        let ws_url = Url::parse(&format!("ws://127.0.0.1:{port}/traffic")).unwrap();
+        let mut client = connect_ws(&ws_url, "secret", 1024).await.unwrap();
+        let ev = timeout(Duration::from_secs(2), client.read_event())
+            .await
+            .expect("unmasked frame delivered promptly")
+            .unwrap();
+        match ev {
+            WsEvent::Text(bytes) => assert_eq!(bytes, b"hello"),
+            other => panic!("expected text event, got {other:?}"),
+        }
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn masked_server_frame_rejected_before_length_mask_or_payload_allocation() {
+        let mut frame_head = vec![0x81, 0xff];
+        frame_head.extend_from_slice(&(512u64 * 1024 * 1024).to_be_bytes());
+        let (port, server) = raw_101_server(Some("Upgrade"), frame_head, false, 2000).await;
+        let ws_url = Url::parse(&format!("ws://127.0.0.1:{port}/traffic")).unwrap();
+        let mut client = connect_ws(&ws_url, "secret", 1024).await.unwrap();
+        let res = timeout(Duration::from_millis(500), client.read_event())
+            .await
+            .expect("masked frame must be rejected from the 2-byte header without reading length/mask/payload");
+        assert!(
+            matches!(res, Err(WsClientError::Io(_))),
+            "expected immediate protocol rejection for masked server frame, got {res:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn masked_valid_json_server_frame_is_never_delivered_and_enters_error_reconnect() {
+        let plain = b"{\"up\":99,\"down\":1}";
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut wire = vec![0x81, 0x80 | (plain.len() as u8)];
+        wire.extend_from_slice(&mask);
+        for (i, b) in plain.iter().enumerate() {
+            wire.push(b ^ mask[i % 4]);
+        }
+        let (port, server) = raw_101_server(Some("Upgrade"), wire, true, 300).await;
+        let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let transport = crate::LocalTransport::with_base_url(base, "secret").unwrap();
+        let options = crate::StreamOptions::default().with_max_message_bytes(4096);
+        let stream = transport
+            .traffic_stream_with_options(options)
+            .await
+            .unwrap();
+        let mut status_rx = stream.watch_status();
+        let status = timeout(
+            Duration::from_secs(3),
+            status_rx.wait_for(|s| {
+                matches!(
+                    s,
+                    StreamStatus::Reconnecting { .. } | StreamStatus::Closed { .. }
+                )
+            }),
+        )
+        .await
+        .expect("stream must surface protocol error status")
+        .unwrap()
+        .clone();
+        match status {
+            StreamStatus::Reconnecting { error, .. }
+            | StreamStatus::Closed { error: Some(error) } => {
+                assert!(
+                    matches!(error.kind, crate::ApiErrorKind::Transport { .. }),
+                    "expected Transport protocol error, got {error:?}"
+                );
+            }
+            other => panic!("expected error status, got {other:?}"),
+        }
+        if let Ok(Some(ev)) = timeout(Duration::from_millis(200), stream.recv()).await {
+            panic!("masked server payload must never be delivered as business data: {ev:?}");
+        }
+        server.abort();
     }
 }
