@@ -22,7 +22,6 @@ core-manager = { package = "gpui-proxy-core-manager", path = "../core-manager" }
 gpui-proxy-platform = { path = "../platform" }
 service-ipc = { package = "gpui-proxy-service-ipc", path = "../service-ipc" }
 rand.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
@@ -58,4 +57,5 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+reqwest.workspace = true
 tempfile.workspace = true

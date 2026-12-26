@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["async-pipe"]
+async-pipe = ["dep:tokio"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -14,7 +18,7 @@ single-instance.workspace = true
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-tokio = { workspace = true, features = ["net", "rt", "time"] }
+tokio = { workspace = true, optional = true, features = ["net", "rt", "time"] }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Networking_WinInet",

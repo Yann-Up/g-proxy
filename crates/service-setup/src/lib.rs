@@ -63,21 +63,30 @@ pub(crate) use windows_sys::Win32::System::Threading::{
 };
 
 pub mod cli;
-pub use cli::*;
+pub mod context;
 pub mod elevate;
-pub use elevate::*;
-pub mod tx_install;
-pub use tx_install::*;
+pub mod install_stages;
 pub mod manifest;
-pub use manifest::*;
 pub mod report;
-pub use report::*;
-pub mod support;
-pub use support::*;
 pub mod rollback;
-pub use rollback::*;
+pub mod scm_ops;
+pub mod support;
+pub mod tx_install;
 pub mod uninstall;
+pub mod verify;
+
+pub use cli::*;
+pub use context::*;
+pub use elevate::*;
+pub use install_stages::*;
+pub use manifest::*;
+pub use report::*;
+pub use rollback::*;
+pub use scm_ops::*;
+pub use support::*;
+pub use tx_install::*;
 pub use uninstall::*;
+pub use verify::*;
 
 #[cfg(test)]
 mod unit_tests;

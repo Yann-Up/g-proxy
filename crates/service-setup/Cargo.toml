@@ -17,8 +17,8 @@ default = []
 test-faults = []
 
 [dependencies]
-gpui-proxy-platform = { path = "../platform" }
-service-ipc = { package = "gpui-proxy-service-ipc", path = "../service-ipc" }
+gpui-proxy-platform = { path = "../platform", default-features = false }
+service-ipc = { package = "gpui-proxy-service-ipc", path = "../service-ipc", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

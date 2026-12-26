@@ -39,7 +39,6 @@ pub use pipe::{
     AUTHORIZED_USER_PIPE_ACCESS, FORBIDDEN_USER_PIPE_RIGHTS, OverlappedPipeHandle,
     PIPE_USER_REQUIRED_ACCESS, PipeSecurityError, SERVICE_PIPE_NAME, ServicePipeOptions,
     ServicePipeSecurity, ServicePipeSecurityPolicy, ServicePipeSecurityReport, ServicePipeServer,
-    connect_service_pipe_client, connect_service_pipe_client_tokio,
     create_first_service_pipe_server, create_first_service_pipe_server_with_sddl,
     create_service_pipe_server, create_service_pipe_server_with_sddl,
     evaluate_service_pipe_security, evaluate_service_pipe_security_with_policy,
@@ -47,6 +46,8 @@ pub use pipe::{
     is_retryable_pipe_client_open_error, open_service_pipe_client, open_service_pipe_client_io,
     service_pipe_sddl,
 };
+#[cfg(feature = "async-pipe")]
+pub use pipe::{connect_service_pipe_client, connect_service_pipe_client_tokio};
 pub use service::{
     CreateServiceParams, InstallOutcome, PrivilegedServiceManager, ProtectedBinaryVerifier,
     SERVICE_DISPLAY_NAME, SERVICE_NAME, ScmBackend, ServiceBinaryVerifier, ServiceConfigInfo,

@@ -189,6 +189,9 @@ async fn live_subscription_proxy_lifecycle() -> Result<(), Box<dyn std::error::E
         Duration::from_secs(15),
     );
     opts.auto_restart = true;
+    opts.reconcile_profile = Some(subscription::profile_reconcile_hook(
+        paths.root().to_path_buf(),
+    ));
     let supervisor = match CoreSupervisor::new(paths.clone(), opts) {
         Ok(s) => s,
         Err(e) => {

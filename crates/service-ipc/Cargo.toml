@@ -8,12 +8,16 @@ license.workspace = true
 [lib]
 name = "service_ipc"
 
+[features]
+default = ["async-io"]
+async-io = ["dep:tokio"]
+
 [dependencies]
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["io-util", "time"] }
+tokio = { workspace = true, optional = true, features = ["io-util", "time"] }
 url.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
