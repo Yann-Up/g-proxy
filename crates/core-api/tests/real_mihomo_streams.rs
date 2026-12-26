@@ -10,12 +10,13 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 fn resolve_core_binary() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_CORE_PATH").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(p);
-        if path.is_absolute() && path.is_file() {
-            return Some(path);
+    for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
+        if let Some(p) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(p);
+            if path.is_absolute() && path.is_file() {
+                return Some(path);
+            }
         }
-        return None;
     }
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     for dir in manifest.ancestors() {

@@ -1,6 +1,7 @@
 //! Opt-in real-core end-to-end coverage using the actual `mihomo.exe` sidecar and loopback-only HTTP.
-//! Requires `--ignored` and `GPUI_PROXY_APP_ACTOR_REAL_CORE_TEST=1` plus `GPUI_PROXY_TEST_CORE_PATH`
-//! (or a `resources/core/mihomo.exe` checkout). Uses a mock system-proxy backend, so automated runs
+//! Requires `--ignored` and `GPUI_PROXY_APP_ACTOR_REAL_CORE_TEST=1` plus `GPUI_PROXY_TEST_CORE` (or
+//! `GPUI_PROXY_TEST_CORE_PATH` or a `resources/core/mihomo.exe` checkout). Uses a mock system-proxy
+//! backend, so automated runs
 //! never touch HKCU and never connect to a real subscription URL.
 
 use std::net::TcpListener as StdTcpListener;
@@ -40,10 +41,12 @@ impl ProxyBackend for InMemorySysproxy {
 }
 
 fn find_mihomo_exe() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("GPUI_PROXY_TEST_CORE_PATH").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(p);
-        if path.exists() {
-            return Some(path);
+    for var in ["GPUI_PROXY_TEST_CORE", "GPUI_PROXY_TEST_CORE_PATH"] {
+        if let Some(p) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(p);
+            if path.exists() {
+                return Some(path);
+            }
         }
     }
     let mut candidates = vec![
@@ -122,7 +125,7 @@ fn real_core_end_to_end_opt_in() {
         return;
     }
     let Some(core_exe) = find_mihomo_exe() else {
-        panic!("mihomo.exe not found; pass GPUI_PROXY_TEST_CORE_PATH");
+        panic!("mihomo.exe not found; pass GPUI_PROXY_TEST_CORE or GPUI_PROXY_TEST_CORE_PATH");
     };
     let core_exe = std::fs::canonicalize(&core_exe).unwrap_or(core_exe);
 
@@ -264,7 +267,7 @@ fn real_core_delete_active_while_stopped_restart_opt_in() {
         return;
     }
     let Some(core_exe) = find_mihomo_exe() else {
-        panic!("mihomo.exe not found; pass GPUI_PROXY_TEST_CORE_PATH");
+        panic!("mihomo.exe not found; pass GPUI_PROXY_TEST_CORE or GPUI_PROXY_TEST_CORE_PATH");
     };
     let core_exe = std::fs::canonicalize(&core_exe).unwrap_or(core_exe);
 
@@ -377,7 +380,7 @@ fn real_core_p2_live_views_streams_and_restart_rebind_opt_in() {
         return;
     }
     let Some(core_exe) = find_mihomo_exe() else {
-        panic!("mihomo.exe not found; pass GPUI_PROXY_TEST_CORE_PATH");
+        panic!("mihomo.exe not found; pass GPUI_PROXY_TEST_CORE or GPUI_PROXY_TEST_CORE_PATH");
     };
     let core_exe = std::fs::canonicalize(&core_exe).unwrap_or(core_exe);
 
