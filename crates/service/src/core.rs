@@ -37,7 +37,9 @@ use crate::state::ServiceStateStore;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_CORE_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const CORE_RESPONSE_ENVELOPE_RESERVE: usize = 4 * 1024;
+const MAX_CORE_HTTP_BODY_BYTES: usize =
+    service_ipc::MAX_RESPONSE_FRAME_BYTES - CORE_RESPONSE_ENVELOPE_RESERVE;
 const COMMAND_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct RunningInstance {
@@ -137,9 +139,12 @@ impl CoreHandle {
         secret: Arc<ServiceSecret>,
         runtime_store: RuntimeStore,
         state_store: Arc<ServiceStateStore>,
-    ) -> (Self, tokio::task::JoinHandle<()>) {
+    ) -> Result<(Self, tokio::task::JoinHandle<()>), HostError> {
         let initial_state = state_store.persisted();
-        let runtime_state = runtime_store.load_state().unwrap_or_default();
+        let runtime_state = runtime_store.load_state().map_err(|e| {
+            tracing::error!(error = %e, "runtime/state.json failed validation in core spawn");
+            HostError::State(format!("load runtime state.json failed: {e}"))
+        })?;
         let status = ServiceStatus {
             state: ServiceCoreState::Stopped,
             desired_running: initial_state.desired_running,
@@ -172,7 +177,7 @@ impl CoreHandle {
             .no_proxy()
             .pool_max_idle_per_host(0)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .map_err(|e| HostError::Core(format!("build no_proxy HTTP client failed: {e}")))?;
 
         let handle = Self {
             cmd_tx,
@@ -203,7 +208,7 @@ impl CoreHandle {
             last_core_generation: None,
         };
         let task = tokio::spawn(run_actor(actor));
-        (handle, task)
+        Ok((handle, task))
     }
 
     pub fn status(&self) -> ServiceStatus {
@@ -303,8 +308,14 @@ impl CoreHandle {
         }
     }
 
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     pub fn options_fault_hooks(&self) -> Arc<ServiceFaultHooks> {
         self.options.fault_hooks.clone()
+    }
+
+    #[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
+    pub fn options_fault_hooks(&self) -> Arc<ServiceFaultHooks> {
+        ServiceFaultHooks::shared()
     }
 
     pub fn log_secret_for_redaction(&self) -> String {
@@ -469,10 +480,10 @@ impl CoreHandle {
             serde_json::to_vec(&service_ipc::ServiceResult::CoreRequest(result.clone())).map_err(
                 |_| ServiceError::new(ServiceErrorCode::Overloaded, "core response encode failed"),
             )?;
-        if result_json.len() > MAX_NORMAL_FRAME_BYTES - 1024 {
+        if result_json.len() > service_ipc::MAX_RESPONSE_FRAME_BYTES - 1024 {
             return Err(ServiceError::new(
                 ServiceErrorCode::Overloaded,
-                "core response exceeds 64 KiB IPC response frame limit",
+                "core response exceeds IPC response frame limit",
             ));
         }
         result.validate()?;
@@ -655,6 +666,7 @@ async fn run_actor(mut actor: CoreActor) {
             .unprotect_generation(&inst.config_generation);
     }
     *actor.endpoint.write().unwrap_or_else(|e| e.into_inner()) = None;
+    cleanup_launch_files(&actor.options.paths.runtime_dir.join("launch"));
 }
 
 async fn sleep_until_opt(at: Option<Instant>) {
@@ -835,7 +847,9 @@ impl CoreActor {
             let mut alive_running = false;
             if let Some((generation, ctrl)) = probe {
                 alive_running = true;
-                if self.client_for(ctrl, generation).version().await.is_ok() {
+                if let Ok(client) = self.client_for(ctrl, generation)
+                    && client.version().await.is_ok()
+                {
                     healthy_same_meta = self
                         .runtime_store
                         .load_state()
@@ -1087,10 +1101,24 @@ impl CoreActor {
             )
         })?;
 
+        let generations_dir = self.options.paths.runtime_dir.join("generations");
+        let launch_dir = self.options.paths.runtime_dir.join("launch");
+        std::fs::create_dir_all(&generations_dir)
+            .and_then(|_| std::fs::create_dir_all(&launch_dir))
+            .map_err(|e| {
+                (
+                    self.service_err(
+                        ServiceErrorCode::Internal,
+                        &format!("create generations/launch dir: {e}"),
+                    ),
+                    false,
+                )
+            })?;
         let safe_paths = format!(
-            "{};{}",
+            "{};{};{}",
             self.options.paths.providers_dir.display(),
-            self.options.paths.runtime_dir.display()
+            generations_dir.display(),
+            launch_dir.display()
         );
         let mut cmd = Command::new(&self.options.core_exe);
         cmd.env("SAFE_PATHS", safe_paths)
@@ -1167,7 +1195,9 @@ impl CoreActor {
             slot.buffer = Some(log_buffer.clone());
         }
 
-        let client = self.client_for(controller_port, core_gen);
+        let client = self
+            .client_for(controller_port, core_gen)
+            .map_err(|e| (e, false))?;
         let deadline = Instant::now() + self.options.startup_timeout;
         let version = loop {
             if let Ok(Some(status)) = child.try_wait() {
@@ -1242,12 +1272,25 @@ impl CoreActor {
         })
     }
 
-    fn client_for(&self, controller_port: u16, core_gen: Uuid) -> LocalTransport {
-        let url = url::Url::parse(&format!("http://127.0.0.1:{controller_port}"))
-            .expect("loopback URL is valid");
+    fn client_for(
+        &self,
+        controller_port: u16,
+        core_gen: Uuid,
+    ) -> Result<LocalTransport, ServiceError> {
+        let url = url::Url::parse(&format!("http://127.0.0.1:{controller_port}")).map_err(|e| {
+            self.service_err(
+                ServiceErrorCode::Internal,
+                &format!("invalid loopback URL: {e}"),
+            )
+        })?;
         LocalTransport::with_request_timeout(url, self.secret.as_str(), PROBE_TIMEOUT)
             .map(|t| t.with_core_generation(core_gen))
-            .expect("loopback client is valid")
+            .map_err(|e| {
+                self.service_err(
+                    ServiceErrorCode::Internal,
+                    &format!("build loopback client failed: {e}"),
+                )
+            })
     }
 
     async fn verify_runtime(
@@ -1315,6 +1358,7 @@ impl CoreActor {
 
     async fn stop_running(&mut self) -> Result<(), HostError> {
         *self.endpoint.write().unwrap_or_else(|e| e.into_inner()) = None;
+        cleanup_launch_files(&self.options.paths.runtime_dir.join("launch"));
         let Some(mut inst) = self.running.take() else {
             return Ok(());
         };
@@ -1441,6 +1485,7 @@ impl CoreActor {
         let mut last_err = String::new();
 
         for attempt in 0..max_attempts {
+            #[cfg(any(test, debug_assertions, feature = "test-faults"))]
             if ServiceFaultHooks::take(&self.options.fault_hooks.fail_lkg_launch_attempts) {
                 last_err = "injected LKG launch failure".to_string();
                 self.publish(|st| {
@@ -1463,14 +1508,18 @@ impl CoreActor {
             excluded.insert(mixed);
             excluded.insert(ctrl);
             // Derive recovery ONLY from verified active final bytes; never trust semantic candidates.
-            let final_bytes =
-                match rehost_final_yaml(&verified_final, ctrl, mixed, self.secret.as_str()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        last_err = e;
-                        continue;
-                    }
-                };
+            let final_bytes = match core_manager::merge::rehost_final_yaml(
+                &verified_final,
+                ctrl,
+                mixed,
+                self.secret.as_str(),
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    last_err = format!("rehost stored final YAML: {e}");
+                    continue;
+                }
+            };
 
             let launch_dir = self.options.paths.runtime_dir.join("launch");
             if let Err(e) = std::fs::create_dir_all(&launch_dir) {
@@ -1605,7 +1654,7 @@ impl CoreActor {
             self.sync_runtime_state(&st);
         }
 
-        let client = self.client_for(cur_ctrl, cur_gen);
+        let client = self.client_for(cur_ctrl, cur_gen)?;
         let apply_outcome = timeout(
             self.options.verify_timeout.max(Duration::from_secs(5)),
             client.reload_configs(&final_path, true),
@@ -1711,10 +1760,24 @@ impl CoreActor {
             },
             None => None,
         };
-        if let Some((ctrl_port, core_gen, running_mixed)) = running_ctx {
-            let client = self.client_for(ctrl_port, core_gen);
-            if let Some(prev_gen) = prev_state_active_gen(&self.runtime_store)
-                && let Ok(prev_path) = self.runtime_store.generation_path(&prev_gen)
+        if let Some((ctrl_port, core_gen, running_mixed)) = running_ctx
+            && let Ok(client) = self.client_for(ctrl_port, core_gen)
+        {
+            let prev_verified = self
+                .runtime_store
+                .load_state()
+                .ok()
+                .and_then(|s| s.active_config_generation.zip(s.active_config_sha256))
+                .and_then(|(prev_gen, prev_sha)| {
+                    self.runtime_store
+                        .verify_generation(&prev_gen, &prev_sha)
+                        .map_err(|e| {
+                            tracing::warn!(error = %e, "previous active generation SHA-256 verification failed; skipping in-place rollback reload");
+                            e
+                        })
+                        .ok()
+                });
+            if let Some(prev_path) = prev_verified
                 && matches!(
                     timeout(
                         Duration::from_secs(5),
@@ -1830,6 +1893,7 @@ impl CoreActor {
         drop(inst.job);
         self.runtime_store
             .unprotect_generation(&inst.config_generation);
+        cleanup_launch_files(&self.options.paths.runtime_dir.join("launch"));
         self.last_core_generation = Some(exited_core_gen);
 
         let msg = match &res {
@@ -1893,50 +1957,28 @@ impl CoreActor {
     }
 }
 
-fn prev_state_active_gen(store: &RuntimeStore) -> Option<String> {
-    store
-        .load_state()
-        .ok()
-        .and_then(|s| s.active_config_generation)
-}
-
 fn shift_port(port: u16, attempt: usize) -> u16 {
     let base = u32::from(port.clamp(1024, 65535));
     let shifted = (base - 1024 + attempt as u32) % (65535 - 1024 + 1);
     (1024 + shifted) as u16
 }
 
-fn rehost_final_yaml(
-    bytes: &[u8],
-    ctrl_port: u16,
-    mixed_port: u16,
-    secret: &str,
-) -> Result<Vec<u8>, String> {
-    let mut value: serde_norway::Value =
-        serde_norway::from_slice(bytes).map_err(|e| format!("parse stored final YAML: {e}"))?;
-    let map = value
-        .as_mapping_mut()
-        .ok_or_else(|| "stored final YAML is not a mapping".to_string())?;
-    map.insert(
-        serde_norway::Value::String("external-controller".into()),
-        serde_norway::Value::String(format!("127.0.0.1:{ctrl_port}")),
-    );
-    map.insert(
-        serde_norway::Value::String("secret".into()),
-        serde_norway::Value::String(secret.to_string()),
-    );
-    map.insert(
-        serde_norway::Value::String("mixed-port".into()),
-        serde_norway::Value::Number(u64::from(mixed_port).into()),
-    );
-    map.remove(serde_norway::Value::String(
-        "external-controller-unix".into(),
-    ));
-    map.remove(serde_norway::Value::String(
-        "external-controller-pipe".into(),
-    ));
-    let text = serde_norway::to_string(&value).map_err(|e| e.to_string())?;
-    Ok(text.into_bytes())
+fn cleanup_launch_files(launch_dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(launch_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("yaml") {
+                continue;
+            }
+            let is_uuid_file = p.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+                let h = stem.strip_prefix("launch-").unwrap_or(stem);
+                h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            if is_uuid_file && p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
 }
 
 fn cleanup_stale_launch_files(launch_dir: &Path, keep_stem: String) {

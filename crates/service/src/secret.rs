@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use gpui_proxy_platform::privilege::{
-    AclTarget, evaluate_protected_acl, paths_lexically_equal, read_file_handle_acl,
+    AclTarget, apply_protected_acl_by_handle, evaluate_protected_acl, paths_lexically_equal,
+    read_file_handle_acl, service_runtime_dacl_sddl,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -43,37 +44,9 @@ impl ServiceSecret {
         }
 
         let secret = Self::generate();
-        let tmp = path.with_file_name(format!(".secret.{}.tmp", uuid::Uuid::new_v4().simple()));
-        {
-            use std::io::Write;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            let mut file = opts.open(&tmp).map_err(|e| HostError::ProtectedPath {
-                path: tmp.clone(),
-                detail: format!("create secret temp file: {e}"),
-            })?;
-            file.write_all(secret.as_str().as_bytes())
-                .and_then(|_| file.sync_all())
-                .map_err(|e| HostError::ProtectedPath {
-                    path: tmp.clone(),
-                    detail: format!("write secret temp file: {e}"),
-                })?;
-        }
-        if apply_acl && let Err(e) = apply_secret_dacl(&tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-
-        match move_file_replace(&tmp, path) {
-            Ok(()) => {
-                if apply_acl {
-                    // Confirm ACL and reparse on the persisted object through one pinned handle.
-                    read_secret_via_pinned_handle(path, true).map_err(pinned_err_to_host)?;
-                }
-                Ok(secret)
-            }
+        match persist_secret_bytes(path, &secret, apply_acl) {
+            Ok(()) => Ok(secret),
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
                 // Another instance won creation; re-validate ACL/reparse on pinned handle before reading.
                 let raw =
                     read_secret_via_pinned_handle(path, apply_acl).map_err(|err| match err {
@@ -86,6 +59,40 @@ impl ServiceSecret {
                 parse_secret_hex(&raw, "raced secret file malformed")
             }
         }
+    }
+
+    /// Securely migrates a legacy `runtime/secret` file into protected `control/secret` (preserving
+    /// the existing secret value rather than rotating), then removes the legacy copy so mihomo can
+    /// never read the secret via `runtime/`. Refuses reparse/ACL-invalid legacy files fail-closed.
+    pub(crate) fn migrate_legacy_to_control(
+        legacy_path: &Path,
+        target_path: &Path,
+        apply_acl: bool,
+    ) -> Result<(), HostError> {
+        if target_path.exists() {
+            return Ok(());
+        }
+        let raw = match read_secret_via_pinned_handle(legacy_path, apply_acl) {
+            Ok(raw) => raw,
+            Err(PinnedSecretError::NotFound) => return Ok(()),
+            Err(PinnedSecretError::Host(e)) => return Err(e),
+        };
+        let legacy_secret = parse_secret_hex(&raw, "legacy secret file is malformed")?;
+        persist_secret_bytes(target_path, &legacy_secret, apply_acl)?;
+        let persisted =
+            read_secret_via_pinned_handle(target_path, apply_acl).map_err(pinned_err_to_host)?;
+        let persisted_secret = parse_secret_hex(&persisted, "migrated secret malformed")?;
+        if persisted_secret.as_str() != legacy_secret.as_str() {
+            return Err(HostError::State(
+                "migrated control secret does not match legacy secret".to_string(),
+            ));
+        }
+        // Remove legacy runtime/secret only after target write and pinned read-back verified.
+        std::fs::remove_file(legacy_path).map_err(|e| HostError::ProtectedPath {
+            path: legacy_path.to_path_buf(),
+            detail: format!("remove legacy runtime/secret after migration: {e}"),
+        })?;
+        Ok(())
     }
 
     pub fn as_str(&self) -> &str {
@@ -243,12 +250,51 @@ fn parse_secret_hex(raw: &str, malformed_msg: &str) -> Result<ServiceSecret, Hos
 }
 
 fn apply_secret_dacl(path: &Path) -> Result<(), HostError> {
-    gpui_proxy_platform::privilege::apply_protected_dacl(
+    apply_protected_acl_by_handle(
         path,
-        windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT,
-        &gpui_proxy_platform::privilege::service_runtime_dacl_sddl(),
+        &service_runtime_dacl_sddl(),
+        None,
+        crate::config::service_runtime_acl_policy(),
+        AclTarget::File,
     )
     .map_err(|e| HostError::Acl(format!("apply secret DACL: {e}")))
+}
+
+fn persist_secret_bytes(
+    path: &Path,
+    secret: &ServiceSecret,
+    apply_acl: bool,
+) -> Result<(), HostError> {
+    let tmp = path.with_file_name(format!(".secret.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let write_result: Result<(), HostError> = (|| {
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            let mut file = opts.open(&tmp).map_err(|e| HostError::ProtectedPath {
+                path: tmp.clone(),
+                detail: format!("create secret temp file: {e}"),
+            })?;
+            file.write_all(secret.as_str().as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|e| HostError::ProtectedPath {
+                    path: tmp.clone(),
+                    detail: format!("write secret temp file: {e}"),
+                })?;
+        }
+        if apply_acl {
+            apply_secret_dacl(&tmp)?;
+        }
+        move_file_replace(&tmp, path)?;
+        if apply_acl {
+            read_secret_via_pinned_handle(path, true).map_err(pinned_err_to_host)?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result
 }
 
 impl fmt::Debug for ServiceSecret {

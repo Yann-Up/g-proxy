@@ -109,6 +109,7 @@ pub enum AclViolation {
     DaclNotProtected,
     UntrustedWriteAce { sid: String, access_mask: u32 },
     UnsupportedAllowAce { ace_type: u8, access_mask: u32 },
+    UnknownAceType { ace_type: u8 },
 }
 
 impl fmt::Display for AclViolation {
@@ -133,6 +134,9 @@ impl fmt::Display for AclViolation {
                 f,
                 "allow ACE type {ace_type} with write mask 0x{access_mask:08x} cannot be verified safely"
             ),
+            Self::UnknownAceType { ace_type } => {
+                write!(f, "unknown ACE type {ace_type} cannot be verified safely")
+            }
         }
     }
 }
@@ -141,6 +145,22 @@ impl std::error::Error for AclViolation {}
 
 pub fn is_trusted_write_sid(sid: &str) -> bool {
     sid.eq_ignore_ascii_case(ADMINISTRATORS_SID) || sid.eq_ignore_ascii_case(SYSTEM_SID)
+}
+
+/// SACL/audit/alarm/mandatory-label ACE types that never grant object access and are safe to skip
+/// in DACL write checks (`2|3|7|8|13..=19`, matching the pipe security policy).
+pub fn is_non_dacl_audit_ace_type(ace_type: u8) -> bool {
+    matches!(ace_type, 2 | 3 | 7 | 8 | 13..=19)
+}
+
+fn is_supported_dacl_ace_type(ace_type: u8) -> bool {
+    matches!(ace_type, 0 | 1 | 4 | 5 | 6 | 9 | 10 | 11 | 12)
+}
+
+/// Only explicitly recognized DACL and SACL/audit ACE types may appear in a protected ACL; any
+/// unknown ACE type fails closed before allow/deny or write-mask filtering.
+pub fn is_whitelisted_ace_type(ace_type: u8) -> bool {
+    is_supported_dacl_ace_type(ace_type) || is_non_dacl_audit_ace_type(ace_type)
 }
 
 /// Strict numeric SID form `S-1-<authority>-<subauth>...` with u32 subauthorities, safe for SDDL.
@@ -194,7 +214,12 @@ pub fn evaluate_protected_acl(
         return Err(AclViolation::DaclNotProtected);
     }
     for ace in &snapshot.entries {
-        if ace.is_deny() {
+        if !is_whitelisted_ace_type(ace.ace_type) {
+            return Err(AclViolation::UnknownAceType {
+                ace_type: ace.ace_type,
+            });
+        }
+        if ace.is_deny() || is_non_dacl_audit_ace_type(ace.ace_type) {
             continue;
         }
         if ace.access_mask & WRITE_ACCESS_MASK == 0 {
@@ -257,7 +282,15 @@ pub fn evaluate_os_ancestor_acl(snapshot: &AclSnapshot) -> Result<(), AclViolati
         return Err(AclViolation::DaclMissingOrNull);
     }
     for ace in &snapshot.entries {
-        if ace.is_deny() || ace.access_mask & ANCESTOR_UNSAFE_MASK == 0 {
+        if !is_whitelisted_ace_type(ace.ace_type) {
+            return Err(AclViolation::UnknownAceType {
+                ace_type: ace.ace_type,
+            });
+        }
+        if ace.is_deny()
+            || is_non_dacl_audit_ace_type(ace.ace_type)
+            || ace.access_mask & ANCESTOR_UNSAFE_MASK == 0
+        {
             continue;
         }
         if !matches!(ace.ace_type, 0 | 4 | 5 | 9 | 11) {
@@ -304,7 +337,13 @@ pub fn evaluate_program_data_root_acl(snapshot: &AclSnapshot) -> Result<(), AclV
         return Err(AclViolation::DaclMissingOrNull);
     }
     for ace in &snapshot.entries {
+        if !is_whitelisted_ace_type(ace.ace_type) {
+            return Err(AclViolation::UnknownAceType {
+                ace_type: ace.ace_type,
+            });
+        }
         if ace.is_deny()
+            || is_non_dacl_audit_ace_type(ace.ace_type)
             || ace.access_mask & PROGRAM_DATA_ROOT_UNSAFE_MASK == 0
             || ace.ace_flags & ACE_FLAG_INHERIT_ONLY != 0
         {

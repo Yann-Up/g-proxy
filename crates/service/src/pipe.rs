@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use gpui_proxy_platform::privilege::acl::{MIN_SID_BYTES, sid_to_string, validated_sid_length};
 use gpui_proxy_platform::privilege::{
     PipeSecurityError, SYSTEM_SID, ServicePipeOptions, ServicePipeServer,
     create_first_service_pipe_server, create_first_service_pipe_server_with_sddl,
@@ -15,7 +16,7 @@ use service_ipc::{
     FrameError, ResponseEnvelope, ServerFrame, ServiceCommand, ServiceError, ServiceErrorCode,
     ServiceRequest, StreamEndReason, write_server_frame,
 };
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -26,7 +27,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, GetTokenInformation, IsValidSid, PSID, RevertToSelf, SID_AND_ATTRIBUTES,
+    CheckTokenMembership, GetTokenInformation, PSID, RevertToSelf, SID_AND_ATTRIBUTES,
     TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
@@ -46,6 +47,7 @@ const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
 // 4-byte frame length prefix plus 160 bytes of JSON head: canonical request_id string is fully
 // inside this window for canonical prefixes (request_id string token itself is capped at 128 bytes).
 const PREFIX_CAPTURE_BYTES: usize = 4 + 192;
+const MAX_TOKEN_INFO_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PipeServerConfig {
@@ -165,6 +167,7 @@ async fn start_pipe_server_with_config(
         true,
     )
     .map_err(map_pipe_sec_err)?;
+    // SAFETY: first.handle() is a valid open pipe server handle alive for the call.
     unsafe { inspect_pipe_instance(first.handle(), &cfg.authorized_user_sid, enforce_acl) }
         .map_err(HostError::PipeSecurity)?;
     let first_tokio = into_tokio_pipe(first)?;
@@ -181,98 +184,108 @@ async fn start_pipe_server_with_config(
     let out_name = cfg.pipe_name.clone();
     let out_sid = cfg.authorized_user_sid.clone();
     let task = tokio::spawn(async move {
-        let mut listener: NamedPipeServer = first_tokio;
+        let mut slot: Option<NamedPipeServer> = Some(first_tokio);
         let mut backoff = ACCEPT_BACKOFF_INIT;
         loop {
+            let Some(active) = slot.take() else {
+                break;
+            };
             if shutdown_for_task.is_cancelled() {
-                drop(listener);
+                drop(active);
                 break;
             }
-            let next_platform = match create_pipe_instance(
-                &accept_pipe_name,
-                &accept_sid,
-                &ServicePipeOptions {
-                    max_instances,
-                    ..pipe_options(&cfg)
-                },
-                enforce_acl,
-                false,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to create next service pipe instance");
-                    if sleep_or_shutdown(&shutdown_for_task, backoff).await {
-                        drop(listener);
-                        break;
-                    }
-                    backoff = next_backoff(backoff);
-                    continue;
-                }
-            };
-            if unsafe { inspect_pipe_instance(next_platform.handle(), &accept_sid, enforce_acl) }
-                .is_err()
-            {
-                drop(next_platform);
-                if sleep_or_shutdown(&shutdown_for_task, backoff).await {
-                    drop(listener);
+
+            let connect_res = tokio::select! {
+                _ = shutdown_for_task.cancelled() => {
+                    drop(active);
                     break;
                 }
-                backoff = next_backoff(backoff);
-                continue;
-            }
-            let next_tokio = match into_tokio_pipe(next_platform) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to wrap pipe handle for tokio");
-                    if sleep_or_shutdown(&shutdown_for_task, backoff).await {
-                        drop(listener);
-                        break;
-                    }
-                    backoff = next_backoff(backoff);
-                    continue;
-                }
+                res = active.connect() => res,
             };
 
-            tokio::select! {
-                _ = shutdown_for_task.cancelled() => {
-                    drop(listener);
-                    drop(next_tokio);
+            match connect_res {
+                Ok(()) => {
+                    backoff = ACCEPT_BACKOFF_INIT;
+                    // Dispatch accepted client immediately so replacement instance creation or
+                    // backoff sleeps never starve an already connected client.
+                    match semaphore.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            let host_c = accept_host.clone();
+                            let cfg_c = cfg.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                run_client_connection(host_c, active, cfg_c).await;
+                            });
+                        }
+                        Err(_) => {
+                            let wt = cfg.write_timeout;
+                            tokio::spawn(reject_overloaded_client(active, wt));
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "service pipe connect failed; dropping failed instance");
+                    drop(active);
+                    if sleep_or_shutdown(&shutdown_for_task, backoff).await {
+                        break;
+                    }
+                    backoff = next_backoff(backoff);
+                }
+            }
+
+            // Create replacement pipe instance only AFTER listener.connect() completed.
+            loop {
+                if shutdown_for_task.is_cancelled() {
                     break;
                 }
-                res = listener.connect() => {
-                    match res {
-                        Ok(()) => {
-                            backoff = ACCEPT_BACKOFF_INIT;
-                            let connected = listener;
-                            listener = next_tokio;
-                            match semaphore.clone().try_acquire_owned() {
-                                Ok(permit) => {
-                                    let host_c = accept_host.clone();
-                                    let cfg_c = cfg.clone();
-                                    tokio::spawn(async move {
-                                        let _permit = permit;
-                                        run_client_connection(host_c, connected, cfg_c).await;
-                                    });
-                                }
-                                Err(_) => {
-                                    let wt = cfg.write_timeout;
-                                    tokio::spawn(reject_overloaded_client(connected, wt));
-                                }
-                            }
+                let next_platform = match create_pipe_instance(
+                    &accept_pipe_name,
+                    &accept_sid,
+                    &ServicePipeOptions {
+                        max_instances,
+                        ..pipe_options(&cfg)
+                    },
+                    enforce_acl,
+                    false,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to create next service pipe instance");
+                        if sleep_or_shutdown(&shutdown_for_task, backoff).await {
+                            break;
                         }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "service pipe connect failed; rotating instance");
-                            drop(listener);
-                            listener = next_tokio;
-                            if sleep_or_shutdown(&shutdown_for_task, backoff).await {
-                                break;
-                            }
-                            backoff = next_backoff(backoff);
+                        backoff = next_backoff(backoff);
+                        continue;
+                    }
+                };
+                if unsafe {
+                    inspect_pipe_instance(next_platform.handle(), &accept_sid, enforce_acl)
+                }
+                .is_err()
+                {
+                    drop(next_platform);
+                    if sleep_or_shutdown(&shutdown_for_task, backoff).await {
+                        break;
+                    }
+                    backoff = next_backoff(backoff);
+                    continue;
+                }
+                match into_tokio_pipe(next_platform) {
+                    Ok(next_tokio) => {
+                        slot = Some(next_tokio);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to wrap pipe handle for tokio");
+                        if sleep_or_shutdown(&shutdown_for_task, backoff).await {
+                            break;
                         }
+                        backoff = next_backoff(backoff);
                     }
                 }
             }
         }
+        drop(slot);
     });
 
     Ok(PipeServerHandle {
@@ -443,13 +456,15 @@ struct RevertToSelfGuard {
 
 impl RevertToSelfGuard {
     fn finish(mut self) -> Result<(), String> {
+        // SAFETY: RevertToSelf affects only the current thread's impersonation token.
         let ok = unsafe { RevertToSelf() };
-        self.active = false;
         if ok == 0 {
-            return Err(format!("RevertToSelf failed with OS error {}", unsafe {
-                GetLastError()
-            }));
+            // SAFETY: GetLastError reads thread-local last-error immediately after failure.
+            let code = unsafe { GetLastError() };
+            // Keep `active = true` so Drop retries RevertToSelf and aborts if it still fails.
+            return Err(format!("RevertToSelf failed with OS error {code}"));
         }
+        self.active = false;
         Ok(())
     }
 }
@@ -457,13 +472,16 @@ impl RevertToSelfGuard {
 impl Drop for RevertToSelfGuard {
     fn drop(&mut self) {
         if self.active {
-            unsafe {
-                if RevertToSelf() == 0 {
-                    tracing::error!(
-                        code = GetLastError(),
-                        "RevertToSelf failed during pipe client auth cleanup"
-                    );
-                }
+            // SAFETY: RevertToSelf affects only the current thread's impersonation token.
+            if unsafe { RevertToSelf() } == 0 {
+                // SAFETY: GetLastError reads thread-local last-error immediately after failure.
+                let code = unsafe { GetLastError() };
+                tracing::error!(
+                    code = code,
+                    "RevertToSelf failed during pipe client auth cleanup; aborting process"
+                );
+                // Never let a Tokio worker continue running with a client token impersonated.
+                std::process::abort();
             }
         }
     }
@@ -485,20 +503,59 @@ fn group_grants_enabled_admin(attributes: u32) -> bool {
     (attributes & SE_GROUP_ENABLED) != 0 && (attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
 }
 
+fn aligned_token_buffer(byte_len: usize) -> Result<(Vec<usize>, usize), String> {
+    if byte_len == 0 || byte_len > MAX_TOKEN_INFO_BYTES {
+        return Err(format!(
+            "token info size {byte_len} outside 1..={MAX_TOKEN_INFO_BYTES}"
+        ));
+    }
+    let word_size = size_of::<usize>();
+    let capacity_bytes = byte_len.div_ceil(word_size).saturating_mul(word_size);
+    if capacity_bytes > MAX_TOKEN_INFO_BYTES {
+        return Err("aligned token info capacity exceeds MAX_TOKEN_INFO_BYTES".to_string());
+    }
+    Ok((vec![0usize; capacity_bytes / word_size], capacity_bytes))
+}
+
+/// Verifies `sid` points to a DWORD-aligned, fully in-bounds SID inside `[buf_start, buf_end)` before
+/// any sub-authority or string serialization read, returning its validated byte length.
+fn sid_len_in_buffer(sid: PSID, buf_start: usize, buf_end: usize) -> Result<usize, String> {
+    if sid.is_null() {
+        return Err("SID pointer is null".to_string());
+    }
+    let addr = sid as usize;
+    if addr < buf_start
+        || addr >= buf_end
+        || !addr.is_multiple_of(4)
+        || buf_end - addr < MIN_SID_BYTES
+    {
+        return Err("SID header pointer outside token buffer bounds".to_string());
+    }
+    // SAFETY: sid is non-null, 4-byte aligned and at least MIN_SID_BYTES (8) inside the readable buffer.
+    let len = unsafe { validated_sid_length(sid) }.map_err(|e| e.to_string())?;
+    if len < MIN_SID_BYTES || addr.checked_add(len).is_none_or(|end| end > buf_end) {
+        return Err("SID byte range exceeds token buffer".to_string());
+    }
+    Ok(len)
+}
+
 fn token_user_sid(token: HANDLE) -> Result<String, String> {
     unsafe {
         let mut needed: u32 = 0;
+        // SAFETY: documented size query with null buffer and zero buffer length.
         let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        if needed < size_of::<TOKEN_USER>() as u32 {
+        if (needed as usize) < size_of::<TOKEN_USER>() {
             return Err("GetTokenInformation(TokenUser) size query failed".to_string());
         }
-        let mut buf = vec![0u8; needed as usize];
+        let (mut buf, capacity_bytes) = aligned_token_buffer(needed as usize)?;
+        let mut returned: u32 = 0;
+        // SAFETY: Vec<usize> guarantees pointer-size alignment; capacity_bytes matches allocated bytes.
         if GetTokenInformation(
             token,
             TokenUser,
-            buf.as_mut_ptr() as *mut _,
-            needed,
-            &mut needed,
+            buf.as_mut_ptr().cast(),
+            capacity_bytes as u32,
+            &mut returned,
         ) == 0
         {
             return Err(format!(
@@ -506,26 +563,37 @@ fn token_user_sid(token: HANDLE) -> Result<String, String> {
                 GetLastError()
             ));
         }
+        if (returned as usize) < size_of::<TOKEN_USER>() || returned as usize > capacity_bytes {
+            return Err("GetTokenInformation TokenUser returned inconsistent length".to_string());
+        }
+        // SAFETY: returned >= size_of::<TOKEN_USER>() so header read is fully inside allocated buffer.
         let token_user = ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
-        sid_to_string(token_user.User.Sid)
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + returned as usize;
+        sid_len_in_buffer(token_user.User.Sid, buf_start, buf_end)?;
+        // SAFETY: full SID byte range verified inside [buf_start, buf_end).
+        sid_to_string(token_user.User.Sid).map_err(|e| e.to_string())
     }
 }
 
 fn token_groups_have_enabled_admin(token: HANDLE) -> Result<bool, String> {
     unsafe {
         let mut needed: u32 = 0;
+        // SAFETY: documented size query with null buffer and zero buffer length.
         let _ = GetTokenInformation(token, TokenGroups, ptr::null_mut(), 0, &mut needed);
         let header_size = std::mem::offset_of!(TOKEN_GROUPS, Groups);
         if (needed as usize) < header_size || needed == 0 {
             return Ok(false);
         }
-        let mut buf = vec![0u8; needed as usize];
+        let (mut buf, capacity_bytes) = aligned_token_buffer(needed as usize)?;
+        let mut returned: u32 = 0;
+        // SAFETY: Vec<usize> guarantees pointer-size alignment; capacity_bytes matches allocated bytes.
         if GetTokenInformation(
             token,
             TokenGroups,
-            buf.as_mut_ptr() as *mut _,
-            needed,
-            &mut needed,
+            buf.as_mut_ptr().cast(),
+            capacity_bytes as u32,
+            &mut returned,
         ) == 0
         {
             return Err(format!(
@@ -533,21 +601,44 @@ fn token_groups_have_enabled_admin(token: HANDLE) -> Result<bool, String> {
                 GetLastError()
             ));
         }
+        if (returned as usize) < header_size || returned as usize > capacity_bytes {
+            return Err("TokenGroups returned byte count outside buffer capacity".to_string());
+        }
+        let valid_bytes = returned as usize;
+        // SAFETY: valid_bytes >= header_size covers the GroupCount prefix.
         let count = ptr::read_unaligned(buf.as_ptr().cast::<u32>()) as usize;
         let stride = size_of::<SID_AND_ATTRIBUTES>();
-        let total_bytes = header_size.saturating_add(count.saturating_mul(stride));
-        if total_bytes > needed as usize {
+        let total_bytes = header_size
+            .checked_add(
+                count
+                    .checked_mul(stride)
+                    .ok_or_else(|| "TokenGroups count overflows byte range".to_string())?,
+            )
+            .ok_or_else(|| "TokenGroups byte range overflow".to_string())?;
+        if total_bytes > valid_bytes {
             return Err("TokenGroups buffer length inconsistent with GroupCount".to_string());
         }
+        let buf_bytes = buf.as_ptr().cast::<u8>();
+        let buf_start = buf_bytes as usize;
+        let buf_end = buf_start + valid_bytes;
         for i in 0..count {
+            // Byte offset computed on *const u8 so .add() advances in BYTES, not usize elements.
+            // SAFETY: total_bytes <= valid_bytes so each SID_AND_ATTRIBUTES entry is in bounds.
             let entry: SID_AND_ATTRIBUTES =
-                ptr::read_unaligned(buf.as_ptr().add(header_size + i * stride).cast());
+                ptr::read_unaligned(buf_bytes.add(header_size + i * stride).cast());
             if !group_grants_enabled_admin(entry.Attributes) || entry.Sid.is_null() {
                 continue;
             }
-            if IsValidSid(entry.Sid) == 0 {
+            // Require each SID to live in the variable SID tail after the Groups array and to be
+            // fully inside the returned byte count before validating or converting it.
+            let sid_addr = entry.Sid as usize;
+            if sid_addr < buf_start + total_bytes {
                 continue;
             }
+            if sid_len_in_buffer(entry.Sid, buf_start, buf_end).is_err() {
+                continue;
+            }
+            // SAFETY: full SID byte range verified inside [buf_start, buf_end).
             if let Ok(s) = sid_to_string(entry.Sid)
                 && s.eq_ignore_ascii_case(gpui_proxy_platform::privilege::ADMINISTRATORS_SID)
             {
@@ -623,27 +714,6 @@ fn query_pipe_client_principal(pipe: HANDLE) -> Result<(String, bool), String> {
     }
 }
 
-fn sid_to_string(sid: PSID) -> Result<String, String> {
-    unsafe {
-        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-        if sid.is_null() || IsValidSid(sid) == 0 {
-            return Err("invalid SID pointer".to_string());
-        }
-        let mut sid_str: windows_sys::core::PWSTR = ptr::null_mut();
-        if ConvertSidToStringSidW(sid, &mut sid_str) == 0 || sid_str.is_null() {
-            return Err("ConvertSidToStringSidW failed".to_string());
-        }
-        let mut len = 0usize;
-        while *sid_str.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(sid_str, len);
-        let s = String::from_utf16_lossy(slice);
-        let _ = LocalFree(sid_str as *mut _);
-        Ok(s)
-    }
-}
-
 struct HandleGuard(HANDLE);
 impl Drop for HandleGuard {
     fn drop(&mut self) {
@@ -654,11 +724,29 @@ impl Drop for HandleGuard {
 }
 
 async fn run_client_connection(host: ServiceHost, pipe: NamedPipeServer, cfg: PipeServerConfig) {
+    let pipe_handle = pipe.as_raw_handle() as usize;
+    let authorized_sid = cfg.authorized_user_sid.clone();
+    run_client_connection_with_verifier(host, pipe, cfg, move || {
+        verify_pipe_client_sid(
+            pipe_handle as windows_sys::Win32::Foundation::HANDLE,
+            &authorized_sid,
+        )
+    })
+    .await;
+}
+
+async fn run_client_connection_with_verifier<F>(
+    host: ServiceHost,
+    pipe: NamedPipeServer,
+    cfg: PipeServerConfig,
+    verify_client: F,
+) where
+    F: Fn() -> bool + Send + 'static,
+{
     let conn_id = Uuid::new_v4();
     let conn_cancel = CancellationToken::new();
     let service_cancel = host.service_cancel_token();
     let streams = host.streams_handle();
-    let pipe_handle = pipe.as_raw_handle() as usize;
     let (read_half, mut write_half) = tokio::io::split(pipe);
 
     let (out_tx, mut out_rx) = mpsc::channel::<ServerFrame>(OUTBOUND_CHANNEL_CAPACITY);
@@ -688,19 +776,19 @@ async fn run_client_connection(host: ServiceHost, pipe: NamedPipeServer, cfg: Pi
         tokio::select! {
             _ = conn_cancel.cancelled() => break,
             _ = service_cancel.cancelled() => break,
-            res = read_pipe_request(&mut reader, cfg.read_idle_timeout) => {
-                let (read_res, json_head) = res;
+            read_res = read_client_frame(
+                &mut reader,
+                cfg.read_idle_timeout,
+                &mut client_verified,
+                &verify_client,
+            ) => {
+                let Some((read_res, json_head)) = read_res else {
+                    // Unauthorized client: disconnect immediately after the 4-byte prefix,
+                    // before allocating or parsing the declared body.
+                    break;
+                };
                 match read_res {
                     Ok(request) => {
-                        if !client_verified {
-                            if !verify_pipe_client_sid(
-                                pipe_handle as windows_sys::Win32::Foundation::HANDLE,
-                                &cfg.authorized_user_sid,
-                            ) {
-                                break;
-                            }
-                            client_verified = true;
-                        }
                         if matches!(request.command, ServiceCommand::SubscribeEvents(_)) {
                             let (resp, prepared) =
                                 host.prepare_pipe_subscribe(&request, &conn_ctx).await;
@@ -803,18 +891,107 @@ impl<R: AsyncRead + Unpin> AsyncRead for PrefixCapture<'_, R> {
     }
 }
 
-async fn read_pipe_request<R: AsyncRead + Unpin>(
+struct PrefixedReader<'a, R> {
+    prefix: &'a [u8],
+    pos: usize,
+    inner: &'a mut R,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<'_, R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+/// Reads exactly the 4-byte frame length prefix first, verifies the pipe client SID before any
+/// payload allocation or JSON parsing, then replays the prefix into the canonical bounded reader.
+/// Returns `None` only when an unverified client fails SID authorization (caller must close pipe).
+async fn read_client_frame<R: AsyncRead + Unpin, F: Fn() -> bool>(
     reader: &mut R,
     idle_timeout: Duration,
-) -> (Result<ServiceRequest, FrameError>, Vec<u8>) {
-    let mut cap = PrefixCapture {
+    client_verified: &mut bool,
+    verify_client: &F,
+) -> Option<(Result<ServiceRequest, FrameError>, Vec<u8>)> {
+    let mut prefix = [0u8; 4];
+    let prefix_res = tokio::time::timeout(idle_timeout, async {
+        let mut first = [0u8; 1];
+        loop {
+            match reader.read(&mut first).await {
+                Ok(0) => return Err(FrameError::Disconnected),
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(FrameError::Io {
+                        operation: "read",
+                        kind: e.kind(),
+                    });
+                }
+            }
+        }
+        prefix[0] = first[0];
+        reader.read_exact(&mut prefix[1..]).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                FrameError::TruncatedFrame
+            } else {
+                FrameError::Io {
+                    operation: "read_prefix",
+                    kind: e.kind(),
+                }
+            }
+        })?;
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err(FrameError::Timeout("read_frame")));
+
+    if let Err(e) = prefix_res {
+        return Some((Err(e), Vec::new()));
+    }
+
+    if !*client_verified {
+        // Synchronous impersonation check: never .await while impersonating a client token.
+        if !verify_client() {
+            tracing::warn!("pipe client failed SID authorization after 4-byte frame prefix");
+            return None;
+        }
+        *client_verified = true;
+    }
+
+    let mut prefixed = PrefixedReader {
+        prefix: &prefix,
+        pos: 0,
         inner: reader,
+    };
+    let mut cap = PrefixCapture {
+        inner: &mut prefixed,
         bytes: Vec::with_capacity(PREFIX_CAPTURE_BYTES),
     };
     let res = service_ipc::read_request(&mut cap, idle_timeout).await;
     let captured = cap.bytes;
     let head = captured.get(4..).unwrap_or(&[]).to_vec();
-    (res, head)
+    Some((res, head))
+}
+
+#[cfg(test)]
+async fn read_pipe_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    idle_timeout: Duration,
+) -> (Result<ServiceRequest, FrameError>, Vec<u8>) {
+    let mut already_verified = true;
+    read_client_frame(reader, idle_timeout, &mut already_verified, &|| true)
+        .await
+        .unwrap_or_else(|| (Err(FrameError::Disconnected), Vec::new()))
 }
 
 fn request_id_from_json_head(head: &[u8]) -> Option<Uuid> {
@@ -1236,5 +1413,151 @@ rules:
 
         pipe.shutdown().await;
         host.shutdown_for_service_stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wp05_tests {
+    use super::*;
+    use std::os::windows::io::IntoRawHandle;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn unauthorized_client_rejected_right_after_4_byte_prefix_without_body_read() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let declared: u32 = service_ipc::MAX_CONFIG_FRAME_BYTES as u32; // 32 MiB
+        client.write_all(&declared.to_le_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut verified = false;
+        let verify_calls = std::sync::atomic::AtomicUsize::new(0);
+        let verify = || {
+            verify_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        };
+        let start = std::time::Instant::now();
+        let out =
+            read_client_frame(&mut server, Duration::from_secs(2), &mut verified, &verify).await;
+        assert!(out.is_none(), "unauthorized client must be rejected");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "must not await 32 MiB body"
+        );
+        assert_eq!(verify_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!verified, "client must not be marked verified");
+        drop(server);
+        let mut rest = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut rest)
+            .await
+            .expect("client eof after drop");
+        assert!(rest.is_empty(), "no error frame needed before close");
+    }
+
+    #[tokio::test]
+    async fn authorized_client_frame_replays_prefix_and_decodes_body() {
+        let req = ServiceRequest::new(ServiceCommand::Status { operation_id: None });
+        let frame = service_ipc::encode_request_frame(&req).unwrap();
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client.write_all(&frame).await.unwrap();
+
+        let mut verified = false;
+        let out = read_client_frame(&mut server, Duration::from_secs(2), &mut verified, &|| true)
+            .await
+            .expect("authorized client frame read");
+        assert!(verified);
+        let got = out.0.expect("valid status request after prefix replay");
+        assert_eq!(got.request_id, req.request_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_named_pipe_unauthorized_client_disconnected_at_4_byte_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core_exe = std::env::current_exe().unwrap();
+        let sid = gpui_proxy_platform::current_user_sid().unwrap();
+        let pipe_name = format!(
+            r"\\.\pipe\gpui-proxy-wp05-unauth-{}",
+            Uuid::new_v4().simple()
+        );
+        let opts = crate::config::HostOptions::for_testing(tmp.path(), core_exe, &pipe_name, &sid);
+        let host = crate::host::ServiceHost::open(opts).await.unwrap();
+
+        let platform_server = create_service_pipe_server(
+            &pipe_name,
+            &sid,
+            &ServicePipeOptions {
+                max_instances: 4,
+                io_timeout_ms: 5000,
+                overlapped: true,
+            },
+        )
+        .unwrap();
+        let server_pipe = into_tokio_pipe(platform_server).unwrap();
+
+        let file_client = gpui_proxy_platform::privilege::open_service_pipe_client(&pipe_name)
+            .expect("open client pipe");
+        let raw_client = file_client.into_raw_handle();
+        let mut client_pipe = unsafe {
+            tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(raw_client)
+        }
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), server_pipe.connect())
+            .await
+            .expect("connect timeout")
+            .expect("pipe connect ok");
+
+        let cfg = PipeServerConfig::from_host_options(host.options());
+        let task = tokio::spawn(run_client_connection_with_verifier(
+            host.clone(),
+            server_pipe,
+            cfg,
+            || false,
+        ));
+
+        let declared: u32 = service_ipc::MAX_CONFIG_FRAME_BYTES as u32;
+        client_pipe
+            .write_all(&declared.to_le_bytes())
+            .await
+            .expect("write 4-byte prefix");
+
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("connection handler must exit promptly after 4-byte prefix")
+            .expect("task join ok");
+
+        let mut buf = [0u8; 64];
+        let read_after_close = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read(&mut client_pipe, &mut buf),
+        )
+        .await;
+        match read_after_close {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            other => panic!("expected closed pipe EOF/err, got {other:?}"),
+        }
+
+        drop(client_pipe);
+        host.shutdown_for_service_stop().await.unwrap();
+    }
+
+    #[test]
+    fn aligned_token_info_queries_on_current_process_token() {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: opens current process token with TOKEN_QUERY; handle owned and closed by HandleGuard.
+        let ok = unsafe {
+            windows_sys::Win32::System::Threading::OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY,
+                &mut token,
+            )
+        };
+        assert_ne!(ok, 0, "OpenProcessToken must succeed on current process");
+        assert!(!token.is_null());
+        let guard = HandleGuard(token);
+        let sid = token_user_sid(guard.0).expect("token_user_sid via aligned Vec<usize>");
+        let expected = gpui_proxy_platform::current_user_sid().unwrap();
+        assert_eq!(sid.to_ascii_lowercase(), expected.to_ascii_lowercase());
+        let _admin = token_groups_have_enabled_admin(guard.0)
+            .expect("token_groups_have_enabled_admin via aligned Vec<usize>");
     }
 }

@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "gpui-proxy-service-setup"
 path = "src/bin/gpui-proxy-service-setup.rs"
 
+[features]
+default = []
+test-faults = []
+
 [dependencies]
 core-api = { package = "gpui-proxy-core-api", path = "../core-api" }
 core-manager = { package = "gpui-proxy-core-manager", path = "../core-manager" }

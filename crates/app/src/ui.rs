@@ -521,6 +521,7 @@ pub struct AppView {
     _subscriptions: Vec<Subscription>,
     started_at: Instant,
     first_render_logged: bool,
+    #[cfg(feature = "frame-probe")]
     frame_probe: Option<Vec<Instant>>,
 }
 
@@ -828,6 +829,7 @@ impl AppView {
             _subscriptions: subscriptions,
             started_at,
             first_render_logged: false,
+            #[cfg(feature = "frame-probe")]
             frame_probe: if std::env::var("GPUI_PROXY_FRAME_PROBE").ok().as_deref() == Some("1") {
                 Some(Vec::with_capacity(8192))
             } else {
@@ -916,8 +918,10 @@ impl AppView {
                     if shown != this.window_visible {
                         this.note_window_visibility_changed(shown, cx);
                     }
-                    let mut write_job = None;
-                    if let Some(probe) = this.frame_probe.as_mut() {
+                    #[cfg(feature = "frame-probe")]
+                    let write_job = {
+                        let mut write_job = None;
+                        if let Some(probe) = this.frame_probe.as_mut() {
                         let now = Instant::now();
                         let recent: Vec<Instant> = probe
                             .iter()
@@ -947,7 +951,11 @@ impl AppView {
                             let tail = probe.split_off(probe.len() - 500);
                             *probe = tail;
                         }
-                    }
+                        }
+                        write_job
+                    };
+                    #[cfg(not(feature = "frame-probe"))]
+                    let write_job: Option<(std::path::PathBuf, String)> = None;
                     write_job
                 });
                 match step {
@@ -4811,6 +4819,7 @@ impl Render for AppView {
                 "ui first render"
             );
         }
+        #[cfg(feature = "frame-probe")]
         if let Some(probe) = self.frame_probe.as_mut() {
             probe.push(Instant::now());
         }

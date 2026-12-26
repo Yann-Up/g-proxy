@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use gpui_proxy_platform::privilege::{
-    AclSnapshot, AclTarget, ServiceBinaryKind, ServicePaths, ancestor_paths_through,
-    evaluate_ancestor_chain, evaluate_protected_acl, is_user_writable_location,
-    is_valid_sha256_hex, paths_lexically_equal, read_path_acl, validate_absolute_disk_path,
-    validate_service_binary, verify_no_reparse_points, verify_sha256_hex,
+    AclTarget, ProtectedAclPolicy, ProtectedRootKind, ServiceBinaryKind, ServicePaths,
+    evaluate_protected_acl, is_user_writable_location, is_valid_sha256_hex, open_pinned_file,
+    paths_lexically_equal, read_file_handle_acl, validate_absolute_disk_path,
+    validate_ancestor_chain_by_handle, validate_service_binary, verify_no_reparse_points,
+    verify_sha256_hex,
 };
+use windows_sys::Win32::Foundation::GENERIC_READ;
 
 use crate::config::{HostOptions, service_runtime_acl_policy};
 use crate::error::HostError;
@@ -73,14 +75,11 @@ impl HostOptions {
             return Ok(());
         }
 
-        let hash = protected_pin.expect("protected pin validated above");
-
-        verify_core_ancestor_acls(&self.core_exe)?;
-
-        let snapshot = read_path_acl(&self.core_exe)
-            .map_err(|e| HostError::CoreBoundary(format!("core ACL read: {e}")))?;
-        evaluate_protected_acl(&snapshot, service_runtime_acl_policy(), AclTarget::File)
-            .map_err(|e| HostError::CoreBoundary(format!("core ACL policy: {e}")))?;
+        let Some(hash) = protected_pin else {
+            return Err(HostError::CoreBoundary(
+                "protected core_sha256 pin missing after validation".to_string(),
+            ));
+        };
 
         if let Ok(sp) = ServicePaths::discover()
             && paths_lexically_equal(&self.core_exe, &sp.core_exe)
@@ -95,6 +94,17 @@ impl HostOptions {
             return Ok(());
         }
 
+        verify_core_ancestor_acls(&self.core_exe)?;
+
+        let pinned = open_pinned_file(&self.core_exe, GENERIC_READ)
+            .map_err(|e| HostError::CoreBoundary(format!("pin core binary: {e}")))?;
+        // SAFETY: pinned handle is a valid open file handle with READ_CONTROL access.
+        let snapshot = unsafe { read_file_handle_acl(pinned.handle()) }
+            .map_err(|e| HostError::CoreBoundary(format!("core handle ACL read: {e}")))?;
+        evaluate_protected_acl(&snapshot, service_runtime_acl_policy(), AclTarget::File)
+            .map_err(|e| HostError::CoreBoundary(format!("core ACL policy: {e}")))?;
+        drop(pinned);
+
         verify_sha256_hex(&self.core_exe, hash)
             .map_err(|e| HostError::CoreBoundary(format!("core SHA-256 mismatch: {e}")))?;
         verify_no_reparse_points(&self.core_exe)
@@ -103,27 +113,20 @@ impl HostOptions {
     }
 }
 
-/// Validates every ancestor directory of the protected binary from drive root through its parent:
-/// OS-root policy at/above ProgramFiles (when applicable), strict protected directory policy below.
+/// Validates every ancestor directory of the protected binary from drive root through its parent
+/// using pinned handles: OS-root policy at/above ProgramFiles, strict policy below.
 pub fn verify_core_ancestor_acls(core_exe: &Path) -> Result<(), HostError> {
     let parent = core_exe.parent().ok_or_else(|| {
         HostError::CoreBoundary("core executable has no parent directory".to_string())
     })?;
-    let dirs = ancestor_paths_through(parent)
-        .map_err(|e| HostError::CoreBoundary(format!("ancestor enumeration: {e}")))?;
-    let mut chain: Vec<(PathBuf, AclSnapshot)> = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        verify_no_reparse_points(&dir).map_err(|e| {
-            HostError::CoreBoundary(format!("ancestor reparse {}: {e}", dir.display()))
-        })?;
-        let snap = read_path_acl(&dir).map_err(|e| {
-            HostError::CoreBoundary(format!("ancestor ACL read {}: {e}", dir.display()))
-        })?;
-        chain.push((dir, snap));
-    }
     let pf_root = program_files_root_for(core_exe);
-    evaluate_ancestor_chain(&chain, &pf_root)
-        .map_err(|e| HostError::CoreBoundary(format!("core ancestor ACL policy: {e}")))
+    validate_ancestor_chain_by_handle(
+        parent,
+        &pf_root,
+        ProtectedRootKind::ProgramFiles,
+        ProtectedAclPolicy::default(),
+    )
+    .map_err(|e| HostError::CoreBoundary(format!("core pinned ancestor chain ACL: {e}")))
 }
 
 fn program_files_root_for(core_exe: &Path) -> PathBuf {
@@ -155,7 +158,10 @@ fn is_under(root: &Path, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_proxy_platform::privilege::{ADMINISTRATORS_SID, AceEntry, SYSTEM_SID};
+    use gpui_proxy_platform::privilege::{
+        ADMINISTRATORS_SID, AceEntry, AclSnapshot, SYSTEM_SID, ancestor_paths_through,
+        evaluate_ancestor_chain,
+    };
 
     #[test]
     fn missing_core_sha256_fails_closed_in_protected_mode() {

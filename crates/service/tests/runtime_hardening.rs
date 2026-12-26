@@ -302,3 +302,120 @@ fn console_cli_refuses_unguarded_or_production_arguments() {
         );
     }
 }
+
+#[tokio::test]
+async fn control_dir_secret_migration_and_corrupt_runtime_state_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = service_host::HostPaths::from_data_dir(tmp.path());
+    paths.prepare(false).unwrap();
+
+    let legacy_hex = "0123456789abcdef".repeat(4);
+    std::fs::write(&paths.legacy_secret_file, legacy_hex.as_bytes()).unwrap();
+    assert_eq!(paths.legacy_secret_file, paths.runtime_dir.join("secret"));
+
+    let opts = HostOptions::for_testing(
+        tmp.path(),
+        tmp.path().join("absent-core.exe"),
+        unique_pipe_name("ctrl-migrate"),
+        test_sid(),
+    );
+    let host = ServiceHost::open(opts).await.unwrap();
+    assert_eq!(host.secret_file_path(), paths.control_dir.join("secret"));
+    assert_eq!(
+        std::fs::read_to_string(&paths.secret_file).unwrap(),
+        legacy_hex,
+        "migration must preserve existing secret value in control/secret"
+    );
+    assert!(
+        !paths.legacy_secret_file.exists(),
+        "legacy runtime/secret removed after verified migration so mihomo cannot read it"
+    );
+    assert!(paths.service_state_file.exists());
+    assert_eq!(
+        paths.service_state_file,
+        paths.control_dir.join("service-state.json")
+    );
+    assert!(paths.legacy_service_state_file.exists());
+    host.shutdown_for_service_stop().await.unwrap();
+
+    // Fresh directory with corrupt runtime/state.json and corrupt .bak must fail closed at open.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let paths2 = service_host::HostPaths::from_data_dir(tmp2.path());
+    paths2.prepare(false).unwrap();
+    std::fs::write(
+        tmp2.path().join("runtime").join("state.json"),
+        b"{corrupt-json",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp2.path().join("runtime").join("state.json.bak"),
+        b"{also-corrupt",
+    )
+    .unwrap();
+    let opts2 = HostOptions::for_testing(
+        tmp2.path(),
+        tmp2.path().join("absent-core.exe"),
+        unique_pipe_name("corrupt-rt"),
+        test_sid(),
+    );
+    let err = match ServiceHost::open(opts2).await {
+        Ok(_) => panic!("corrupt runtime/state.json must fail closed at ServiceHost::open"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(
+            err,
+            service_host::HostError::State(_) | service_host::HostError::Core(_)
+        ),
+        "corrupt runtime/state.json must fail closed, got {err}"
+    );
+}
+
+#[test]
+fn one_mib_stored_results_and_large_core_responses_fit_response_frames() {
+    use service_ipc::{
+        AdmissionDecision, CoreResponseResult, MAX_NORMAL_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES,
+        MAX_STORED_RESULT_BYTES, OperationJournal, OperationState, ResponseEnvelope, ServiceResult,
+        decode_response_frame, encode_response_frame,
+    };
+
+    // 1 MiB stored result replay envelope fits comfortably inside 8 MiB response frame limit.
+    let big_body = serde_json::json!({ "payload": "x".repeat(MAX_STORED_RESULT_BYTES - 1024) });
+    let result = ServiceResult::CoreRequest(CoreResponseResult {
+        status: 200,
+        body: Some(big_body.clone()),
+    });
+    let env = ResponseEnvelope::ok(
+        Some(Uuid::new_v4()),
+        Some(Uuid::new_v4()),
+        Some(1),
+        result.clone(),
+    );
+    let frame = encode_response_frame(&env).expect("~1 MiB response frame must encode");
+    assert!(frame.len() > MAX_NORMAL_FRAME_BYTES && frame.len() < MAX_RESPONSE_FRAME_BYTES);
+    let decoded = decode_response_frame(&frame).expect("response frame decode roundtrip");
+    assert_eq!(decoded, env);
+
+    // OperationJournal stores up to 1 MiB and replay produces a frame well below 8 MiB limit.
+    let op_id = Uuid::new_v4();
+    let mut journal = OperationJournal::new();
+    journal.admit(op_id, 1, "hash-big-core").unwrap();
+    let stored_val = serde_json::to_value(&result).unwrap();
+    journal
+        .finish(op_id, OperationState::Completed, Some(stored_val), None)
+        .unwrap();
+    let decision = journal.admit(op_id, 1, "hash-big-core").unwrap();
+    let AdmissionDecision::Replay(rec) = decision else {
+        panic!("expected replay for completed operation");
+    };
+    assert_eq!(rec.state, OperationState::Completed);
+    let replay_env = ResponseEnvelope::ok(
+        Some(Uuid::new_v4()),
+        Some(op_id),
+        Some(1),
+        serde_json::from_value::<ServiceResult>(rec.result.unwrap()).unwrap(),
+    );
+    let replay_frame = encode_response_frame(&replay_env).unwrap();
+    assert!(replay_frame.len() > MAX_NORMAL_FRAME_BYTES);
+    assert!(replay_frame.len() < MAX_RESPONSE_FRAME_BYTES);
+}

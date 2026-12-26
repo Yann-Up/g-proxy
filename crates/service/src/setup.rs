@@ -5,35 +5,46 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_proxy_platform::privilege::acl::LocalSecurityDescriptor;
 use gpui_proxy_platform::privilege::{
-    AclTarget, CreateServiceParams, ProtectedAclPolicy, SERVICE_DISPLAY_NAME, SERVICE_NAME,
-    ScmBackend, ServiceConfigInfo, ServicePaths, ServiceStartType, ServiceState, ServiceStatusInfo,
-    apply_protected_dacl, evaluate_protected_acl, is_strict_sid_string, is_user_writable_location,
-    is_valid_sha256_hex, paths_lexically_equal, quote_executable_command, quote_windows_args,
-    read_path_acl, service_binary_dacl_sddl, service_runtime_dacl_sddl, sha256_file,
-    validate_absolute_disk_path, verify_no_reparse_points,
+    ADMINISTRATORS_SID, AclTarget, CreateServiceParams, PathBoundaryError, ProtectedAclPolicy,
+    ProtectedRootKind, SERVICE_DISPLAY_NAME, SERVICE_NAME, SYSTEM_SID, ScmBackend,
+    ServiceConfigInfo, ServicePaths, ServiceStartType, ServiceState, ServiceStatusInfo,
+    ancestor_paths_through, apply_protected_acl_by_handle, evaluate_protected_acl,
+    is_strict_sid_string, is_user_writable_location, is_valid_sha256_hex, open_pinned_directory,
+    open_pinned_file, paths_lexically_equal, quote_executable_command, quote_windows_args,
+    read_file_handle_acl, read_verified_protected_file, service_binary_dacl_sddl,
+    service_runtime_dacl_sddl, sha256_file, validate_absolute_disk_path,
+    validate_ancestor_chain_by_handle, verify_no_reparse_points,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use service_ipc::redact::redact_log_line;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    CloseHandle, ERROR_CANCELLED, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Security::{
     GetLengthSid, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
     GetTokenInformation, IsValidSid, LookupAccountSidW, PSID, SID_NAME_USE, SidTypeUser,
     TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+    FILE_SHARE_READ, GetFileAttributesW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -262,6 +273,9 @@ pub fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
         }
     }
 
+    if let Some(ref rp) = result_path {
+        validate_result_path(rp).map_err(|e| format!("invalid --result-path: {e}"))?;
+    }
     let action = action.ok_or_else(|| {
         format!("exactly one action verb is required (--install-service, --repair-service, --upgrade-service, --uninstall-service)\n{SETUP_USAGE}")
     })?;
@@ -604,7 +618,9 @@ pub fn elevate_self_and_wait(args: &[String]) -> u32 {
         Ok(p) => clean_verbatim(p),
         Err(_) => return EXIT_ELEVATION_LAUNCH_FAILED,
     };
-    let params = match quote_windows_args(args.iter().map(String::as_str)) {
+    // Strip --elevate before reentry so the elevated child never re-triggers a UAC loop.
+    let reentry_args = strip_elevate_args(args);
+    let params = match quote_windows_args(reentry_args.iter().map(String::as_str)) {
         Ok(s) => s,
         Err(_) => return EXIT_INVALID_ARGS,
     };
@@ -624,13 +640,12 @@ pub fn elevate_self_and_wait(args: &[String]) -> u32 {
             params_w.as_ptr()
         };
         info.nShow = 1; // SW_SHOWNORMAL
+        // SAFETY: info is a zeroed SHELLEXECUTEINFOW with cbSize initialized, pointing to live
+        // NUL-terminated UTF-16 strings (verb, exe, params) that outlive the call, and
+        // SEE_MASK_NOCLOSEPROCESS ensures info.hProcess is valid on success and closed below.
         if ShellExecuteExW(&mut info) == 0 {
             let code = GetLastError();
-            return if code == 1223 || code == 5 {
-                EXIT_UAC_CANCELLED
-            } else {
-                EXIT_ELEVATION_LAUNCH_FAILED
-            };
+            return shell_execute_launch_error_code(code);
         }
         if info.hProcess.is_null() || info.hProcess == INVALID_HANDLE_VALUE {
             return EXIT_ELEVATION_LAUNCH_FAILED;
@@ -660,6 +675,7 @@ fn clean_verbatim(p: PathBuf) -> PathBuf {
     }
 }
 
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupFaultPoint {
     AfterStaging,
@@ -671,6 +687,7 @@ pub enum SetupFaultPoint {
 
 pub type CoreProcessProbe = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 pub type StartTypeUpdater = Arc<dyn Fn(u32) -> Result<(), u32> + Send + Sync>;
+pub type BinaryPathUpdater = Arc<dyn Fn(&str) -> Result<(), u32> + Send + Sync>;
 
 pub struct SetupContext<'a> {
     pub paths: ServicePaths,
@@ -678,9 +695,12 @@ pub struct SetupContext<'a> {
     pub strict_acl: bool,
     pub exe_dir: PathBuf,
     pub lock_timeout_ms: u32,
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     pub fault_point: Option<SetupFaultPoint>,
     pub core_process_running: Option<CoreProcessProbe>,
     pub update_start_type: Option<StartTypeUpdater>,
+    pub update_binary_path: Option<BinaryPathUpdater>,
+    pub restore_binary_path: Option<BinaryPathUpdater>,
 }
 
 impl<'a> SetupContext<'a> {
@@ -691,9 +711,12 @@ impl<'a> SetupContext<'a> {
             strict_acl: true,
             exe_dir,
             lock_timeout_ms: 60_000,
+            #[cfg(any(test, debug_assertions, feature = "test-faults"))]
             fault_point: None,
             core_process_running: None,
             update_start_type: None,
+            update_binary_path: None,
+            restore_binary_path: None,
         }
     }
 
@@ -704,9 +727,12 @@ impl<'a> SetupContext<'a> {
             strict_acl: false,
             exe_dir,
             lock_timeout_ms: 500,
+            #[cfg(any(test, debug_assertions, feature = "test-faults"))]
             fault_point: None,
             core_process_running: None,
             update_start_type: None,
+            update_binary_path: None,
+            restore_binary_path: None,
         }
     }
 
@@ -723,6 +749,58 @@ impl<'a> SetupContext<'a> {
             Err("non-strict setup context has no update_start_type handler".to_string())
         }
     }
+
+    fn set_binary_path_quoted(&self, binary_path_quoted: &str) -> Result<(), String> {
+        if !binary_path_quoted.starts_with('"') || !binary_path_quoted.ends_with('"') {
+            return Err(format!(
+                "new SCM binary path must be quoted (got '{binary_path_quoted}')"
+            ));
+        }
+        if let Some(cb) = &self.update_binary_path {
+            cb(binary_path_quoted)
+                .map_err(|code| format!("update SCM binary path failed (Win32 {code})"))
+        } else if self.strict_acl {
+            win32_change_binary_path(binary_path_quoted)
+                .map_err(|code| format!("ChangeServiceConfigW binary path failed (Win32 {code})"))
+        } else {
+            Err("non-strict setup context has no update_binary_path handler".to_string())
+        }
+    }
+
+    /// Restores the exact prior SCM binary_path captured in a verified pre-transaction snapshot.
+    /// Only accepts a value that still resolves to this fixed service executable (quoted or unquoted,
+    /// with no extra arguments), bypassing the NEW-registration quote guard so an original unquoted
+    /// registration can be restored verbatim.
+    fn restore_binary_path_prior(&self, prior: &str, expected_exe: &Path) -> Result<(), String> {
+        if !is_trusted_prior_binary_value(prior, expected_exe) {
+            return Err(format!(
+                "refusing to restore unverified prior SCM binary path '{prior}'"
+            ));
+        }
+        if let Some(cb) = &self.restore_binary_path {
+            cb(prior).map_err(|code| format!("restore prior SCM binary path failed (Win32 {code})"))
+        } else if self.strict_acl {
+            win32_restore_prior_binary_path(prior).map_err(|code| {
+                format!("ChangeServiceConfigW restore binary path failed (Win32 {code})")
+            })
+        } else {
+            Err("non-strict setup context has no restore_binary_path handler".to_string())
+        }
+    }
+}
+
+fn is_trusted_prior_binary_value(value: &str, expected_exe: &Path) -> bool {
+    if value.is_empty() || value.contains('\0') {
+        return false;
+    }
+    if value.starts_with('"') {
+        value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .is_some_and(|inner| paths_lexically_equal(Path::new(inner), expected_exe))
+    } else {
+        !value.contains('"') && paths_lexically_equal(Path::new(value), expected_exe)
+    }
 }
 
 struct ScHandleGuard(SC_HANDLE);
@@ -734,6 +812,56 @@ impl Drop for ScHandleGuard {
                 let _ = CloseServiceHandle(self.0);
             }
         }
+    }
+}
+
+fn win32_change_binary_path(binary_path_quoted: &str) -> Result<(), u32> {
+    if !binary_path_quoted.starts_with('"') || !binary_path_quoted.ends_with('"') {
+        return Err(87);
+    }
+    win32_change_binary_path_raw(binary_path_quoted)
+}
+
+fn win32_restore_prior_binary_path(prior: &str) -> Result<(), u32> {
+    if prior.is_empty() || prior.contains(['\0', '\r', '\n']) || prior.len() > 32_768 {
+        return Err(87);
+    }
+    // No surrounding-quote requirement here: before_cfg.binary_path may legitimately be unquoted.
+    win32_change_binary_path_raw(prior)
+}
+
+fn win32_change_binary_path_raw(binary_path_value: &str) -> Result<(), u32> {
+    let service_name_w = wide_null(SERVICE_NAME);
+    let bin_w = wide_null(binary_path_value);
+    // SAFETY: all strings are NUL-terminated and alive for the block; SC handles are closed once by ScHandleGuard RAII.
+    unsafe {
+        let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(GetLastError());
+        }
+        let scm_guard = ScHandleGuard(scm);
+        let svc = OpenServiceW(scm_guard.0, service_name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
+        if svc.is_null() {
+            return Err(GetLastError());
+        }
+        let svc_guard = ScHandleGuard(svc);
+        if ChangeServiceConfigW(
+            svc_guard.0,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            bin_w.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
+        Ok(())
     }
 }
 
@@ -787,18 +915,290 @@ impl SetupReport {
     }
 }
 
+fn strip_elevate_args(args: &[String]) -> Vec<String> {
+    args.iter()
+        .filter(|a| a.as_str() != "--elevate" && !a.starts_with("--elevate="))
+        .cloned()
+        .collect()
+}
+
+fn shell_execute_launch_error_code(code: u32) -> u32 {
+    // ERROR_ACCESS_DENIED (5) is an access/policy denial, NOT user cancellation; only
+    // ERROR_CANCELLED (1223) reports the UAC-cancelled exit code.
+    if code == ERROR_CANCELLED {
+        EXIT_UAC_CANCELLED
+    } else {
+        EXIT_ELEVATION_LAUNCH_FAILED
+    }
+}
+
+fn is_path_at_or_under(path: &Path, root: &Path) -> bool {
+    let p = normalized_path_key(path);
+    let r = normalized_path_key(root);
+    (!r.is_empty() && p == r) || path_is_strictly_inside(path, root)
+}
+
+/// Validates `--result-path` without writing anything: absolute local disk path, outside Windows,
+/// Program Files and service protected roots, non-reparse target and reparse-free existing ancestors.
+pub fn validate_result_path(path: &Path) -> Result<(), String> {
+    validate_absolute_disk_path(path).map_err(|e| e.to_string())?;
+    if path.parent().is_none() {
+        return Err("result path cannot be a drive root".to_string());
+    }
+    let sp =
+        ServicePaths::discover().map_err(|e| format!("discover protected roots failed: {e}"))?;
+    if is_path_at_or_under(path, &sp.program_files_root) {
+        return Err(format!(
+            "result path must not be inside Program Files root {}",
+            sp.program_files_root.display()
+        ));
+    }
+    if let Some(pf_parent) = sp.program_files_root.parent() {
+        let pf_x86 = pf_parent.join("Program Files (x86)");
+        if is_path_at_or_under(path, &pf_x86) {
+            return Err("result path must not be inside Program Files (x86)".to_string());
+        }
+    }
+    let service_data_root = sp
+        .program_data_root
+        .join(gpui_proxy_platform::privilege::SERVICE_PRODUCT_DIR);
+    if is_path_at_or_under(path, &service_data_root)
+        || is_path_at_or_under(path, &sp.program_data_root)
+    {
+        return Err(format!(
+            "result path must not be inside protected service/ProgramData root {}",
+            service_data_root.display()
+        ));
+    }
+    if let Some(drive_root) = sp.program_data_root.parent() {
+        let windows_dir = drive_root.join("Windows");
+        if is_path_at_or_under(path, &windows_dir) {
+            return Err(format!(
+                "result path must not be inside Windows directory {}",
+                windows_dir.display()
+            ));
+        }
+    }
+
+    let wide = wide_null(&path.to_string_lossy());
+    // SAFETY: wide is a valid NUL-terminated path string; GetFileAttributesW never follows symlinks
+    // to write and only returns metadata attributes.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES {
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("result path itself is a reparse point".to_string());
+        }
+        if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err("result path is an existing directory".to_string());
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "result path has no parent directory".to_string())?;
+    let chain = ancestor_paths_through(parent).map_err(|e| e.to_string())?;
+    for anc in &chain {
+        match open_pinned_directory(anc, 0) {
+            Ok(_) => {}
+            Err(PathBoundaryError::NotFound(_)) => continue,
+            Err(e) => {
+                return Err(format!(
+                    "result path ancestor {} failed pinned reparse/path check: {e}",
+                    anc.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// RAII cleanup for a same-directory result temp file: removes the temp path on any failure
+/// before atomic replacement, while never touching the destination file.
+struct ResultTempCleanup {
+    path: PathBuf,
+    active: bool,
+}
+
+impl Drop for ResultTempCleanup {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultWriteStage {
+    OpenedTemp,
+    WroteTemp,
+    SyncedTemp,
+    BeforeReplace,
+}
+
+fn verify_result_handle(
+    path: &Path,
+    handle: std::os::windows::io::RawHandle,
+) -> Result<(), String> {
+    // SAFETY: handle is a live, open file handle owned by the caller and valid for this block;
+    // info and buf pointers refer to valid stack/Vec storage of matching sizes.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
+            return Err(format!(
+                "GetFileInformationByHandle failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err("result handle is a reparse point or directory".to_string());
+        }
+        let mut buf = vec![0u16; 1024];
+        let len = GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
+        );
+        if len == 0 || len as usize >= buf.len() {
+            return Err("GetFinalPathNameByHandleW failed for result handle".to_string());
+        }
+        let resolved = String::from_utf16_lossy(&buf[..len as usize]);
+        let clean = resolved.strip_prefix(r"\\?\").unwrap_or(&resolved);
+        if clean.starts_with(r"\\?\UNC") || !paths_lexically_equal(Path::new(clean), path) {
+            return Err(format!("result handle final path mismatch: {clean}"));
+        }
+    }
+    Ok(())
+}
+
+/// Writes result JSON through an exclusive, same-directory pinned temp file, flushes/syncs and
+/// verifies content/size/final path on pinned handles, then atomically replaces the destination and
+/// re-verifies the final non-reparse object. Any failure before atomic replace preserves the prior
+/// destination bytes intact and deletes the temp file (no partial/destructive overwrite).
+pub fn write_result_json_pinned(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_result_json_inner(path, bytes, |_, _| Ok(()))
+}
+
+fn write_result_json_inner<F>(path: &Path, bytes: &[u8], mut on_stage: F) -> Result<(), String>
+where
+    F: FnMut(ResultWriteStage, &Path) -> Result<(), String>,
+{
+    validate_result_path(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "result path has no parent directory".to_string())?;
+    let chain = ancestor_paths_through(parent).map_err(|e| e.to_string())?;
+    let mut pinned_dirs = Vec::new();
+    for anc in &chain {
+        match open_pinned_directory(anc, 0) {
+            Ok(p) => pinned_dirs.push(p),
+            Err(PathBoundaryError::NotFound(_)) => {
+                fs::create_dir(anc)
+                    .map_err(|e| format!("create single-level dir {}: {e}", anc.display()))?;
+                let p = open_pinned_directory(anc, 0)
+                    .map_err(|e| format!("pin newly created dir {}: {e}", anc.display()))?;
+                pinned_dirs.push(p);
+            }
+            Err(e) => return Err(format!("pin parent {}: {e}", anc.display())),
+        }
+    }
+
+    let tmp_path = parent.join(format!(".result-tmp-{}.tmp", Uuid::new_v4().simple()));
+    // Declared before `file` so drop order closes the File handle before removing the temp path.
+    let mut tmp_guard = ResultTempCleanup {
+        path: tmp_path.clone(),
+        active: true,
+    };
+
+    let wide_tmp = wide_null(&tmp_path.to_string_lossy());
+    // SAFETY: wide_tmp is NUL-terminated; CREATE_NEW with FILE_FLAG_OPEN_REPARSE_POINT atomically
+    // creates a brand-new regular file and fails if any object/link already exists. Sharing excludes
+    // FILE_SHARE_WRITE and FILE_SHARE_DELETE so no other writer can modify or delete temp in flight.
+    // File takes single RAII ownership of the returned handle.
+    let raw = unsafe {
+        CreateFileW(
+            wide_tmp.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
+            ptr::null(),
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "CreateFileW(result temp) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: raw is a non-null, non-sentinel owned handle transferred exactly once to File.
+    let mut file = unsafe { std::fs::File::from_raw_handle(raw) };
+    verify_result_handle(&tmp_path, file.as_raw_handle())?;
+    on_stage(ResultWriteStage::OpenedTemp, &tmp_path)?;
+
+    file.write_all(bytes)
+        .map_err(|e| format!("write result temp: {e}"))?;
+    on_stage(ResultWriteStage::WroteTemp, &tmp_path)?;
+
+    file.flush()
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("flush/sync result temp: {e}"))?;
+    on_stage(ResultWriteStage::SyncedTemp, &tmp_path)?;
+
+    // Verify size, non-reparse attributes and final path on the exact pinned write handle, then read
+    // back through that same handle to confirm the synced content matches byte-for-byte.
+    verify_result_handle(&tmp_path, file.as_raw_handle())?;
+    let expected_len = u64::try_from(bytes.len()).map_err(|e| e.to_string())?;
+    let actual_len = file
+        .metadata()
+        .map_err(|e| format!("stat result temp handle: {e}"))?
+        .len();
+    if actual_len != expected_len {
+        return Err(format!(
+            "result temp size mismatch after sync: expected {expected_len}, got {actual_len}"
+        ));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("seek result temp: {e}"))?;
+    let mut read_back = Vec::with_capacity(bytes.len());
+    file.read_to_end(&mut read_back)
+        .map_err(|e| format!("read back result temp: {e}"))?;
+    if read_back != bytes {
+        return Err("result temp content mismatch after sync".to_string());
+    }
+    drop(file);
+
+    on_stage(ResultWriteStage::BeforeReplace, &tmp_path)?;
+    atomic_replace_file(&tmp_path, path)?;
+    tmp_guard.active = false;
+
+    // Re-open final destination through a pinned FILE_FLAG_OPEN_REPARSE_POINT handle (never follows
+    // links) and verify handle final path and exact bytes of the replaced object.
+    let final_pinned = open_pinned_file(path, GENERIC_READ)
+        .map_err(|e| format!("pin replaced result file: {e}"))?;
+    let mut final_file = final_pinned.into_file();
+    verify_result_handle(path, final_file.as_raw_handle())?;
+    let mut final_bytes = Vec::with_capacity(bytes.len());
+    final_file
+        .read_to_end(&mut final_bytes)
+        .map_err(|e| format!("read back replaced result file: {e}"))?;
+    if final_bytes != bytes {
+        return Err("replaced result file content mismatch".to_string());
+    }
+    drop(pinned_dirs);
+    Ok(())
+}
+
 pub fn emit_report(report: &SetupReport, result_path: Option<&Path>) {
     let json_text = report.json_compact();
-    if let Some(p) = result_path {
-        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Err(e) = fs::write(p, &json_text) {
-            eprintln!(
-                "gpui-proxy-service-setup: failed writing result file {}: {e}",
-                p.display()
-            );
-        }
+    if let Some(p) = result_path
+        && let Err(e) = write_result_json_pinned(p, json_text.as_bytes())
+    {
+        eprintln!(
+            "gpui-proxy-service-setup: failed writing result file {}: {e}",
+            p.display()
+        );
     }
     println!("SERVICE_SETUP_RESULT {json_text}");
     let _ = std::io::stdout().flush();
@@ -1058,8 +1458,20 @@ fn acquire_setup_mutex(install_dir_root: &Path, timeout_ms: u32) -> Result<Setup
     );
     let name = format!("Global\\gpui-proxy-service-setup-{}", &hash[..16]);
     let name_w = wide_null(&name);
+    // Restrict the global setup mutex to SYSTEM and Administrators so non-admin local processes
+    // cannot open, wait on or prematurely release the installer critical-section mutex.
+    let sddl = format!("D:P(A;;FA;;;{SYSTEM_SID})(A;;FA;;;{ADMINISTRATORS_SID})");
+    let sd = LocalSecurityDescriptor::from_sddl(&sddl)
+        .map_err(|e| format!("build setup mutex SDDL failed: {e}"))?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_ptr(),
+        bInheritHandle: 0,
+    };
     unsafe {
-        let handle = CreateMutexW(ptr::null(), 0, name_w.as_ptr());
+        // SAFETY: sa points to a valid LocalSecurityDescriptor SD kept alive for the CreateMutexW
+        // call; handle returned is owned and closed in SetupMutex::Drop on every path below.
+        let handle = CreateMutexW(&sa, 0, name_w.as_ptr());
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return Err(format!(
                 "CreateMutexW failed: {}",
@@ -1098,12 +1510,17 @@ fn query_service_status_opt(backend: &dyn ScmBackend) -> Option<ServiceStatusInf
 fn fixed_binary_path_matches(
     cfg: &ServiceConfigInfo,
     expected_quoted: &str,
-    expected_path: &Path,
+    _expected_path: &Path,
 ) -> bool {
-    let expected_raw = expected_path.to_string_lossy();
+    // Exact quoted binary path required; unquoted paths are vulnerable to space-in-path hijacking.
+    cfg.service_type == SERVICE_WIN32_OWN_PROCESS && cfg.binary_path == expected_quoted
+}
+
+fn is_unquoted_fixed_service_path(cfg: &ServiceConfigInfo, expected_path: &Path) -> bool {
+    let raw = cfg.binary_path.as_str();
     cfg.service_type == SERVICE_WIN32_OWN_PROCESS
-        && (cfg.binary_path.eq_ignore_ascii_case(expected_quoted)
-            || cfg.binary_path.eq_ignore_ascii_case(&expected_raw))
+        && !raw.contains('"')
+        && paths_lexically_equal(Path::new(raw), expected_path)
 }
 
 fn expected_quoted_path(exe: &Path) -> Result<String, TxFailure> {
@@ -1264,6 +1681,24 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
+fn ensure_dir_pinned_chain(dir: &Path) -> Result<(), String> {
+    validate_absolute_disk_path(dir).map_err(|e| e.to_string())?;
+    let chain = ancestor_paths_through(dir).map_err(|e| e.to_string())?;
+    for anc in chain {
+        match open_pinned_directory(&anc, 0) {
+            Ok(_) => {}
+            Err(PathBoundaryError::NotFound(_)) => {
+                fs::create_dir(&anc)
+                    .map_err(|e| format!("create single-level {}: {e}", anc.display()))?;
+                open_pinned_directory(&anc, 0)
+                    .map_err(|e| format!("pin new dir {}: {e}", anc.display()))?;
+            }
+            Err(e) => return Err(format!("pinned ancestor {}: {e}", anc.display())),
+        }
+    }
+    Ok(())
+}
+
 fn write_bytes_atomic_protected(
     dst: &Path,
     bytes: &[u8],
@@ -1273,7 +1708,7 @@ fn write_bytes_atomic_protected(
     let dir = dst
         .parent()
         .ok_or_else(|| format!("no parent dir for {}", dst.display()))?;
-    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    ensure_dir_pinned_chain(dir)?;
     let tmp = dir.join(format!(".tmp-{}.tmp", Uuid::new_v4().simple()));
     {
         let mut f = fs::OpenOptions::new()
@@ -1327,17 +1762,36 @@ fn apply_runtime_file_acl(path: &Path, strict: bool) -> Result<(), String> {
 }
 
 fn apply_dir_acl(path: &Path, binary: bool, strict: bool) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|e| format!("create directory {}: {e}", path.display()))?;
+    ensure_dir_pinned_chain(path)?;
     if !strict {
         return Ok(());
     }
-    verify_no_reparse_points(path).map_err(|e| format!("reparse {}: {e}", path.display()))?;
     let sddl = if binary {
         service_binary_dacl_sddl()
     } else {
         service_runtime_dacl_sddl()
     };
-    apply_acl_with_sddl(path, &sddl, strict, AclTarget::Directory)
+    apply_acl_with_sddl(path, &sddl, strict, AclTarget::Directory)?;
+    if let Ok(sp) = ServicePaths::discover() {
+        if is_path_at_or_under(path, &sp.program_files_root) {
+            validate_ancestor_chain_by_handle(
+                path,
+                &sp.program_files_root,
+                ProtectedRootKind::ProgramFiles,
+                ProtectedAclPolicy::default(),
+            )
+            .map_err(|e| format!("pinned ProgramFiles ancestor chain {}: {e}", path.display()))?;
+        } else if is_path_at_or_under(path, &sp.program_data_root) {
+            validate_ancestor_chain_by_handle(
+                path,
+                &sp.program_data_root,
+                ProtectedRootKind::ProgramData,
+                ProtectedAclPolicy::default(),
+            )
+            .map_err(|e| format!("pinned ProgramData ancestor chain {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn apply_acl_with_sddl(
@@ -1349,13 +1803,9 @@ fn apply_acl_with_sddl(
     if !strict {
         return Ok(());
     }
-    apply_protected_dacl(
-        path,
-        windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT,
-        sddl,
-    )
-    .map_err(|e| format!("apply protected DACL on {}: {e}", path.display()))?;
-    assert_acl(path, ProtectedAclPolicy::default(), target, strict)
+    // Pre-checks, SetSecurityInfo and post-check all execute against ONE pinned handle (no path TOCTOU).
+    apply_protected_acl_by_handle(path, sddl, None, ProtectedAclPolicy::default(), target)
+        .map_err(|e| format!("apply pinned protected DACL on {}: {e}", path.display()))
 }
 
 fn assert_acl(
@@ -1367,17 +1817,33 @@ fn assert_acl(
     if !strict {
         return Ok(());
     }
-    let snap = read_path_acl(path).map_err(|e| format!("read ACL {}: {e}", path.display()))?;
+    let pinned = match target {
+        AclTarget::Directory => open_pinned_directory(path, 0),
+        AclTarget::File => open_pinned_file(path, 0),
+    }
+    .map_err(|e| format!("pin {} for ACL check: {e}", path.display()))?;
+    // SAFETY: pinned handle is a live open file/directory handle with READ_CONTROL access.
+    let snap = unsafe { read_file_handle_acl(pinned.handle()) }
+        .map_err(|e| format!("read handle ACL {}: {e}", path.display()))?;
     evaluate_protected_acl(&snap, policy, target)
         .map_err(|e| format!("ACL policy {}: {e}", path.display()))
 }
 
+fn normalized_path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 fn path_is_strictly_inside(child: &Path, parent: &Path) -> bool {
-    let c = child.to_string_lossy().to_ascii_lowercase();
-    let p = parent.to_string_lossy().to_ascii_lowercase();
-    let p_trim = p.trim_end_matches('\\');
-    let prefix = format!("{p_trim}\\");
-    c.starts_with(&prefix) && c.len() > prefix.len()
+    let c = normalized_path_key(child);
+    let p = normalized_path_key(parent);
+    if p.is_empty() {
+        return false;
+    }
+    c.strip_prefix(&p)
+        .is_some_and(|rest| rest.starts_with('\\') && rest.len() > 1)
 }
 
 #[derive(Clone, Default)]
@@ -1413,6 +1879,18 @@ fn clean_redacted(s: &str) -> String {
 /// `exit_code` is the exact process exit code. Never installs or touches real SCM when given an
 /// isolated `ServicePaths` root and mock `ScmBackend`.
 pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
+    if let Some(ref rp) = opts.result_path
+        && let Err(e) = validate_result_path(rp)
+    {
+        return base_report(
+            opts.action,
+            EXIT_INVALID_ARGS,
+            "failed",
+            format!("invalid --result-path (nothing written): {e}"),
+            false,
+            false,
+        );
+    }
     if let Some(ref sid) = opts.authorized_user_sid
         && let Err(e) = validate_user_sid(sid)
     {
@@ -1468,6 +1946,12 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
         }
     };
 
+    if opts.action != SetupAction::Uninstall && ctx.paths.install_dir.is_dir() {
+        for warn in cleanup_stale_install_artifacts(&ctx.paths.install_dir) {
+            eprintln!("gpui-proxy-service-setup: stale cleanup warning: {warn}");
+        }
+    }
+
     if opts.action == SetupAction::Uninstall {
         return run_uninstall(opts, ctx);
     }
@@ -1505,6 +1989,8 @@ pub fn run_setup(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
     let before = scm_snapshot(ctx.backend);
     if let Some(ref cfg) = before.config
         && !fixed_binary_path_matches(cfg, &expected_quoted, &ctx.paths.service_exe)
+        && !(matches!(opts.action, SetupAction::Repair | SetupAction::Upgrade)
+            && is_unquoted_fixed_service_path(cfg, &ctx.paths.service_exe))
     {
         let mut rep = base_report(
             opts.action,
@@ -1700,6 +2186,66 @@ fn cleanup_temp_dir(path: &Path, install_dir: &Path) {
     }
 }
 
+fn commit_staged_binary(
+    staged: &Path,
+    target: &Path,
+    install_dir: &Path,
+    strict_acl: bool,
+) -> Result<(), String> {
+    let tmp = install_dir.join(format!(".commit-{}.tmp", Uuid::new_v4().simple()));
+    let res: Result<(), String> = (|| {
+        fs::copy(staged, &tmp).map_err(|e| format!("commit temp copy: {e}"))?;
+        apply_binary_file_acl(&tmp, strict_acl)?;
+        atomic_replace_file(&tmp, target)?;
+        apply_binary_file_acl(target, strict_acl)?;
+        assert_acl(
+            target,
+            ProtectedAclPolicy::default(),
+            AclTarget::File,
+            strict_acl,
+        )
+    })();
+    // Always remove leftover .commit-*.tmp on failure (after atomic replace tmp no longer exists).
+    if tmp.exists() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn cleanup_stale_install_artifacts(install_dir: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Ok(entries) = fs::read_dir(install_dir) else {
+        return errors;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_dir_temp = name.starts_with(".staging-") || name.starts_with(".backup-");
+        let is_file_temp = name.starts_with(".commit-") || name.starts_with(".restore-");
+        if !is_dir_temp && !is_file_temp {
+            continue;
+        }
+        let p = entry.path();
+        if !path_is_strictly_inside(&p, install_dir) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            let _ = fs::remove_file(&p);
+        } else if ft.is_dir() && !is_file_temp {
+            if let Err(e) = fs::remove_dir_all(&p) {
+                errors.push(format!("remove leftover dir {name}: {e}"));
+            }
+        } else if (ft.is_file() || is_file_temp)
+            && let Err(e) = fs::remove_file(&p)
+        {
+            errors.push(format!("remove leftover temp file {name}: {e}"));
+        }
+    }
+    errors
+}
+
 fn read_trusted_persisted_sid(ctx: &SetupContext<'_>) -> Option<String> {
     if !ctx.paths.settings_file.is_file() {
         return None;
@@ -1848,6 +2394,7 @@ fn install_transaction(
     write_bytes_atomic_protected(&staged_settings, &settings_bytes, false, ctx.strict_acl)
         .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
 
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     if ctx.fault_point == Some(SetupFaultPoint::AfterStaging) {
         return Err(TxFailure::new(
             EXIT_ABORT_BEFORE_COMMIT,
@@ -1881,26 +2428,8 @@ fn install_transaction(
         (&staged_svc, &ctx.paths.service_exe),
         (&staged_core, &ctx.paths.core_exe),
     ] {
-        let tmp = ctx
-            .paths
-            .install_dir
-            .join(format!(".commit-{}.tmp", Uuid::new_v4().simple()));
-        fs::copy(staged, &tmp).map_err(|e| {
-            TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, format!("commit temp copy: {e}"))
-        })?;
-        apply_binary_file_acl(&tmp, ctx.strict_acl)
+        commit_staged_binary(staged, target, &ctx.paths.install_dir, ctx.strict_acl)
             .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
-        atomic_replace_file(&tmp, target)
-            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
-        apply_binary_file_acl(target, ctx.strict_acl)
-            .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
-        assert_acl(
-            target,
-            ProtectedAclPolicy::default(),
-            AclTarget::File,
-            ctx.strict_acl,
-        )
-        .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
     }
     assert_hash_and_size(
         &ctx.paths.service_exe,
@@ -1911,6 +2440,7 @@ fn install_transaction(
     assert_hash_and_size(&ctx.paths.core_exe, &payload.core_sha256, payload.core_size)
         .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
 
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     if ctx.fault_point == Some(SetupFaultPoint::AfterBinaryCommit) {
         return Err(TxFailure::new(
             EXIT_ABORT_BEFORE_COMMIT,
@@ -1934,6 +2464,7 @@ fn install_transaction(
     )
     .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
 
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     if ctx.fault_point == Some(SetupFaultPoint::AfterSettingsCommit) {
         return Err(TxFailure::new(
             EXIT_ABORT_BEFORE_COMMIT,
@@ -1963,10 +2494,38 @@ fn install_transaction(
             }
         }
         Some(cfg) if !fixed_binary_path_matches(&cfg, expected_quoted, &ctx.paths.service_exe) => {
-            return Err(TxFailure::new(
-                EXIT_FOREIGN_SCM,
-                format!("SCM binary path changed concurrently: {}", cfg.binary_path),
-            ));
+            if matches!(opts.action, SetupAction::Repair | SetupAction::Upgrade)
+                && is_unquoted_fixed_service_path(&cfg, &ctx.paths.service_exe)
+            {
+                ctx.set_binary_path_quoted(expected_quoted).map_err(|e| {
+                    TxFailure::new(
+                        EXIT_ABORT_BEFORE_COMMIT,
+                        format!("repair unquoted SCM binary path failed: {e}"),
+                    )
+                })?;
+                let after_cfg = query_service_config_opt(ctx.backend)
+                    .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?
+                    .ok_or_else(|| {
+                        TxFailure::new(
+                            EXIT_ABORT_BEFORE_COMMIT,
+                            "SCM registration vanished after binary path repair".to_string(),
+                        )
+                    })?;
+                if !fixed_binary_path_matches(&after_cfg, expected_quoted, &ctx.paths.service_exe) {
+                    return Err(TxFailure::new(
+                        EXIT_ABORT_BEFORE_COMMIT,
+                        format!(
+                            "SCM binary path still not exact quoted path after repair: '{}'",
+                            after_cfg.binary_path
+                        ),
+                    ));
+                }
+            } else {
+                return Err(TxFailure::new(
+                    EXIT_FOREIGN_SCM,
+                    format!("SCM binary path changed concurrently: {}", cfg.binary_path),
+                ));
+            }
         }
         Some(_) => {}
     }
@@ -1980,12 +2539,14 @@ fn install_transaction(
             .map_err(|e| TxFailure::new(EXIT_ABORT_BEFORE_COMMIT, e))?;
     }
 
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     if ctx.fault_point == Some(SetupFaultPoint::AfterScmRegister) {
         return Err(TxFailure::new(
             EXIT_ABORT_BEFORE_COMMIT,
             "injected fault AfterScmRegister",
         ));
     }
+    #[cfg(any(test, debug_assertions, feature = "test-faults"))]
     if ctx.fault_point == Some(SetupFaultPoint::BeforeServiceStart) {
         return Err(TxFailure::new(
             EXIT_ABORT_BEFORE_COMMIT,
@@ -2041,7 +2602,15 @@ fn assert_settings_file(
         AclTarget::File,
         strict_acl,
     )?;
-    let raw = fs::read_to_string(path).map_err(|e| format!("read settings.json: {e}"))?;
+    let raw = if strict_acl {
+        String::from_utf8(
+            read_verified_protected_file(path, ProtectedAclPolicy::default(), 64 * 1024)
+                .map_err(|e| format!("read protected settings.json: {e}"))?,
+        )
+        .map_err(|e| format!("settings.json utf8: {e}"))?
+    } else {
+        fs::read_to_string(path).map_err(|e| format!("read settings.json: {e}"))?
+    };
     let v: Value = serde_json::from_str(&raw).map_err(|e| format!("parse settings.json: {e}"))?;
     let obj = v
         .as_object()
@@ -2154,19 +2723,22 @@ fn restore_previous_state(
             continue;
         };
         if info.existed {
+            let tmp = ctx
+                .paths
+                .install_dir
+                .join(format!(".restore-{}.tmp", Uuid::new_v4().simple()));
             let res = (|| -> Result<(), String> {
                 let bak = backup_dir.join(name);
                 assert_hash_and_size(&bak, &info.sha256, info.size)?;
-                let tmp = ctx
-                    .paths
-                    .install_dir
-                    .join(format!(".restore-{}.tmp", Uuid::new_v4().simple()));
                 fs::copy(&bak, &tmp).map_err(|e| format!("restore copy: {e}"))?;
                 apply_binary_file_acl(&tmp, ctx.strict_acl)?;
                 atomic_replace_file(&tmp, target)?;
                 apply_binary_file_acl(target, ctx.strict_acl)?;
                 assert_hash_and_size(target, &info.sha256, info.size)
             })();
+            if tmp.exists() {
+                let _ = fs::remove_file(&tmp);
+            }
             if let Err(e) = res {
                 errors.push(format!("restore {name}: {e}"));
             }
@@ -2210,7 +2782,24 @@ fn restore_previous_state(
                 }
             }
             Ok(Some(cur)) => {
-                if cur.binary_path != before_cfg.binary_path
+                if cur.binary_path != before_cfg.binary_path {
+                    if before_cfg.service_type != SERVICE_WIN32_OWN_PROCESS {
+                        errors.push(
+                            "prior SCM service_type is not OWN_PROCESS; refusing binary_path restore"
+                                .to_string(),
+                        );
+                    } else if let Err(e) = ctx
+                        .restore_binary_path_prior(&before_cfg.binary_path, &ctx.paths.service_exe)
+                    {
+                        errors.push(format!("restore prior binary_path failed: {e}"));
+                    }
+                }
+                let cur_after = query_service_config_opt(ctx.backend).ok().flatten();
+                let cur_binary = cur_after
+                    .as_ref()
+                    .map(|c| c.binary_path.as_str())
+                    .unwrap_or(cur.binary_path.as_str());
+                if cur_binary != before_cfg.binary_path
                     || cur.service_type != before_cfg.service_type
                 {
                     errors.push("restored SCM registration differs from prior config".to_string());
@@ -2372,32 +2961,41 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
             ));
         }
     }
-    if let Ok(entries) = fs::read_dir(&ctx.paths.install_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(".staging-") || name.starts_with(".backup-") {
-                let p = entry.path();
-                if path_is_strictly_inside(&p, &ctx.paths.install_dir)
-                    && let Err(e) = fs::remove_dir_all(&p)
-                {
-                    binary_errors.push(format!("remove leftover {}: {e}", p.display()));
-                }
-            }
-        }
-    }
+    binary_errors.extend(cleanup_stale_install_artifacts(&ctx.paths.install_dir));
     let binaries_removed =
         binary_errors.is_empty() && !ctx.paths.service_exe.exists() && !ctx.paths.core_exe.exists();
 
+    let core_home_dir = ctx.paths.data_dir.join("core-home");
+    let control_dir = ctx.paths.data_dir.join("control");
     let mut data_errors: Vec<String> = Vec::new();
     if opts.remove_service_data {
-        for sub_path in [&ctx.paths.runtime_dir, &ctx.paths.providers_dir] {
+        for sub_path in [
+            &ctx.paths.runtime_dir,
+            &ctx.paths.providers_dir,
+            &core_home_dir,
+            &ctx.paths.logs_dir,
+            &control_dir,
+        ] {
+            // Never remove outside the fixed service data root.
+            if !path_is_strictly_inside(sub_path, &ctx.paths.data_dir) {
+                data_errors.push(format!(
+                    "refusing removal outside data_dir: {}",
+                    sub_path.display()
+                ));
+                continue;
+            }
             if sub_path.exists() {
                 if let Err(e) = verify_no_reparse_points(sub_path) {
                     data_errors.push(format!(
                         "reparse check before remove {}: {e}",
                         sub_path.display()
                     ));
-                } else if let Err(e) = fs::remove_dir_all(sub_path) {
+                } else if let Err(e) = open_pinned_directory(sub_path, 0)
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| {
+                        fs::remove_dir_all(sub_path).map_err(|e| format!("remove_dir_all: {e}"))
+                    })
+                {
                     data_errors.push(format!(
                         "remove directory {} failed: {e}",
                         sub_path.display()
@@ -2408,9 +3006,16 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
                 data_errors.push(format!("directory {} still present", sub_path.display()));
             }
         }
-        if ctx.paths.settings_file.exists() {
-            if let Err(e) = fs::remove_file(&ctx.paths.settings_file) {
-                data_errors.push(format!("remove settings.json failed: {e}"));
+        if ctx.paths.settings_file.exists()
+            || fs::symlink_metadata(&ctx.paths.settings_file).is_ok()
+        {
+            match validate_settings_before_delete(&ctx.paths.settings_file, ctx.strict_acl) {
+                Ok(()) => {
+                    if let Err(e) = fs::remove_file(&ctx.paths.settings_file) {
+                        data_errors.push(format!("remove settings.json failed: {e}"));
+                    }
+                }
+                Err(e) => data_errors.push(format!("settings.json validation before delete: {e}")),
             }
             if ctx.paths.settings_file.exists() {
                 data_errors.push("settings.json still present after removal".to_string());
@@ -2421,8 +3026,16 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
     let runtime_present = ctx.paths.runtime_dir.exists();
     let providers_present = ctx.paths.providers_dir.exists();
     let settings_present = ctx.paths.settings_file.exists();
+    let logs_present = ctx.paths.logs_dir.exists();
+    let core_home_present = core_home_dir.exists();
+    let control_present = control_dir.exists();
     let service_data_preserved = if opts.remove_service_data {
-        runtime_present || providers_present || settings_present
+        runtime_present
+            || providers_present
+            || settings_present
+            || logs_present
+            || core_home_present
+            || control_present
     } else {
         true
     };
@@ -2451,6 +3064,9 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
         rep.value["runtimeDataPresent"] = json!(runtime_present);
         rep.value["providersDataPresent"] = json!(providers_present);
         rep.value["settingsPresent"] = json!(settings_present);
+        rep.value["logsDataPresent"] = json!(logs_present);
+        rep.value["coreHomeDataPresent"] = json!(core_home_present);
+        rep.value["controlDataPresent"] = json!(control_present);
         return rep;
     }
 
@@ -2467,5 +3083,238 @@ fn run_uninstall(opts: &SetupOptions, ctx: &SetupContext<'_>) -> SetupReport {
     rep.value["runtimeDataPresent"] = json!(runtime_present);
     rep.value["providersDataPresent"] = json!(providers_present);
     rep.value["settingsPresent"] = json!(settings_present);
+    rep.value["logsDataPresent"] = json!(logs_present);
+    rep.value["coreHomeDataPresent"] = json!(core_home_present);
+    rep.value["controlDataPresent"] = json!(control_present);
     rep
+}
+
+/// Validates settings.json via a pinned handle (reparse, final path, ACL in strict mode) and JSON
+/// schema sanity before `--remove-service-data` deletes it. Refuses links or locked/unreadable files.
+fn validate_settings_before_delete(path: &Path, strict_acl: bool) -> Result<(), String> {
+    if path.parent().is_none() {
+        return Err("settings.json is a drive root path".to_string());
+    }
+    verify_no_reparse_points(path).map_err(|e| format!("reparse check: {e}"))?;
+    let pinned =
+        open_pinned_file(path, GENERIC_READ).map_err(|e| format!("pin settings.json: {e}"))?;
+    if strict_acl {
+        assert_acl(
+            path,
+            ProtectedAclPolicy::default(),
+            AclTarget::File,
+            strict_acl,
+        )?;
+    }
+    let mut file = pinned.into_file();
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read settings.json pinned handle: {e}"))?;
+    if bytes.len() > 64 * 1024 {
+        return Err("settings.json exceeds 64 KiB bound".to_string());
+    }
+    let v: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("parse settings.json before delete: {e}"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "settings.json is not a JSON object".to_string())?;
+    if !obj.contains_key("version") {
+        return Err("settings.json missing version field".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevation_error_codes_distinguish_access_denied_from_uac_cancel() {
+        assert_eq!(
+            shell_execute_launch_error_code(ERROR_CANCELLED),
+            EXIT_UAC_CANCELLED
+        );
+        assert_eq!(shell_execute_launch_error_code(1223), EXIT_UAC_CANCELLED);
+        assert_eq!(
+            shell_execute_launch_error_code(5),
+            EXIT_ELEVATION_LAUNCH_FAILED
+        );
+        assert_eq!(
+            shell_execute_launch_error_code(2),
+            EXIT_ELEVATION_LAUNCH_FAILED
+        );
+    }
+
+    #[test]
+    fn self_elevation_reentry_strips_elevate_flag() {
+        let args = vec![
+            "--install-service".to_string(),
+            "--elevate".to_string(),
+            "--result-path".to_string(),
+            r"C:\safe\result.json".to_string(),
+            "--elevate=true".to_string(),
+        ];
+        let stripped = strip_elevate_args(&args);
+        assert_eq!(
+            stripped,
+            vec![
+                "--install-service".to_string(),
+                "--result-path".to_string(),
+                r"C:\safe\result.json".to_string(),
+            ]
+        );
+        let joined = quote_windows_args(stripped.iter().map(String::as_str)).unwrap();
+        assert!(!joined.contains("--elevate"));
+    }
+}
+
+#[cfg(test)]
+mod r2_tests {
+    use super::*;
+
+    #[test]
+    fn containment_normalizes_forward_slash_case_and_prefix_similar_siblings() {
+        let win = Path::new(r"C:\Windows");
+        assert!(path_is_strictly_inside(
+            Path::new("C:/Windows/System32/x.json"),
+            win
+        ));
+        assert!(path_is_strictly_inside(
+            Path::new("c:/wInDoWs//sYsTeM32/sub\\x.json"),
+            Path::new("c:/WINDOWS")
+        ));
+        assert!(is_path_at_or_under(Path::new("C:/Windows"), win));
+        assert!(!path_is_strictly_inside(Path::new("C:/Windows"), win));
+
+        // Prefix-similar directory names and legal sibling directories must NOT match.
+        assert!(!path_is_strictly_inside(
+            Path::new(r"C:\WindowsExtra\result.json"),
+            win
+        ));
+        assert!(!path_is_strictly_inside(
+            Path::new("C:/Windows-Backup/result.json"),
+            win
+        ));
+        assert!(!is_path_at_or_under(
+            Path::new("C:/Program Files Backup/result.json"),
+            Path::new(r"C:\Program Files")
+        ));
+
+        let pd = Path::new(r"C:\ProgramData\gpui-proxy");
+        assert!(is_path_at_or_under(
+            Path::new("c:/programdata/GPUI-PROXY/service/out.json"),
+            pd
+        ));
+        assert!(!is_path_at_or_under(
+            Path::new("c:/programdata/gpui-proxy-other/out.json"),
+            pd
+        ));
+    }
+
+    #[test]
+    fn trusted_prior_binary_value_guard_only_accepts_fixed_service_path() {
+        let exe = Path::new(r"C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe");
+        assert!(is_trusted_prior_binary_value(
+            r"C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe",
+            exe
+        ));
+        assert!(is_trusted_prior_binary_value(
+            r#""C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe""#,
+            exe
+        ));
+        assert!(!is_trusted_prior_binary_value(r"C:\evil\other.exe", exe));
+        assert!(!is_trusted_prior_binary_value(
+            r"C:\Program Files\gpui-proxy\service\gpui-proxy-service.exe --extra-arg",
+            exe
+        ));
+        assert!(!is_trusted_prior_binary_value("", exe));
+        assert!(!is_trusted_prior_binary_value(
+            r"C:\Program Files\gpui-proxy\service\other.exe",
+            exe
+        ));
+    }
+
+    #[test]
+    fn result_atomic_overwrite_blocks_temp_writer_and_preserves_prior_on_all_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("result.json");
+        let prior_bytes = b"{\"prior\":\"intact-report\"}";
+        fs::write(&dst, prior_bytes).unwrap();
+        let new_bytes = b"{\"next\":\"complete-new-report-body\"}";
+
+        // Concurrent writer must NOT be able to open the in-flight temp file for writing, and a
+        // concurrent writer touching destination during temp staging still ends up atomically
+        // replaced by our complete report (never a mixed or partially written file).
+        let seen_tmp = std::cell::RefCell::new(PathBuf::new());
+        write_result_json_inner(&dst, new_bytes, |stage, tmp_path| {
+            if stage == ResultWriteStage::OpenedTemp {
+                *seen_tmp.borrow_mut() = tmp_path.to_path_buf();
+                let open_write = fs::OpenOptions::new().write(true).open(tmp_path);
+                assert!(
+                    open_write.is_err(),
+                    "in-flight result temp must deny shared write opens"
+                );
+                // Simulate a concurrent writer modifying destination mid-staging.
+                fs::write(&dst, b"{\"concurrent\":\"partial\"}").unwrap();
+                assert_eq!(
+                    fs::read(&dst).unwrap(),
+                    b"{\"concurrent\":\"partial\"}",
+                    "prior/old report is untouched until atomic replace"
+                );
+            }
+            Ok(())
+        })
+        .expect("atomic result write succeeds");
+        assert_eq!(fs::read(&dst).unwrap(), new_bytes);
+        assert!(
+            !seen_tmp.borrow().is_file(),
+            "temp file must be gone after atomic replace"
+        );
+        let names: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["result.json".to_string()]);
+
+        // Failure injection at open/write/sync/before-replace boundaries must preserve the exact
+        // prior report bytes and leave zero temporary files behind.
+        for fail_at in [
+            ResultWriteStage::OpenedTemp,
+            ResultWriteStage::WroteTemp,
+            ResultWriteStage::SyncedTemp,
+            ResultWriteStage::BeforeReplace,
+        ] {
+            let dst2 = tmp.path().join(format!("result-{fail_at:?}.json"));
+            fs::write(&dst2, prior_bytes).unwrap();
+            let err = write_result_json_inner(&dst2, new_bytes, |stage, _tmp| {
+                if stage == fail_at {
+                    return Err(format!("injected failure at {stage:?}"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(
+                err.contains(&format!("injected failure at {fail_at:?}")),
+                "expected failure at exact stage {fail_at:?}, got: {err}"
+            );
+            assert_eq!(
+                fs::read(&dst2).unwrap(),
+                prior_bytes,
+                "prior report must stay byte-identical on {fail_at:?} failure"
+            );
+            let parent_entries: Vec<String> = fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with(".result-tmp-"))
+                .collect();
+            assert!(
+                parent_entries.is_empty(),
+                "temp leftovers after {fail_at:?} failure: {parent_entries:?}"
+            );
+        }
+    }
 }

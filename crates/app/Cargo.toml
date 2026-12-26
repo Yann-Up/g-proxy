@@ -19,6 +19,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon.workspace = true
 windows-sys.workspace = true
 
+[features]
+default = []
+frame-probe = []
+
 [build-dependencies]
 embed-resource = "3.0.12"
 image = { version = "0.25.10", default-features = false, features = ["ico", "png"] }

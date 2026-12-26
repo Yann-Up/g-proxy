@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::config::{HostOptions, HostPaths};
 use crate::core::CoreHandle;
 use crate::error::HostError;
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
 use crate::faults::ServiceFaultHooks;
 use crate::secret::ServiceSecret;
 use crate::state::ServiceStateStore;
@@ -60,26 +61,38 @@ impl ServiceHost {
     pub async fn open(mut options: HostOptions) -> Result<Self, HostError> {
         options.validate()?;
         options.paths.prepare(options.enforce_protected_acl)?;
-        options.verify_core_boundary()?;
-        options.core_exe = canonical_path(&options.core_exe)?;
+        if options.enforce_binary_boundary || options.enforce_protected_acl {
+            options.core_exe = canonical_path(&options.core_exe)?;
+        }
         options.verify_runtime_core_boundary()?;
 
+        ServiceSecret::migrate_legacy_to_control(
+            &options.paths.legacy_secret_file,
+            &options.paths.secret_file,
+            options.enforce_protected_acl,
+        )?;
         let secret = Arc::new(ServiceSecret::load_or_create(
             &options.paths.secret_file,
             options.enforce_protected_acl,
         )?);
         let runtime_store = RuntimeStore::new(options.paths.root.clone());
-        let state_store = Arc::new(ServiceStateStore::open_with_hooks(
+        let state_store = Arc::new(ServiceStateStore::open_managed(
             &options.paths.service_state_file,
+            Some(&options.paths.legacy_service_state_file),
             options.enforce_protected_acl,
-            options.fault_hooks.clone(),
+            options.shared_fault_hooks(),
         )?);
 
+        // Corrupt runtime/state.json is fail-closed: never silently reset active/pending state.
+        let rt_state = runtime_store.load_state().map_err(|e| {
+            tracing::error!(error = %e, "runtime/state.json corrupt or unreadable; failing closed");
+            HostError::State(format!(
+                "load runtime state.json failed (refusing to ignore corrupt state): {e}"
+            ))
+        })?;
         // Interrupted config candidates never become active on restart: keep committed LKG only.
         let mut interrupted_pending_op: Option<Uuid> = None;
-        if let Ok(rt_state) = runtime_store.load_state()
-            && let Some(p) = rt_state.pending
-        {
+        if let Some(p) = rt_state.pending {
             interrupted_pending_op = Uuid::parse_str(&p.operation_id).ok();
             runtime_store
                 .finish_without_commit(
@@ -127,7 +140,7 @@ impl ServiceHost {
             secret.clone(),
             runtime_store.clone(),
             state_store.clone(),
-        );
+        )?;
 
         let host = Self {
             inner: Arc::new(HostInner {
@@ -580,6 +593,7 @@ impl ServiceHost {
         result: Option<Value>,
         error: Option<ServiceError>,
     ) -> Result<(), HostError> {
+        #[cfg(any(test, debug_assertions, feature = "test-faults"))]
         if ServiceFaultHooks::take(&self.inner.options.fault_hooks.fail_journal_finishes) {
             return Err(HostError::State(
                 "injected journal finish failure".to_string(),

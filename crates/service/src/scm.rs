@@ -16,8 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_proxy_platform::privilege::acl::LocalSecurityDescriptor;
 use gpui_proxy_platform::privilege::{
-    AclTarget, SERVICE_NAME, ServicePaths, evaluate_protected_acl, paths_lexically_equal,
-    read_file_handle_acl, service_runtime_dacl_sddl,
+    AclTarget, PathBoundaryError, SERVICE_NAME, ServicePaths, ancestor_paths_through,
+    evaluate_protected_acl, open_pinned_directory, paths_lexically_equal, read_file_handle_acl,
+    service_runtime_dacl_sddl, validate_absolute_disk_path,
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::{
@@ -108,8 +109,8 @@ pub fn record_scm_error(context: &str, detail: &str) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let line = format!("epoch={ts} context={context} detail={clean}\n");
-    if let Some(dir) = std::env::var_os("GPUI_PROXY_SCM_ERROR_LOG_DIR").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(dir).join("scm-error.log");
+    if let Some(dir) = override_scm_error_dir() {
+        let path = dir.join("scm-error.log");
         if append_scm_error_line_inner(&path, &line, false) {
             return;
         }
@@ -122,13 +123,54 @@ pub fn record_scm_error(context: &str, detail: &str) {
     report_scm_error_eventlog(context, &clean);
 }
 
+#[cfg(any(test, debug_assertions, feature = "test-faults"))]
+fn override_scm_error_dir() -> Option<PathBuf> {
+    std::env::var_os("GPUI_PROXY_SCM_ERROR_LOG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(not(any(test, debug_assertions, feature = "test-faults")))]
+fn override_scm_error_dir() -> Option<PathBuf> {
+    None
+}
+
 pub fn append_scm_error_line(path: &Path, line: &str) -> bool {
     append_scm_error_line_inner(path, line, false)
 }
 
+/// Creates missing parent directories one level at a time only after every existing ancestor has
+/// been opened and verified with a pinned handle (rejects junctions/symlinks and canonical mismatches).
+fn ensure_parent_dirs_no_reparse(parent: &Path) -> bool {
+    if !parent.is_absolute() || validate_absolute_disk_path(parent).is_err() {
+        return false;
+    }
+    let Ok(chain) = ancestor_paths_through(parent) else {
+        return false;
+    };
+    let mut pinned = Vec::new();
+    for dir in chain {
+        match open_pinned_directory(&dir, 0) {
+            Ok(p) => pinned.push(p),
+            Err(PathBoundaryError::NotFound(_)) => {
+                if std::fs::create_dir(&dir).is_err() {
+                    return false;
+                }
+                match open_pinned_directory(&dir, 0) {
+                    Ok(p) => pinned.push(p),
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    drop(pinned);
+    true
+}
+
 fn append_scm_error_line_inner(path: &Path, line: &str, strict_acl: bool) -> bool {
     if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
+        && !ensure_parent_dirs_no_reparse(parent)
     {
         return false;
     }
@@ -348,7 +390,24 @@ async fn run_service_body(handle: SERVICE_STATUS_HANDLE, stop_token: &Cancellati
     stop_token.cancelled().await;
 
     report_status(handle, SERVICE_STOP_PENDING, 0, NO_ERROR, 1, 25_000);
-    let result = host.shutdown_for_service_stop().await;
+    let mut checkpoint: u32 = 1;
+    let mut stop_future = Box::pin(host.shutdown_for_service_stop());
+    let result = loop {
+        tokio::select! {
+            res = &mut stop_future => break res,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                checkpoint = checkpoint.saturating_add(1);
+                report_status(
+                    handle,
+                    SERVICE_STOP_PENDING,
+                    0,
+                    NO_ERROR,
+                    checkpoint,
+                    25_000,
+                );
+            }
+        }
+    };
     pipe.shutdown().await;
 
     match result {
@@ -357,7 +416,7 @@ async fn run_service_body(handle: SERVICE_STATUS_HANDLE, stop_token: &Cancellati
             record_scm_error("shutdown_for_service_stop", &e.to_string());
             let path = host.paths().logs_dir.join("scm-stop-error.log");
             let line = format!("SCM stop cleanup failed: {e}\n");
-            let _ = append_scm_error_line(&path, &line);
+            let _ = append_scm_error_line_inner(&path, &line, true);
             ERROR_EXCEPTION_IN_SERVICE
         }
     }
