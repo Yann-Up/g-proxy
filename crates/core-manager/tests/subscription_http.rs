@@ -1374,6 +1374,205 @@ async fn valid_gzip_br_and_zstd_subscriptions_decode_and_import() {
 }
 
 #[tokio::test]
+async fn concatenated_gzip_members_and_zstd_frames_decode_fully_and_import() {
+    let sample = SAMPLE_YAML.as_bytes();
+    let marker = b"[NodeA]";
+    let marker_pos = sample
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("sample contains proxy reference")
+        + 5;
+    let (part1, part2) = sample.split_at(marker_pos);
+    assert!(part1.ends_with(b"[Node"));
+
+    let gz1 = compress_for_test("gzip", part1).await;
+    let gz2 = compress_for_test("gzip", part2).await;
+    let z1 = compress_for_test("zstd", part1).await;
+    let z2 = compress_for_test("zstd", part2).await;
+    let mut gz_concat = gz1.clone();
+    gz_concat.extend_from_slice(&gz2);
+    let mut zstd_concat = z1.clone();
+    zstd_concat.extend_from_slice(&z2);
+
+    let server = start_server(move |target| {
+        let (enc, body): (&str, Vec<u8>) = match target {
+            "/gzip-concat" => ("gzip", gz_concat.clone()),
+            "/zstd-concat" => ("zstd", zstd_concat.clone()),
+            "/gzip-first-only" => ("gzip", gz1.clone()),
+            _ => ("zstd", z1.clone()),
+        };
+        MockResponse::new(200, body)
+            .header("Content-Encoding", enc)
+            .header("Profile-Title", "concat-sub")
+            .header(
+                "Subscription-UserInfo",
+                "upload=7; download=8; total=9; expire=0",
+            )
+    })
+    .await;
+
+    let dl = SubscriptionDownloader::new(local_opts()).unwrap();
+    for path in ["/gzip-concat", "/zstd-concat"] {
+        let downloaded = dl
+            .download(&format!("{}{path}", server.base_url))
+            .await
+            .unwrap_or_else(|e| panic!("{path} concatenated download failed: {e:?}"));
+        assert_eq!(
+            downloaded.body(),
+            sample,
+            "{path} must decode both members/frames byte-for-byte"
+        );
+        assert_eq!(downloaded.metadata.title.as_deref(), Some("concat-sub"));
+        assert_eq!(downloaded.metadata.userinfo.unwrap().total, 9);
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let service = ProfileService::new(ProfileStore::new(dir.path()), dl);
+    for path in ["/gzip-concat", "/zstd-concat"] {
+        let outcome = service
+            .refresh_remote(
+                &RemoteFetchRequest {
+                    profile_id: None,
+                    name_hint: "concat",
+                    url: &format!("{}{path}", server.base_url),
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{path} concatenated import failed: {e:?}"));
+        assert_eq!(outcome.format, SourceFormat::MihomoYaml);
+        assert_eq!(outcome.imported_count, 1, "{path} must import full NodeA");
+        assert_eq!(outcome.skipped_count(), 0);
+        assert_eq!(outcome.metadata.title.as_deref(), Some("concat-sub"));
+        assert_eq!(outcome.metadata.userinfo.unwrap().total, 9);
+        let yaml = fs::read_to_string(&outcome.revision_path).unwrap();
+        assert!(yaml.contains("NodeA") && yaml.contains("MATCH,Proxy"));
+        assert!(
+            service
+                .store()
+                .find_profile(&outcome.profile_id)
+                .unwrap()
+                .unwrap()
+                .active_revision
+                .is_none()
+        );
+    }
+
+    let single_dir = tempfile::tempdir().unwrap();
+    let single_service = ProfileService::new(
+        ProfileStore::new(single_dir.path()),
+        SubscriptionDownloader::new(local_opts()).unwrap(),
+    );
+    let direct_dl = SubscriptionDownloader::new(local_opts()).unwrap();
+    for path in ["/gzip-first-only", "/zstd-first-only"] {
+        let first_only = direct_dl
+            .download(&format!("{}{path}", server.base_url))
+            .await
+            .unwrap();
+        assert_eq!(first_only.body(), part1);
+        let err = single_service
+            .refresh_remote(
+                &RemoteFetchRequest {
+                    profile_id: None,
+                    name_hint: "first-only",
+                    url: &format!("{}{path}", server.base_url),
+                },
+                None,
+            )
+            .await
+            .expect_err("first member alone is an incomplete subscription and must fail import");
+        assert!(
+            matches!(err, SubscriptionError::Parse(_)),
+            "{path} expected parse failure for incomplete first member, got {err:?}"
+        );
+        assert!(
+            single_service
+                .store()
+                .load_profiles()
+                .unwrap()
+                .profiles
+                .iter()
+                .all(|p| p.active_revision.is_none())
+        );
+    }
+
+    assert!(server.records.lock().unwrap().len() >= 8);
+}
+
+#[tokio::test]
+async fn zstd_http_window_over_8mib_rejected_immediately_with_zero_fallback() {
+    const WINDOW_8_MIB: u64 = 8 * 1024 * 1024;
+    let header_16mib: [u8; 6] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, (24 - 10) << 3];
+    let header_128mib: [u8; 6] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, (27 - 10) << 3];
+
+    let valid_frame = compress_for_test("zstd", SAMPLE_YAML.as_bytes()).await;
+    let mut trailing_oversize_window = valid_frame;
+    trailing_oversize_window.extend_from_slice(&header_128mib);
+    trailing_oversize_window.extend_from_slice(&[0u8; 64]);
+
+    let mut body_16mib = header_16mib.to_vec();
+    body_16mib.extend_from_slice(&[0u8; 64]);
+    let mut body_128mib = header_128mib.to_vec();
+    body_128mib.extend_from_slice(&[0u8; 64]);
+
+    let origin = start_server(move |target| match target {
+        "/window-16mib" => MockResponse::new(200, body_16mib.clone())
+            .header("Content-Encoding", "zstd")
+            .trickle(6, Duration::from_secs(4)),
+        "/window-128mib" => MockResponse::new(200, body_128mib.clone())
+            .header("Content-Encoding", "zstd")
+            .trickle(6, Duration::from_secs(4)),
+        _ => MockResponse::new(200, trailing_oversize_window.clone())
+            .header("Content-Encoding", "zstd"),
+    })
+    .await;
+    let proxy_sink = start_server(|_| MockResponse::new(200, SAMPLE_YAML.as_bytes())).await;
+
+    let opts = DownloadOptions {
+        max_body_bytes: 1024 * 1024,
+        total_timeout: Duration::from_secs(8),
+        connect_timeout: Duration::from_secs(2),
+        ..local_opts()
+    };
+    let direct = SubscriptionDownloader::new(opts.clone()).unwrap();
+    let fallback = SubscriptionDownloader::via_local_proxy(opts, proxy_sink.port).unwrap();
+
+    for path in [
+        "/window-16mib",
+        "/window-128mib",
+        "/oversize-window-second-frame",
+    ] {
+        let start = Instant::now();
+        let err = direct
+            .download_with_fallback(&format!("{}{path}", origin.base_url), Some(&fallback), None)
+            .await
+            .expect_err("over-8-MiB zstd HTTP window must be rejected");
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(
+                err,
+                DownloadError::BodyTooLarge { limit, .. } if limit == WINDOW_8_MIB
+            ),
+            "{path} expected nonretryable BodyTooLarge for window limit, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{path} must fail on frame header without waiting on stalled body ({elapsed:?})"
+        );
+    }
+
+    assert!(
+        proxy_sink.records.lock().unwrap().is_empty(),
+        "over-8-MiB zstd window rejection must never reach via_local_proxy fallback"
+    );
+    assert_eq!(
+        origin.records.lock().unwrap().len(),
+        3,
+        "window-limit rejection must not retry origin"
+    );
+}
+
+#[tokio::test]
 async fn compressed_stalled_body_hits_total_timeout() {
     let gz_body = compress_for_test("gzip", SAMPLE_YAML.as_bytes()).await;
     let server = start_server(move |_| {

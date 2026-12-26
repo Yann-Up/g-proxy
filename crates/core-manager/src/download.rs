@@ -25,6 +25,8 @@ pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 5 * 1024 * 1024;
 const SUPPORTED_ACCEPT_ENCODING: &str = "gzip, br, zstd";
+const ZSTD_HTTP_WINDOW_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+const ZSTD_WINDOW_TOO_LARGE_DETAIL: &str = "Frame requires too much memory for decoding";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadOptions {
@@ -471,11 +473,19 @@ async fn read_decompressed_body(
     });
     let reader = StreamReader::new(stream);
     match encoding {
-        BodyEncoding::Gzip => read_decoded_capped(GzipDecoder::new(reader), max_body_bytes).await,
+        BodyEncoding::Gzip => {
+            let mut decoder = GzipDecoder::new(reader);
+            decoder.multiple_members(true);
+            read_decoded_capped(decoder, max_body_bytes).await
+        }
         BodyEncoding::Brotli => {
             read_decoded_capped(BrotliDecoder::new(reader), max_body_bytes).await
         }
-        BodyEncoding::Zstd => read_decoded_capped(ZstdDecoder::new(reader), max_body_bytes).await,
+        BodyEncoding::Zstd => {
+            let mut decoder = ZstdDecoder::new_for_http(reader);
+            decoder.multiple_members(true);
+            read_decoded_capped(decoder, max_body_bytes).await
+        }
         BodyEncoding::Identity => Err(DownloadError::Transport {
             detail: "internal error: identity body routed to decompressor".to_string(),
         }),
@@ -518,6 +528,13 @@ fn map_body_read_error(err: io::Error) -> DownloadError {
     if err.kind() == io::ErrorKind::TimedOut {
         return DownloadError::Timeout {
             kind: TimeoutKind::Total,
+        };
+    }
+    if err.kind() == io::ErrorKind::Other && err.to_string().contains(ZSTD_WINDOW_TOO_LARGE_DETAIL)
+    {
+        return DownloadError::BodyTooLarge {
+            limit: ZSTD_HTTP_WINDOW_LIMIT_BYTES,
+            actual: ZSTD_HTTP_WINDOW_LIMIT_BYTES.saturating_add(1),
         };
     }
     DownloadError::Transport {
