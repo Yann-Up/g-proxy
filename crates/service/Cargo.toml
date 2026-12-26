@@ -3,6 +3,7 @@ name = "gpui-proxy-service"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lib]
 name = "service_host"
@@ -10,10 +11,6 @@ name = "service_host"
 [[bin]]
 name = "gpui-proxy-service"
 path = "src/main.rs"
-
-[[bin]]
-name = "gpui-proxy-service-setup"
-path = "src/bin/gpui-proxy-service-setup.rs"
 
 [features]
 default = []
@@ -31,6 +28,9 @@ serde_json.workspace = true
 serde_norway.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "time",
+    "sync",
     "macros",
     "net",
     "io-util",
@@ -58,4 +58,4 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

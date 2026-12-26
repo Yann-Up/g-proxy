@@ -3,6 +3,7 @@ name = "gpui-proxy-app-service"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -13,11 +14,12 @@ gpui-proxy-platform = { path = "../platform" }
 serde.workspace = true
 serde_json.workspace = true
 service-ipc = { package = "gpui-proxy-service-ipc", path = "../service-ipc" }
-tokio = { workspace = true, features = ["macros", "net", "io-util"] }
+subscription = { package = "gpui-proxy-subscription", path = "../subscription" }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 gpui-proxy-service = { package = "gpui-proxy-service", path = "../service" }
-tempfile = "3"
+tempfile.workspace = true

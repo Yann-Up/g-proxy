@@ -9,13 +9,11 @@ use gpui_proxy_platform::privilege::{
     validate_absolute_disk_path, validate_ancestor_chain_by_handle,
     validate_protected_directory_acl, verify_no_reparse_points,
 };
-use serde::{Deserialize, Serialize};
 use service_ipc::SERVICE_PIPE_NAME;
+pub use service_ipc::{SERVICE_CONFIG_VERSION, ServiceConfigFile};
 
 use crate::error::HostError;
 use crate::faults::ServiceFaultHooks;
-
-pub const SERVICE_CONFIG_VERSION: u32 = 1;
 
 pub fn service_runtime_acl_policy() -> ProtectedAclPolicy {
     ProtectedAclPolicy {
@@ -26,76 +24,37 @@ pub fn service_runtime_acl_policy() -> ProtectedAclPolicy {
 
 const SERVICE_CONFIG_FILE_NAME: &str = "settings.json";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ServiceConfigFile {
-    pub version: u32,
-    pub authorized_user_sid: String,
-    pub service_version: String,
-    pub core_sha256: Option<String>,
+pub fn load_service_config(path: &Path) -> Result<ServiceConfigFile, HostError> {
+    let bytes = read_settings_protected(path).map_err(|e| HostError::ProtectedPath {
+        path: path.to_path_buf(),
+        detail: format!("protected settings.json read rejected: {e}"),
+    })?;
+    let cfg: ServiceConfigFile = serde_json::from_slice(&bytes).map_err(|e| {
+        HostError::InvalidConfig(format!("parse service settings.json failed: {e}"))
+    })?;
+    cfg.validate().map_err(HostError::InvalidConfig)?;
+    Ok(cfg)
 }
 
-impl Default for ServiceConfigFile {
-    fn default() -> Self {
-        Self {
-            version: SERVICE_CONFIG_VERSION,
-            authorized_user_sid: String::new(),
-            service_version: env!("CARGO_PKG_VERSION").to_string(),
-            core_sha256: None,
-        }
-    }
-}
-
-impl ServiceConfigFile {
-    pub fn validate(&self) -> Result<(), HostError> {
-        if self.version != SERVICE_CONFIG_VERSION {
-            return Err(HostError::InvalidConfig(
-                "unsupported service settings.json version".to_string(),
-            ));
-        }
-        if !is_strict_sid_string(&self.authorized_user_sid) {
-            return Err(HostError::InvalidConfig(
-                "authorized_user_sid must be a strict numeric S-1-... SID".to_string(),
-            ));
-        }
-        if let Some(hash) = self.core_sha256.as_deref()
-            && !gpui_proxy_platform::privilege::is_valid_sha256_hex(hash)
-        {
-            return Err(HostError::InvalidConfig(
-                "core_sha256 must be 64 hex characters".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn load(path: &Path) -> Result<Self, HostError> {
-        let bytes = read_settings_protected(path).map_err(|e| HostError::ProtectedPath {
+pub fn save_service_config(
+    cfg: &ServiceConfigFile,
+    path: &Path,
+    apply_acl: bool,
+) -> Result<(), HostError> {
+    cfg.validate().map_err(HostError::InvalidConfig)?;
+    let mut bytes =
+        serde_json::to_vec_pretty(cfg).map_err(|e| HostError::InvalidConfig(e.to_string()))?;
+    bytes.push(b'\n');
+    core_manager::atomic_write::atomic_write_bytes(path, &bytes).map_err(|e| {
+        HostError::ProtectedPath {
             path: path.to_path_buf(),
-            detail: format!("protected settings.json read rejected: {e}"),
-        })?;
-        let cfg: Self = serde_json::from_slice(&bytes).map_err(|e| {
-            HostError::InvalidConfig(format!("parse service settings.json failed: {e}"))
-        })?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    pub fn save(&self, path: &Path, apply_acl: bool) -> Result<(), HostError> {
-        self.validate()?;
-        let mut bytes =
-            serde_json::to_vec_pretty(self).map_err(|e| HostError::InvalidConfig(e.to_string()))?;
-        bytes.push(b'\n');
-        core_manager::atomic_write::atomic_write_bytes(path, &bytes).map_err(|e| {
-            HostError::ProtectedPath {
-                path: path.to_path_buf(),
-                detail: format!("write service settings.json: {e}"),
-            }
-        })?;
-        if apply_acl {
-            apply_runtime_acl(path, AclTarget::File)?;
+            detail: format!("write service settings.json: {e}"),
         }
-        Ok(())
+    })?;
+    if apply_acl {
+        apply_runtime_acl(path, AclTarget::File)?;
     }
+    Ok(())
 }
 
 const MAX_SETTINGS_FILE_BYTES: usize = 64 * 1024;
@@ -355,7 +314,7 @@ impl HostOptions {
     pub fn for_installed_service() -> Result<Self, HostError> {
         let sp = ServicePaths::discover().map_err(|e| HostError::CoreBoundary(e.to_string()))?;
         let paths = HostPaths::from_service_paths(&sp);
-        let settings = ServiceConfigFile::load(&paths.settings_file)?;
+        let settings = load_service_config(&paths.settings_file)?;
         Ok(Self {
             paths,
             core_exe: sp.core_exe.clone(),
@@ -588,7 +547,7 @@ mod tests {
         };
         let path = tmp.path().join("settings.json");
         std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
-        let err = ServiceConfigFile::load(&path).unwrap_err();
+        let err = load_service_config(&path).unwrap_err();
         assert!(matches!(
             err,
             HostError::ProtectedPath { .. } | HostError::Acl(_)

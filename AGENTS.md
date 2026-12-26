@@ -13,12 +13,14 @@ Windows 10/11 (`x86_64-pc-windows-msvc`) 原生代理客户端 `gpui-proxy`：Ru
 | 目录 | Package / Lib | 职责与边界 |
 | --- | --- | --- |
 | `crates/app` | `gpui-proxy` | GPUI 桌面 UI、托盘、主题（`theme-colors.json`）、单实例入口（`--exit`/`--show-window`）；**只通过 `AppActor` 交互，不直接持内核句柄或 secret** |
-| `crates/app-service` | `gpui-proxy-app-service` | 2-worker tokio runtime、唯一 `AppActor`（串行变更共享状态）、有界通道、Local ↔ Service 宿主切换、实时流 |
+| `crates/app-service` | `gpui-proxy-app-service` | 2-worker tokio runtime、唯一 `AppActor`（串行变更共享状态）、有界通道、Local ↔ Service 宿主切换、实时流；组合 `subscription` 工作流并向 `core-manager` 注入 profile 元数据对账回调 |
 | `crates/core-api` | `gpui-proxy-core-api`（lib `core_api`） | mihomo REST/WS 客户端与 `LocalTransport` / `ServiceTransport` |
-| `crates/core-manager` | `gpui-proxy-core-manager`（lib `core_manager`） | 订阅/分享链接解析、YAML Merge、候选配置事务、原子写盘、普通模式 Supervisor + Win32 Job Object |
+| `crates/core-manager` | `gpui-proxy-core-manager`（lib `core_manager`） | YAML Merge、候选配置事务、`settings`/`state` 存储与原子写盘、普通模式 Supervisor + Win32 Job Object；仅保留 config/storage/runtime，不依赖 `reqwest`/`base64`/`percent-encoding` 或 `ProfileStore`/`ProfileService`（`reconcile_committed_metadata*` 经回调对账） |
+| `crates/subscription` | `gpui-proxy-subscription`（lib `subscription`） | 订阅下载与 SSRF 防护、`metadata`、分享链接解析（`link_parse/{mod,common,ss,trojan,vmess,vless}`）、归一化（`normalize`）、预览（`preview`）、`profile`/`ProfileStore`、`service`/`ProfileService`；单向依赖 `core-manager` 的 `yaml_bounds`/`atomic_write`/`paths`/`BackedJsonStore`/事务对账 |
 | `crates/platform` | `gpui-proxy-platform` | Windows 平台层（系统代理安全备份/恢复、自启、`clash://` 深链、单实例管道、提权/ACL/SCM） |
-| `crates/service` | `gpui-proxy-service`（lib `service_host`） | P3 SYSTEM 服务（`gpui-proxy-service`）与原生提权安装器（`gpui-proxy-service-setup`），托管受保护目录与 TUN 内核 |
-| `crates/service-ipc` | `gpui-proxy-service-ipc`（lib `service_ipc`） | UI ↔ Service 长度前缀 JSON 帧协议、幂等、严格反序列化与脱敏 |
+| `crates/service` | `gpui-proxy-service`（lib `service_host`） | P3 SYSTEM 服务（`gpui-proxy-service.exe`），托管受保护目录与 TUN 内核（不再内嵌安装器模块或二进制） |
+| `crates/service-setup` | `gpui-proxy-service-setup`（lib `service_setup`） | 同步轻量原生提权安装器（`gpui-proxy-service-setup.exe`）；普通依赖仅限 `platform`/`service-ipc`/`serde`/`serde_json`/`uuid`/`windows-sys`，禁止 `tokio`/`reqwest`/`rustls`/`serde_norway`/`core-api`/`core-manager` |
+| `crates/service-ipc` | `gpui-proxy-service-ipc`（lib `service_ipc`） | UI ↔ Service 长度前缀 JSON 帧协议、幂等、严格反序列化与脱敏；共享 `ServiceConfigFile` DTO 与 `SERVICE_CONFIG_VERSION` |
 | `scripts/` `packaging/` | PowerShell / NSIS | 内核校验下载（`fetch-core.ps1`）、NSIS 打包校验（`package.ps1`）、隔离测试（`packaging/tests/test-packaging.ps1`） |
 
 ## 3. 架构与安全红线
@@ -30,16 +32,28 @@ Windows 10/11 (`x86_64-pc-windows-msvc`) 原生代理客户端 `gpui-proxy`：Ru
 - **互斥与状态诚实**：TUN 与系统代理严格互斥；TUN 开关仅在 `host_switch` 达到 `Committed` 后才显示激活；`ShellExecuteW("runas")` 成功仅表示拉起进程，绝不视为安装完成，须以服务状态回读为准。
 - **配置与原子落盘**：YAML 统一使用 `serde_norway`（非 `serde_yaml`）；落盘必须同目录临时文件 flush 后原子替换；候选配置验证失败不得破坏当前 active 版本。
 - **敏感信息脱敏**：日志、错误文案、`Debug` 输出及 UI 预览严禁泄露 `Authorization`、secret、节点密码/UUID 或订阅 URL 的 query/凭据路径。
-- **跨平台隔离（预留 macOS）**：当前仅构建与交付 Windows，不提前实现 macOS/Linux 逻辑；但系统代理、自启、深链、提权、服务/IPC 等平台实现必须收敛在 `crates/platform`、`crates/service` 或独立平台边界模块（如 `core-manager/src/job.rs`、`app/src/window.rs`）内并通过 trait 抽象，禁止将 `windows-sys`、注册表/SCM 细节或反斜杠路径硬编码扩散到 `app-service`、`core-api`、`service-ipc` 及业务/UI 公共逻辑。
+- **跨平台隔离（预留 macOS）**：当前仅构建与交付 Windows，不提前实现 macOS/Linux 逻辑；但系统代理、自启、深链、提权、服务/IPC 等平台实现必须收敛在 `crates/platform`、`crates/service`、`crates/service-setup` 或独立平台边界模块（如 `core-manager/src/job.rs`、`app/src/window.rs`）内并通过 trait 抽象，禁止将 `windows-sys`、注册表/SCM 细节或反斜杠路径硬编码扩散到 `app-service`、`core-api`、`service-ipc` 及业务/UI 公共逻辑。
+- **元数据对账解耦**：`core-manager` 的 `reconcile_committed_metadata*` 与 `SupervisorOptions::reconcile_profile` 只接受回调；`app-service` 使用 `subscription` 的 `ProfileStore` 闭包注入 Local 宿主对账。`fake-mihomo` 及依赖它的集成/单元测试由 `core-manager` 的 `test-support` feature 门控，默认 Release 只构建 `gpui-proxy.exe`、`gpui-proxy-service.exe`、`gpui-proxy-service-setup.exe` 三个可执行文件。
 - **UI 约定**：界面文案与无障碍标签（`accessibility_label`）使用中文；配色调整优先改 `crates/app/theme-colors.json`。
 
 ## 4. 常用验证命令与宿主机保护
 
+以下命令均在 PowerShell 中执行，且执行前清除内核路径环境变量（`Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue`），禁止加 `--ignored`：
+
 ```powershell
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
-cargo clippy -p <pkg> --all-targets --locked -- -D warnings
+cargo check --workspace --release --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings
 cargo test --workspace --locked
+# 运行由 fake-mihomo 驱动的 Supervisor/恢复回归测试：
+cargo test -p gpui-proxy-core-manager --features test-support --locked
+# 依赖树与默认 Release 产物核对：
+cargo tree -p gpui-proxy-service-setup --depth 1 -e normal,build --locked
+cargo tree -p gpui-proxy-service --depth 1 -e normal,build --locked
+cargo build --release --locked
+Get-ChildItem target\release -Filter *.exe -File
 # crates/app 并发测试偶发竞争时：
 cargo test -p gpui-proxy --locked -- --test-threads=1
 # 打包脚本隔离测试（仅写临时目录）：

@@ -3,6 +3,7 @@ name = "gpui-proxy-core-api"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lib]
 name = "core_api"
@@ -17,7 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 service-ipc = { package = "gpui-proxy-service-ipc", path = "../service-ipc" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "net", "io-util", "macros"] }
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 url.workspace = true
@@ -25,5 +26,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 gpui-proxy-service = { path = "../service" }
-tempfile = "3"
-tokio = { workspace = true, features = ["macros", "net", "io-util"] }
+tempfile.workspace = true

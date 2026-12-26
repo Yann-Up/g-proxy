@@ -9,10 +9,7 @@ use core_manager::merge::sha256_hex;
 use core_manager::settings::SettingsStore;
 use core_manager::supervisor::{CandidateInput, CoreState, CoreSupervisor, SupervisorOptions};
 use core_manager::transaction::{OperationStatus, RuntimeStore, reconcile_committed_metadata};
-use core_manager::{
-    AppPaths, AppSettings, ParseLimits, ProfileKind, ProfileStore, SubscriptionMetadata,
-    parse_subscription,
-};
+use core_manager::{AppPaths, AppSettings};
 use serde_json::{Value, json};
 
 fn fake_binary() -> PathBuf {
@@ -504,28 +501,24 @@ async fn port_only_recovery_preserves_subscription_identity_metadata() {
     let paths = AppPaths::new(home.path());
     let s = settings_free();
 
-    let store = ProfileStore::new(home.path());
-    let norm = parse_subscription(base_yaml().as_bytes(), &ParseLimits::default()).unwrap();
     let profile_id = uuid::Uuid::new_v4().to_string();
-    let saved = store
-        .save_source_revision(
-            &profile_id,
-            "test-profile",
-            ProfileKind::Local,
-            None,
-            &norm,
-            &SubscriptionMetadata::default(),
-        )
-        .unwrap();
+    let source_revision = "port-only-rev".to_string();
+    let active_profile = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let active_for_hook = std::sync::Arc::clone(&active_profile);
+    let mut opts = make_options(&bin, &s, 2000);
+    opts.reconcile_profile = Some(std::sync::Arc::new(move |pid, _rev| {
+        *active_for_hook.lock().unwrap() = pid.map(str::to_string);
+        Ok(true)
+    }));
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
 
-    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
     let merge_yaml = Some("append-rules:\n  - DOMAIN-SUFFIX,meta.example,DIRECT\n".to_string());
     let input = CandidateInput {
         source_yaml: Some(base_yaml()),
         merge_yaml: merge_yaml.clone(),
         settings: s.core_settings_snapshot(),
         profile_id: Some(profile_id.clone()),
-        source_revision: Some(saved.source_revision.clone()),
+        source_revision: Some(source_revision.clone()),
         settings_revision: 7,
         op_seq: 42,
     };
@@ -567,7 +560,7 @@ async fn port_only_recovery_preserves_subscription_identity_metadata() {
         restarted.controller_port.unwrap()
     );
     assert_eq!(
-        store.load_profiles().unwrap().active_profile_id.as_deref(),
+        active_profile.lock().unwrap().as_deref(),
         Some(profile_id.as_str())
     );
     assert_eq!(
@@ -592,33 +585,29 @@ async fn profile_to_direct_transition_clears_active_profile_on_commit_and_reconc
     let home = tempfile::tempdir().unwrap();
     let paths = AppPaths::new(home.path());
     let s = settings_free();
-    let store = ProfileStore::new(home.path());
-    let norm = parse_subscription(base_yaml().as_bytes(), &ParseLimits::default()).unwrap();
     let profile_id = uuid::Uuid::new_v4().to_string();
-    let saved = store
-        .save_source_revision(
-            &profile_id,
-            "sub",
-            ProfileKind::Local,
-            None,
-            &norm,
-            &SubscriptionMetadata::default(),
-        )
-        .unwrap();
+    let source_revision = "sub-rev".to_string();
+    let active_profile = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let active_for_hook = std::sync::Arc::clone(&active_profile);
+    let mut opts = make_options(&bin, &s, 2000);
+    opts.reconcile_profile = Some(std::sync::Arc::new(move |pid, _rev| {
+        *active_for_hook.lock().unwrap() = pid.map(str::to_string);
+        Ok(true)
+    }));
 
-    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+    let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
     let input = CandidateInput {
         source_yaml: Some(base_yaml()),
         merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: Some(profile_id.clone()),
-        source_revision: Some(saved.source_revision.clone()),
+        source_revision: Some(source_revision.clone()),
         settings_revision: 1,
         op_seq: 1,
     };
     sup.start(input).await.unwrap();
     assert_eq!(
-        store.load_profiles().unwrap().active_profile_id.as_deref(),
+        active_profile.lock().unwrap().as_deref(),
         Some(profile_id.as_str())
     );
 
@@ -634,17 +623,24 @@ async fn profile_to_direct_transition_clears_active_profile_on_commit_and_reconc
     };
     sup.apply(direct).await.expect("direct apply commits");
     assert_eq!(
-        store.load_profiles().unwrap().active_profile_id,
+        active_profile.lock().unwrap().clone(),
         None,
         "committed direct/no-profile config clears stale active_profile_id"
     );
 
     // Crash reconcile path also handles committed profile_id=None.
-    store
-        .commit_active_revision(&profile_id, &saved.source_revision, true)
-        .unwrap();
-    assert!(reconcile_committed_metadata(&paths).unwrap());
-    assert_eq!(store.load_profiles().unwrap().active_profile_id, None);
+    *active_profile.lock().unwrap() = Some(profile_id.clone());
+    let reconcile_target = std::sync::Arc::clone(&active_profile);
+    assert!(
+        reconcile_committed_metadata(&paths, move |pid, _rev| {
+            let mut guard = reconcile_target.lock().unwrap();
+            let changed = *guard != pid.map(str::to_string);
+            *guard = pid.map(str::to_string);
+            Ok(changed)
+        })
+        .unwrap()
+    );
+    assert_eq!(active_profile.lock().unwrap().clone(), None);
 
     sup.shutdown().await.unwrap();
 }
@@ -696,7 +692,7 @@ async fn post_commit_metadata_failure_hot_keeps_running_committed_instance() {
         "rule",
         "settings.json not yet updated due to injected fault"
     );
-    assert!(reconcile_committed_metadata(&paths).unwrap());
+    assert!(reconcile_committed_metadata(&paths, |_, _| Ok(false)).unwrap());
     assert_eq!(
         SettingsStore::new(home.path()).load().unwrap().mode,
         "global",

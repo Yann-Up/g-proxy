@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process;
 
 use gpui_proxy_platform::privilege::{ServicePaths, WindowsScmBackend};
-use service_host::setup::{
+use service_setup::{
     EXIT_ELEVATION_LAUNCH_FAILED, EXIT_INVALID_ARGS, EXIT_NOT_ELEVATED, SETUP_USAGE, SetupContext,
     SetupOptions, elevate_self_and_wait, emit_report, is_process_elevated, parse_setup_args,
     run_setup,
@@ -32,7 +32,7 @@ fn main() {
             "gpui-proxy-service-setup: elevation required for {}; nothing was changed (pass --elevate to trigger UAC self-elevation).",
             action_verb(&opts)
         );
-        let report = service_host::setup::SetupReport {
+        let report = service_setup::SetupReport {
             exit_code: EXIT_NOT_ELEVATED,
             value: serde_json::json!({
                 "action": opts.action.as_str(),

@@ -1110,6 +1110,14 @@ impl ActorState {
             sup_options.settings = settings_for_task.clone();
             sup_options.metadata_host = metadata_host;
             sup_options.reconcile_local_metadata_on_init = reconcile_local_metadata;
+            sup_options.reconcile_profile =
+                if metadata_host == core_manager::CommittedMetadataHost::Local {
+                    Some(subscription::profile_reconcile_hook(
+                        paths_for_task.root().to_path_buf(),
+                    ))
+                } else {
+                    None
+                };
             let res: Result<Box<dyn CoreBackend>, AppError> = match factory {
                 Some(factory) => factory(&paths_for_task, settings_for_task, &sup_options),
                 None => SupervisorCoreBackend::new(&paths_for_task, sup_options)
@@ -3221,11 +3229,11 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use uuid::Uuid;
 
-        use core_manager::profile::{ProfileEntry, ProfilesFile};
         use service_ipc::{
             ApplyConfigCommand, ApplyConfigResult, OperationStatusReport, ServiceStatus,
             StartCoreCommand, StartCoreResult,
         };
+        use subscription::profile::{ProfileEntry, ProfilesFile};
 
         use crate::backend::{ServiceClient, ServiceFut, ServiceUnitFut};
 

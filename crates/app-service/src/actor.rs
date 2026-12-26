@@ -10,18 +10,13 @@ use core_api::{
     ApiError, ApiErrorKind, CancellationToken, LogLevel, ProxiesResponse, ServiceTransport,
     ServiceTransportOptions, StreamOptions,
 };
-use core_manager::download::{DownloadOptions, DownloadedSubscription, SubscriptionDownloader};
 use core_manager::merge::extract_group_names;
-use core_manager::profile::{ProfileKind, ProfileStore};
-use core_manager::service::{ProfileFetchOutcome, ProfileService, RemoteFetchRequest};
 use core_manager::settings::{AppSettings, CoreSettingsSnapshot, SettingsStore};
 use core_manager::supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreRuntimeEventKind, CoreState, CoreStatus,
     SupervisorOptions,
 };
-use core_manager::transaction::{
-    CommittedMetadataHost, RuntimeStore, reconcile_committed_metadata_for_host,
-};
+use core_manager::transaction::{CommittedMetadataHost, RuntimeStore};
 use core_manager::{AppPaths, StoreError, SupervisorError};
 use gpui_proxy_platform::autolaunch::{
     AutoLaunchBackend, AutoLaunchManager, DEFAULT_AUTOLAUNCH_VALUE_NAME, RunValueEntry,
@@ -37,6 +32,9 @@ use gpui_proxy_platform::sysproxy::{
 };
 use serde_json::{Value, json};
 use service_ipc::{OperationState, ServiceCoreState, ServiceStatus, StartCoreCommand};
+use subscription::download::{DownloadOptions, DownloadedSubscription, SubscriptionDownloader};
+use subscription::profile::{ProfileKind, ProfileStore};
+use subscription::service::{ProfileFetchOutcome, ProfileService, RemoteFetchRequest};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep_until};
@@ -1741,6 +1739,14 @@ impl ActorState {
                 sup_options.settings = settings_for_task.clone();
                 sup_options.metadata_host = metadata_host;
                 sup_options.reconcile_local_metadata_on_init = reconcile_local_metadata;
+                sup_options.reconcile_profile =
+                    if metadata_host == core_manager::CommittedMetadataHost::Local {
+                        Some(subscription::profile_reconcile_hook(
+                            paths_for_task.root().to_path_buf(),
+                        ))
+                    } else {
+                        None
+                    };
                 match factory {
                     Some(factory) => factory(&paths_for_task, settings_for_task, &sup_options),
                     None => SupervisorCoreBackend::new(&paths_for_task, sup_options)
@@ -1981,7 +1987,7 @@ impl ActorState {
 
     async fn load_profiles_file(
         &mut self,
-    ) -> Result<core_manager::profile::ProfilesFile, AppError> {
+    ) -> Result<subscription::profile::ProfilesFile, AppError> {
         let store = self.profile_store.clone();
         let secret = self.settings.controller_secret.clone();
         tokio::task::spawn_blocking(move || store.load_profiles())
@@ -2941,7 +2947,7 @@ impl ActorState {
         let paths = self.paths.clone();
         let secret = self.settings.controller_secret.clone();
         run_blocking_io(move || {
-            reconcile_committed_metadata_for_host(&paths, host).map_err(|e| {
+            subscription::reconcile_committed_metadata_for_host(&paths, host).map_err(|e| {
                 AppError::with_secrets(AppErrorKind::StorageFailed, e.to_string(), &[&secret])
             })
         })
@@ -3851,7 +3857,7 @@ impl ActorState {
         let direct =
             SubscriptionDownloader::new(self.options.download_options.clone()).map_err(|e| {
                 AppError::from_subscription(
-                    &core_manager::SubscriptionError::Download(e),
+                    &subscription::SubscriptionError::Download(e),
                     &[&secret],
                 )
             })?;

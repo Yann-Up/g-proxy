@@ -13,7 +13,6 @@ use crate::atomic_write::{BackedJsonStore, BackedLoad, backup_path, temp_write_l
 use crate::error::{ConfigError, RuntimeError, StoreError};
 use crate::merge::{MAX_FINAL_YAML_BYTES, MAX_SEMANTIC_CANDIDATE_BYTES, sha256_hex};
 use crate::paths::{AppPaths, validate_id};
-use crate::profile::ProfileStore;
 use crate::settings::{CoreSettingsSnapshot, SettingsStore};
 
 pub const RUNTIME_STATE_VERSION: u32 = 1;
@@ -653,19 +652,29 @@ pub enum CommittedMetadataHost {
     Service,
 }
 
-pub fn reconcile_committed_metadata_for_host(
+pub fn reconcile_committed_metadata_for_host<F>(
     paths: &AppPaths,
     host: CommittedMetadataHost,
-) -> Result<bool, RuntimeError> {
+    reconcile_profile: F,
+) -> Result<bool, RuntimeError>
+where
+    F: FnOnce(Option<&str>, Option<&str>) -> Result<bool, StoreError>,
+{
     match host {
-        CommittedMetadataHost::Local => reconcile_committed_metadata(paths),
+        CommittedMetadataHost::Local => reconcile_committed_metadata(paths, reconcile_profile),
         CommittedMetadataHost::Service => Ok(false),
     }
 }
 
-/// Replays committed kernel settings and profile/revision metadata after a crash between Commit
-/// and settings/profiles updates (design §5.4 step 5). Non-kernel preferences are preserved.
-pub fn reconcile_committed_metadata(paths: &AppPaths) -> Result<bool, RuntimeError> {
+/// Replays committed kernel settings and invokes the caller-supplied profile metadata reconciler
+/// after a crash between Commit and settings/profiles updates (design §5.4 step 5).
+pub fn reconcile_committed_metadata<F>(
+    paths: &AppPaths,
+    reconcile_profile: F,
+) -> Result<bool, RuntimeError>
+where
+    F: FnOnce(Option<&str>, Option<&str>) -> Result<bool, StoreError>,
+{
     let runtime_store = RuntimeStore::from_paths(paths.clone());
     let state = runtime_store.load_state()?;
     let Some(committed) = state.committed_metadata else {
@@ -690,8 +699,7 @@ pub fn reconcile_committed_metadata(paths: &AppPaths) -> Result<bool, RuntimeErr
         settings_store.save(&settings)?;
     }
 
-    let profile_store = ProfileStore::new(paths.root().to_path_buf());
-    let profile_changed = profile_store.reconcile_active_profile(
+    let profile_changed = reconcile_profile(
         committed.profile_id.as_deref(),
         committed.source_revision.as_deref(),
     )?;
@@ -809,7 +817,7 @@ mod tests {
         let secret_before = s.controller_secret.clone();
         settings_store.save(&s).unwrap();
 
-        assert!(reconcile_committed_metadata(&paths).unwrap());
+        assert!(reconcile_committed_metadata(&paths, |_, _| Ok(false)).unwrap());
         let after = settings_store.load().unwrap();
         assert_eq!(after.mixed_port, 17891);
         assert_eq!(after.controller_secret, secret_before);

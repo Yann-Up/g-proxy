@@ -11,12 +11,10 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use core_manager::service::RemoteFetchRequest;
 use core_manager::supervisor::{CoreState, CoreSupervisor, SupervisorOptions};
-use core_manager::{
-    AppPaths, AppSettings, DownloadOptions, ProfileService, ProfileStore, SettingsStore,
-    SubscriptionDownloader,
-};
+use core_manager::{AppPaths, AppSettings, SettingsStore};
+use subscription::service::{RemoteFetchRequest, apply_profile_revision};
+use subscription::{DownloadOptions, ProfileService, ProfileStore, SubscriptionDownloader};
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -232,14 +230,14 @@ async fn live_subscription_proxy_lifecycle() -> Result<(), Box<dyn std::error::E
             outcome.skipped_count()
         );
 
-        let status = sup_for_body
-            .apply_profile_revision(
-                &profile_service,
-                &outcome.profile_id,
-                &outcome.source_revision,
-            )
-            .await
-            .map_err(|e| format!("core apply failed: {e}"))?;
+        let status = apply_profile_revision(
+            &sup_for_body,
+            &profile_service,
+            &outcome.profile_id,
+            &outcome.source_revision,
+        )
+        .await
+        .map_err(|e| format!("core apply failed: {e}"))?;
         if !matches!(status.state, CoreState::Running { .. }) {
             return Err(format!("core not running after apply: {status:?}"));
         }

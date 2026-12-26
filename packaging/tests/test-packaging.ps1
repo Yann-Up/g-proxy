@@ -767,6 +767,8 @@ Invoke-TestCase 'PackageScript: Get-AppVersion uses multiline section-scoped reg
     $codeOnly = @(Get-Content -LiteralPath $packageScript -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
     Assert-True ($codeOnly -match '--manifest-path') 'cargo invocation passes --manifest-path'
     Assert-True ($codeOnly -match 'gpui-proxy-service-setup') 'native service setup bin is built/packaged'
+    Assert-True ($codeOnly -match "'-p',\s*'gpui-proxy-service',\s*'--bin',\s*'gpui-proxy-service'") 'service payload is built from gpui-proxy-service package'
+    Assert-True ($codeOnly -match "'-p',\s*'gpui-proxy-service-setup',\s*'--bin',\s*'gpui-proxy-service-setup'") 'service setup is built from its own gpui-proxy-service-setup package'
     Assert-True ($codeOnly -notmatch 'gpui-proxy-service-setup\.nsi') 'NSIS wrapper is not used to fabricate gpui-proxy-service-setup.exe'
 }
 

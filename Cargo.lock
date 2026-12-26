@@ -2926,8 +2926,8 @@ dependencies = [
  "embed-resource",
  "gpui-kit",
  "gpui-proxy-app-service",
- "gpui-proxy-core-manager",
  "gpui-proxy-platform",
+ "gpui-proxy-subscription",
  "image",
  "raw-window-handle",
  "serde_json",
@@ -2950,6 +2950,7 @@ dependencies = [
  "gpui-proxy-platform",
  "gpui-proxy-service",
  "gpui-proxy-service-ipc",
+ "gpui-proxy-subscription",
  "serde",
  "serde_json",
  "tempfile",
@@ -2986,15 +2987,9 @@ name = "gpui-proxy-core-manager"
 version = "0.1.0"
 dependencies = [
  "async-channel",
- "async-compression",
- "base64 0.22.1",
- "flate2",
- "futures-util",
  "gpui-proxy-core-api",
  "gpui-proxy-service-ipc",
- "percent-encoding",
  "rand 0.8.8",
- "reqwest",
  "serde",
  "serde_json",
  "serde_norway",
@@ -3004,7 +2999,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "url",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -3055,6 +3049,44 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "gpui-proxy-service-setup"
+version = "0.1.0"
+dependencies = [
+ "gpui-proxy-platform",
+ "gpui-proxy-service-ipc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "gpui-proxy-subscription"
+version = "0.1.0"
+dependencies = [
+ "async-compression",
+ "base64 0.22.1",
+ "flate2",
+ "futures-util",
+ "gpui-proxy-core-api",
+ "gpui-proxy-core-manager",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.22",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "url",
  "uuid",
 ]

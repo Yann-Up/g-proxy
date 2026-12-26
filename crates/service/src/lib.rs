@@ -48,7 +48,7 @@
 //!   `desired_running`/`stop_core` (`service_keep_running_on_ui_exit`). Service status exposes
 //!   `core_generation`, `active_config_generation`, actual ports, `pid`, `committed`, `pending`,
 //!   `last_operation` and watermarks.
-//! - Elevated installer (`gpui-proxy-service-setup.exe`, `setup` module): install/repair/upgrade/
+//! - Elevated installer (`gpui-proxy-service-setup.exe`, separate `gpui-proxy-service-setup` crate): install/repair/upgrade/
 //!   uninstall writes `ServiceConfigFile` (with pinned `core_sha256` — never null in production) to
 //!   `<ProgramData>/gpui-proxy/service/settings.json` with `service_runtime_dacl_sddl` DACL, stages and
 //!   places `mihomo.exe` and `gpui-proxy-service.exe` in `<ProgramFiles>/gpui-proxy/service/` with
@@ -69,7 +69,6 @@ pub mod host;
 pub mod pipe;
 pub mod scm;
 mod secret;
-pub mod setup;
 pub mod state;
 mod streams;
 
@@ -79,7 +78,7 @@ pub use candidate::{
 };
 pub use config::{
     HostOptions, HostPaths, SERVICE_CONFIG_VERSION, SERVICE_SCM_NAME, ServiceConfigFile,
-    service_runtime_acl_policy,
+    load_service_config, save_service_config, service_runtime_acl_policy,
 };
 pub use error::HostError;
 pub use faults::ServiceFaultHooks;

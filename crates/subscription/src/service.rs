@@ -8,8 +8,8 @@ use crate::download::{DownloadedSubscription, SubscriptionDownloader};
 use crate::error::{DownloadError, StoreError, SubscriptionError};
 use crate::link_parse::SkippedEntry;
 use crate::metadata::SubscriptionMetadata;
+use crate::normalize::{ParseLimits, SourceFormat, parse_subscription};
 use crate::profile::{ProfileKind, ProfileStore};
-use crate::subscription::{ParseLimits, SourceFormat, parse_subscription};
 
 #[derive(Clone)]
 pub struct RemoteFetchRequest<'a> {
@@ -94,7 +94,7 @@ impl ProfileService {
         &self,
         profile_id: &str,
     ) -> Result<(String, String), SubscriptionError> {
-        crate::paths::validate_id(profile_id, "profile")?;
+        core_manager::paths::validate_id(profile_id, "profile")?;
         let entry =
             self.store
                 .find_profile(profile_id)?
@@ -202,7 +202,7 @@ impl ProfileService {
         downloaded: DownloadedSubscription,
     ) -> Result<ProfileFetchOutcome, SubscriptionError> {
         if let Some(id) = request.profile_id {
-            crate::paths::validate_id(id, "profile")?;
+            core_manager::paths::validate_id(id, "profile")?;
         }
         let normalized = parse_subscription(downloaded.body(), &self.parse_limits)?;
         let metadata = downloaded.metadata;
@@ -263,4 +263,47 @@ fn download_error_kind(err: &DownloadError) -> &'static str {
         DownloadError::Cancelled => "cancelled",
         DownloadError::Transport { .. } => "transport",
     }
+}
+
+pub async fn apply_profile_revision(
+    supervisor: &core_manager::supervisor::CoreSupervisor,
+    profile_service: &ProfileService,
+    profile_id: &str,
+    source_revision: &str,
+) -> Result<core_manager::supervisor::CoreStatus, core_manager::SupervisorError> {
+    let source_yaml = profile_service
+        .store()
+        .read_source_revision(profile_id, source_revision)?;
+    supervisor
+        .apply_profile_source(profile_id, source_revision, source_yaml)
+        .await
+}
+
+pub fn profile_reconcile_hook(root: PathBuf) -> core_manager::supervisor::ProfileReconcileHook {
+    std::sync::Arc::new(move |profile_id, source_revision| {
+        ProfileStore::new(root.clone()).reconcile_active_profile(profile_id, source_revision)
+    })
+}
+
+pub fn reconcile_committed_metadata(
+    paths: &core_manager::AppPaths,
+) -> Result<bool, core_manager::error::RuntimeError> {
+    core_manager::transaction::reconcile_committed_metadata(paths, |profile_id, source_revision| {
+        ProfileStore::new(paths.root().to_path_buf())
+            .reconcile_active_profile(profile_id, source_revision)
+    })
+}
+
+pub fn reconcile_committed_metadata_for_host(
+    paths: &core_manager::AppPaths,
+    host: core_manager::transaction::CommittedMetadataHost,
+) -> Result<bool, core_manager::error::RuntimeError> {
+    core_manager::transaction::reconcile_committed_metadata_for_host(
+        paths,
+        host,
+        |profile_id, source_revision| {
+            ProfileStore::new(paths.root().to_path_buf())
+                .reconcile_active_profile(profile_id, source_revision)
+        },
+    )
 }

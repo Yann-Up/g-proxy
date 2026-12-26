@@ -1,7 +1,8 @@
 use std::fmt;
 
 use core_api::ApiError;
-use core_manager::{StoreError, SubscriptionError, SupervisorError};
+use core_manager::{StoreError, SupervisorError};
+use subscription::SubscriptionError;
 
 use crate::redact::redact_text;
 

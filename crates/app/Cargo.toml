@@ -3,29 +3,34 @@ name = "gpui-proxy"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
 gpui-kit = "=1.1.0"
 gpui-proxy-app-service = { path = "../app-service" }
-gpui-proxy-core-manager = { path = "../core-manager" }
+core-manager = { package = "gpui-proxy-subscription", path = "../subscription" }
 gpui-proxy-platform = { path = "../platform" }
 raw-window-handle.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
 tracing.workspace = true
-tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tray-icon.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 default = []
 frame-probe = []
 
 [build-dependencies]
-embed-resource = "3.0.12"
-image = { version = "0.25.10", default-features = false, features = ["ico", "png"] }
+embed-resource.workspace = true
+image = { workspace = true, features = ["ico", "png"] }

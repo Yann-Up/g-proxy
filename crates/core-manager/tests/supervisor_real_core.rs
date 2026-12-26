@@ -31,6 +31,44 @@ fn workspace_core_path() -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+async fn http_get_via(connect_port: u16, target: &str) -> (u16, String) {
+    let fut = async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", connect_port))
+            .await
+            .expect("connect loopback HTTP target");
+        let authority = target
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1");
+        let req =
+            format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write HTTP GET");
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .expect("read HTTP response");
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("HTTP status code");
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    };
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .expect("HTTP GET timed out")
+}
+
 fn free_port() -> u16 {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -236,16 +274,8 @@ async fn lifecycle_switch_delay_hot_reload_failure_preservation_and_restart() {
     assert!(gen_text.contains(&settings.controller_secret));
 
     // Unauthorized direct call without bearer token rejected by real mihomo.
-    let raw_client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let unauth = raw_client
-        .get(format!(
-            "http://127.0.0.1:{}/version",
-            st.controller_port.unwrap()
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauth.status().as_u16(), 401);
+    let (unauth_status, _) = http_get_via(st.controller_port.unwrap(), "/version").await;
+    assert_eq!(unauth_status, 401);
 
     let (local_port, http_task) = spawn_local_204_server().await;
     let test_url = format!("http://127.0.0.1:{local_port}/generate_204");
@@ -295,20 +325,13 @@ async fn lifecycle_switch_delay_hot_reload_failure_preservation_and_restart() {
             });
         }
     });
-    let proxy_client = reqwest::Client::builder()
-        .proxy(
-            reqwest::Proxy::http(format!("http://127.0.0.1:{}", st.mixed_port.unwrap())).unwrap(),
-        )
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let via_proxy = proxy_client
-        .get(format!("http://127.0.0.1:{upstream_port}/via-proxy"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(via_proxy.status().as_u16(), 200);
-    assert_eq!(via_proxy.text().await.unwrap(), "proxied-ok");
+    let (proxy_status, proxy_body) = http_get_via(
+        st.mixed_port.unwrap(),
+        &format!("http://127.0.0.1:{upstream_port}/via-proxy"),
+    )
+    .await;
+    assert_eq!(proxy_status, 200);
+    assert_eq!(proxy_body, "proxied-ok");
     assert!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     upstream_task.abort();
 
@@ -1039,19 +1062,12 @@ async fn real_core_mixed_port_only_apply_keeps_controller_endpoint() {
             });
         }
     });
-    let proxy_client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{new_mixed}")).unwrap())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let resp = proxy_client
-        .get(format!(
-            "http://127.0.0.1:{upstream_port}/after-mixed-change"
-        ))
-        .send()
-        .await
-        .expect("HTTP GET through new mixed port");
-    assert_eq!(resp.status().as_u16(), 204);
+    let (proxy_status, _) = http_get_via(
+        new_mixed,
+        &format!("http://127.0.0.1:{upstream_port}/after-mixed-change"),
+    )
+    .await;
+    assert_eq!(proxy_status, 204);
     upstream_task.abort();
 
     let store = RuntimeStore::from_paths(paths.clone());

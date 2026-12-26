@@ -11,15 +11,16 @@ use std::time::{Duration, Instant};
 
 use core_api::ServiceTransport;
 use core_manager::AppPaths;
-use core_manager::profile::{ProfileKind, ProfileStore};
 use core_manager::settings::SettingsStore;
-use core_manager::subscription::{ParseLimits, parse_subscription};
+use core_manager::subscription::ParseLimits;
 use gpui_proxy_app_service::{
     AppActor, AppActorOptions, CoreLifecycleState, HostKind, StreamConnectionStatus, StreamKind,
     SystemProxyOwnership,
 };
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
 use gpui_proxy_service::{HostOptions, ServiceHost};
+use subscription::normalize::parse_subscription;
+use subscription::profile::{ProfileKind, ProfileStore};
 
 struct InMemorySysproxy {
     current: Arc<Mutex<ProxySnapshot>>,

@@ -240,7 +240,7 @@ impl AppSettings {
 pub fn generate_local_secret() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
-    crate::profile::hex_lower(&bytes)
+    crate::merge::hex_lower(&bytes)
 }
 
 #[derive(Clone)]

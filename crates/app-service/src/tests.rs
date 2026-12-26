@@ -1353,7 +1353,7 @@ async fn subscription_lifecycle_and_failed_add_refresh_preserve_active() {
 }
 
 trait EnvProfileExt {
-    fn core_profile_file(&self) -> core_manager::ProfilesFile;
+    fn core_profile_file(&self) -> subscription::ProfilesFile;
 }
 
 impl LocalSubServer {
@@ -1363,8 +1363,8 @@ impl LocalSubServer {
 }
 
 impl EnvProfileExt for TestEnv {
-    fn core_profile_file(&self) -> core_manager::ProfilesFile {
-        core_manager::ProfileStore::new(self.paths.root().to_path_buf())
+    fn core_profile_file(&self) -> subscription::ProfilesFile {
+        subscription::ProfileStore::new(self.paths.root().to_path_buf())
             .load_profiles()
             .unwrap()
     }
@@ -1920,9 +1920,9 @@ async fn delete_active_profile_while_stopped_clears_committed_refs_and_survives_
         .load_state()
         .unwrap();
     assert_eq!(state.committed_metadata.unwrap().profile_id, None);
-    assert!(core_manager::transaction::reconcile_committed_metadata(&env.paths).is_ok());
+    assert!(subscription::reconcile_committed_metadata(&env.paths).is_ok());
     assert_eq!(
-        core_manager::ProfileStore::new(env.paths.root().to_path_buf())
+        subscription::ProfileStore::new(env.paths.root().to_path_buf())
             .load_profiles()
             .unwrap()
             .active_profile_id,
@@ -1932,7 +1932,7 @@ async fn delete_active_profile_while_stopped_clears_committed_refs_and_survives_
     handle.shutdown().await.unwrap();
 
     // Fresh actor on the same AppPaths; startup reconciliation must succeed and StartCore uses DIRECT.
-    assert!(core_manager::transaction::reconcile_committed_metadata(&env.paths).is_ok());
+    assert!(subscription::reconcile_committed_metadata(&env.paths).is_ok());
     let restarted_core = MockCore::new(Uuid::new_v4());
     restarted_core.force_stopped();
     let core_for_factory = restarted_core.clone();
@@ -2434,7 +2434,7 @@ async fn select_node_rejects_stale_selection_seq_without_switching_mihomo() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn profiles_atomic_write_preserves_valid_bak_and_never_writes_corrupt_backup() {
     use core_manager::atomic_write::{atomic_write_bytes, backup_path};
-    use core_manager::profile::{ProfileStore, ProfilesFile};
+    use subscription::profile::{ProfileStore, ProfilesFile};
 
     let env = make_env(original_proxy_snapshot(), true);
     let server = LocalSubServer::start(200, proxies_yaml("First")).await;

@@ -3,6 +3,7 @@ name = "gpui-proxy-service-ipc"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lib]
 name = "service_ipc"
@@ -12,9 +13,9 @@ percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "time"] }
 url.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util"] }

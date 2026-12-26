@@ -4,9 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_api::{ApiError, ApiErrorKind, ConnectionsResponse, ProxiesResponse, RulesResponse};
-use core_manager::profile::{ProfileKind, ProfileStore};
 use core_manager::settings::{CoreSettingsSnapshot, SettingsStore};
-use core_manager::subscription::{ParseLimits, parse_subscription};
+use core_manager::subscription::ParseLimits;
 use core_manager::supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreState, CoreStatus, DelayOutcome, SelectionOutcome,
 };
@@ -19,6 +18,8 @@ use service_ipc::{
     OperationStatusReport, ServiceCoreState, ServiceError, ServiceErrorCode, ServiceResult,
     ServiceStatus, StartCoreCommand, StartCoreResult,
 };
+use subscription::normalize::parse_subscription;
+use subscription::profile::{ProfileKind, ProfileStore};
 use uuid::Uuid;
 
 use crate::backend::{BoxFut, CoreBackend, ServiceClient, ServiceFut, ServiceUnitFut};

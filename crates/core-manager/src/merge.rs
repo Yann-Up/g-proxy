@@ -107,8 +107,16 @@ pub enum ConfigNotice {
     DisabledNonMixedPorts,
 }
 
+pub fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    crate::profile::hex_lower(&Sha256::digest(bytes))
+    hex_lower(&Sha256::digest(bytes))
 }
 
 pub fn parse_yaml_mapping(

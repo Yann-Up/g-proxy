@@ -10,6 +10,7 @@
 //! command-specific fields; non-canonical order is rejected with `FrameError::NonCanonicalFieldOrder`. After an IPC timeout or disconnect, callers must reconcile
 //! via `operation_status` / `status` before retrying an operation.
 
+pub mod config;
 pub mod envelope;
 pub mod error;
 pub mod framing;
@@ -20,6 +21,7 @@ pub mod stream;
 mod strict_json;
 pub mod types;
 
+pub use config::{SERVICE_CONFIG_VERSION, ServiceConfigFile};
 pub use envelope::{
     Envelope, EventEnvelope, EventFrame, ResponseEnvelope, ServerFrame, ServiceCommand,
     ServiceRequest, sha256_hex,
