@@ -1070,38 +1070,46 @@ impl ActorState {
         self.build_local_backend().await
     }
 
-    pub(super) fn apply_local_metadata_policy(&self, opts: &mut SupervisorOptions) {
+    pub(super) fn local_metadata_policy_values(
+        &self,
+    ) -> (core_manager::CommittedMetadataHost, bool) {
         use core_manager::CommittedMetadataHost;
         if self.active_host == HostKind::Service {
-            opts.metadata_host = CommittedMetadataHost::Service;
-            opts.reconcile_local_metadata_on_init = false;
+            (CommittedMetadataHost::Service, false)
         } else {
-            opts.metadata_host = CommittedMetadataHost::Local;
-            opts.reconcile_local_metadata_on_init =
-                self.host_switch.is_none() && !self.host_ownership_unconfirmed;
+            (
+                CommittedMetadataHost::Local,
+                self.host_switch.is_none() && !self.host_ownership_unconfirmed,
+            )
         }
     }
 
     async fn build_local_backend(&mut self) -> Result<Arc<dyn CoreBackend>, AppError> {
         let secret = self.settings.controller_secret.clone();
         let settings = self.load_settings_from_disk().await?;
-        let core_path =
-            resolve_core_path(self.options.core_path.as_deref(), &settings, &self.paths);
-        let mut sup_options = match &self.options.supervisor_options {
-            Some(template) => {
-                let mut opts = template.clone();
-                opts.core_path = core_path;
-                opts
-            }
-            None => SupervisorOptions::new(core_path, settings.clone()),
-        };
-        sup_options.settings = settings.clone();
-        self.apply_local_metadata_policy(&mut sup_options);
         let paths_for_task = self.paths.clone();
         let factory = self.options.core_factory.clone();
         let secret_for_task = secret.clone();
         let settings_for_task = settings;
+        let explicit_core = self.options.core_path.clone();
+        let template_opts = self.options.supervisor_options.clone();
+        let (metadata_host, reconcile_local_metadata) = self.local_metadata_policy_values();
         let built = run_blocking_io(move || {
+            let core_path = resolve_core_path(
+                explicit_core.as_deref(),
+                &settings_for_task,
+                &paths_for_task,
+            );
+            let mut sup_options = match template_opts {
+                Some(mut opts) => {
+                    opts.core_path = core_path;
+                    opts
+                }
+                None => SupervisorOptions::new(core_path, settings_for_task.clone()),
+            };
+            sup_options.settings = settings_for_task.clone();
+            sup_options.metadata_host = metadata_host;
+            sup_options.reconcile_local_metadata_on_init = reconcile_local_metadata;
             let res: Result<Box<dyn CoreBackend>, AppError> = match factory {
                 Some(factory) => factory(&paths_for_task, settings_for_task, &sup_options),
                 None => SupervisorCoreBackend::new(&paths_for_task, sup_options)

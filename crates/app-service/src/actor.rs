@@ -1716,32 +1716,37 @@ impl ActorState {
         }
         let settings = self.load_settings_from_disk().await?;
         let secret = settings.controller_secret.clone();
-        let mut sup_options = match &self.options.supervisor_options {
-            Some(template) => {
-                let mut opts = template.clone();
-                opts.settings = settings.clone();
-                opts.core_path =
-                    resolve_core_path(self.options.core_path.as_deref(), &settings, &self.paths);
-                opts
-            }
-            None => {
-                let core_path =
-                    resolve_core_path(self.options.core_path.as_deref(), &settings, &self.paths);
-                SupervisorOptions::new(core_path, settings.clone())
-            }
-        };
-        self.apply_local_metadata_policy(&mut sup_options);
-
         let paths_for_task = self.paths.clone();
         let factory = self.options.core_factory.clone();
         let secret_for_task = secret.clone();
         let settings_for_task = settings.clone();
+        let explicit_core = self.options.core_path.clone();
+        let template_opts = self.options.supervisor_options.clone();
+        let (metadata_host, reconcile_local_metadata) = self.local_metadata_policy_values();
         let built: Result<Box<dyn CoreBackend>, AppError> =
-            tokio::task::spawn_blocking(move || match factory {
-                Some(factory) => factory(&paths_for_task, settings_for_task, &sup_options),
-                None => SupervisorCoreBackend::new(&paths_for_task, sup_options)
-                    .map(|b| Box::new(b) as Box<dyn CoreBackend>)
-                    .map_err(|e| AppError::from_supervisor(&e, &secret_for_task)),
+            tokio::task::spawn_blocking(move || {
+                let core_path = resolve_core_path(
+                    explicit_core.as_deref(),
+                    &settings_for_task,
+                    &paths_for_task,
+                );
+                let mut sup_options = match template_opts {
+                    Some(mut opts) => {
+                        opts.settings = settings_for_task.clone();
+                        opts.core_path = core_path;
+                        opts
+                    }
+                    None => SupervisorOptions::new(core_path, settings_for_task.clone()),
+                };
+                sup_options.settings = settings_for_task.clone();
+                sup_options.metadata_host = metadata_host;
+                sup_options.reconcile_local_metadata_on_init = reconcile_local_metadata;
+                match factory {
+                    Some(factory) => factory(&paths_for_task, settings_for_task, &sup_options),
+                    None => SupervisorCoreBackend::new(&paths_for_task, sup_options)
+                        .map(|b| Box::new(b) as Box<dyn CoreBackend>)
+                        .map_err(|e| AppError::from_supervisor(&e, &secret_for_task)),
+                }
             })
             .await
             .map_err(|err| {
