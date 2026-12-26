@@ -681,6 +681,153 @@ fn installer_resolution_and_validation_boundaries() {
     ));
 }
 
+fn extract_fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source.find(signature).expect("find function signature");
+    let brace = source[start..]
+        .find('{')
+        .map(|i| start + i)
+        .expect("find body open");
+    let mut depth = 0usize;
+    for (idx, ch) in source[brace..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[brace..brace + idx + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unclosed function body for {signature}");
+}
+
+#[test]
+fn elevation_preview_cached_once_and_render_reads_only_cache() {
+    let current_exe = Path::new(r"D:\Tools\app\gpui-proxy.exe");
+    let installer = Some(std::ffi::OsString::from(
+        r"D:\Custom Setup\gpui-proxy-service-setup.exe",
+    ));
+    let sid = "S-1-5-21-1000-2000-3000-1005";
+
+    for action in ElevatedServiceAction::ALL {
+        let built = tun::build_service_elevation_request_with_sid(
+            action,
+            installer.clone(),
+            Some(current_exe),
+            sid,
+        );
+        let preview = tun::build_elevation_preview_from_result(action, built);
+        assert_eq!(preview.action, action);
+        assert!(preview.sid_resolved);
+        assert!(
+            preview
+                .preview_text
+                .contains(r"D:\Custom Setup\gpui-proxy-service-setup.exe")
+        );
+        assert!(preview.preview_text.contains(sid));
+        assert!(preview.preview_text.contains("--authorized-user-sid"));
+        assert!(!preview.preview_text.contains("runas"));
+        assert!(!preview.preview_text.contains("ShellExecute"));
+
+        for bad_sid in ["", "   ", "not-a-sid", "S-1-5-21-x"] {
+            let bad_req = tun::build_service_elevation_request_with_sid(
+                action,
+                installer.clone(),
+                Some(current_exe),
+                bad_sid,
+            );
+            let bad_preview = tun::build_elevation_preview_from_result(action, bad_req);
+            assert!(!bad_preview.sid_resolved);
+            assert!(bad_preview.preview_text.contains("SID 解析失败"));
+            let trimmed = bad_sid.trim();
+            if !trimmed.is_empty() {
+                assert!(!bad_preview.preview_text.contains(trimmed));
+            }
+        }
+    }
+
+    let real_preview =
+        tun::build_elevation_preview(ElevatedServiceAction::Install, installer, Some(current_exe));
+    assert!(real_preview.sid_resolved);
+    assert!(real_preview.preview_text.contains("S-1-5-"));
+
+    let tun_views_src = include_str!("tun_views.rs");
+    let render_body = extract_fn_body(tun_views_src, "fn render_service_guide_modal(");
+    for forbidden in [
+        "build_service_elevation_request(",
+        "build_service_elevation_request_with_sid(",
+        "service_installer_env_override(",
+        "current_user_sid(",
+        "current_exe(",
+        "std::env",
+        "std::fs",
+    ] {
+        assert!(
+            !render_body.contains(forbidden),
+            "render_service_guide_modal must not contain {forbidden}"
+        );
+    }
+    assert!(render_body.contains(".elevation_preview"));
+    assert!(render_body.contains("preview.action == action"));
+    assert!(render_body.contains("preview.sid_resolved"));
+
+    let begin_body = extract_fn_body(tun_views_src, "fn begin_elevation_confirm(");
+    assert!(begin_body.contains("tun::build_elevation_preview("));
+    assert!(begin_body.contains("tun::service_installer_env_override()"));
+    assert!(begin_body.contains("self.elevation_preview = Some("));
+
+    let confirm_body = extract_fn_body(tun_views_src, "fn confirm_elevation_action(");
+    assert!(confirm_body.contains("tun::build_service_elevation_request("));
+    assert!(confirm_body.contains("tun::service_installer_env_override()"));
+    assert!(confirm_body.contains("self.elevation_preview = None"));
+}
+
+#[test]
+fn issue_busy_state_uses_only_typed_busy_op_mapping() {
+    use crate::ui::BusyOp;
+
+    let busy = std::collections::BTreeSet::from([
+        BusyOp::TunSwitch,
+        BusyOp::ServiceRefresh,
+        BusyOp::Core,
+        BusyOp::TunStack,
+    ]);
+    let state = tun::issue_busy_state(&busy);
+    assert_eq!(
+        state,
+        tun::IssueBusyState {
+            retry_switch: true,
+            reconnect_service: false,
+            refresh_service: true,
+        }
+    );
+    assert_eq!(
+        tun::issue_busy_state(&std::collections::BTreeSet::new()),
+        tun::IssueBusyState::default()
+    );
+
+    let tun_src = include_str!("tun.rs");
+    for removed in [
+        "TUN_BUSY_KEY",
+        "TUN_STACK_BUSY_KEY",
+        "SERVICE_RECONNECT_BUSY_KEY",
+        "SERVICE_REFRESH_BUSY_KEY",
+        "ELEVATION_BUSY_KEY",
+        "BTreeSet<String>",
+    ] {
+        assert!(
+            !tun_src.contains(removed),
+            "legacy busy symbol remains: {removed}"
+        );
+    }
+    let tun_views_src = include_str!("tun_views.rs");
+    assert!(!tun_views_src.contains("const _:"));
+    assert!(tun_views_src.contains("tun::issue_busy_state(&self.local_busy)"));
+    assert!(!tun_views_src.contains("fn issue_busy_state(&self)"));
+}
+
 #[test]
 fn app_platform_boundaries_and_release_override_guards_hold_in_sources() {
     let tun_src = include_str!("tun.rs");

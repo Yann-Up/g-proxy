@@ -18,8 +18,9 @@ use gpui_proxy_app_service::{
 
 use crate::ui::{
     BusyOp, ExitResolution, NodeSelectionState, SettingsPatchOrigin, accessible_delay_label,
-    format_bytes, overview_delay_presentation, resolve_exit_report, resolve_settings_save,
-    validate_http_url, validate_port, validate_subscription_url,
+    apply_visibility_flags, format_bytes, overview_delay_presentation, resolve_exit_report,
+    resolve_notification_message, resolve_settings_save, sanitize_user_message, validate_http_url,
+    validate_port, validate_subscription_url,
 };
 
 #[test]
@@ -41,6 +42,124 @@ fn validation_errors_never_echo_input_or_query_tokens() {
     let err = validate_subscription_url(&input).unwrap_err();
     assert!(!err.contains(secret_marker));
     assert!(!err.contains("user:"));
+}
+
+fn extract_fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source.find(signature).expect("find function signature");
+    let brace = source[start..]
+        .find('{')
+        .map(|i| start + i)
+        .expect("find body open");
+    let mut depth = 0usize;
+    for (idx, ch) in source[brace..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[brace..brace + idx + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unclosed function body for {signature}");
+}
+
+#[test]
+fn tray_toggle_visibility_pauses_and_resumes_polling() {
+    let mut paused = false;
+    apply_visibility_flags(false, &mut paused, true);
+    assert!(paused, "tray toggle hide must pause visibility polling");
+
+    apply_visibility_flags(true, &mut paused, false);
+    assert!(!paused, "tray toggle show must resume visibility polling");
+
+    apply_visibility_flags(false, &mut paused, false);
+    assert!(
+        !paused,
+        "non-tray minimize visibility note must not permanently pause polling"
+    );
+
+    apply_visibility_flags(false, &mut paused, true);
+    assert!(paused);
+    apply_visibility_flags(true, &mut paused, false);
+    assert!(!paused);
+
+    let main_src = include_str!("main.rs");
+    let toggle_start = main_src
+        .find("UiEvent::ToggleWindow =>")
+        .expect("toggle window branch");
+    let toggle_end = main_src[toggle_start..]
+        .find("UiEvent::ExitRequested =>")
+        .map(|i| toggle_start + i)
+        .expect("exit requested branch");
+    let toggle_branch = &main_src[toggle_start..toggle_end];
+    assert!(toggle_branch.contains("if shown"));
+    assert!(toggle_branch.contains("view.note_window_visibility_changed(true, cx)"));
+    assert!(toggle_branch.contains("view.note_window_hidden_to_tray(cx)"));
+
+    let p2_views_src = include_str!("p2_views.rs");
+    let hide_body = extract_fn_body(p2_views_src, "fn note_window_hidden_to_tray(");
+    assert!(hide_body.contains("self.set_window_visibility(false, true, cx)"));
+    let normal_body = extract_fn_body(p2_views_src, "fn note_window_visibility_changed(");
+    assert!(normal_body.contains("self.set_window_visibility(visible, false, cx)"));
+}
+
+#[test]
+fn snapshot_notification_sanitizes_before_status_log_and_toast() {
+    let note = gpui_proxy_app_service::AppNotification {
+        seq: 11,
+        operation_id: None,
+        op_seq: None,
+        level: NotificationLevel::Error,
+        message:
+            "host_switch 提交失败（AppActor ShellExecuteExW runas / Core / IPC，通知 actor 写入）：错误码 1460 pid=4321"
+                .to_owned(),
+        error_kind: None,
+        profile_id: None,
+    };
+    let (seq, level, message) =
+        resolve_notification_message(&note, 10).expect("new notification is resolved");
+    assert_eq!(seq, 11);
+    assert_eq!(level, NotificationLevel::Error);
+    for forbidden in [
+        "host_switch",
+        "AppActor",
+        "ShellExecuteExW",
+        "runas",
+        "Core",
+        "IPC",
+        "actor",
+    ] {
+        assert!(
+            !message.contains(forbidden),
+            "sanitized notification still leaks {forbidden}: {message}"
+        );
+    }
+    assert!(message.contains("宿主切换保护记录"));
+    assert!(message.contains("错误码 1460"));
+    assert!(message.contains("pid=4321"));
+    assert!(resolve_notification_message(&note, 11).is_none());
+
+    let clean = "订阅更新完成：导入 12 个节点".to_owned();
+    assert_eq!(sanitize_user_message(clean.clone()), clean);
+
+    let ui_src = include_str!("ui.rs");
+    let apply_body = extract_fn_body(ui_src, "pub(crate) fn apply_snapshot(");
+    let start = apply_body
+        .find("if let Some(note) = &snapshot.last_notification")
+        .expect("notification block start");
+    let end = apply_body[start..]
+        .find("self.tray.update_state(")
+        .map(|i| start + i)
+        .expect("notification block end");
+    let block = &apply_body[start..end];
+    assert!(block.contains("resolve_notification_message(note, self.last_notification_seq)"));
+    assert!(block.contains("self.status = message.clone()"));
+    assert!(block.contains("self.push_log(log_level_tag(level), message.clone())"));
+    assert!(block.contains("self.push_toast(level, message, cx)"));
+    assert!(!block.contains("note.message.clone()"));
 }
 
 #[test]

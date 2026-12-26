@@ -26,9 +26,9 @@ use crate::{
     },
     theme,
     ui::{
-        AppView, BusyOp, LogsViewMode, Page, PendingClose, card, core_path_editable, format_bytes,
-        label_caption, labeled_input, mode_label, pill, section_heading, stat_card_accent,
-        stream_status_text, validate_subscription_url,
+        AppView, BusyOp, LogsViewMode, Page, PendingClose, apply_visibility_flags, card,
+        core_path_editable, format_bytes, label_caption, labeled_input, mode_label, pill,
+        section_heading, stat_card_accent, stream_status_text, validate_subscription_url,
     },
 };
 
@@ -195,8 +195,21 @@ impl AppView {
     }
 
     pub(crate) fn note_window_visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.set_window_visibility(visible, false, cx);
+    }
+
+    pub(crate) fn note_window_hidden_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.set_window_visibility(false, true, cx);
+    }
+
+    fn set_window_visibility(
+        &mut self,
+        visible: bool,
+        hidden_to_tray: bool,
+        cx: &mut Context<Self>,
+    ) {
+        apply_visibility_flags(visible, &mut self.visibility_poll_paused, hidden_to_tray);
         if visible {
-            self.visibility_poll_paused = false;
             let _ = self.visibility_poll_wake.try_send(());
         }
         if self.window_visible != visible {
@@ -217,11 +230,6 @@ impl AppView {
             let _ = actor.set_window_visible(visible).await;
         })
         .detach();
-    }
-
-    pub(crate) fn note_window_hidden_to_tray(&mut self, cx: &mut Context<Self>) {
-        self.visibility_poll_paused = true;
-        self.note_window_visibility_changed(false, cx);
     }
 
     pub(crate) fn handle_page_transition(

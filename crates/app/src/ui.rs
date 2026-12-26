@@ -521,6 +521,7 @@ pub struct AppView {
     pub(crate) service_guide_open: bool,
     pub(crate) elevation_confirm: Option<ElevatedServiceAction>,
     pub(crate) elevation_exe_path: Option<std::path::PathBuf>,
+    pub(crate) elevation_preview: Option<tun::ElevationPreviewData>,
     pub(crate) elevation_state: ElevationUiState,
     pub(crate) disconnect_tracker: tun::DisconnectIncidentTracker,
     pub(crate) service_status_query_seq: u64,
@@ -843,6 +844,7 @@ impl AppView {
             service_guide_open: false,
             elevation_confirm: None,
             elevation_exe_path: std::env::current_exe().ok(),
+            elevation_preview: None,
             elevation_state: ElevationUiState::Idle,
             disconnect_tracker: tun::DisconnectIncidentTracker::default(),
             service_status_query_seq: 0,
@@ -1184,11 +1186,10 @@ impl AppView {
             .store(snapshot.settings.close_to_tray, Ordering::SeqCst);
 
         if let Some(note) = &snapshot.last_notification
-            && note.seq > self.last_notification_seq
+            && let Some((seq, level, message)) =
+                resolve_notification_message(note, self.last_notification_seq)
         {
-            self.last_notification_seq = note.seq;
-            let level = note.level;
-            let message = note.message.clone();
+            self.last_notification_seq = seq;
             self.status = message.clone();
             self.status_level = level;
             self.push_log(log_level_tag(level), message.clone());
@@ -5184,22 +5185,48 @@ fn format_expire_time(timestamp: i64) -> String {
     }
 }
 
-fn sanitize_user_message(message: String) -> String {
+pub(crate) fn sanitize_user_message(message: String) -> String {
     if message.contains("host_switch")
         || message.contains("ShellExecuteExW")
         || message.contains("AppActor")
+        || message.contains("Core")
+        || message.contains("IPC")
         || message.contains("通知 actor")
         || message.contains("通过 actor")
     {
         message
-            .replace("host_switch", "宿主切换保护记录")
             .replace("ShellExecuteExW runas", "Windows 管理员授权")
+            .replace("host_switch", "宿主切换保护记录")
             .replace("ShellExecuteExW", "Windows 提权调用")
             .replace("AppActor", "后台状态服务")
+            .replace("Core", "内核")
+            .replace("IPC", "进程间通信")
             .replace("通知 actor", "通知后台服务")
             .replace("通过 actor", "通过后台服务")
     } else {
         message
+    }
+}
+
+pub(crate) fn resolve_notification_message(
+    note: &gpui_proxy_app_service::AppNotification,
+    last_seq: u64,
+) -> Option<(u64, NotificationLevel, String)> {
+    if note.seq <= last_seq {
+        return None;
+    }
+    Some((
+        note.seq,
+        note.level,
+        sanitize_user_message(note.message.clone()),
+    ))
+}
+
+pub(crate) fn apply_visibility_flags(visible: bool, poll_paused: &mut bool, hidden_to_tray: bool) {
+    if visible {
+        *poll_paused = false;
+    } else if hidden_to_tray {
+        *poll_paused = true;
     }
 }
 

@@ -404,7 +404,11 @@ fn main() -> Result<()> {
                                 platform_window::toggle(window);
                                 let shown = platform_window::is_presentable(window);
                                 let _ = view_weak_events.update(app, |view, cx| {
-                                    view.note_window_visibility_changed(shown, cx);
+                                    if shown {
+                                        view.note_window_visibility_changed(true, cx);
+                                    } else {
+                                        view.note_window_hidden_to_tray(cx);
+                                    }
                                 });
                             }),
                             UiEvent::ExitRequested => {

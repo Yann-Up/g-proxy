@@ -14,15 +14,6 @@ use crate::theme;
 use crate::tun::{self, BannerTone, ElevatedServiceAction, ElevationUiState, TUN_STACKS};
 use crate::ui::{AppView, BusyOp, card, pill, setting_row};
 
-const _: [&str; 5] = [
-    tun::TUN_BUSY_KEY,
-    tun::TUN_STACK_BUSY_KEY,
-    tun::SERVICE_RECONNECT_BUSY_KEY,
-    tun::SERVICE_REFRESH_BUSY_KEY,
-    tun::ELEVATION_BUSY_KEY,
-];
-const _: fn(&std::collections::BTreeSet<String>) -> tun::IssueBusyState = tun::issue_busy_state;
-
 #[derive(Clone, Copy)]
 pub(crate) enum GuideFocusTarget {
     TunConfirm,
@@ -31,14 +22,6 @@ pub(crate) enum GuideFocusTarget {
 }
 
 impl AppView {
-    pub(crate) fn issue_busy_state(&self) -> tun::IssueBusyState {
-        tun::IssueBusyState {
-            retry_switch: self.local_busy.contains(&BusyOp::TunSwitch),
-            reconnect_service: self.local_busy.contains(&BusyOp::ServiceReconnect),
-            refresh_service: self.local_busy.contains(&BusyOp::ServiceRefresh),
-        }
-    }
-
     pub(crate) fn apply_tun_snapshot_extras(
         &mut self,
         snapshot: &gpui_proxy_app_service::AppSnapshot,
@@ -83,7 +66,7 @@ impl AppView {
             || tun::tun_issue_presentation(
                 &self.snapshot,
                 self.tun_action_error.as_deref(),
-                self.issue_busy_state(),
+                tun::issue_busy_state(&self.local_busy),
                 self.disconnect_tracker.dismissed,
             )
             .is_some()
@@ -109,7 +92,7 @@ impl AppView {
         } else if tun::tun_issue_presentation(
             &self.snapshot,
             self.tun_action_error.as_deref(),
-            self.issue_busy_state(),
+            tun::issue_busy_state(&self.local_busy),
             self.disconnect_tracker.dismissed,
         )
         .is_some()
@@ -570,6 +553,7 @@ impl AppView {
         self.service_guide_open = !self.service_guide_open;
         if !self.service_guide_open {
             self.elevation_confirm = None;
+            self.elevation_preview = None;
         } else if !self.snapshot.service.installed {
             self.focus_handle_in_window(GuideFocusTarget::InstallGuide, cx);
         }
@@ -579,6 +563,7 @@ impl AppView {
     pub(crate) fn open_service_guide_for(&mut self, cx: &mut Context<Self>) {
         self.service_guide_open = true;
         self.elevation_confirm = None;
+        self.elevation_preview = None;
         self.focus_handle_in_window(GuideFocusTarget::InstallGuide, cx);
         cx.notify();
     }
@@ -586,6 +571,7 @@ impl AppView {
     pub(crate) fn close_service_guide(&mut self, cx: &mut Context<Self>) {
         self.service_guide_open = false;
         self.elevation_confirm = None;
+        self.elevation_preview = None;
         cx.notify();
     }
 
@@ -597,6 +583,11 @@ impl AppView {
         self.service_guide_open = true;
         self.post_exit_refresh.cancel();
         self.elevation_exe_path = std::env::current_exe().ok();
+        self.elevation_preview = Some(tun::build_elevation_preview(
+            action,
+            tun::service_installer_env_override(),
+            self.elevation_exe_path.as_deref(),
+        ));
         self.elevation_confirm = Some(action);
         self.apply_status(
             format!(
@@ -611,6 +602,7 @@ impl AppView {
     }
 
     pub(crate) fn cancel_elevation_confirm(&mut self, cx: &mut Context<Self>) {
+        self.elevation_preview = None;
         if self.elevation_confirm.take().is_some() {
             self.apply_status(
                 "已取消提权确认，未弹出 UAC，服务状态未改变".to_owned(),
@@ -640,6 +632,7 @@ impl AppView {
             return;
         }
         self.elevation_confirm = None;
+        self.elevation_preview = None;
         self.service_guide_open = false;
         self.local_busy.insert(BusyOp::Elevation);
         self.elevation_state = ElevationUiState::Running(action);
@@ -840,7 +833,7 @@ impl AppView {
         let issue = tun::tun_issue_presentation(
             &self.snapshot,
             self.tun_action_error.as_deref(),
-            self.issue_busy_state(),
+            tun::issue_busy_state(&self.local_busy),
             self.disconnect_tracker.dismissed,
         )?;
         let (bg, fg) = issue.tone.colors();
@@ -1651,26 +1644,14 @@ impl AppView {
         dialog = dialog.child(buttons);
 
         if let Some(action) = self.elevation_confirm {
-            let req_preview = tun::build_service_elevation_request(
-                action,
-                tun::service_installer_env_override(),
-                self.elevation_exe_path.as_deref(),
-            );
-            let (preview_text, sid_resolved) = match &req_preview {
-                Ok(req) => (
-                    format!(
-                        "将执行（管理员权限）：\"{}\" {}",
-                        req.exe.display(),
-                        req.args.join(" ")
-                    ),
-                    true,
-                ),
-                Err(_) => (
-                    "当前非提权用户 SID 解析失败：确认按钮已禁用，不会弹出 UAC 或启动安装器，避免将服务管道权限授予错误的用户。"
-                        .to_owned(),
-                    false,
-                ),
-            };
+            let (preview_text, sid_resolved) = self
+                .elevation_preview
+                .as_ref()
+                .filter(|preview| preview.action == action)
+                .map_or_else(
+                    || ("确认信息尚未就绪，请重新打开提权确认。".to_owned(), false),
+                    |preview| (preview.preview_text.clone(), preview.sid_resolved),
+                );
             dialog = dialog.child(
                 v_flex()
                     .id("elevation-confirm-subcard")
