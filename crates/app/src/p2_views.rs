@@ -38,7 +38,7 @@ const RULE_TABLE_H: f32 = 500.0;
 const LOG_TABLE_H: f32 = 460.0;
 
 pub(crate) const CONN_COL_WIDTHS: [f32; 8] = [265., 76., 135., 155., 155., 100., 100., 110.];
-pub(crate) const RULE_COL_WIDTHS: [f32; 4] = [90., 170., 560., 240.];
+pub(crate) const RULE_COL_WIDTHS: [f32; 4] = [76., 148., 220., 176.];
 
 const fn sum_col_widths(widths: &[f32]) -> f32 {
     let mut sum = 0.0;
@@ -56,7 +56,35 @@ pub(crate) fn compute_table_content_width(col_widths: &[f32], horizontal_padding
 }
 
 pub(crate) const CONN_TABLE_WIDTH: f32 = sum_col_widths(&CONN_COL_WIDTHS) + 24.0;
+#[cfg(test)]
 pub(crate) const RULE_TABLE_WIDTH: f32 = sum_col_widths(&RULE_COL_WIDTHS) + 32.0;
+
+fn rule_pill(text: impl Into<SharedString>, background: u32, foreground: u32) -> Div {
+    let text = text.into();
+    div()
+        .h_flex()
+        .max_w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(rgba(theme::colors().border_subtle))
+        .bg(rgb(background))
+        .px_2p5()
+        .py_1()
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_xs()
+                .font_medium()
+                .text_color(rgb(foreground))
+                .child(text),
+        )
+}
 
 fn cell_text(text: String, width: f32) -> Div {
     div()
@@ -1408,6 +1436,7 @@ impl AppView {
 
         let mut col_header = h_flex()
             .w_full()
+            .min_w_0()
             .items_center()
             .h(px(38.))
             .px_4()
@@ -1420,10 +1449,17 @@ impl AppView {
             } else {
                 label.to_owned()
             };
-            let cell = if i == 2 {
-                div().flex_1().min_w(px(RULE_COL_WIDTHS[i]))
-            } else {
-                div().w(px(RULE_COL_WIDTHS[i])).flex_shrink_0()
+            let cell = match i {
+                2 => h_flex().flex_1().min_w_0().items_center().pr_3(),
+                3 => h_flex()
+                    .w(px(RULE_COL_WIDTHS[i]))
+                    .flex_shrink_0()
+                    .items_center(),
+                _ => h_flex()
+                    .w(px(RULE_COL_WIDTHS[i]))
+                    .flex_shrink_0()
+                    .items_center()
+                    .pr_2(),
             };
             col_header = col_header.child(
                 cell.child(
@@ -1633,6 +1669,7 @@ impl AppView {
                             .role(Role::Row)
                             .aria_label(aria)
                             .w_full()
+                            .min_w_0()
                             .h(px(RULE_ROW_H))
                             .px_4()
                             .items_center()
@@ -1648,22 +1685,28 @@ impl AppView {
                                     .w(px(RULE_COL_WIDTHS[0]))
                                     .flex_shrink_0()
                                     .pr_2()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_xs()
                                     .font_medium()
                                     .text_color(rgb(theme::colors().dim_text))
                                     .child(pos_text),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .w(px(RULE_COL_WIDTHS[1]))
                                     .flex_shrink_0()
+                                    .items_center()
                                     .pr_2()
-                                    .child(pill(rule.rule_type.clone(), type_bg, type_fg)),
+                                    .overflow_hidden()
+                                    .child(rule_pill(rule.rule_type.clone(), type_bg, type_fg)),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(RULE_COL_WIDTHS[2]))
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .pr_3()
                                     .text_sm()
                                     .text_color(rgb(theme::colors().text))
@@ -1671,11 +1714,14 @@ impl AppView {
                                     .text_ellipsis()
                                     .child(rule.payload.clone()),
                             )
-                            .child(div().w(px(RULE_COL_WIDTHS[3])).flex_shrink_0().child(pill(
-                                rule.proxy.clone(),
-                                proxy_bg,
-                                proxy_fg,
-                            ))),
+                            .child(
+                                h_flex()
+                                    .w(px(RULE_COL_WIDTHS[3]))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(rule_pill(rule.proxy.clone(), proxy_bg, proxy_fg)),
+                            ),
                     );
                 }
                 items
@@ -1686,34 +1732,21 @@ impl AppView {
         .track_scroll(&self.rule_table_scroll);
 
         table = table.child(
-            div()
+            v_flex()
                 .id("rules-table-accessible")
                 .role(Role::Table)
                 .aria_label(format!("实时分流规则表格，当前显示 {filtered} 条"))
                 .w_full()
                 .min_w_0()
+                .overflow_hidden()
+                .child(col_header)
                 .child(
                     div()
-                        .id("rules-table-hscroll")
                         .w_full()
                         .min_w_0()
-                        .overflow_x_scroll()
-                        .track_scroll(&self.rule_h_scroll)
-                        .horizontal_scrollbar(&self.rule_h_scroll)
-                        .child(
-                            v_flex()
-                                .min_w(px(RULE_TABLE_WIDTH))
-                                .w_full()
-                                .flex_shrink_0()
-                                .child(col_header)
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(RULE_TABLE_H - 38.))
-                                        .overflow_hidden()
-                                        .child(list),
-                                ),
-                        ),
+                        .h(px(RULE_TABLE_H - 38.))
+                        .overflow_hidden()
+                        .child(list),
                 ),
         );
         root.child(table).into_any_element()

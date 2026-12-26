@@ -1762,6 +1762,10 @@ fn crashed_core_allows_custom_path_change_and_live_auto_launch_uses_registry_sta
     let runtime_rule_table_width =
         crate::p2_views::compute_table_content_width(&runtime_rule_widths, 32.0);
     assert_eq!(crate::p2_views::RULE_TABLE_WIDTH, runtime_rule_table_width);
+    assert!(
+        runtime_rule_table_width <= 838.0,
+        "rules table must fit within min window viewport (1100 - 212 sidebar - 48 padding - 2 border) without horizontal scroll"
+    );
 }
 
 #[test]

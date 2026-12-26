@@ -448,7 +448,6 @@ pub struct AppView {
     pub(crate) rule_sort: RuleSort,
     pub(crate) rule_sort_asc: bool,
     pub(crate) rule_table_scroll: UniformListScrollHandle,
-    pub(crate) rule_h_scroll: ScrollHandle,
     pub(crate) rule_rows_cache: Arc<Vec<RuleEntry>>,
     pub(crate) rule_filtered_cache: Arc<Vec<usize>>,
     pub(crate) traffic_paused: bool,
@@ -756,7 +755,6 @@ impl AppView {
             rule_sort: RuleSort::Position,
             rule_sort_asc: true,
             rule_table_scroll: UniformListScrollHandle::new(),
-            rule_h_scroll: ScrollHandle::new(),
             rule_rows_cache: Arc::new(initial_rule_rows),
             rule_filtered_cache: Arc::new(Vec::new()),
             traffic_paused: false,
@@ -4837,9 +4835,7 @@ impl Render for AppView {
                             .update(app, |this, cx| {
                                 let had_overlay = this.theme_menu_open
                                     || this.snapshot.deep_link.pending_import.is_some()
-                                    || this.elevation_confirm.is_some()
-                                    || this.tun_confirm_enable
-                                    || this.service_guide_open;
+                                    || this.has_dismissible_tun_overlay();
                                 if this.theme_menu_open {
                                     this.theme_menu_open = false;
                                     cx.notify();
@@ -4902,6 +4898,7 @@ impl Render for AppView {
             .when(self.theme_menu_open, |root| {
                 root.child(self.render_theme_popover(cx))
             })
+            .when_some(self.render_tun_modal(cx), |root, modal| root.child(modal))
             .when(self.snapshot.deep_link.pending_import.is_some(), |root| {
                 root.child(self.render_deep_link_confirm_dialog(cx))
             })
