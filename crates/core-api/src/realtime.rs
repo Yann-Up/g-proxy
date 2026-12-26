@@ -448,6 +448,7 @@ async fn run_stream<T: Send + 'static>(mut task: StreamTask<T>) {
     let mut attempt = 0u32;
     let mut session_started = tokio::time::Instant::now();
     loop {
+        let mut prompt_reconnect = false;
         let failure = 'read: loop {
             let next = tokio::select! {
                 biased;
@@ -469,6 +470,10 @@ async fn run_stream<T: Send + 'static>(mut task: StreamTask<T>) {
                         let _ = task.status_tx.send_replace(StreamStatus::Cancelled);
                         return;
                     }
+                }
+                Ok(Some(Ok(Message::Close(_)))) => {
+                    prompt_reconnect = true;
+                    break 'read closed_error(task.generation);
                 }
                 Ok(Some(Ok(_))) => {}
                 Ok(Some(Err(err))) => {
@@ -493,6 +498,13 @@ async fn run_stream<T: Send + 'static>(mut task: StreamTask<T>) {
         }
 
         let mut failure = failure;
+        if prompt_reconnect {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                futures_util::SinkExt::close(&mut task.ws),
+            )
+            .await;
+        }
         if session_started.elapsed() >= RECONNECT_RESET_AFTER {
             attempt = 0;
         }
@@ -506,20 +518,27 @@ async fn run_stream<T: Send + 'static>(mut task: StreamTask<T>) {
                 });
                 return;
             }
-            let retry_in = task.options.reconnect.backoff_for_attempt(attempt);
+            let retry_in = if prompt_reconnect {
+                Duration::ZERO
+            } else {
+                task.options.reconnect.backoff_for_attempt(attempt)
+            };
             let _ = task.status_tx.send_replace(StreamStatus::Reconnecting {
                 attempt,
                 retry_in,
                 error: failure.clone(),
             });
-            tokio::select! {
-                biased;
-                _ = task.cancel.cancelled() => {
-                    let _ = task.status_tx.send_replace(StreamStatus::Cancelled);
-                    return;
+            if !retry_in.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = task.cancel.cancelled() => {
+                        let _ = task.status_tx.send_replace(StreamStatus::Cancelled);
+                        return;
+                    }
+                    _ = tokio::time::sleep(retry_in) => {}
                 }
-                _ = tokio::time::sleep(retry_in) => {}
             }
+            prompt_reconnect = false;
             match connect_socket(
                 &task.ws_url,
                 &task.secret,
@@ -702,4 +721,75 @@ fn map_ws_error(err: WsError, secret: &str, limit: usize, generation: Uuid) -> A
         },
     };
     ApiError::new(kind).with_core_generation(generation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::SinkExt;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_hdr_async;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_frame_triggers_immediate_reconnect_without_backoff_sleep() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (conn_tx, mut conn_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+
+        let server_task = tokio::spawn(async move {
+            for id in 0..2u32 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_tx = conn_tx.clone();
+                tokio::spawn(async move {
+                    let ws = accept_hdr_async(stream, |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        assert!(req.headers().get(AUTHORIZATION).is_some());
+                        Ok(resp)
+                    })
+                    .await
+                    .unwrap();
+                    let _ = conn_tx.send(id);
+                    let (mut write, _read) = ws.split();
+                    if id == 0 {
+                        write.send(Message::Close(None)).await.ok();
+                        // Keep socket briefly alive like a server completing close handshake.
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    } else {
+                        write
+                            .send(Message::Text(r#"{"up":7,"down":9}"#.into()))
+                            .await
+                            .unwrap();
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                });
+            }
+        });
+
+        let base_url = url::Url::parse(&format!("http://{addr}/")).unwrap();
+        let transport = LocalTransport::with_base_url(base_url, "test-secret").unwrap();
+        let started = tokio::time::Instant::now();
+        let stream = transport.traffic_stream().await.unwrap();
+
+        let first_conn = tokio::time::timeout(Duration::from_secs(2), conn_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_conn, 0);
+
+        let sample = tokio::time::timeout(Duration::from_secs(1), stream.recv())
+            .await
+            .expect("Close frame must reconnect promptly, not hang in read or wait 1s+ backoff")
+            .expect("stream item after Close reconnect");
+        assert_eq!(sample.payload.up, 7);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let second_conn = tokio::time::timeout(Duration::from_secs(1), conn_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_conn, 1);
+
+        drop(stream);
+        server_task.abort();
+    }
 }

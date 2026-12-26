@@ -6,33 +6,7 @@ use crate::error::StoreError;
 pub const GPUI_PROXY_HOME_ENV: &str = "GPUI_PROXY_HOME";
 
 pub(crate) fn absolute_path(path: &Path) -> io::Result<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::path::absolute(path)
-    }
-    #[cfg(not(windows))]
-    {
-        use std::path::Component;
-
-        let joined = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let mut out = PathBuf::new();
-        for component in joined.components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                        out.pop();
-                    }
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        Ok(out)
-    }
+    std::path::absolute(path)
 }
 
 pub(crate) fn canonical_or_absolute(path: &Path) -> io::Result<PathBuf> {

@@ -102,6 +102,53 @@ pub fn select_port_pair(
     Ok((mixed, ctrl))
 }
 
+pub const HOT_RELOAD_PORT_RETRY_ATTEMPTS: usize = 5;
+pub const HOT_RELOAD_PORT_RETRY_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Runs TCP/UDP port probing off the async runtime thread so actor loops never block on bind probes.
+pub async fn select_port_pair_async(
+    requested_mixed: u16,
+    requested_ctrl: u16,
+    excluded: HashSet<u16>,
+) -> Result<(u16, u16), PortError> {
+    tokio::task::spawn_blocking(move || {
+        select_port_pair(requested_mixed, requested_ctrl, &excluded)
+    })
+    .await
+    .unwrap_or(Err(PortError::NoAvailablePort {
+        preferred: requested_mixed,
+    }))
+}
+
+pub async fn next_free_port_async(
+    preferred: u16,
+    forbidden: u16,
+    excluded: HashSet<u16>,
+) -> Result<u16, PortError> {
+    tokio::task::spawn_blocking(move || next_free_port(preferred, forbidden, &excluded))
+        .await
+        .unwrap_or(Err(PortError::NoAvailablePort { preferred }))
+}
+
+/// Bounded retry for transient port-availability races (e.g. hot-reload port handoff).
+pub async fn next_free_port_with_retry(
+    preferred: u16,
+    forbidden: u16,
+    excluded: &HashSet<u16>,
+) -> Result<u16, PortError> {
+    let mut last_err = PortError::NoAvailablePort { preferred };
+    for attempt in 0..HOT_RELOAD_PORT_RETRY_ATTEMPTS {
+        match next_free_port_async(preferred, forbidden, excluded.clone()).await {
+            Ok(port) => return Ok(port),
+            Err(err) => last_err = err,
+        }
+        if attempt + 1 < HOT_RELOAD_PORT_RETRY_ATTEMPTS {
+            tokio::time::sleep(HOT_RELOAD_PORT_RETRY_INTERVAL).await;
+        }
+    }
+    Err(last_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +204,26 @@ mod tests {
         let port = next_free_port(preferred, preferred.wrapping_add(1), &excluded).unwrap();
         assert_ne!(port, preferred);
         assert!(!excluded.contains(&port));
+    }
+
+    #[tokio::test]
+    async fn async_port_selection_and_retry_helpers() {
+        let excluded = HashSet::new();
+        let (mixed, ctrl) = select_port_pair_async(0, 0, excluded.clone())
+            .await
+            .unwrap();
+        assert_ne!(mixed, ctrl);
+        assert!(mixed >= MIN_CANDIDATE_PORT && ctrl >= MIN_CANDIDATE_PORT);
+
+        let port = next_free_port_with_retry(0, mixed, &excluded)
+            .await
+            .unwrap();
+        assert_ne!(port, mixed);
+
+        let all: HashSet<u16> = (MIN_CANDIDATE_PORT..=MAX_CANDIDATE_PORT).collect();
+        let start = Instant::now();
+        let err = next_free_port_with_retry(17890, 0, &all).await.unwrap_err();
+        assert_eq!(err, PortError::NoAvailablePort { preferred: 17890 });
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

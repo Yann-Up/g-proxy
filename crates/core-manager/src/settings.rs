@@ -1,7 +1,5 @@
 use std::fmt;
-use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -9,7 +7,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::atomic_write::{atomic_write_bytes, atomic_write_bytes_with_backup, backup_path};
+use crate::atomic_write::{BackedJsonStore, BackedLoad};
 use crate::error::StoreError;
 use crate::paths::AppPaths;
 
@@ -248,7 +246,7 @@ pub fn generate_local_secret() -> String {
 #[derive(Clone)]
 pub struct SettingsStore {
     paths: AppPaths,
-    write_lock: Arc<Mutex<()>>,
+    json: BackedJsonStore<AppSettings>,
 }
 
 impl fmt::Debug for SettingsStore {
@@ -259,100 +257,83 @@ impl fmt::Debug for SettingsStore {
     }
 }
 
+fn valid_settings_file(settings: &AppSettings) -> bool {
+    settings.secret_is_valid()
+}
+
 impl SettingsStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            paths: AppPaths::new(root),
-            write_lock: Arc::new(Mutex::new(())),
-        }
+        Self::from_paths(AppPaths::new(root))
     }
 
     pub fn from_paths(paths: AppPaths) -> Self {
-        Self {
-            paths,
-            write_lock: Arc::new(Mutex::new(())),
-        }
+        let json = BackedJsonStore::new(
+            paths.settings_json(),
+            valid_settings_file,
+            || StoreError::CorruptSettings,
+            "read settings.json",
+        );
+        Self { paths, json }
     }
 
     pub fn load(&self) -> Result<AppSettings, StoreError> {
-        let main_path = self.paths.settings_json();
-        let main_state = read_settings_file(&main_path)?;
-        if let SettingsReadState::Valid(settings) = main_state {
-            return Ok(*settings);
-        }
-
-        let bak_path = backup_path(&main_path);
-        let bak_state = read_settings_file(&bak_path)?;
-        if let SettingsReadState::Valid(settings) = bak_state {
-            let bytes = serialize_settings_pretty(&settings)?;
-            atomic_write_bytes(&main_path, &bytes)
-                .map_err(|e| StoreError::io("restore settings from .bak", &main_path, e))?;
-            return Ok(*settings);
-        }
-
-        match (main_state, bak_state) {
-            (SettingsReadState::Missing, SettingsReadState::Missing) => {
-                let settings = AppSettings::default();
-                self.save(&settings)?;
-                Ok(settings)
+        let _guard = self.json.lock();
+        for _ in 0..32 {
+            match self.json.load_locked()? {
+                BackedLoad::Loaded(settings) => return Ok(settings),
+                BackedLoad::BothMissing => {
+                    let settings = AppSettings::default();
+                    let bytes = self.json.pretty_bytes(&settings)?;
+                    match crate::transaction::write_new_immutable(
+                        &self.paths.settings_json(),
+                        &bytes,
+                    ) {
+                        Ok(()) => return Ok(settings),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(err) => {
+                            return Err(StoreError::io(
+                                "initialize settings.json",
+                                self.paths.settings_json(),
+                                err,
+                            ));
+                        }
+                    }
+                }
             }
-            _ => Err(StoreError::CorruptSettings),
+        }
+        match self.json.load_locked()? {
+            BackedLoad::Loaded(settings) => Ok(settings),
+            BackedLoad::BothMissing => Err(StoreError::CorruptSettings),
         }
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<(), StoreError> {
-        if !settings.secret_is_valid() {
-            return Err(StoreError::InvalidSettingsData(
-                "controller_secret must be 64 lowercase hex characters",
-            ));
-        }
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let target = self.paths.settings_json();
-        let bytes = serialize_settings_pretty(settings)?;
-        let previous = fs::read(&target).ok();
-        let valid_previous = previous
-            .as_deref()
-            .filter(|bytes| parse_valid_settings(bytes).is_some());
-        atomic_write_bytes_with_backup(&target, &bytes, valid_previous)
-            .map_err(|e| StoreError::io("write settings.json", &target, e))
+        validate_settings_for_save(settings)?;
+        let _guard = self.json.lock();
+        self.json.save_validated_backup_locked(settings)
     }
 }
 
-#[derive(Debug)]
-enum SettingsReadState {
-    Missing,
-    Valid(Box<AppSettings>),
-    Corrupt,
-}
-
-fn serialize_settings_pretty(settings: &AppSettings) -> Result<Vec<u8>, StoreError> {
-    let mut bytes = serde_json::to_vec_pretty(settings).map_err(StoreError::SerializeJson)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-fn parse_valid_settings(bytes: &[u8]) -> Option<AppSettings> {
-    let settings: AppSettings = serde_json::from_slice(bytes).ok()?;
-    settings.secret_is_valid().then_some(settings)
-}
-
-fn read_settings_file(path: &std::path::Path) -> Result<SettingsReadState, StoreError> {
-    match fs::read(path) {
-        Ok(bytes) => match parse_valid_settings(&bytes) {
-            Some(settings) => Ok(SettingsReadState::Valid(Box::new(settings))),
-            None => Ok(SettingsReadState::Corrupt),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsReadState::Missing),
-        Err(e) => Err(StoreError::io("read settings.json", path, e)),
+fn validate_settings_for_save(settings: &AppSettings) -> Result<(), StoreError> {
+    if !settings.secret_is_valid() {
+        return Err(StoreError::InvalidSettingsData(
+            "controller_secret must be 64 lowercase hex characters",
+        ));
     }
+    settings
+        .core_settings_snapshot()
+        .validate()
+        .map_err(StoreError::InvalidSettingsData)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::Arc;
 
     #[test]
     fn secret_is_64_hex_and_unique_and_settings_round_trip() {
@@ -571,5 +552,68 @@ mod tests {
         snap.mixed_port = 7890;
         snap.mode = "invalid".into();
         assert!(snap.validate().is_err());
+    }
+
+    #[test]
+    fn concurrent_first_load_from_independent_stores_shares_one_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(12));
+        let handles: Vec<_> = (0..12)
+            .map(|i| {
+                let dir = dir.path().to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let store = if i % 2 == 0 {
+                        SettingsStore::new(&dir)
+                    } else {
+                        SettingsStore::from_paths(AppPaths::new(&dir))
+                    };
+                    barrier.wait();
+                    store.load().unwrap()
+                })
+            })
+            .collect();
+        let loaded: Vec<AppSettings> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let secret = &loaded[0].controller_secret;
+        for s in &loaded {
+            assert_eq!(&s.controller_secret, secret);
+            assert!(s.secret_is_valid());
+        }
+        let persisted = SettingsStore::new(dir.path()).load().unwrap();
+        assert_eq!(&persisted.controller_secret, secret);
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp residue: {leftovers:?}");
+    }
+
+    #[test]
+    fn save_rejects_invalid_core_settings_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let initial = store.load().unwrap();
+        let main_before = fs::read(dir.path().join("settings.json")).unwrap();
+
+        for mutate in [
+            (|s: &mut AppSettings| s.mixed_port = 80) as fn(&mut AppSettings),
+            |s| s.controller_port = 0,
+            |s| s.controller_port = s.mixed_port,
+            |s| s.mode = "invalid".into(),
+            |s| s.log_level = "verbose".into(),
+        ] {
+            let mut bad = initial.clone();
+            mutate(&mut bad);
+            assert!(matches!(
+                store.save(&bad),
+                Err(StoreError::InvalidSettingsData(_))
+            ));
+            assert_eq!(
+                fs::read(dir.path().join("settings.json")).unwrap(),
+                main_before
+            );
+        }
     }
 }

@@ -112,22 +112,37 @@ fn parse_userinfo(raw: &str) -> Option<UserInfo> {
     found.then_some(info)
 }
 
+pub const MAX_METADATA_TEXT_CHARS: usize = 128;
+
+fn sanitize_metadata_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_METADATA_TEXT_CHARS)
+        .collect();
+    cleaned.trim().to_string()
+}
+
 fn parse_profile_title(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(encoded) = trimmed.strip_prefix("base64:") {
+    if let Some(encoded) = trimmed
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("base64:"))
+        .and_then(|_| trimmed.get(7..))
+    {
         let bytes = decode_base64_flexible(encoded.trim())?;
         let decoded = String::from_utf8(bytes).ok()?;
-        let title = decoded.trim();
-        if title.is_empty() {
-            None
-        } else {
-            Some(title.to_string())
-        }
+        let title = sanitize_metadata_text(&decoded);
+        if title.is_empty() { None } else { Some(title) }
     } else {
-        Some(trimmed.to_string())
+        let title = sanitize_metadata_text(trimmed);
+        if title.is_empty() { None } else { Some(title) }
     }
 }
 
@@ -163,13 +178,8 @@ fn parse_content_disposition_filename(raw: &str) -> Option<String> {
 }
 
 fn clean_filename(name: &str) -> String {
-    name.rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(name)
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    sanitize_metadata_text(base)
 }
 
 #[cfg(test)]
@@ -270,5 +280,37 @@ mod tests {
             "attachment; filename*=UTF-8''%FF%FE; filename=ok.yaml",
         )]);
         assert_eq!(bad_utf8.filename.as_deref(), Some("ok.yaml"));
+    }
+
+    #[test]
+    fn title_and_filename_strip_controls_and_cap_length() {
+        let dirty = "  机\r\n场\u{1b}[31m标题\u{0007}  ";
+        let meta = SubscriptionMetadata::from_pairs([("profile-title", dirty)]);
+        let title = meta.title.as_deref().unwrap();
+        assert!(!title.chars().any(char::is_control), "{title:?}");
+        assert!(title.contains("机场"), "{title}");
+
+        let long = "长".repeat(300);
+        let meta_long = SubscriptionMetadata::from_pairs([("profile-title", long.as_str())]);
+        assert_eq!(
+            meta_long.title.as_deref().map(|t| t.chars().count()),
+            Some(MAX_METADATA_TEXT_CHARS)
+        );
+
+        let only_controls = SubscriptionMetadata::from_pairs([("profile-title", "\r\n\u{0000}\t")]);
+        assert_eq!(only_controls.title, None);
+
+        let b64_payload = base64::engine::general_purpose::STANDARD
+            .encode(format!("  标题\x00\n{} ", "x".repeat(200)).as_bytes());
+        let b64_meta =
+            SubscriptionMetadata::from_pairs([("profile-title", &format!("BASE64:{b64_payload}"))]);
+        let b64_title = b64_meta.title.unwrap();
+        assert!(b64_title.starts_with("标题"));
+        assert!(!b64_title.chars().any(char::is_control));
+        assert!(b64_title.chars().count() <= MAX_METADATA_TEXT_CHARS);
+
+        let cd = format!("attachment; filename=\"{}.yaml\"", "f".repeat(200));
+        let file_meta = SubscriptionMetadata::from_pairs([("content-disposition", cd)]);
+        assert!(file_meta.filename.unwrap().chars().count() <= MAX_METADATA_TEXT_CHARS);
     }
 }

@@ -1,10 +1,16 @@
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::atomic_write::retry_on_sharing;
+
+const FILE_QUEUE_CAPACITY: usize = 2048;
+const FILE_WRITE_BATCH_MAX: usize = 256;
 
 pub const DEFAULT_CORE_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub const DEFAULT_CORE_LOG_BACKUPS: usize = 3;
@@ -47,6 +53,7 @@ struct RotatingFile {
     max_bytes: u64,
     max_backups: usize,
     current_size: u64,
+    writer: Option<BufWriter<File>>,
 }
 
 impl RotatingFile {
@@ -54,12 +61,28 @@ impl RotatingFile {
         fs::create_dir_all(dir)?;
         let path = dir.join(file_name);
         let current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let writer = Self::open_writer(&path)?;
         Ok(Self {
             path,
             max_bytes: max_bytes.max(4096),
             max_backups,
             current_size,
+            writer: Some(writer),
         })
+    }
+
+    fn open_writer(path: &Path) -> io::Result<BufWriter<File>> {
+        retry_on_sharing(|| {
+            let f = OpenOptions::new().create(true).append(true).open(path)?;
+            Ok(BufWriter::new(f))
+        })
+    }
+
+    fn close_writer(&mut self) {
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+            drop(writer);
+        }
     }
 
     fn write_line(&mut self, line: &str) -> io::Result<()> {
@@ -68,12 +91,25 @@ impl RotatingFile {
         if self.current_size > 0 && self.current_size + bytes.len() as u64 > self.max_bytes {
             self.rotate()?;
         }
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        let mut f = opts.open(&self.path)?;
-        f.write_all(&bytes)?;
+        if self.writer.is_none() {
+            self.writer = Some(Self::open_writer(&self.path)?);
+        }
+        if let Some(writer) = self.writer.as_mut()
+            && let Err(err) = writer.write_all(&bytes)
+        {
+            self.close_writer();
+            return Err(err);
+        }
         self.current_size += bytes.len() as u64;
         Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.flush()
+        } else {
+            Ok(())
+        }
     }
 
     fn rotated_name(&self, index: usize) -> PathBuf {
@@ -82,28 +118,92 @@ impl RotatingFile {
         PathBuf::from(os)
     }
 
+    fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+        retry_on_sharing(|| fs::rename(from, to))
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
-        for idx in (1..self.max_backups).rev() {
-            let from = self.rotated_name(idx);
-            let to = self.rotated_name(idx + 1);
-            if from.exists() {
-                let _ = fs::remove_file(&to);
-                fs::rename(&from, &to)?;
+        self.close_writer();
+        let rename_result = (|| -> io::Result<()> {
+            for idx in (1..self.max_backups).rev() {
+                let from = self.rotated_name(idx);
+                let to = self.rotated_name(idx + 1);
+                if from.exists() {
+                    Self::rename_with_retry(&from, &to)?;
+                }
             }
-        }
-        if self.max_backups >= 1 {
-            let first = self.rotated_name(1);
-            if first.exists() {
-                let _ = fs::remove_file(&first);
+            if self.max_backups >= 1 {
+                let first = self.rotated_name(1);
+                if self.path.exists() {
+                    Self::rename_with_retry(&self.path, &first)?;
+                }
+            } else if self.path.exists() {
+                retry_on_sharing(|| match fs::remove_file(&self.path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                })?;
             }
-            if self.path.exists() {
-                fs::rename(&self.path, &first)?;
-            }
-        } else if self.path.exists() {
-            fs::remove_file(&self.path)?;
+            Ok(())
+        })();
+        if let Err(err) = rename_result {
+            let on_disk = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            self.current_size = self.current_size.max(on_disk);
+            self.writer = Self::open_writer(&self.path).ok();
+            return Err(err);
         }
         self.current_size = 0;
+        self.writer = Some(Self::open_writer(&self.path)?);
         Ok(())
+    }
+}
+
+fn run_blocking_file_writer(
+    mut rx: tokio::sync::mpsc::Receiver<String>,
+    log_dir: PathBuf,
+    max_file_bytes: u64,
+    max_backups: usize,
+) {
+    let mut rot = RotatingFile::new(&log_dir, "core.log", max_file_bytes, max_backups).ok();
+    let mut write_failed = false;
+    let mut batch: Vec<String> = Vec::with_capacity(FILE_WRITE_BATCH_MAX);
+    while let Some(first) = rx.blocking_recv() {
+        batch.clear();
+        batch.push(first);
+        while batch.len() < FILE_WRITE_BATCH_MAX {
+            match rx.try_recv() {
+                Ok(line) => batch.push(line),
+                Err(_) => break,
+            }
+        }
+
+        if rot.is_none() {
+            rot = RotatingFile::new(&log_dir, "core.log", max_file_bytes, max_backups).ok();
+        }
+        if let Some(file) = rot.as_mut() {
+            let mut batch_err: Option<io::Error> = None;
+            for line in &batch {
+                if let Err(err) = file.write_line(line) {
+                    if batch_err.is_none() {
+                        batch_err = Some(err);
+                    }
+                    file.close_writer();
+                }
+            }
+            let flush_err = file.flush().err();
+            if let Some(err) = batch_err.or(flush_err) {
+                if !write_failed {
+                    tracing::warn!(error = %err.kind(), "core log file write failed; will retry with reopen");
+                    write_failed = true;
+                }
+            } else if write_failed {
+                write_failed = false;
+                tracing::debug!("core log file writer recovered");
+            }
+        }
+    }
+    if let Some(mut file) = rot.take() {
+        let _ = file.flush();
     }
 }
 
@@ -160,7 +260,8 @@ pub struct LogTasks {
 }
 
 /// Spawns a single bounded-memory reader task draining both stdout and stderr so the child can
-/// never block on a full pipe. Every emitted line is redacted and bounded; files rotate by size.
+/// never block on a full pipe. Every emitted line is redacted and bounded; file writes run on a
+/// blocking writer task with a bounded queue and `BufWriter<File>`, rotating by size.
 pub fn spawn_log_drain<R1, R2>(
     mut stdout: R1,
     mut stderr: R2,
@@ -175,16 +276,20 @@ where
 {
     let buffer = LogBuffer::default();
     let task_buffer = buffer.clone();
+    let (file_tx, file_rx) = tokio::sync::mpsc::channel::<String>(FILE_QUEUE_CAPACITY);
+    let writer_task = tokio::task::spawn_blocking(move || {
+        run_blocking_file_writer(file_rx, log_dir, max_file_bytes, max_backups);
+    });
     let handle = tokio::spawn(async move {
         let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-        let mut rot = RotatingFile::new(&log_dir, "core.log", max_file_bytes, max_backups).ok();
         let mut out_f = LineFramer::new();
         let mut err_f = LineFramer::new();
         let mut buf_out = [0u8; 8192];
         let mut buf_err = [0u8; 8192];
         let mut out_open = true;
         let mut err_open = true;
-        let mut file_failed = false;
+        let mut file_closed = false;
+        let mut queue_full_warned = false;
 
         loop {
             if !out_open && !err_open {
@@ -213,18 +318,28 @@ where
             }
             for raw in lines {
                 let clean = redact_line(&raw, &secret_refs);
-                if let Some(rot) = rot.as_mut()
-                    && let Err(e) = rot.write_line(&clean)
-                    && !file_failed
-                {
-                    tracing::warn!(error = %e.kind(), "core log file write failed; continuing to drain pipes");
-                    file_failed = true;
+                if !file_closed {
+                    match file_tx.try_send(clean.clone()) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            if !queue_full_warned {
+                                tracing::warn!(
+                                    "core log file queue full; dropping file lines while keeping pipe drain non-blocking"
+                                );
+                                queue_full_warned = true;
+                            }
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            file_closed = true;
+                        }
+                    }
                 }
                 task_buffer.push(clean);
             }
         }
+        drop(file_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(3), writer_task).await;
     });
-    let _ = task_buffer;
     LogTasks {
         buffer,
         task: handle,
@@ -306,7 +421,7 @@ mod tests {
         let (mut w1, r1) = tokio::io::duplex(262_144);
         let (w2, r2) = tokio::io::duplex(1024);
         let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let tasks = spawn_log_drain(
+        let mut tasks = spawn_log_drain(
             r1,
             r2,
             dir.path().to_path_buf(),
@@ -326,15 +441,10 @@ mod tests {
         drop(w1);
         drop(w2);
 
-        for _ in 0..40 {
-            let total_files = fs::read_dir(dir.path()).unwrap().count();
-            if total_files >= 2 && tasks.buffer.tail(10).len() == 10 {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        drop(tasks.task);
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut tasks.task)
+            .await
+            .expect("log drain and file writer must finish after pipes close")
+            .unwrap();
 
         let summary = tasks.buffer.summary(200);
         let mut file_blobs = Vec::new();
@@ -511,5 +621,63 @@ mod tests {
         assert_eq!(tasks.buffer.tail(2000).len(), MAX_MEMORY_LOG_LINES);
         assert!(tasks.buffer.summary(200).contains("<redacted>"));
         assert!(!tasks.buffer.summary(200).contains("s3cr3t-value"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_rotation_preserves_size_retries_next_write_and_bounds_disk() {
+        use crate::atomic_write::is_sharing_or_lock_violation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rot = RotatingFile::new(dir.path(), "core.log", 4096, 1).unwrap();
+        let line = format!("{}\n", "a".repeat(900));
+        for _ in 0..4 {
+            rot.write_line(line.trim_end_matches('\n')).unwrap();
+        }
+        rot.flush().unwrap();
+        let base = dir.path().join("core.log");
+        let size_before = fs::metadata(&base).unwrap().len();
+        assert_eq!(size_before, rot.current_size);
+        assert!(size_before > 0 && size_before < 4096);
+
+        // Deny FILE_SHARE_DELETE while permitting read/write: rename of core.log fails with
+        // ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED while append remains possible.
+        use std::os::windows::fs::OpenOptionsExt;
+        let reader_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x0000_0001 | 0x0000_0002)
+            .open(&base)
+            .unwrap();
+
+        let next_line = format!("{}\n", "b".repeat(900));
+        let next_line_no_nl = next_line.trim_end_matches('\n');
+        for _ in 0..2 {
+            let err = rot.write_line(next_line_no_nl).unwrap_err();
+            assert!(
+                is_sharing_or_lock_violation(&err) || err.kind() == io::ErrorKind::PermissionDenied,
+                "unexpected rotation error: {err:?}"
+            );
+            assert!(
+                rot.current_size >= size_before,
+                "failed rotation must not reset size counter: {}",
+                rot.current_size
+            );
+            assert_eq!(
+                fs::metadata(&base).unwrap().len(),
+                size_before,
+                "core.log grew while rotation was failing"
+            );
+            assert!(!dir.path().join("core.log.1").exists());
+        }
+
+        drop(reader_lock);
+        rot.write_line(next_line_no_nl).unwrap();
+        rot.flush().unwrap();
+        assert_eq!(
+            fs::metadata(dir.path().join("core.log.1")).unwrap().len(),
+            size_before
+        );
+        assert_eq!(fs::metadata(&base).unwrap().len(), next_line.len() as u64);
     }
 }
