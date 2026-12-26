@@ -296,25 +296,36 @@ fn is_hspace_char(ch: char) -> bool {
     ch != '\n' && ch != '\r' && ch.is_whitespace()
 }
 
-fn inside_json_string(text: &str, pos: usize) -> bool {
-    let bytes = text.as_bytes();
-    let line_start = text
-        .get(..pos)
-        .and_then(|s| s.rfind('\n'))
-        .map_or(0, |i| i + 1);
-    let mut in_str = false;
-    let mut i = line_start;
-    while i < pos {
-        match bytes.get(i) {
-            Some(b'\\') => i += 2,
-            Some(b'"') => {
-                in_str = !in_str;
-                i += 1;
+struct JsonStringState {
+    pos: usize,
+    in_json: bool,
+}
+
+impl JsonStringState {
+    fn state_at(&mut self, bytes: &[u8], target: usize) -> bool {
+        while self.pos < target {
+            match bytes.get(self.pos) {
+                Some(b'\\') if bytes.get(self.pos + 1) == Some(&b'\n') => {
+                    self.in_json = false;
+                    self.pos += 2;
+                }
+                Some(b'\\') => {
+                    self.pos += 2;
+                }
+                Some(b'"') => {
+                    self.in_json = !self.in_json;
+                    self.pos += 1;
+                }
+                Some(b'\n') => {
+                    self.in_json = false;
+                    self.pos += 1;
+                }
+                Some(_) => self.pos += 1,
+                None => break,
             }
-            _ => i += 1,
         }
+        self.in_json
     }
-    in_str
 }
 
 #[derive(Clone, Copy)]
@@ -732,8 +743,7 @@ fn structured_value_end(text: &str, in_json: bool, payload_start: usize) -> usiz
 
 const MAX_SCHEME_CHARS: usize = 32;
 
-fn auth_value_end(text: &str, start: usize) -> Option<usize> {
-    let in_json = inside_json_string(text, start);
+fn auth_value_end(text: &str, in_json: bool, start: usize) -> Option<usize> {
     let mut pos = start;
     let mut decoded = String::new();
     let mut overlong = false;
@@ -1362,7 +1372,7 @@ fn placeholder_value_end(text: &str, in_json: bool, p: usize) -> Option<usize> {
     if after_ws == ph_end {
         return Some(fail_closed_tail_end(text, in_json, ph_end));
     }
-    if let Some(auth_end) = auth_value_end(text, after_ws) {
+    if let Some(auth_end) = auth_value_end(text, in_json, after_ws) {
         return Some(auth_end.max(ph_end));
     }
     if ua.ch == '\\' || ua.escaped || ua.ch == '"' || ua.ch == '\'' {
@@ -1372,43 +1382,122 @@ fn placeholder_value_end(text: &str, in_json: bool, p: usize) -> Option<usize> {
     Some(ph_end)
 }
 
-fn redact_assignments(text: &str) -> String {
+#[derive(Clone, Copy)]
+struct AssignmentHit {
+    key_start: usize,
+    key_end: usize,
+    value_start: usize,
+    is_auth: bool,
+    plain_quoted_key: bool,
+}
+
+fn key_letters_end(text: &str, lower: &[u8], start: usize, key: &str) -> Option<usize> {
+    if let Some(raw) = text.as_bytes().get(start..start + key.len())
+        && raw.eq_ignore_ascii_case(key.as_bytes())
+    {
+        return Some(start + key.len());
+    }
+    lower.get(start..)?;
+    let mut pos = start;
+    for expected in key.chars() {
+        let u = raw_unit(text, pos, true)?;
+        if !u.ch.eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+        pos = u.end;
+    }
+    Some(pos)
+}
+
+fn assignment_hit_at(
+    text: &str,
+    lower: &[u8],
+    key_start: usize,
+    letters_start: usize,
+    open: Option<RawUnit>,
+) -> Option<AssignmentHit> {
+    for key in CREDENTIAL_KEYS {
+        let Some(key_end) = key_letters_end(text, lower, letters_start, key) else {
+            continue;
+        };
+        let mut q = key_end;
+        let mut close_quote: Option<RawUnit> = None;
+        if let Some(uq) = raw_unit(text, q, true)
+            && (uq.ch == '"' || uq.ch == '\'')
+            && open.is_none_or(|o| o.ch == uq.ch)
+        {
+            close_quote = Some(uq);
+            q = uq.end;
+        }
+        q = skip_json_hspace(text, q);
+        if !matches!(text.as_bytes().get(q), Some(b'=') | Some(b':')) {
+            continue;
+        }
+        let value_start = skip_json_hspace(text, q + 1);
+        let is_auth = matches!(key, "authorization" | "proxy-authorization");
+        let plain_quoted_key = open.is_some_and(|o| !o.escaped)
+            && open.is_some_and(|o| o.ch == '"')
+            && close_quote.is_some_and(|c| !c.escaped && c.ch == '"');
+        return Some(AssignmentHit {
+            key_start,
+            key_end,
+            value_start,
+            is_auth,
+            plain_quoted_key,
+        });
+    }
+    None
+}
+
+fn collect_assignment_hits(text: &str) -> Vec<AssignmentHit> {
     let lower = text.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let bytes = text.as_bytes();
+    let mut hits = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if let Some(u0) = raw_unit(text, pos, true)
+            && (u0.ch == '"' || u0.ch == '\'')
+            && let Some(hit) = assignment_hit_at(text, lower_bytes, pos, u0.end, Some(u0))
+        {
+            pos = hit.key_end;
+            hits.push(hit);
+            continue;
+        }
+
+        let boundary_ok =
+            pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
+        if (bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'\\')
+            && boundary_ok
+            && let Some(hit) = assignment_hit_at(text, lower_bytes, pos, pos, None)
+        {
+            pos = hit.key_end;
+            hits.push(hit);
+            continue;
+        }
+        pos += 1;
+    }
+    hits
+}
+
+fn redact_assignments(text: &str) -> String {
+    let hits = collect_assignment_hits(text);
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    while cursor < text.len() {
-        let mut best: Option<(usize, usize, bool)> = None;
-        for key in CREDENTIAL_KEYS {
-            let mut search = cursor;
-            while search <= lower.len() {
-                let Some(rel) = lower[search..].find(key) else {
-                    break;
-                };
-                let pos = search + rel;
-                let boundary_ok =
-                    pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
-                let mut q = pos + key.len();
-                if q < bytes.len() && (bytes[q] == b'"' || bytes[q] == b'\'') {
-                    q += 1;
-                }
-                q = skip_json_hspace(text, q);
-                if boundary_ok && q < bytes.len() && (bytes[q] == b'=' || bytes[q] == b':') {
-                    q = skip_json_hspace(text, q + 1);
-                    if best.is_none_or(|(b, _, _)| pos < b) {
-                        let is_auth = matches!(key, "authorization" | "proxy-authorization");
-                        best = Some((pos, q, is_auth));
-                    }
-                    break;
-                }
-                search = pos + key.len();
-            }
+    let mut json_state = JsonStringState {
+        pos: 0,
+        in_json: false,
+    };
+
+    for hit in hits {
+        if hit.key_start < cursor || hit.value_start < cursor {
+            continue;
         }
-        let Some((_, p, is_auth)) = best else {
-            break;
-        };
+        let p = hit.value_start;
+        let in_json = json_state.state_at(bytes, p);
+        let is_auth = hit.is_auth;
         out.push_str(&text[cursor..p]);
-        let in_json = inside_json_string(text, p);
 
         if is_auth && let Some(ph_end) = placeholder_value_end(text, in_json, p) {
             out.push_str(REDACTED_PLACEHOLDER);
@@ -1417,7 +1506,10 @@ fn redact_assignments(text: &str) -> String {
         }
 
         if let Some(u0) = raw_unit(text, p, in_json) {
-            if !is_outer_json_quote(in_json, u0) && (u0.ch == '"' || u0.ch == '\'') {
+            let plain_value_quote = hit.plain_quoted_key && !u0.escaped && u0.ch == '"';
+            if (u0.ch == '"' || u0.ch == '\'')
+                && (!is_outer_json_quote(in_json, u0) || plain_value_quote)
+            {
                 if u0.escaped {
                     let (end_q, _) = header_quoted_end(text, in_json, p, true);
                     out.push_str(REDACTED_PLACEHOLDER);
@@ -1440,7 +1532,7 @@ fn redact_assignments(text: &str) -> String {
                 continue;
             }
 
-            if let Some(end) = auth_value_end(text, p) {
+            if let Some(end) = auth_value_end(text, in_json, p) {
                 out.push_str(REDACTED_PLACEHOLDER);
                 cursor = advance_after_value(text, in_json, p, end);
                 continue;
@@ -2919,6 +3011,89 @@ mod tests {
             "beyond-depth token leaked: {out}"
         );
         assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+    }
+
+    #[test]
+    fn nested_json_credential_objects_and_escaped_keys_redact_completely() {
+        let literal = r#"{"msg":"{"authorization":"Basic dXNlcjpwYXNz","password":"hunter2","uuid":"550e8400-e29b-41d4-a716-446655440000"}"}"#;
+        let out = redact_text(literal, &[], 8192);
+        for secret in [
+            "Basic",
+            "dXNlcjpwYXNz",
+            "hunter2",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert!(
+                !out.contains(secret),
+                "literal nested leaked {secret}: {out}"
+            );
+        }
+        assert_eq!(out.matches(REDACTED_PLACEHOLDER).count(), 3, "{out}");
+
+        let inner = r#"{"authorization":"Basic dXNlcjpwYXNz","password":"hunter2","uuid":"550e8400-e29b-41d4-a716-446655440000"}"#;
+        let outer = serde_json::json!({"msg": inner, "keep": 42}).to_string();
+        let out_outer = redact_text(&outer, &[], 8192);
+        for secret in [
+            "Basic",
+            "dXNlcjpwYXNz",
+            "hunter2",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert!(
+                !out_outer.contains(secret),
+                "outer nested leaked {secret}: {out_outer}"
+            );
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&out_outer).unwrap();
+        assert_eq!(parsed["keep"], serde_json::json!(42));
+
+        for key in [r#"\u0070assword"#, r#"\u0077ord"#] {
+            let input = if key == r#"\u0077ord"# {
+                format!(r#"{{"pass{key}":"hunter2","keep":42}}"#)
+            } else {
+                format!(r#"{{"{key}":"hunter2","keep":42}}"#)
+            };
+            let clean = redact_text(&input, &[], 8192);
+            assert!(!clean.contains("hunter2"), "{input} -> {clean}");
+            let v: serde_json::Value = serde_json::from_str(&clean).unwrap();
+            assert_eq!(v["keep"], serde_json::json!(42));
+        }
+
+        let inner_ws = "{\t\"password\" \t:\t\"hunter2\" ,\t\"token\"\u{00A0}: \"tokSecret99\"\t}";
+        let outer_ws = serde_json::json!({"msg": inner_ws, "keep": 7}).to_string();
+        let out_ws = redact_text(&outer_ws, &[], 8192);
+        for secret in ["hunter2", "tokSecret99"] {
+            assert!(
+                !out_ws.contains(secret),
+                "ws nested leaked {secret}: {out_ws}"
+            );
+        }
+        assert!(serde_json::from_str::<serde_json::Value>(&out_ws).is_ok());
+    }
+
+    #[test]
+    fn assignment_redaction_is_linear_on_high_frequency_single_line() {
+        use std::time::{Duration, Instant};
+
+        let input = "pwd=1  ".repeat(16_000);
+        assert!(input.len() >= 100 * 1024);
+        let expected = "pwd=<redacted>  ".repeat(16_000);
+
+        let start = Instant::now();
+        let out = redact_text(&input, &[], expected.len() + 1024);
+        let elapsed = start.elapsed();
+
+        assert!(
+            out == expected,
+            "assignment output mismatch at first difference: {:?}",
+            out.bytes().zip(expected.bytes()).position(|(a, b)| a != b)
+        );
+        assert!(!out.contains("pwd=1"));
+        assert_eq!(out.matches(REDACTED_PLACEHOLDER).count(), 16_000);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "16k single-line assignments took {elapsed:?} (expected linear <1.5s)"
+        );
     }
 
     #[test]
