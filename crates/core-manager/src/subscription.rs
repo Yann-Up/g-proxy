@@ -124,19 +124,23 @@ pub fn parse_subscription(
         return Err(ParseError::EmptyResponse);
     }
 
+    if looks_like_share_link_text(trimmed) {
+        return try_share_links_text(trimmed, limits);
+    }
+
     let mut yaml_error: Option<ParseError> = None;
     match parse_yaml_value_bounded(text, limits) {
         Ok(Value::Mapping(map)) if has_mihomo_keys(&map) => {
             return normalize_yaml_map(Value::Mapping(map), SourceFormat::MihomoYaml, limits);
         }
         Ok(Value::Mapping(_)) => {
-            return Err(ParseError::InvalidStructure {
+            yaml_error = Some(ParseError::InvalidStructure {
                 reason: "top-level YAML mapping lacks mihomo keys (proxies, proxy-providers, proxy-groups, rules)",
                 entry_index: None,
             });
         }
         Ok(Value::Sequence(_)) => {
-            return Err(ParseError::InvalidStructure {
+            yaml_error = Some(ParseError::InvalidStructure {
                 reason: "top-level YAML sequence is not a mihomo profile mapping",
                 entry_index: None,
             });
@@ -151,12 +155,7 @@ pub fn parse_subscription(
         Err(err) => return Err(err),
     }
 
-    if is_share_link_line(trimmed)
-        || trimmed
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .all(|l| is_share_link_line(l.trim()))
-    {
+    if is_share_link_line(trimmed) || looks_like_share_link_text(trimmed) {
         return try_share_links_text(trimmed, limits);
     }
 
@@ -172,6 +171,17 @@ pub fn parse_subscription(
         return Err(err);
     }
     Err(ParseError::InvalidSubscription)
+}
+
+fn looks_like_share_link_text(text: &str) -> bool {
+    let mut saw_link = false;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !is_share_link_line(line) {
+            return false;
+        }
+        saw_link = true;
+    }
+    saw_link
 }
 
 fn try_non_yaml_text(
@@ -602,5 +612,40 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn plain_share_links_with_colon_space_fragments_are_not_misparsed_as_yaml() {
+        let links = [
+            "trojan://pw@a.example.com:443#香港: 专线01",
+            "TROJAN://pw2@b.example.com:443#香港: 备用02",
+            "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@c.example.com:8388#节点C: 普通",
+        ]
+        .join("\n");
+        let norm = parse_subscription(links.as_bytes(), &ParseLimits::default()).unwrap();
+        assert_eq!(norm.format(), SourceFormat::ShareLinks);
+        assert_eq!(norm.imported_count(), 3, "skipped: {:?}", norm.skipped());
+        assert_eq!(norm.skipped_count(), 0);
+        let names: Vec<&str> = norm
+            .value()
+            .get("proxies")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(names, vec!["香港: 专线01", "香港: 备用02", "节点C: 普通"]);
+
+        let b64 = STANDARD.encode(links.as_bytes());
+        let norm_b64 = parse_subscription(b64.as_bytes(), &ParseLimits::default()).unwrap();
+        assert_eq!(norm_b64.imported_count(), 3);
+        assert_eq!(norm_b64.format(), SourceFormat::ShareLinks);
+
+        let non_mihomo_map = b"foo: bar\nbaz: qux\n";
+        let err = parse_subscription(non_mihomo_map, &ParseLimits::default()).unwrap_err();
+        assert!(
+            matches!(err, ParseError::InvalidStructure { .. }),
+            "{err:?}"
+        );
     }
 }

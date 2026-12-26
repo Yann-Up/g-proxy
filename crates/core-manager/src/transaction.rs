@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::atomic_write::{atomic_write_bytes, backup_path};
+use crate::atomic_write::{BackedJsonStore, BackedLoad, backup_path};
 use crate::error::{ConfigError, RuntimeError, StoreError};
 use crate::merge::{MAX_FINAL_YAML_BYTES, MAX_SEMANTIC_CANDIDATE_BYTES, sha256_hex};
 use crate::paths::{AppPaths, validate_id};
@@ -125,25 +125,31 @@ impl Default for RuntimeState {
 #[derive(Debug, Clone)]
 pub struct RuntimeStore {
     paths: AppPaths,
-    write_lock: Arc<Mutex<()>>,
+    json: BackedJsonStore<RuntimeState, RuntimeError>,
     protected: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RuntimeStore {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+    fn with_paths(paths: AppPaths) -> Self {
+        let json = BackedJsonStore::new(
+            paths.runtime_state_json(),
+            |_| true,
+            || RuntimeError::CorruptState,
+            "read runtime state.json",
+        );
         Self {
-            paths: AppPaths::new(root),
-            write_lock: Arc::new(Mutex::new(())),
+            paths,
+            json,
             protected: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_paths(AppPaths::new(root))
+    }
+
     pub fn from_paths(paths: AppPaths) -> Self {
-        Self {
-            paths,
-            write_lock: Arc::new(Mutex::new(())),
-            protected: Arc::new(Mutex::new(HashSet::new())),
-        }
+        Self::with_paths(paths)
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -151,53 +157,40 @@ impl RuntimeStore {
     }
 
     pub fn load_state(&self) -> Result<RuntimeState, RuntimeError> {
-        let main = self.paths.runtime_state_json();
-        let main_state = read_state_file(&main)?;
-        if let Some(state) = main_state {
-            return Ok(state);
+        let _guard = self.json.lock();
+        self.load_state_locked()
+    }
+
+    fn load_state_locked(&self) -> Result<RuntimeState, RuntimeError> {
+        match self.json.load_locked()? {
+            BackedLoad::Loaded(state) => Ok(state),
+            BackedLoad::BothMissing => Ok(RuntimeState::default()),
         }
-        let bak = backup_path(&main);
-        if let Some(state) = read_state_file(&bak)? {
-            let mut bytes =
-                serde_json::to_vec_pretty(&state).map_err(RuntimeError::SerializeJson)?;
-            bytes.push(b'\n');
-            atomic_write_bytes(&main, &bytes)
-                .map_err(|e| StoreError::io("restore runtime state from backup", &main, e))?;
-            return Ok(state);
-        }
-        if !main.exists() && !bak.exists() {
-            return Ok(RuntimeState::default());
-        }
-        Err(RuntimeError::CorruptState)
     }
 
     pub fn save_state(&self, state: &RuntimeState) -> Result<(), RuntimeError> {
-        let _guard = self.lock();
+        let _guard = self.json.lock();
         self.save_state_locked(state)
     }
 
     fn save_state_locked(&self, state: &RuntimeState) -> Result<(), RuntimeError> {
         let target = self.paths.runtime_state_json();
-        let mut bytes = serde_json::to_vec_pretty(state).map_err(RuntimeError::SerializeJson)?;
-        bytes.push(b'\n');
         let previous = fs::read(&target).ok();
-        let valid_previous = previous
+        let previous_valid = previous
             .as_deref()
-            .filter(|prev| serde_json::from_slice::<RuntimeState>(prev).is_ok());
-        if previous.is_some() && valid_previous.is_none() && !backup_path(&target).exists() {
+            .is_some_and(|prev| serde_json::from_slice::<RuntimeState>(prev).is_ok());
+        if previous.is_some() && !previous_valid && !backup_path(&target).exists() {
             return Err(RuntimeError::CorruptState);
         }
-        crate::atomic_write::atomic_write_bytes_with_backup(&target, &bytes, valid_previous)
-            .map_err(|e| StoreError::io("write runtime state.json", &target, e))?;
-        Ok(())
+        self.json.save_validated_backup_locked(state)
     }
 
     pub fn update_state<F>(&self, mutate: F) -> Result<RuntimeState, RuntimeError>
     where
         F: FnOnce(&mut RuntimeState) -> Result<(), RuntimeError>,
     {
-        let _guard = self.lock();
-        let mut state = self.load_state()?;
+        let _guard = self.json.lock();
+        let mut state = self.load_state_locked()?;
         mutate(&mut state)?;
         self.save_state_locked(&state)?;
         Ok(state)
@@ -501,6 +494,39 @@ impl RuntimeStore {
         self.prune_unreferenced(&state)
     }
 
+    fn remove_prune_entry(&self, path: &Path) -> Result<(), RuntimeError> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::io("prune runtime file", path, e).into()),
+        }
+    }
+
+    fn prune_orphan_tmp_in(&self, dir: &Path) -> Result<(), RuntimeError> {
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(StoreError::io("list runtime temp files", dir, e).into()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| StoreError::io("read dir entry", dir, e))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| StoreError::io("read dir entry type", entry.path(), e))?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".tmp"))
+            {
+                self.remove_prune_entry(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn prune_unreferenced(&self, state: &RuntimeState) -> Result<(), RuntimeError> {
         let mut keep = HashSet::new();
         for generation in [
@@ -539,28 +565,18 @@ impl RuntimeStore {
                     continue;
                 }
                 if validate_id(stem, "config generation").is_ok() && !keep.contains(stem) {
-                    let _ = fs::remove_file(&path);
+                    self.remove_prune_entry(&path)?;
                 }
             }
         }
+        for dir in [
+            self.paths.generations_dir(),
+            self.paths.candidates_dir(),
+            self.paths.runtime_dir(),
+        ] {
+            self.prune_orphan_tmp_in(&dir)?;
+        }
         Ok(())
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-fn read_state_file(path: &Path) -> Result<Option<RuntimeState>, RuntimeError> {
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<RuntimeState>(&bytes) {
-            Ok(state) => Ok(Some(state)),
-            Err(_) => Ok(None),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(StoreError::io("read runtime state.json", path, e).into()),
     }
 }
 
@@ -582,12 +598,25 @@ pub fn write_new_immutable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         match fs::hard_link(&tmp, path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
-            Err(_) => {
-                // Fallback for filesystems without hard links: create_new target directly.
-                let mut target = OpenOptions::new().write(true).create_new(true).open(path)?;
-                target.write_all(bytes)?;
-                target.sync_all()
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::CrossesDevices
+                ) =>
+            {
+                let fallback = (|| -> std::io::Result<()> {
+                    let mut target = OpenOptions::new().write(true).create_new(true).open(path)?;
+                    target.write_all(bytes)?;
+                    target.sync_all()
+                })();
+                if let Err(fallback_err) = &fallback
+                    && fallback_err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    let _ = fs::remove_file(path);
+                }
+                fallback
             }
+            Err(e) => Err(e),
         }
     })();
     let _ = fs::remove_file(&tmp);
@@ -761,6 +790,65 @@ mod tests {
         let after = settings_store.load().unwrap();
         assert_eq!(after.mixed_port, 17891);
         assert_eq!(after.controller_secret, secret_before);
+    }
+
+    #[test]
+    fn prune_removes_orphan_tmp_and_preserves_active_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::new(dir.path());
+        let (generation, path, hash) = store.prepare_generation_files("a: 1\n", b"a: 1\n").unwrap();
+        let mut p = sample_pending("op", &generation, None);
+        p.config_sha256 = hash;
+        store.begin_applying(p).unwrap();
+        store.commit_active(&generation).unwrap();
+
+        let gen_tmp = store
+            .paths()
+            .generations_dir()
+            .join(".orphan.yaml.deadbeef.tmp");
+        let cand_tmp = store
+            .paths()
+            .candidates_dir()
+            .join(".orphan-cand.deadbeef.tmp");
+        let state_tmp = store.paths().runtime_dir().join(".state.json.deadbeef.tmp");
+        for tmp in [&gen_tmp, &cand_tmp, &state_tmp] {
+            fs::write(tmp, b"partial").unwrap();
+        }
+
+        store.prune_now().unwrap();
+        for tmp in [&gen_tmp, &cand_tmp, &state_tmp] {
+            assert!(!tmp.exists(), "orphan tmp left behind: {tmp:?}");
+        }
+        assert!(path.exists(), "active generation must not be pruned");
+        assert_eq!(fs::read(&path).unwrap(), b"a: 1\n");
+    }
+
+    #[test]
+    fn prune_reports_removal_errors_instead_of_silently_succeeding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::new(dir.path());
+        let fake_id = uuid::Uuid::new_v4().to_string();
+        let dir_named_yaml = store
+            .paths()
+            .generations_dir()
+            .join(format!("{fake_id}.yaml"));
+        fs::create_dir_all(&dir_named_yaml).unwrap();
+
+        let err = store.prune_now().unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Store(StoreError::Io { .. })),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn immutable_create_if_absent_conflict_preserves_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("immutable.yaml");
+        write_new_immutable(&target, b"first").unwrap();
+        let err = write_new_immutable(&target, b"second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"first");
     }
 
     trait TestPref {

@@ -22,7 +22,7 @@ use crate::logs::{
 };
 use crate::merge::{generate_semantic_candidate, inject_host_runtime};
 use crate::paths::{AppPaths, canonical_or_absolute};
-use crate::ports::{MAX_PORT_ATTEMPTS_LIMIT, next_free_port, select_port_pair};
+use crate::ports::{MAX_PORT_ATTEMPTS_LIMIT, next_free_port_with_retry, select_port_pair_async};
 use crate::profile::ProfileStore;
 use crate::service::ProfileService;
 use crate::settings::{AppSettings, CoreSettingsSnapshot, SettingsStore};
@@ -338,6 +338,11 @@ enum ActorCommand {
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
     },
+    ApplyOrStart {
+        input: CandidateInput,
+        cancel: CancellationToken,
+        reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
+    },
     Restart {
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
@@ -513,6 +518,10 @@ impl CoreSupervisor {
             running: None,
             failed_cleanup: Vec::new(),
             restart_times: VecDeque::new(),
+            restart_at: None,
+            restart_attempt: 0,
+            restart_cancel: None,
+            restart_origin_gen: Uuid::nil(),
             desired_running: false,
             logs_slot: logs_slot.clone(),
             settings_slot: settings_slot.clone(),
@@ -597,6 +606,23 @@ impl CoreSupervisor {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::Apply {
+                input,
+                cancel,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| SupervisorError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| SupervisorError::ChannelClosed)?
+    }
+
+    pub async fn apply_or_start(
+        &self,
+        input: CandidateInput,
+    ) -> Result<CoreStatus, SupervisorError> {
+        let cancel = self.next_token();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::ApplyOrStart {
                 input,
                 cancel,
                 reply: reply_tx,
@@ -741,10 +767,7 @@ impl CoreSupervisor {
             settings_revision: 0,
             op_seq: 1,
         };
-        match self.status().state {
-            CoreState::Running { .. } => self.apply(input).await,
-            _ => self.start(input).await,
-        }
+        self.apply_or_start(input).await
     }
 
     pub async fn start_profile_revision(
@@ -846,6 +869,10 @@ struct SupervisorInner {
     running: Option<RunningInstance>,
     failed_cleanup: Vec<RunningInstance>,
     restart_times: VecDeque<Instant>,
+    restart_at: Option<Instant>,
+    restart_attempt: u32,
+    restart_cancel: Option<CancellationToken>,
+    restart_origin_gen: Uuid,
     desired_running: bool,
     logs_slot: Arc<Mutex<Option<LogBuffer>>>,
     settings_slot: Arc<RwLock<CoreSettingsSnapshot>>,
@@ -869,25 +896,55 @@ fn ensure_status_running_generation(
 enum LoopEvent {
     Command(Option<ActorCommand>),
     ChildExit(std::io::Result<std::process::ExitStatus>),
+    BackoffElapsed,
+    RestartCancelled,
+}
+
+async fn sleep_until_opt(at: Option<Instant>) {
+    match at {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn token_cancelled_opt(token: Option<CancellationToken>) {
+    match token {
+        Some(tok) => tok.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 async fn run_actor(mut inner: SupervisorInner) {
     loop {
         let event = {
+            let at = inner.restart_at;
+            let restart_cancel = inner.restart_cancel.clone();
             match inner.running.as_mut() {
                 Some(inst) => {
                     let cmd_rx = &mut inner.cmd_rx;
                     let child = &mut inst.child;
                     tokio::select! {
+                        biased;
                         cmd = cmd_rx.recv() => LoopEvent::Command(cmd),
                         res = child.wait() => LoopEvent::ChildExit(res),
+                        _ = sleep_until_opt(at) => LoopEvent::BackoffElapsed,
                     }
                 }
-                None => LoopEvent::Command(inner.cmd_rx.recv().await),
+                None => {
+                    tokio::select! {
+                        biased;
+                        cmd = inner.cmd_rx.recv() => LoopEvent::Command(cmd),
+                        _ = token_cancelled_opt(restart_cancel), if at.is_some() => LoopEvent::RestartCancelled,
+                        _ = sleep_until_opt(at) => LoopEvent::BackoffElapsed,
+                    }
+                }
             }
         };
         match event {
             LoopEvent::Command(None) => {
+                inner.restart_at = None;
+                inner.restart_cancel = None;
+                inner.desired_running = false;
                 let _ = inner.stop_running_internal().await;
                 break;
             }
@@ -897,9 +954,13 @@ async fn run_actor(mut inner: SupervisorInner) {
                 }
             }
             LoopEvent::ChildExit(res) => {
-                if inner.handle_unexpected_exit(res).await {
-                    break;
-                }
+                inner.handle_unexpected_exit(res).await;
+            }
+            LoopEvent::BackoffElapsed => {
+                inner.handle_backoff_elapsed().await;
+            }
+            LoopEvent::RestartCancelled => {
+                inner.handle_auto_restart_cancelled();
             }
         }
     }
@@ -947,6 +1008,13 @@ impl SupervisorInner {
             .clamp(1, MAX_PORT_ATTEMPTS_LIMIT)
     }
 
+    fn clear_restart_schedule(&mut self) {
+        self.restart_at = None;
+        self.restart_attempt = 0;
+        self.restart_cancel = None;
+        self.tokens.cancel_auto_restart();
+    }
+
     async fn handle_command(&mut self, cmd: ActorCommand) -> bool {
         match cmd {
             ActorCommand::Start {
@@ -954,6 +1022,7 @@ impl SupervisorInner {
                 cancel,
                 reply,
             } => {
+                self.clear_restart_schedule();
                 let result = if self.running.is_some() {
                     Err(SupervisorError::AlreadyRunning)
                 } else {
@@ -970,6 +1039,19 @@ impl SupervisorInner {
                 cancel,
                 reply,
             } => {
+                self.clear_restart_schedule();
+                self.desired_running = true;
+                let result = self.run_candidate(input, cancel).await;
+                let result = self.settle_lifecycle_result(result);
+                let _ = reply.send(result);
+                false
+            }
+            ActorCommand::ApplyOrStart {
+                input,
+                cancel,
+                reply,
+            } => {
+                self.clear_restart_schedule();
                 self.desired_running = true;
                 let result = self.run_candidate(input, cancel).await;
                 let result = self.settle_lifecycle_result(result);
@@ -977,6 +1059,7 @@ impl SupervisorInner {
                 false
             }
             ActorCommand::Restart { cancel, reply } => {
+                self.clear_restart_schedule();
                 self.desired_running = true;
                 let result = match self.restart_or_bootstrap(cancel).await {
                     Ok(_) => {
@@ -992,6 +1075,7 @@ impl SupervisorInner {
                 false
             }
             ActorCommand::Recover { cancel, reply } => {
+                self.clear_restart_schedule();
                 self.desired_running = true;
                 // Preserve pending recovery_error throughout manual recovery until verified success.
                 let result = self.restart_or_bootstrap(cancel).await;
@@ -1001,6 +1085,7 @@ impl SupervisorInner {
                 false
             }
             ActorCommand::Stop { reply } => {
+                self.clear_restart_schedule();
                 self.desired_running = false;
                 self.restart_times.clear();
                 let stop_res = self.stop_running_internal().await;
@@ -1012,6 +1097,7 @@ impl SupervisorInner {
                 false
             }
             ActorCommand::Shutdown { reply } => {
+                self.clear_restart_schedule();
                 self.desired_running = false;
                 self.restart_times.clear();
                 let stop_res = self.stop_running_internal().await;
@@ -1458,19 +1544,28 @@ impl SupervisorInner {
         operation_id: String,
         cancel: CancellationToken,
     ) -> Result<CoreStatus, SupervisorError> {
-        let running_mixed = self.running.as_ref().unwrap().mixed_port;
-        // Same-endpoint hot reload MUST keep the running controller endpoint (design §5.4, §6.3).
-        let ctrl_port = self.running.as_ref().unwrap().controller_port;
+        let (running_mixed, ctrl_port, client, core_gen) = self
+            .running
+            .as_ref()
+            .map(|r| {
+                (
+                    r.mixed_port,
+                    r.controller_port,
+                    r.client.clone(),
+                    r.core_generation,
+                )
+            })
+            .ok_or(SupervisorError::NotRunning)?;
         let mixed_port = if input.settings.mixed_port == running_mixed {
             running_mixed
         } else {
             let mut excluded = HashSet::new();
             excluded.insert(running_mixed);
-            next_free_port(input.settings.mixed_port.max(1024), ctrl_port, &excluded).map_err(
-                |e| SupervisorError::NoAvailablePort {
+            next_free_port_with_retry(input.settings.mixed_port.max(1024), ctrl_port, &excluded)
+                .await
+                .map_err(|e| SupervisorError::NoAvailablePort {
                     detail: e.to_string(),
-                },
-            )?
+                })?
         };
         let mut attempt_settings = input.settings.clone();
         attempt_settings.mixed_port = mixed_port;
@@ -1503,8 +1598,6 @@ impl SupervisorInner {
         };
         self.runtime_store.begin_applying(pending)?;
 
-        let client = self.running.as_ref().unwrap().client.clone();
-        let core_gen = self.running.as_ref().unwrap().core_generation;
         let before_fp = self.runtime_fingerprint(&client).await;
 
         let apply_outcome = tokio::select! {
@@ -1622,11 +1715,20 @@ impl SupervisorInner {
                 .await
             }
             outcome => {
-                let (kind, detail) = match outcome {
-                    HotApplyOutcome::Non2xxRejected(e) => (ApplyFailureKind::Non2xx, e.to_string()),
-                    HotApplyOutcome::TransportOrTimeout(s) => (ApplyFailureKind::Transport, s),
-                    HotApplyOutcome::VerifyFailed(s) => (ApplyFailureKind::Verify, s),
-                    HotApplyOutcome::Verified | HotApplyOutcome::Cancelled => unreachable!(),
+                let mapped = match outcome {
+                    HotApplyOutcome::Non2xxRejected(e) => {
+                        Some((ApplyFailureKind::Non2xx, e.to_string()))
+                    }
+                    HotApplyOutcome::TransportOrTimeout(s) => {
+                        Some((ApplyFailureKind::Transport, s))
+                    }
+                    HotApplyOutcome::VerifyFailed(s) => Some((ApplyFailureKind::Verify, s)),
+                    HotApplyOutcome::Verified | HotApplyOutcome::Cancelled => None,
+                };
+                let Some((kind, detail)) = mapped else {
+                    return Err(SupervisorError::Unhealthy {
+                        detail: "unexpected hot apply outcome".to_string(),
+                    });
                 };
                 self.finish_failed_hot_apply(
                     kind,
@@ -1898,11 +2000,13 @@ impl SupervisorInner {
                 self.restore_status_after_cancel();
                 return Err(SupervisorError::Cancelled);
             }
-            let (mixed_port, ctrl_port) = match select_port_pair(
+            let (mixed_port, ctrl_port) = match select_port_pair_async(
                 input.settings.mixed_port,
                 input.settings.controller_port,
-                &failed_ports,
-            ) {
+                failed_ports.clone(),
+            )
+            .await
+            {
                 Ok(pair) => pair,
                 Err(e) => {
                     let msg = format!("port selection failed: {e}");
@@ -2195,6 +2299,14 @@ impl SupervisorInner {
         &mut self,
         cancel: CancellationToken,
     ) -> Result<CoreStatus, SupervisorError> {
+        self.restart_committed_active_policy(cancel, true).await
+    }
+
+    async fn restart_committed_active_policy(
+        &mut self,
+        cancel: CancellationToken,
+        mark_failure: bool,
+    ) -> Result<CoreStatus, SupervisorError> {
         if let Err(e) = self.stop_running_internal().await {
             self.desired_running = false;
             self.update_status(|s| {
@@ -2242,7 +2354,9 @@ impl SupervisorInner {
                 return Err(self.cancel_restart_cleanup(&mut pending_op));
             }
             let (mixed_port, ctrl_port) =
-                match select_port_pair(requested_mixed, requested_ctrl, &failed_ports) {
+                match select_port_pair_async(requested_mixed, requested_ctrl, failed_ports.clone())
+                    .await
+                {
                     Ok(pair) => pair,
                     Err(e) => {
                         last_detail = format!("port selection failed: {e}");
@@ -2408,10 +2522,12 @@ impl SupervisorInner {
                 }
             }
         }
-        let _ = self
-            .runtime_store
-            .set_recovery_error(&last_gen_for_recovery, &last_detail);
-        self.mark_crashed(last_core_gen, &last_detail);
+        if mark_failure {
+            let _ = self
+                .runtime_store
+                .set_recovery_error(&last_gen_for_recovery, &last_detail);
+            self.mark_crashed(last_core_gen, &last_detail);
+        }
         Err(SupervisorError::StartupFailed {
             attempts: max_attempts,
             detail: last_detail,
@@ -2463,19 +2579,7 @@ impl SupervisorInner {
         let job = JobObject::create_kill_on_close()
             .map_err(|e| AttemptError::fatal(SupervisorError::job("create_kill_on_close", e)))?;
 
-        if let Some(bundle_dir) = self.options.core_path.parent() {
-            for geo_file in ["geoip.metadb", "geosite.dat", "country.mmdb"] {
-                let src = bundle_dir.join(geo_file);
-                let dst = core_data_dir.join(geo_file);
-                if !dst.exists() && src.is_file() {
-                    let tmp = core_data_dir.join(format!(".{geo_file}.tmp"));
-                    if std::fs::copy(&src, &tmp).is_ok() {
-                        let _ = std::fs::rename(&tmp, &dst);
-                    }
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-        }
+        copy_geo_bundle_files(self.options.core_path.clone(), core_data_dir.clone()).await;
 
         let client = LocalTransport::new(ctrl_port, self.local_secret.clone())
             .map_err(|e| AttemptError::fatal(SupervisorError::Api(e)))?
@@ -2521,8 +2625,14 @@ impl SupervisorInner {
         let pid = child.id().unwrap_or(0);
         note_spawn_attempt(&self.options);
 
-        let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            let _ = child.start_kill();
+            let _ = timeout(self.options.stop_timeout, child.wait()).await;
+            return Err(AttemptError::fatal(SupervisorError::StartupFailed {
+                attempts: 1,
+                detail: "mihomo stdio pipes were not piped after spawn".to_string(),
+            }));
+        };
         let log_tasks = spawn_log_drain(
             stdout,
             stderr,
@@ -2948,6 +3058,9 @@ impl SupervisorInner {
     fn mark_crashed(&mut self, core_gen: Uuid, detail: &str) {
         let clean = redact_for_error(detail, &self.local_secret);
         let core_str = core_gen.to_string();
+        self.restart_at = None;
+        self.restart_attempt = 0;
+        self.restart_cancel = None;
         self.desired_running = false;
         self.update_status(|s| {
             s.state = CoreState::Crashed {
@@ -2963,9 +3076,9 @@ impl SupervisorInner {
     async fn handle_unexpected_exit(
         &mut self,
         exit_res: std::io::Result<std::process::ExitStatus>,
-    ) -> bool {
+    ) {
         let Some(mut inst) = self.running.take() else {
-            return false;
+            return;
         };
         let old_gen = inst.core_generation;
         let old_str = old_gen.to_string();
@@ -2982,151 +3095,142 @@ impl SupervisorInner {
             s.version = None;
         });
 
+        self.restart_at = None;
+        self.restart_cancel = None;
         if !self.desired_running || !self.options.auto_restart {
             self.desired_running = false;
             let detail = format!("core exited (code {code:?}): {log_tail}");
             self.mark_crashed(old_gen, &detail);
-            return false;
+            return;
         }
 
-        let cancel = self.tokens.register_auto_restart();
-        let mut attempt: u32 = 1;
-        loop {
-            if cancel.is_cancelled() || !self.desired_running {
-                self.restore_status_after_cancel();
-                return false;
-            }
-            let now = Instant::now();
-            self.restart_times
-                .retain(|t| now.saturating_duration_since(*t) < MAX_RESTART_WINDOW);
-            if self.restart_times.len() >= self.options.max_restarts_per_minute {
-                let msg = format!(
-                    "restart circuit breaker tripped after {} restarts in 60s; last exit: {}",
-                    self.restart_times.len(),
-                    log_tail.chars().take(300).collect::<String>()
-                );
-                self.mark_crashed(old_gen, &msg);
-                return false;
-            }
-            self.restart_times.push_back(now);
+        self.restart_origin_gen = old_gen;
+        self.restart_attempt = 0;
+        self.schedule_crash_backoff(old_gen, &log_tail);
+    }
 
-            self.update_status(|s| {
-                s.state = CoreState::Restarting {
-                    core_generation: old_str.clone(),
-                    attempt,
-                };
-                s.desired_running = true;
-            });
-            self.emit(old_gen, CoreRuntimeEventKind::Restarting { attempt });
+    fn schedule_crash_backoff(&mut self, origin_gen: Uuid, log_tail: &str) {
+        let now = Instant::now();
+        self.restart_times
+            .retain(|t| now.saturating_duration_since(*t) < MAX_RESTART_WINDOW);
+        if self.restart_times.len() >= self.options.max_restarts_per_minute {
+            let msg = format!(
+                "restart circuit breaker tripped after {} restarts in 60s; last exit: {}",
+                self.restart_times.len(),
+                log_tail.chars().take(300).collect::<String>()
+            );
+            self.mark_crashed(origin_gen, &msg);
+            return;
+        }
+        self.restart_times.push_back(now);
 
-            let backoffs = &self.options.restart_backoffs;
-            let delay = if backoffs.is_empty() {
-                Duration::from_secs(1)
-            } else {
-                backoffs[(attempt as usize - 1).min(backoffs.len() - 1)]
+        let backoffs = &self.options.restart_backoffs;
+        let delay = if backoffs.is_empty() {
+            Duration::from_secs(1)
+        } else {
+            backoffs[(self.restart_attempt as usize).min(backoffs.len() - 1)]
+        };
+        self.restart_attempt = self.restart_attempt.saturating_add(1);
+        let attempt = self.restart_attempt;
+        let origin_str = origin_gen.to_string();
+
+        self.update_status(|s| {
+            s.state = CoreState::Restarting {
+                core_generation: origin_str,
+                attempt,
             };
-            let deadline = Instant::now() + delay;
-            let mut interrupted_cmd: Option<ActorCommand> = None;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        self.restore_status_after_cancel();
-                        return false;
-                    }
-                    _ = sleep(remaining) => break,
-                    cmd = self.cmd_rx.recv() => {
-                        match cmd {
-                            Some(ActorCommand::Stop { reply }) => {
-                                self.desired_running = false;
-                                self.restart_times.clear();
-                                let _ = reply.send(Ok(self.apply_explicit_stop_status()));
-                                return false;
-                            }
-                            Some(ActorCommand::Shutdown { reply }) => {
-                                self.desired_running = false;
-                                let stop_res = self.stop_running_internal().await;
-                                let status = self.update_status(|s| {
-                                    if stop_res.is_ok() {
-                                        s.state = CoreState::Stopped;
-                                    }
-                                    s.desired_running = false;
-                                    s.pid = None;
-                                });
-                                let _ = reply.send(Ok(status));
-                                return true;
-                            }
-                            Some(ActorCommand::SwitchNode { reply, .. }) => {
-                                let _ = reply.send(Err(SupervisorError::NotRunning));
-                                continue;
-                            }
-                            Some(ActorCommand::DelayTest { reply, .. }) => {
-                                let _ = reply.send(Err(SupervisorError::NotRunning));
-                                continue;
-                            }
-                            Some(ActorCommand::GroupDelayTest { reply, .. }) => {
-                                let _ = reply.send(Err(SupervisorError::NotRunning));
-                                continue;
-                            }
-                            Some(other) => {
-                                interrupted_cmd = Some(other);
-                                break;
-                            }
-                            None => {
-                                self.desired_running = false;
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
+            s.desired_running = true;
+        });
+        self.emit(origin_gen, CoreRuntimeEventKind::Restarting { attempt });
 
-            if let Some(cmd) = interrupted_cmd {
-                // A user lifecycle command supersedes auto-restart of the exited generation.
-                let shutdown = self.handle_command(cmd).await;
-                return shutdown;
-            }
+        let cancel = self.tokens.register_auto_restart();
+        self.restart_cancel = Some(cancel);
+        self.restart_at = Some(Instant::now() + delay);
+    }
 
-            if cancel.is_cancelled() || !self.desired_running {
+    fn handle_auto_restart_cancelled(&mut self) {
+        if self.restart_at.is_none() {
+            return;
+        }
+        self.restart_at = None;
+        self.restart_attempt = 0;
+        self.restart_cancel = None;
+        self.desired_running = false;
+        self.restore_status_after_cancel();
+    }
+
+    async fn handle_backoff_elapsed(&mut self) {
+        self.restart_at = None;
+        let Some(token) = self.restart_cancel.take() else {
+            return;
+        };
+        if token.is_cancelled() || !self.desired_running {
+            self.restart_attempt = 0;
+            self.desired_running = false;
+            self.restore_status_after_cancel();
+            return;
+        }
+
+        let origin_gen = self.restart_origin_gen;
+        match self
+            .restart_committed_active_policy(token.clone(), false)
+            .await
+        {
+            Ok(_) => {
+                self.restart_attempt = 0;
+            }
+            Err(SupervisorError::Cancelled) => {
+                self.restart_attempt = 0;
+                self.desired_running = false;
                 self.restore_status_after_cancel();
-                return false;
             }
-
-            match self.restart_committed_active(cancel.clone()).await {
-                Ok(_) => return false,
-                Err(SupervisorError::Cancelled) => {
+            Err(err) => {
+                if token.is_cancelled() || !self.desired_running {
+                    self.restart_attempt = 0;
+                    self.desired_running = false;
                     self.restore_status_after_cancel();
-                    return false;
+                    return;
                 }
-                Err(err) => {
-                    if cancel.is_cancelled()
-                        || !self.desired_running
-                        || matches!(self.read_status().state, CoreState::Crashed { .. })
-                    {
-                        // mark_crashed inside restart_committed_active (or explicit cancellation)
-                        // must never be followed by further automatic restart rounds.
-                        return false;
-                    }
-                    if let Ok(state) = self.runtime_store.load_state()
-                        && (state.active_config_generation.is_none()
-                            || state
-                                .pending
-                                .as_ref()
-                                .is_some_and(|p| p.recovery_error.is_some()))
-                    {
-                        self.mark_crashed(old_gen, &err.to_string());
-                        return false;
-                    }
-                    attempt = attempt.saturating_add(1);
-                    continue;
+                if matches!(self.read_status().state, CoreState::Crashed { .. }) {
+                    self.restart_at = None;
+                    self.restart_cancel = None;
+                    return;
+                }
+                let max_backoff_attempts =
+                    u32::try_from(self.options.restart_backoffs.len().max(1)).unwrap_or(u32::MAX);
+                if self.restart_attempt < max_backoff_attempts {
+                    let tail = err.to_string();
+                    self.schedule_crash_backoff(origin_gen, &tail);
+                } else {
+                    let _ = self
+                        .runtime_store
+                        .ensure_pending_recovery_error(&err.to_string());
+                    self.mark_crashed(origin_gen, &err.to_string());
                 }
             }
         }
     }
+}
+
+async fn copy_geo_bundle_files(core_path: PathBuf, core_data_dir: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(bundle_dir) = core_path.parent() else {
+            return;
+        };
+        for geo_file in ["geoip.metadb", "geosite.dat", "country.mmdb"] {
+            let src = bundle_dir.join(geo_file);
+            let dst = core_data_dir.join(geo_file);
+            if !dst.exists() && src.is_file() {
+                let tmp =
+                    core_data_dir.join(format!(".{geo_file}.{}.tmp", Uuid::new_v4().simple()));
+                if std::fs::copy(&src, &tmp).is_ok() {
+                    let _ = std::fs::rename(&tmp, &dst);
+                }
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    })
+    .await;
 }
 
 fn final_bytes_with_ports(
@@ -3244,5 +3348,271 @@ mod token_order_tests {
         );
         tokens.cancel_inflight();
         assert!(user.is_cancelled());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod reliability_tests {
+    use super::*;
+    use crate::download::{DownloadOptions, SubscriptionDownloader};
+    use crate::paths::AppPaths;
+    use crate::profile::ProfileStore;
+    use crate::service::ProfileService;
+    use crate::settings::AppSettings;
+    use crate::subscription::ParseLimits;
+    use crate::transaction::RuntimeStore;
+    use std::sync::OnceLock;
+
+    fn fake_core_binary() -> PathBuf {
+        let exe_name = format!("fake-mihomo{}", std::env::consts::EXE_SUFFIX);
+        let find_in_ancestors = || {
+            std::env::current_exe().ok().and_then(|exe| {
+                exe.ancestors()
+                    .map(|dir| dir.join(&exe_name))
+                    .find(|candidate| candidate.is_file())
+            })
+        };
+        if let Some(pb) = find_in_ancestors() {
+            return pb;
+        }
+        if let Some(p) = option_env!("CARGO_BIN_EXE_fake-mihomo") {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return pb;
+            }
+        }
+        static BUILD: OnceLock<()> = OnceLock::new();
+        BUILD.get_or_init(|| {
+            let _ = std::process::Command::new(env!("CARGO"))
+                .args(["build", "--bin", "fake-mihomo", "--locked", "--quiet"])
+                .status();
+        });
+        find_in_ancestors().unwrap_or_else(|| PathBuf::from(&exe_name))
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr().map(|a| a.port()))
+            .unwrap_or(17890)
+    }
+
+    fn settings_free() -> AppSettings {
+        let mixed = free_port();
+        let ctrl = loop {
+            let c = free_port();
+            if c != mixed && c >= 1024 && mixed >= 1024 {
+                break c;
+            }
+        };
+        AppSettings {
+            mixed_port: mixed,
+            controller_port: ctrl,
+            ..AppSettings::default()
+        }
+    }
+
+    fn base_yaml() -> String {
+        "mode: rule\nallow-lan: false\nproxies:\n  - {name: A, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [A]}\nrules:\n  - MATCH,Proxy\n".to_string()
+    }
+
+    fn candidate(s: &AppSettings) -> CandidateInput {
+        CandidateInput {
+            source_yaml: Some(base_yaml()),
+            merge_yaml: None,
+            settings: s.core_settings_snapshot(),
+            profile_id: None,
+            source_revision: None,
+            settings_revision: 0,
+            op_seq: 1,
+        }
+    }
+
+    fn make_options(bin: &Path, s: &AppSettings) -> SupervisorOptions {
+        SupervisorOptions::new(bin, s.clone()).with_timeouts(
+            Duration::from_secs(4),
+            Duration::from_millis(50),
+            Duration::from_secs(4),
+        )
+    }
+
+    fn behavior_path(paths: &AppPaths) -> PathBuf {
+        paths.core_data_dir().join("fake-behavior.json")
+    }
+
+    fn write_behavior(paths: &AppPaths, json: &str) {
+        std::fs::create_dir_all(paths.core_data_dir()).unwrap();
+        std::fs::write(behavior_path(paths), json).unwrap();
+    }
+
+    fn spawn_log_count(paths: &AppPaths) -> usize {
+        std::fs::read_to_string(paths.core_data_dir().join("fake-spawns.log"))
+            .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    fn terminate_pid(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        // SAFETY: OpenProcess returns an owned handle or null (checked); TerminateProcess and CloseHandle
+        // use that handle only within this scope and close it exactly once on non-null paths.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+
+    async fn wait_until<F: FnMut() -> bool>(dur: Duration, mut cond: F) -> bool {
+        let deadline = Instant::now() + dur;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        cond()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_restart_reaches_later_backoff_rounds_instead_of_first_exit_crash() {
+        let bin = fake_core_binary();
+        assert!(bin.exists(), "fake binary missing: {bin:?}");
+        let home = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(home.path());
+        let s = settings_free();
+        let mut opts = make_options(&bin, &s).with_auto_restart(true);
+        opts.max_port_attempts = 1;
+        opts.restart_backoffs = vec![
+            Duration::from_millis(80),
+            Duration::from_millis(400),
+            Duration::from_millis(400),
+        ];
+        opts.max_restarts_per_minute = 20;
+        let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+        let st0 = sup.start(candidate(&s)).await.unwrap();
+        let pid0 = st0.pid.unwrap();
+        let gen0 = st0.last_core_generation.clone().unwrap();
+        let spawns_before = spawn_log_count(&paths);
+
+        write_behavior(&paths, r#"{"mode":"normal","fail_start":true}"#);
+        terminate_pid(pid0);
+
+        let saw_round_2 = wait_until(Duration::from_secs(8), || {
+            matches!(
+                sup.status().state,
+                CoreState::Restarting { attempt, .. } if attempt >= 2
+            )
+        })
+        .await;
+        assert!(
+            saw_round_2,
+            "first failed restart must not mark Crashed before retry round 2: {:?}",
+            sup.status()
+        );
+
+        write_behavior(&paths, r#"{"mode":"normal","fail_start":false}"#);
+        let recovered = wait_until(Duration::from_secs(12), || {
+            let st = sup.status();
+            matches!(st.state, CoreState::Running { .. })
+                && st.pid.is_some()
+                && st.pid != Some(pid0)
+                && st.last_core_generation.as_deref() != Some(gen0.as_str())
+        })
+        .await;
+        assert!(
+            recovered,
+            "expected recovery in retry round 2+: {:?}",
+            sup.status()
+        );
+        assert!(spawn_log_count(&paths) >= spawns_before + 2);
+        sup.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_profile_revision_uses_atomic_apply_or_start_from_stopped_and_running() {
+        let bin = fake_core_binary();
+        let home = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(home.path());
+        let s = settings_free();
+        let opts = make_options(&bin, &s).with_auto_restart(false);
+        let sup = CoreSupervisor::new(paths.clone(), opts).unwrap();
+
+        let store = ProfileStore::new(paths.root());
+        let norm = crate::subscription::parse_subscription(
+            b"proxies:\n  - {name: N1, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [N1]}\nrules:\n  - MATCH,Proxy\n",
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let stored = store
+            .save_source_revision(
+                "11111111-2222-3333-4444-555555555555",
+                "P",
+                crate::profile::ProfileKind::Local,
+                None,
+                &norm,
+                &crate::metadata::SubscriptionMetadata::default(),
+            )
+            .unwrap();
+        let downloader = SubscriptionDownloader::new(DownloadOptions::default())
+            .expect("downloader options default");
+        let service = ProfileService::new(store.clone(), downloader);
+
+        let st1 = sup
+            .apply_profile_revision(&service, &stored.profile_id, &stored.source_revision)
+            .await
+            .unwrap();
+        assert!(matches!(st1.state, CoreState::Running { .. }));
+        let pid1 = st1.pid;
+
+        let st2 = sup
+            .apply_profile_revision(&service, &stored.profile_id, &stored.source_revision)
+            .await
+            .unwrap();
+        assert!(matches!(st2.state, CoreState::Running { .. }));
+        assert_eq!(st2.pid, pid1, "same port apply keeps running process");
+
+        let stored_profiles = store.load_profiles().unwrap();
+        assert_eq!(
+            stored_profiles.active_profile_id.as_deref(),
+            Some(stored.profile_id.as_str())
+        );
+        let rt = RuntimeStore::from_paths(paths.clone())
+            .load_state()
+            .unwrap();
+        assert!(rt.active_config_generation.is_some());
+        assert!(rt.pending.is_none());
+        sup.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn geo_bundle_copy_uses_unique_tmp_names_and_cleans_residue() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle_dir = home.path().join("bundle");
+        let core_data_dir = home.path().join("core");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::create_dir_all(&core_data_dir).unwrap();
+        let core_path = bundle_dir.join("mihomo.exe");
+        std::fs::write(&core_path, b"bin").unwrap();
+        std::fs::write(bundle_dir.join("geoip.metadb"), b"geo-bytes").unwrap();
+
+        tokio::join!(
+            copy_geo_bundle_files(core_path.clone(), core_data_dir.clone()),
+            copy_geo_bundle_files(core_path, core_data_dir.clone())
+        );
+        assert_eq!(
+            std::fs::read(core_data_dir.join("geoip.metadb")).unwrap(),
+            b"geo-bytes"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&core_data_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "geo tmp residue: {leftovers:?}");
     }
 }

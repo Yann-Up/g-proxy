@@ -1,14 +1,13 @@
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::atomic_write::{atomic_write_bytes, backup_path};
+use crate::atomic_write::{BackedJsonStore, BackedLoad, atomic_write_bytes};
 use crate::error::StoreError;
 use crate::link_parse::SkippedEntry;
 use crate::metadata::{SubscriptionMetadata, UserInfo};
@@ -118,32 +117,29 @@ impl StoredSourceRevision {
     }
 }
 
-#[derive(Debug)]
-enum FileReadState {
-    Missing,
-    Valid(ProfilesFile),
-    Corrupt,
-}
-
 #[derive(Debug, Clone)]
 pub struct ProfileStore {
     paths: AppPaths,
-    write_lock: Arc<Mutex<()>>,
+    json: BackedJsonStore<ProfilesFile>,
 }
 
 impl ProfileStore {
+    fn with_paths(paths: AppPaths) -> Self {
+        let json = BackedJsonStore::new(
+            paths.profiles_json(),
+            |_| true,
+            || StoreError::CorruptProfiles,
+            "read profiles metadata",
+        );
+        Self { paths, json }
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            paths: AppPaths::new(root),
-            write_lock: Arc::new(Mutex::new(())),
-        }
+        Self::with_paths(AppPaths::new(root))
     }
 
     pub fn from_env() -> Result<Self, StoreError> {
-        Ok(Self {
-            paths: AppPaths::from_env()?,
-            write_lock: Arc::new(Mutex::new(())),
-        })
+        Ok(Self::with_paths(AppPaths::from_env()?))
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -151,25 +147,14 @@ impl ProfileStore {
     }
 
     pub fn load_profiles(&self) -> Result<ProfilesFile, StoreError> {
-        let main_path = self.paths.profiles_json();
-        let main_state = read_profiles_state(&main_path)?;
-        if let FileReadState::Valid(file) = main_state {
-            return Ok(file);
-        }
+        let _guard = self.json.lock();
+        self.load_profiles_locked()
+    }
 
-        let bak_path = backup_path(&main_path);
-        let bak_state = read_profiles_state(&bak_path)?;
-        if let FileReadState::Valid(file) = bak_state {
-            if let Ok(mut bytes) = serde_json::to_vec_pretty(&file) {
-                bytes.push(b'\n');
-                let _ = atomic_write_bytes(&main_path, &bytes);
-            }
-            return Ok(file);
-        }
-
-        match (main_state, bak_state) {
-            (FileReadState::Missing, FileReadState::Missing) => Ok(ProfilesFile::default()),
-            _ => Err(StoreError::CorruptProfiles),
+    fn load_profiles_locked(&self) -> Result<ProfilesFile, StoreError> {
+        match self.json.load_locked()? {
+            BackedLoad::Loaded(file) => Ok(file),
+            BackedLoad::BothMissing => Ok(ProfilesFile::default()),
         }
     }
 
@@ -474,39 +459,12 @@ impl ProfileStore {
     where
         F: FnOnce(&mut ProfilesFile) -> Result<T, StoreError>,
     {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut current = self.load_profiles()?;
+        let _guard = self.json.lock();
+        let mut current = self.load_profiles_locked()?;
         let before = current.clone();
         let result = mutate(&mut current)?;
-
-        let mut bak_bytes =
-            serde_json::to_vec_pretty(&before).map_err(StoreError::SerializeJson)?;
-        bak_bytes.push(b'\n');
-        let mut new_bytes =
-            serde_json::to_vec_pretty(&current).map_err(StoreError::SerializeJson)?;
-        new_bytes.push(b'\n');
-
-        let target = self.paths.profiles_json();
-        let bak = backup_path(&target);
-        atomic_write_bytes(&bak, &bak_bytes)
-            .map_err(|e| StoreError::io("write profiles backup", &bak, e))?;
-        atomic_write_bytes(&target, &new_bytes)
-            .map_err(|e| StoreError::io("write profiles.json", &target, e))?;
+        self.json.save_before_backup_locked(&current, &before)?;
         Ok(result)
-    }
-}
-
-fn read_profiles_state(path: &Path) -> Result<FileReadState, StoreError> {
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<ProfilesFile>(&bytes) {
-            Ok(file) => Ok(FileReadState::Valid(file)),
-            Err(_) => Ok(FileReadState::Corrupt),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(FileReadState::Missing),
-        Err(err) => Err(StoreError::io("read profiles metadata", path, err)),
     }
 }
 
@@ -528,7 +486,9 @@ pub fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic_write::backup_path;
     use crate::subscription::{ParseLimits, parse_subscription};
+    use std::path::Path;
 
     fn sample_norm() -> NormalizedSubscription {
         parse_subscription(

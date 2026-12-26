@@ -45,8 +45,8 @@ const MAX_UNMATCHED_EVENTS: usize = 64;
 const RECONCILE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
-const GROUP_DELAY_IPC_MARGIN: Duration = Duration::from_secs(15);
-const MAX_IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const GROUP_DELAY_IPC_MARGIN: Duration = Duration::from_secs(15);
+pub(crate) const MAX_IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_LOG_PAYLOAD_CHARS: usize = 16 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 256;
 const MAX_RULES: usize = 65_536;
@@ -2014,11 +2014,11 @@ fn method_denied_config_error() -> ApiError {
     })
 }
 
-fn delay_ipc_timeout(timeout_ms: u32, base_timeout: Duration) -> Duration {
-    let computed = Duration::from_millis(u64::from(timeout_ms))
+pub(crate) fn delay_ipc_timeout(timeout_ms: u32, base_timeout: Duration) -> Duration {
+    Duration::from_millis(u64::from(timeout_ms))
         .saturating_add(GROUP_DELAY_IPC_MARGIN)
-        .min(MAX_IPC_REQUEST_TIMEOUT);
-    computed.max(base_timeout)
+        .max(base_timeout)
+        .min(MAX_IPC_REQUEST_TIMEOUT)
 }
 
 fn to_ipc_log_level(level: LogLevel) -> service_ipc::LogLevel {

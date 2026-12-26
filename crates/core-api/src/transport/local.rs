@@ -26,7 +26,6 @@ const MAX_CONNECTIONS: usize = 16_384;
 const MAX_RULES: usize = 65_536;
 const MAX_PROXY_PROVIDERS: usize = 4_096;
 const MAX_PROVIDER_PROXIES: usize = 65_536;
-const GROUP_DELAY_HTTP_MARGIN: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct LocalTransport {
@@ -345,7 +344,7 @@ impl LocalTransport {
 }
 
 fn delay_http_timeout(timeout_ms: u32, base_timeout: Duration) -> Duration {
-    base_timeout.max(Duration::from_millis(u64::from(timeout_ms)) + GROUP_DELAY_HTTP_MARGIN)
+    super::service::delay_ipc_timeout(timeout_ms, base_timeout)
 }
 
 fn parse_error_message(body: &[u8], secret: &str) -> Option<String> {
@@ -487,5 +486,31 @@ impl Transport for LocalTransport {
         name: &str,
     ) -> impl Future<Output = Result<(), ApiError>> + Send {
         LocalTransport::proxy_provider_healthcheck(self, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::service::{MAX_IPC_REQUEST_TIMEOUT, delay_ipc_timeout};
+
+    #[test]
+    fn local_and_service_delay_timeouts_share_cap_and_constants() {
+        assert_eq!(
+            delay_http_timeout(5000, Duration::from_secs(10)),
+            delay_ipc_timeout(5000, Duration::from_secs(10))
+        );
+        assert_eq!(
+            delay_http_timeout(u32::MAX, Duration::from_secs(10)),
+            MAX_IPC_REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            delay_http_timeout(u32::MAX, Duration::from_secs(600)),
+            MAX_IPC_REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            delay_http_timeout(5000, Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
     }
 }

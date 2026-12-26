@@ -42,11 +42,22 @@ impl ShareLinkBatch {
     }
 }
 
-pub fn share_links_to_config(proxies: Vec<Value>) -> Value {
-    let mut group_targets: Vec<Value> = proxies
+const RESERVED_BUILTIN_NAMES: [&str; 4] = ["DIRECT", "REJECT", "GLOBAL", "Proxy"];
+
+fn initial_used_names() -> HashSet<String> {
+    RESERVED_BUILTIN_NAMES
         .iter()
-        .filter_map(|p| p.get("name").cloned())
-        .collect();
+        .map(|s| s.to_string())
+        .collect()
+}
+
+pub fn share_links_to_config(proxies: Vec<Value>) -> Value {
+    let mut group_targets: Vec<Value> = Vec::new();
+    for name in proxies.iter().filter_map(|p| p.get("name").cloned()) {
+        if name.as_str() != Some("DIRECT") && !group_targets.contains(&name) {
+            group_targets.push(name);
+        }
+    }
     group_targets.push(Value::String("DIRECT".to_string()));
 
     let mut group = Mapping::new();
@@ -127,7 +138,7 @@ pub fn preview_share_links(text: &str) -> ShareLinkPreview {
     };
 
     let mut preview = ShareLinkPreview::default();
-    let mut used_names = HashSet::new();
+    let mut used_names = initial_used_names();
     for (idx, raw_line) in bounded_text.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
@@ -182,7 +193,7 @@ fn preview_display_name(raw: Option<&str>, fallback: String) -> String {
 pub fn parse_share_links(text: &str) -> ShareLinkBatch {
     let mut proxies = Vec::new();
     let mut skipped = Vec::new();
-    let mut used_names = HashSet::new();
+    let mut used_names = initial_used_names();
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -217,13 +228,18 @@ fn dedup_name(base: &str, used: &mut HashSet<String>) -> String {
     if used.insert(base.to_string()) {
         return base.to_string();
     }
-    for suffix in 2u32.. {
+    for suffix in 2u32..=100_000 {
         let candidate = format!("{base} {suffix}");
         if used.insert(candidate.clone()) {
             return candidate;
         }
     }
-    unreachable!()
+    loop {
+        let candidate = format!("{base} {}", uuid::Uuid::new_v4().simple());
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
 }
 
 fn parse_single_link(line: &str) -> Result<Mapping, String> {
@@ -319,8 +335,11 @@ fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16), String
         let close = hp
             .find(']')
             .ok_or_else(|| "unterminated IPv6 bracket in server address".to_string())?;
-        let host = clean_server_host(&hp[..=close])?;
-        let rest = hp[close + 1..].trim();
+        let host_slice = hp
+            .get(..=close)
+            .ok_or_else(|| "invalid IPv6 host slice".to_string())?;
+        let host = clean_server_host(host_slice)?;
+        let rest = hp.get(close + 1..).unwrap_or("").trim();
         let port = if rest.is_empty() {
             default_port
         } else if let Some(port_str) = rest.strip_prefix(':') {
@@ -333,7 +352,9 @@ fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16), String
     match hp.matches(':').count() {
         0 => Ok((clean_server_host(hp)?, default_port)),
         1 => {
-            let (host, port_str) = hp.split_once(':').unwrap();
+            let (host, port_str) = hp
+                .split_once(':')
+                .ok_or_else(|| "invalid server host:port".to_string())?;
             Ok((clean_server_host(host)?, parse_port(port_str)?))
         }
         _ => Err("IPv6 server addresses must use brackets".to_string()),
@@ -382,17 +403,37 @@ fn duplicate_param_reason(key: &str) -> String {
 
 fn split_after_authority_query(s: &str) -> (&str, Option<&str>) {
     let start = s.rfind('@').map(|at| at + 1).unwrap_or(0);
-    match s[start..].find('?') {
+    let tail = s.get(start..).unwrap_or("");
+    match tail.find('?') {
         Some(rel) => {
             let pos = start + rel;
-            (&s[..pos], Some(&s[pos + 1..]))
+            (s.get(..pos).unwrap_or(s), s.get(pos + 1..))
         }
         None => (s, None),
     }
 }
 
+fn strip_scheme_prefix<'a>(line: &'a str, expected: &str) -> Option<&'a str> {
+    let (scheme, rest) = line.split_once("://")?;
+    if scheme.eq_ignore_ascii_case(expected) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn raw_authority_userinfo(line: &str) -> Option<&str> {
+    let (_, after_scheme) = line.split_once("://")?;
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = after_scheme.get(..authority_end)?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    Some(userinfo)
+}
+
 fn parse_ss(line: &str) -> Result<Mapping, String> {
-    let rest = &line[5..];
+    let rest = strip_scheme_prefix(line, "ss").ok_or_else(|| "ss scheme required".to_string())?;
     let (before_frag, frag) = match rest.split_once('#') {
         Some((a, b)) => (a, Some(b)),
         None => (rest, None),
@@ -400,26 +441,25 @@ fn parse_ss(line: &str) -> Result<Mapping, String> {
     let (main_part, query) = split_after_authority_query(before_frag);
     check_ss_query(query)?;
 
-    let (method, password, server, port) = if let Some(at) = main_part.rfind('@') {
-        let userinfo_part = &main_part[..at];
-        let server_part = &main_part[at + 1..];
-        let (method, password) = parse_ss_userinfo(userinfo_part)?;
-        let (server, port) = parse_host_port(server_part, 8388)?;
-        (method, password, server, port)
-    } else {
-        let decoded_bytes = decode_base64_flexible(main_part)
-            .ok_or_else(|| "ss legacy payload is not valid base64".to_string())?;
-        let decoded = String::from_utf8(decoded_bytes)
-            .map_err(|_| "ss legacy payload is not valid UTF-8".to_string())?;
-        let (decoded_main, decoded_query) = split_after_authority_query(&decoded);
-        check_ss_query(decoded_query)?;
-        let (userinfo, server_part) = decoded_main
-            .rsplit_once('@')
-            .ok_or_else(|| "ss legacy payload is missing '@'".to_string())?;
-        let (method, password) = parse_method_password(userinfo, false)?;
-        let (server, port) = parse_host_port(server_part, 8388)?;
-        (method, password, server, port)
-    };
+    let (method, password, server, port) =
+        if let Some((userinfo_part, server_part)) = main_part.rsplit_once('@') {
+            let (method, password) = parse_ss_userinfo(userinfo_part)?;
+            let (server, port) = parse_host_port(server_part, 8388)?;
+            (method, password, server, port)
+        } else {
+            let decoded_bytes = decode_base64_flexible(main_part)
+                .ok_or_else(|| "ss legacy payload is not valid base64".to_string())?;
+            let decoded = String::from_utf8(decoded_bytes)
+                .map_err(|_| "ss legacy payload is not valid UTF-8".to_string())?;
+            let (decoded_main, decoded_query) = split_after_authority_query(&decoded);
+            check_ss_query(decoded_query)?;
+            let (userinfo, server_part) = decoded_main
+                .rsplit_once('@')
+                .ok_or_else(|| "ss legacy payload is missing '@'".to_string())?;
+            let (method, password) = parse_method_password(userinfo, false)?;
+            let (server, port) = parse_host_port(server_part, 8388)?;
+            (method, password, server, port)
+        };
 
     let fallback = format!("{server}:{port}");
     let mut map = Mapping::new();
@@ -560,11 +600,11 @@ fn build_ws_opts(path: Option<&str>, host: Option<&str>) -> Mapping {
 
 fn parse_trojan(line: &str) -> Result<Mapping, String> {
     let url = Url::parse(line).map_err(|_| "invalid trojan share URL".to_string())?;
-    let raw_password = if !url.username().is_empty() {
-        url.username()
-    } else {
-        url.password().unwrap_or("")
-    };
+    if !url.scheme().eq_ignore_ascii_case("trojan") {
+        return Err("invalid trojan share URL scheme".to_string());
+    }
+    let raw_password =
+        raw_authority_userinfo(line).ok_or("trojan share link is missing a password")?;
     let password = percent_decode_str(raw_password)
         .decode_utf8()
         .map_err(|_| "trojan password is not valid UTF-8".to_string())?;
@@ -648,7 +688,8 @@ fn json_field_string(
 }
 
 fn parse_vmess(line: &str) -> Result<Mapping, String> {
-    let rest = &line[8..];
+    let rest =
+        strip_scheme_prefix(line, "vmess").ok_or_else(|| "vmess scheme required".to_string())?;
     let (before_frag, frag) = match rest.split_once('#') {
         Some((a, b)) => (a, Some(b)),
         None => (rest, None),
@@ -781,7 +822,11 @@ fn parse_vmess(line: &str) -> Result<Mapping, String> {
 
 fn parse_vless(line: &str) -> Result<Mapping, String> {
     let url = Url::parse(line).map_err(|_| "invalid vless share URL".to_string())?;
-    let uuid = percent_decode_str(url.username())
+    if !url.scheme().eq_ignore_ascii_case("vless") {
+        return Err("invalid vless share URL scheme".to_string());
+    }
+    let raw_user = raw_authority_userinfo(line).unwrap_or(url.username());
+    let uuid = percent_decode_str(raw_user)
         .decode_utf8()
         .map_err(|_| "vless uuid is not valid UTF-8".to_string())?
         .trim()
@@ -1461,5 +1506,77 @@ mod tests {
         let batch = parse_share_links(&text);
         assert_eq!(preview.items.len(), batch.imported_count());
         assert_eq!(preview.skipped.len(), batch.skipped_count());
+    }
+
+    #[test]
+    fn builtin_names_are_preserved_and_colliding_nodes_deduped() {
+        let text = [
+            "trojan://p1@h1.example:443#DIRECT",
+            "trojan://p2@h2.example:443#REJECT",
+            "trojan://p3@h3.example:443#GLOBAL",
+            "trojan://p4@h4.example:443#Proxy",
+            "trojan://p5@h5.example:443#DIRECT",
+        ]
+        .join("\n");
+        let batch = parse_share_links(&text);
+        assert_eq!(batch.imported_count(), 5, "skipped: {:?}", batch.skipped);
+        let names: Vec<&str> = batch.proxies.iter().map(|p| str_field(p, "name")).collect();
+        assert_eq!(names.len(), 5);
+        for reserved in RESERVED_BUILTIN_NAMES {
+            assert!(
+                !names.contains(&reserved),
+                "node name collided with built-in {reserved}: {names:?}"
+            );
+        }
+        assert_ne!(names[0], names[4]);
+
+        let cfg = share_links_to_config(batch.proxies.clone());
+        let groups = cfg
+            .get("proxy-groups")
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(str_field(&groups[0], "name"), "Proxy");
+        let targets: Vec<&str> = groups[0]
+            .get("proxies")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            targets.iter().filter(|t| **t == "DIRECT").count(),
+            1,
+            "group targets must contain DIRECT exactly once: {targets:?}"
+        );
+
+        let preview = preview_share_links(&text);
+        let preview_names: Vec<&str> = preview
+            .items
+            .iter()
+            .map(|i| i.display_name.as_str())
+            .collect();
+        assert_eq!(preview_names, names);
+    }
+
+    #[test]
+    fn trojan_and_vless_colon_userinfo_and_case_insensitive_schemes() {
+        let text = [
+            "TROJAN://pa:ss:word@trojan.example.com:443#TrojanColon",
+            "trojan://pa%3Ass@trojan.example.com:443#TrojanPctColon",
+            "SS://YWVzLTEyOC1nY206cGFzc3dvcmQ=@ss.example.com:8388#SsUpper",
+            "VLESS://user:pass@vless.example.com:443#VlessColon",
+        ]
+        .join("\n");
+        let batch = parse_share_links(&text);
+        assert_eq!(batch.imported_count(), 4, "skipped: {:?}", batch.skipped);
+        assert_eq!(str_field(&batch.proxies[0], "password"), "pa:ss:word");
+        assert_eq!(str_field(&batch.proxies[1], "password"), "pa:ss");
+        assert_eq!(str_field(&batch.proxies[2], "type"), "ss");
+        assert_eq!(str_field(&batch.proxies[3], "uuid"), "user:pass");
+
+        let vmess_payload = STANDARD.encode("{\"add\":\"h\",\"port\":443,\"id\":\"u\"}");
+        let vmess = format!("VmEsS://{vmess_payload}");
+        let vb = parse_share_links(&vmess);
+        assert_eq!(vb.imported_count(), 1, "skipped: {:?}", vb.skipped);
     }
 }
