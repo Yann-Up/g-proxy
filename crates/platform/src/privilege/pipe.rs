@@ -12,9 +12,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_CREATE_PIPE_INSTANCE, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, READ_CONTROL, SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
-    SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE, WRITE_DAC,
+    WRITE_OWNER,
 };
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeInfo, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -520,9 +520,10 @@ impl TryFrom<OverlappedPipeHandle> for tokio::net::windows::named_pipe::NamedPip
     }
 }
 
-/// Opens a local named pipe client with minimal explicit read/write data rights (`0x3`) and
-/// overlapped IO, avoiding `GENERIC_WRITE` mapping that includes `FILE_CREATE_PIPE_INSTANCE`.
-/// Returns `OverlappedPipeHandle` (which also implements `IntoRawHandle` for existing callers).
+/// Opens a local named pipe client with explicit service pipe access rights
+/// (`AUTHORIZED_USER_PIPE_ACCESS` = `0x0012_0083`: read/write data, read attributes, `READ_CONTROL`,
+/// `SYNCHRONIZE`, avoiding `GENERIC_WRITE`/`FILE_CREATE_PIPE_INSTANCE`), exclusive share mode (`0`),
+/// and `SECURITY_IDENTIFICATION` quality of service (never impersonation-level delegation).
 pub fn open_service_pipe_client(
     pipe_name: &str,
 ) -> Result<OverlappedPipeHandle, PipeSecurityError> {
@@ -555,11 +556,11 @@ pub fn open_service_pipe_client_io(pipe_name: &str) -> io::Result<OverlappedPipe
     unsafe {
         let raw = CreateFileW(
             name_w.as_ptr(),
-            FILE_READ_DATA | FILE_WRITE_DATA,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            AUTHORIZED_USER_PIPE_ACCESS,
+            0,
             ptr::null_mut(),
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             ptr::null_mut(),
         );
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {

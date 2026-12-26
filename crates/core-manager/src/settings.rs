@@ -212,89 +212,6 @@ impl fmt::Debug for AppSettings {
 }
 
 impl AppSettings {
-    /// Keeps legacy `extra` lookups (e.g. snapshot mappers and external callers) consistent with the
-    /// typed fields in memory. Serialization always writes each promoted key once from typed fields.
-    pub fn sync_extra_from_typed(&mut self) {
-        self.extra.insert(
-            "system_proxy_bypass".to_string(),
-            Value::String(self.system_proxy_bypass.clone()),
-        );
-        self.extra.insert(
-            "disable_system_proxy_on_core_failure".to_string(),
-            Value::Bool(self.disable_system_proxy_on_core_failure),
-        );
-        self.extra.insert(
-            "auto_update_subscriptions".to_string(),
-            Value::Bool(self.auto_update_subscriptions),
-        );
-        self.extra
-            .insert("close_to_tray".to_string(), Value::Bool(self.close_to_tray));
-        self.extra
-            .insert("auto_launch".to_string(), Value::Bool(self.auto_launch));
-        self.extra
-            .insert("tun_enabled".to_string(), Value::Bool(self.tun_enabled));
-        self.extra.insert(
-            "tun_stack".to_string(),
-            Value::String(self.tun_stack.clone()),
-        );
-        self.extra.insert(
-            "service_keep_running_on_ui_exit".to_string(),
-            Value::Bool(self.service_keep_running_on_ui_exit),
-        );
-    }
-
-    /// Applies explicit `extra` overrides (from callers that only write `extra`) into typed fields
-    /// before persistence, keeping in-memory mirrors in sync afterwards.
-    pub fn apply_extra_overrides(&mut self) {
-        if let Some(value) = self
-            .extra
-            .get("system_proxy_bypass")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        {
-            self.system_proxy_bypass = value;
-        }
-        if let Some(value) = self
-            .extra
-            .get("disable_system_proxy_on_core_failure")
-            .and_then(Value::as_bool)
-        {
-            self.disable_system_proxy_on_core_failure = value;
-        }
-        if let Some(value) = self
-            .extra
-            .get("auto_update_subscriptions")
-            .and_then(Value::as_bool)
-        {
-            self.auto_update_subscriptions = value;
-        }
-        if let Some(value) = self.extra.get("close_to_tray").and_then(Value::as_bool) {
-            self.close_to_tray = value;
-        }
-        if let Some(value) = self.extra.get("auto_launch").and_then(Value::as_bool) {
-            self.auto_launch = value;
-        }
-        if let Some(value) = self.extra.get("tun_enabled").and_then(Value::as_bool) {
-            self.tun_enabled = value;
-        }
-        if let Some(value) = self
-            .extra
-            .get("tun_stack")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        {
-            self.tun_stack = value;
-        }
-        if let Some(value) = self
-            .extra
-            .get("service_keep_running_on_ui_exit")
-            .and_then(Value::as_bool)
-        {
-            self.service_keep_running_on_ui_exit = value;
-        }
-        self.sync_extra_from_typed();
-    }
-
     pub fn core_settings_snapshot(&self) -> CoreSettingsSnapshot {
         CoreSettingsSnapshot {
             mixed_port: self.mixed_port,
@@ -412,20 +329,14 @@ enum SettingsReadState {
 }
 
 fn serialize_settings_pretty(settings: &AppSettings) -> Result<Vec<u8>, StoreError> {
-    let mut effective = settings.clone();
-    effective.apply_extra_overrides();
-    let mut bytes = serde_json::to_vec_pretty(&effective).map_err(StoreError::SerializeJson)?;
+    let mut bytes = serde_json::to_vec_pretty(settings).map_err(StoreError::SerializeJson)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
 fn parse_valid_settings(bytes: &[u8]) -> Option<AppSettings> {
-    let mut settings: AppSettings = serde_json::from_slice(bytes).ok()?;
-    if !settings.secret_is_valid() {
-        return None;
-    }
-    settings.sync_extra_from_typed();
-    Some(settings)
+    let settings: AppSettings = serde_json::from_slice(bytes).ok()?;
+    settings.secret_is_valid().then_some(settings)
 }
 
 fn read_settings_file(path: &std::path::Path) -> Result<SettingsReadState, StoreError> {
@@ -582,10 +493,7 @@ mod tests {
             loaded.extra.get("custom_unknown").and_then(Value::as_str),
             Some("keep-me")
         );
-        assert_eq!(
-            loaded.extra.get("auto_launch").and_then(Value::as_bool),
-            Some(true)
-        );
+        assert!(loaded.extra.get("auto_launch").is_none());
         assert!(!format!("{loaded:?}").contains(&secret));
 
         store.save(&loaded).unwrap();
@@ -599,6 +507,57 @@ mod tests {
         assert_eq!(reloaded.system_proxy_bypass, loaded.system_proxy_bypass);
         assert_eq!(reloaded.tun_stack, loaded.tun_stack);
         assert_eq!(reloaded.controller_secret, secret);
+    }
+
+    #[test]
+    fn all_eight_promoted_fields_typed_mutation_wins_on_save_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let seed = AppSettings::default();
+        store.save(&seed).unwrap();
+
+        let mut s = store.load().unwrap();
+        assert!(s.extra.is_empty());
+        s.system_proxy_bypass = "typed-bypass".to_string();
+        s.disable_system_proxy_on_core_failure = false;
+        s.auto_update_subscriptions = false;
+        s.close_to_tray = false;
+        s.auto_launch = true;
+        s.tun_enabled = true;
+        s.tun_stack = "gvisor".to_string();
+        s.service_keep_running_on_ui_exit = false;
+        s.extra.insert(
+            "custom_unknown".to_string(),
+            Value::String("roundtrip-me".to_string()),
+        );
+        s.extra
+            .insert("auto_launch".to_string(), Value::Bool(false));
+        store.save(&s).unwrap();
+
+        let raw = String::from_utf8(fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+        for key in PROMOTED_EXTRA_KEYS {
+            assert_eq!(
+                raw.matches(&format!("\"{key}\"")).count(),
+                1,
+                "key {key} must appear exactly once in serialized settings.json"
+            );
+        }
+
+        let r = store.load().unwrap();
+        assert_eq!(r.system_proxy_bypass, "typed-bypass");
+        assert!(!r.disable_system_proxy_on_core_failure);
+        assert!(!r.auto_update_subscriptions);
+        assert!(!r.close_to_tray);
+        assert!(r.auto_launch);
+        assert!(r.tun_enabled);
+        assert_eq!(r.tun_stack, "gvisor");
+        assert!(!r.service_keep_running_on_ui_exit);
+        assert_eq!(
+            r.extra.get("custom_unknown").and_then(Value::as_str),
+            Some("roundtrip-me")
+        );
+        assert_eq!(r.extra.len(), 1);
+        assert!(r.extra.get("auto_launch").is_none());
     }
 
     #[test]

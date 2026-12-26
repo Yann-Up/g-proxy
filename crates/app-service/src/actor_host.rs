@@ -1602,6 +1602,7 @@ impl ActorState {
                 settings_snap,
                 op_seq,
             )?;
+            let _ = generate_forward_semantic_candidate(&input, HostKind::Local, "mixed")?;
             if self.settings.system_proxy_enabled {
                 self.close_system_proxy_for_switch().await?;
             }
@@ -2468,9 +2469,6 @@ impl ActorState {
             .load()
             .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
         settings.tun_stack = stack.to_string();
-        settings
-            .extra
-            .insert("tun_stack".to_string(), Value::String(stack.to_string()));
         self.settings_store
             .save(&settings)
             .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
@@ -3068,5 +3066,159 @@ mod tests {
             );
             assert!(!err.message.contains(&invalid_id));
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_local_candidate_fails_before_proxy_close_or_service_stop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use uuid::Uuid;
+
+        use core_manager::profile::{ProfileEntry, ProfilesFile};
+        use service_ipc::{
+            ApplyConfigCommand, ApplyConfigResult, OperationStatusReport, ServiceStatus,
+            StartCoreCommand, StartCoreResult,
+        };
+
+        use crate::backend::{ServiceClient, ServiceFut, ServiceUnitFut};
+
+        struct CountingProxy {
+            writes: Arc<AtomicUsize>,
+        }
+
+        impl ProxyBackend for CountingProxy {
+            fn read_snapshot(&mut self) -> anyhow::Result<ProxySnapshot> {
+                Ok(ProxySnapshot::default())
+            }
+
+            fn write_value(
+                &mut self,
+                _: ProxyKey,
+                _: &Option<RegistryValue>,
+            ) -> anyhow::Result<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn refresh(&mut self) -> anyhow::Result<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct CountingServiceClient {
+            stop_calls: Arc<AtomicUsize>,
+        }
+
+        impl ServiceClient for CountingServiceClient {
+            fn status(&self) -> ServiceFut<'_, ServiceStatus> {
+                Box::pin(async { Ok(ServiceStatus::default()) })
+            }
+
+            fn operation_status(&self, _: Uuid) -> ServiceFut<'_, OperationStatusReport> {
+                Box::pin(async { Err(core_api::ApiError::new(core_api::ApiErrorKind::Timeout)) })
+            }
+
+            fn start_core(&self, _: StartCoreCommand) -> ServiceFut<'_, StartCoreResult> {
+                Box::pin(async { Err(core_api::ApiError::new(core_api::ApiErrorKind::Timeout)) })
+            }
+
+            fn apply_config(&self, _: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
+                Box::pin(async { Err(core_api::ApiError::new(core_api::ApiErrorKind::Timeout)) })
+            }
+
+            fn stop_core(&self) -> ServiceUnitFut<'_> {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn restart_core(&self) -> ServiceUnitFut<'_> {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("home"));
+        let settings = AppSettings {
+            system_proxy_enabled: true,
+            tun_enabled: true,
+            ..AppSettings::default()
+        };
+        SettingsStore::from_paths(paths.clone())
+            .save(&settings)
+            .unwrap();
+
+        let entry = ProfileEntry {
+            id: "p1".to_string(),
+            name: "p1".to_string(),
+            active_revision: Some("rev-1".to_string()),
+            ..ProfileEntry::default()
+        };
+        let profiles = ProfilesFile {
+            active_profile_id: Some("p1".to_string()),
+            profiles: vec![entry],
+            ..ProfilesFile::default()
+        };
+        std::fs::write(
+            paths.profiles_json(),
+            serde_json::to_vec_pretty(&profiles).unwrap(),
+        )
+        .unwrap();
+        let revision_path = paths.revision_yaml("p1", "rev-1").unwrap();
+        std::fs::create_dir_all(revision_path.parent().unwrap()).unwrap();
+        std::fs::write(&revision_path, b"tun: [unclosed\n").unwrap();
+
+        let proxy_writes = Arc::new(AtomicUsize::new(0));
+        let service_stops = Arc::new(AtomicUsize::new(0));
+        let options = AppActorOptions {
+            paths: Some(paths.clone()),
+            service_client: Some(Arc::new(CountingServiceClient {
+                stop_calls: service_stops.clone(),
+            })),
+            service_installed_override: Some(true),
+            sysproxy_backend: Some(Box::new(CountingProxy {
+                writes: proxy_writes.clone(),
+            })),
+            ..AppActorOptions::default()
+        };
+        let (event_tx, _event_rx) = async_channel::bounded(64);
+        let (snapshot_tx, _snapshot_rx) =
+            tokio::sync::watch::channel(initial_placeholder_snapshot());
+        let (streams_rt, stream_bus) = StreamsRuntime::new(Duration::from_millis(100));
+        let mut state = ActorState::init(
+            options,
+            event_tx,
+            snapshot_tx,
+            streams_rt,
+            stream_bus.notices,
+        )
+        .await
+        .unwrap();
+        state.active_host = HostKind::Service;
+
+        let record = HostSwitchRecord {
+            operation_id: Uuid::new_v4().to_string(),
+            from_host: HostKind::Service,
+            to_host: HostKind::Local,
+            phase: HostSwitchPhase::Prepared,
+            prev_system_proxy_enabled: true,
+        };
+        let mut forward = super::ForwardContext::default();
+        let err = state
+            .run_forward_switch(&record, 1, &mut forward)
+            .await
+            .expect_err("malformed on-disk candidate must fail validation");
+
+        assert_eq!(err.kind, AppErrorKind::CoreConfigRejected);
+        assert_eq!(proxy_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(service_stops.load(Ordering::SeqCst), 0);
+        assert!(state.settings.system_proxy_enabled);
+        assert!(
+            SettingsStore::from_paths(paths)
+                .load()
+                .unwrap()
+                .system_proxy_enabled
+        );
     }
 }

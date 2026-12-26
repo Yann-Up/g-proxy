@@ -1028,7 +1028,15 @@ fn ui_state_json(paths: &AppPaths) -> Value {
 fn set_tun_setting_file(paths: &AppPaths, key: &str, value: Value) {
     let store = SettingsStore::from_paths(paths.clone());
     let mut settings = store.load().unwrap();
-    settings.extra.insert(key.to_string(), value);
+    match key {
+        "tun_enabled" => settings.tun_enabled = value.as_bool().unwrap(),
+        "service_keep_running_on_ui_exit" => {
+            settings.service_keep_running_on_ui_exit = value.as_bool().unwrap();
+        }
+        _ => {
+            settings.extra.insert(key.to_string(), value);
+        }
+    };
     store.save(&settings).unwrap();
 }
 
@@ -2275,7 +2283,9 @@ async fn safe_stopped_proxy_restore_failure_retains_host_switch_and_prior_flags(
         .load()
         .unwrap()
         .mixed_port;
-    let target = ProxySnapshot::for_local_proxy(mixed, crate::snapshot::DEFAULT_BYPASS).unwrap();
+    let target =
+        ProxySnapshot::for_local_proxy(mixed, core_manager::settings::DEFAULT_SYSTEM_PROXY_BYPASS)
+            .unwrap();
     SysproxyManager::under_home(paths.root())
         .apply(
             &mut InMemorySysproxy {
@@ -2454,7 +2464,9 @@ async fn bootstrap_compensation_proxy_failure_does_not_persist_false_mode_flags(
         .load()
         .unwrap()
         .mixed_port;
-    let target = ProxySnapshot::for_local_proxy(mixed, crate::snapshot::DEFAULT_BYPASS).unwrap();
+    let target =
+        ProxySnapshot::for_local_proxy(mixed, core_manager::settings::DEFAULT_SYSTEM_PROXY_BYPASS)
+            .unwrap();
     SysproxyManager::under_home(paths.root())
         .apply(
             &mut InMemorySysproxy {

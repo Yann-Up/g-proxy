@@ -143,9 +143,6 @@ pub(crate) fn set_tun_enabled_setting(
     enabled: bool,
 ) {
     settings.tun_enabled = enabled;
-    settings
-        .extra
-        .insert("tun_enabled".to_string(), JsonValue::Bool(enabled));
 }
 
 pub(crate) fn validate_tun_stack(stack: &str) -> Result<(), AppError> {

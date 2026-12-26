@@ -1701,7 +1701,6 @@ impl ActorState {
     }
 
     fn refresh_settings_snapshot(&mut self) {
-        self.settings.sync_extra_from_typed();
         let status = self.core.as_ref().map(|c| c.status()).unwrap_or_default();
         self.snapshot.settings = SettingsSnapshot::from_settings(&self.settings, &status);
         self.snapshot.system_proxy.enabled = self.settings.system_proxy_enabled;
@@ -5042,9 +5041,6 @@ impl ActorState {
                 .load()
                 .map_err(|e| AppError::from_store(&e, &secret))?;
             settings.auto_launch = enabled;
-            settings
-                .extra
-                .insert("auto_launch".to_string(), Value::Bool(enabled));
             #[cfg(test)]
             if self
                 .options
@@ -5910,7 +5906,6 @@ fn apply_non_core_patch(settings: &mut AppSettings, patch: &SettingsPatch) {
     if let Some(flag) = patch.close_to_tray {
         settings.close_to_tray = flag;
     }
-    settings.sync_extra_from_typed();
 }
 
 pub(crate) fn build_proxies_snapshot(

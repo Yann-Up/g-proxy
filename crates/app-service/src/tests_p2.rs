@@ -1904,10 +1904,7 @@ fn auto_launch_custom_core_path_and_deeplink_registration_commands() {
         );
         assert!(handle.snapshot().settings.auto_launch);
         let stored = SettingsStore::from_paths(env.paths.clone()).load().unwrap();
-        assert_eq!(
-            stored.extra.get("auto_launch").and_then(Value::as_bool),
-            Some(true)
-        );
+        assert!(stored.auto_launch);
 
         env.auto_launch.inner.lock().unwrap().fail_writes = true;
         let err = handle.set_auto_launch(false).await.unwrap_err();

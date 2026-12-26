@@ -2249,3 +2249,76 @@ fn users_write_programdata_child_acl_fails_closed_live_and_pure() {
     }
     assert!(validate_protected_directory_acl(&sub, ProtectedAclPolicy::default()).is_err());
 }
+
+#[test]
+fn service_pipe_client_open_preserves_access_share_and_identification_qos_contract() {
+    use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, RevertToSelf, TOKEN_QUERY, TokenImpersonationLevel,
+    };
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, ImpersonateNamedPipeClient};
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    assert_eq!(AUTHORIZED_USER_PIPE_ACCESS, 0x0012_0083);
+
+    let sid = current_user_sid().expect("current user SID");
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let pipe_name = format!(r"\\.\pipe\gpui-proxy-qos-{}-{id}", std::process::id());
+    let options = ServicePipeOptions {
+        overlapped: false,
+        ..ServicePipeOptions::default()
+    };
+    let server = create_service_pipe_server(&pipe_name, &sid, &options).expect("create server");
+
+    let thread_pipe = pipe_name.clone();
+    let opener = std::thread::spawn(move || open_service_pipe_client_io(&thread_pipe));
+
+    // SAFETY: server.handle() is a live non-overlapped pipe server handle owned by `server` and kept
+    // alive for the entire test; null OVERLAPPED is valid for synchronous ConnectNamedPipe.
+    let connected = unsafe { ConnectNamedPipe(server.handle(), ptr::null_mut()) };
+    if connected == 0 {
+        // SAFETY: reads thread-local last-error code immediately after ConnectNamedPipe returned 0.
+        let code = unsafe { GetLastError() };
+        assert_eq!(code, 535, "ConnectNamedPipe failed with Win32 error {code}");
+    }
+    let client = opener
+        .join()
+        .expect("client open thread")
+        .expect("open client with service pipe access");
+
+    // SAFETY: server.handle() is a live pipe handle with a connected client; impersonation is reverted
+    // via RevertToSelf on every path before returning.
+    assert_ne!(unsafe { ImpersonateNamedPipeClient(server.handle()) }, 0);
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: GetCurrentThread is a borrowed pseudo-handle; token out pointer receives an owned handle
+    // closed once with CloseHandle below; OpenThreadToken/TOKEN_QUERY does not alter thread context.
+    let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut token) };
+    assert_ne!(opened, 0, "OpenThreadToken after impersonation failed");
+    assert!(!token.is_null());
+
+    let mut level: u32 = 0;
+    let mut returned = 0u32;
+    // SAFETY: token is a live owned token handle; level is a valid 4-byte output buffer for
+    // TokenImpersonationLevel (SECURITY_IMPERSONATION_LEVEL); returned is a live u32 out pointer.
+    let info_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenImpersonationLevel,
+            (&mut level as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut returned,
+        )
+    };
+    // SAFETY: token was opened by OpenThreadToken above and is closed exactly once here.
+    unsafe { CloseHandle(token) };
+    // SAFETY: restores this thread's process token after ImpersonateNamedPipeClient.
+    let reverted = unsafe { RevertToSelf() };
+    assert_ne!(
+        info_ok, 0,
+        "GetTokenInformation(TokenImpersonationLevel) failed"
+    );
+    assert_eq!(returned as usize, size_of::<u32>());
+    assert_eq!(level, 1, "expected SecurityIdentification (1), got {level}");
+    assert_ne!(reverted, 0, "RevertToSelf failed");
+    drop(client);
+}

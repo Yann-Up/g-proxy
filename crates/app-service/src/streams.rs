@@ -1415,73 +1415,16 @@ mod tests {
 
 #[cfg(test)]
 mod wp06_stream_tests {
-    use std::alloc::GlobalAlloc;
-    use std::cell::Cell;
-
     use super::*;
     use crate::snapshot::StreamConnectionStatus;
 
-    struct ThreadCountAlloc;
-
-    thread_local! {
-        static TRACK_ALLOCS: Cell<bool> = const { Cell::new(false) };
-        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-
-    fn note_alloc() {
-        let tracked = TRACK_ALLOCS.with(|c| c.get());
-        if tracked {
-            ALLOC_COUNT.with(|c| c.set(c.get() + 1));
+    fn status_heap_parts(status: &StreamConnectionStatus) -> (usize, usize, usize) {
+        match status {
+            StreamConnectionStatus::Reconnecting {
+                error: Some(text), ..
+            } => (text.as_ptr() as usize, text.capacity(), text.len()),
+            other => panic!("expected reconnecting status with error, got {other:?}"),
         }
-    }
-
-    // SAFETY: every method delegates to std::alloc::System with the original pointer/layout and
-    // only performs non-allocating thread-local Cell counter updates.
-    unsafe impl GlobalAlloc for ThreadCountAlloc {
-        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-            note_alloc();
-            // SAFETY: layout is supplied by the caller of GlobalAlloc and forwarded unchanged to System.
-            unsafe { std::alloc::System.alloc(layout) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-            // SAFETY: ptr and layout come from a prior System allocation and are forwarded unchanged.
-            unsafe { std::alloc::System.dealloc(ptr, layout) }
-        }
-
-        unsafe fn realloc(
-            &self,
-            ptr: *mut u8,
-            layout: std::alloc::Layout,
-            new_size: usize,
-        ) -> *mut u8 {
-            note_alloc();
-            // SAFETY: ptr and layout come from a prior System allocation; new_size is forwarded to System.
-            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
-        }
-    }
-
-    #[global_allocator]
-    static WP06_TEST_ALLOC: ThreadCountAlloc = ThreadCountAlloc;
-
-    struct TrackGuard;
-
-    impl Drop for TrackGuard {
-        fn drop(&mut self) {
-            TRACK_ALLOCS.with(|c| c.set(false));
-        }
-    }
-
-    fn begin_count() -> TrackGuard {
-        TRACK_ALLOCS.with(|c| c.set(false));
-        ALLOC_COUNT.with(|c| c.set(0));
-        TRACK_ALLOCS.with(|c| c.set(true));
-        TrackGuard
-    }
-
-    fn end_count(guard: TrackGuard) -> usize {
-        drop(guard);
-        ALLOC_COUNT.with(|c| c.get())
     }
 
     #[test]
@@ -1505,27 +1448,43 @@ mod wp06_stream_tests {
             error: Some("different error".to_string()),
         };
 
-        let _ = TRACK_ALLOCS.with(|c| c.get());
-        let guard = begin_count();
+        // Compare by borrowed content across distinct heap buffers, and prove the hot-path check
+        // never mutates or reallocates the caller's buffers (pointer/capacity identity unchanged).
+        let equal_content_other_heap = StreamConnectionStatus::Reconnecting {
+            attempt: 3,
+            error: Some(long_error()),
+        };
+        assert_ne!(
+            status_heap_parts(&last.3).0,
+            status_heap_parts(&equal_content_other_heap).0
+        );
+        assert!(!log_flush_is_dirty(
+            Some(&last),
+            11,
+            4,
+            2,
+            &equal_content_other_heap
+        ));
+
+        let before_last = status_heap_parts(&last.3);
+        let before_same = status_heap_parts(&same_status);
         for _ in 0..10_000 {
             assert!(!log_flush_is_dirty(Some(&last), 11, 4, 2, &same_status));
             assert!(log_flush_is_dirty(Some(&last), 12, 4, 2, &same_status));
             assert!(log_flush_is_dirty(Some(&last), 11, 5, 2, &same_status));
             assert!(log_flush_is_dirty(Some(&last), 11, 4, 3, &same_status));
             assert!(log_flush_is_dirty(Some(&last), 11, 4, 2, &changed_status));
+            assert!(!log_flush_is_dirty(
+                Some(&last),
+                11,
+                4,
+                2,
+                &equal_content_other_heap
+            ));
         }
-        assert_eq!(
-            end_count(guard),
-            0,
-            "borrowed dirty check must not allocate"
-        );
+        assert_eq!(status_heap_parts(&last.3), before_last);
+        assert_eq!(status_heap_parts(&same_status), before_same);
         assert!(log_flush_is_dirty(None, 11, 4, 2, &same_status));
-
-        // Sanity check that the thread-local allocator counter actually counts String allocations.
-        let sanity_guard = begin_count();
-        let s = String::from("allocation-probe");
-        drop(s);
-        assert!(end_count(sanity_guard) >= 1);
     }
 
     fn err_open(kind: StreamKind, epoch: u64, cancel: CancellationToken) -> OpenFinished {

@@ -548,12 +548,47 @@ fn non_loopback_base_urls_rejected() {
 
 #[tokio::test]
 async fn no_proxy_prevents_http_proxy_env_hijack() {
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = ENV_LOCK.lock().await;
+    const CHILD_PORT_ENV: &str = "GPUI_PROXY_NO_PROXY_CHILD_PORT";
+    if let Some(port_str) = std::env::var_os(CHILD_PORT_ENV) {
+        let proxy_port: u16 = port_str.to_str().unwrap().parse().unwrap();
+        run_no_proxy_env_checks(proxy_port).await;
+        return;
+    }
 
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "no_proxy_prevents_http_proxy_env_hijack",
+                "--nocapture",
+            ])
+            .env(CHILD_PORT_ENV, proxy_port.to_string())
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .output()
+            .expect("spawn proxy-env test child")
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "child proxy-env test failed: {}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn run_no_proxy_env_checks(proxy_port: u16) {
+    let std_listener = std::net::TcpListener::bind(("127.0.0.1", proxy_port)).unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let listener = TcpListener::from_std(std_listener).unwrap();
     let proxy_hits = Arc::new(AtomicUsize::new(0));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_port = listener.local_addr().unwrap().port();
     let hits = proxy_hits.clone();
     let proxy_task = tokio::spawn(async move {
         loop {
@@ -570,43 +605,8 @@ async fn no_proxy_prevents_http_proxy_env_hijack() {
     });
 
     let server = spawn_mock(ok_handler).await;
-    struct EnvRestore {
-        http_proxy: Option<std::ffi::OsString>,
-        lower: Option<std::ffi::OsString>,
-    }
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            // SAFETY: values are previously captured OsString values for fixed ASCII keys with no
-            // embedded NUL; restores the original environment values before the test process exits.
-            unsafe {
-                match &self.http_proxy {
-                    Some(v) => std::env::set_var("HTTP_PROXY", v),
-                    None => std::env::remove_var("HTTP_PROXY"),
-                }
-                match &self.lower {
-                    Some(v) => std::env::set_var("http_proxy", v),
-                    None => std::env::remove_var("http_proxy"),
-                }
-            }
-        }
-    }
-    let _restore = EnvRestore {
-        http_proxy: std::env::var_os("HTTP_PROXY"),
-        lower: std::env::var_os("http_proxy"),
-    };
-    // SAFETY: keys are fixed ASCII literals and values are loopback URLs containing no NUL bytes;
-    // prior values were captured in _restore, whose Drop restores them after this test finishes.
-    unsafe {
-        std::env::set_var("HTTP_PROXY", format!("http://127.0.0.1:{proxy_port}"));
-        std::env::set_var("http_proxy", format!("http://127.0.0.1:{proxy_port}"));
-    }
-
     let transport = LocalTransport::with_base_url(server.url.clone(), "s").unwrap();
     let version = transport.version().await;
-    proxy_task.abort();
-
-    assert!(version.is_ok(), "loopback call failed: {version:?}");
-    assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
     proxy_task.abort();
 
     assert!(version.is_ok(), "loopback call failed: {version:?}");
