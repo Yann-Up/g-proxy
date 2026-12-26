@@ -679,9 +679,13 @@ impl SameUserClientVerifier {
 
 impl ClientVerifier for SameUserClientVerifier {
     unsafe fn verify_client(&self, pipe: HANDLE) -> Result<(), IpcError> {
-        // SAFETY: pipe is a valid connected pipe handle per unsafe fn contract; &mut client_pid is a valid stack u32; OpenProcess returns
-        // a fresh non-pseudo process handle owned by `process_guard` (HandleGuard, CloseHandle once); OpenProcessToken writes a fresh token
-        // handle into &mut token slot owned by token_guard; all guards outlive token_user_sid_bytes calls.
+        // SAFETY: `pipe` is a valid connected pipe handle per this function's # Safety contract, borrowed from
+        // caller and kept open for GetNamedPipeClientProcessId, which writes only to live stack `client_pid`
+        // (&mut u32). OpenProcess uses that plain u32 PID and PROCESS_QUERY_LIMITED_INFORMATION and returns a
+        // fresh owned kernel process handle (not a pseudo-handle); `process_guard` (HandleGuard) takes exclusive
+        // ownership of `process`, keeps it open for the borrowed helper call handle_token_user_sid_bytes, and
+        // closes it once via CloseHandle on scope exit. The helper only borrows the process handle and manages
+        // its own token handle ownership and lifetime internally.
         unsafe {
             let mut client_pid = 0u32;
             if GetNamedPipeClientProcessId(pipe, &mut client_pid) == 0 || client_pid == 0 {

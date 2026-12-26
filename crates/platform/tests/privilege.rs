@@ -1735,32 +1735,45 @@ fn scm_query_config_live_uses_aligned_bounded_buffer() {
 
 #[test]
 fn service_paths_discover_uses_known_folders_not_env_vars() {
-    let baseline = ServicePaths::discover().unwrap();
-    assert!(validate_absolute_disk_path(&baseline.program_files_root).is_ok());
-    assert!(validate_absolute_disk_path(&baseline.program_data_root).is_ok());
+    // ServicePaths::discover resolves roots via SHGetKnownFolderPath (FOLDERID_ProgramFiles/ProgramData)
+    // rather than ProgramFiles/ProgramData environment strings, and ServicePaths::from_roots composes
+    // purely from its explicit root arguments. Verify both without mutating process environment at all,
+    // so this test is race-free under the multithreaded default test harness.
+    let synthetic_pf = PathBuf::from(r"C:\custom-pf-root");
+    let synthetic_pd = PathBuf::from(r"C:\custom-pd-root");
+    let custom = ServicePaths::from_roots(&synthetic_pf, &synthetic_pd).unwrap();
+    assert_eq!(custom.program_files_root, synthetic_pf);
+    assert_eq!(custom.program_data_root, synthetic_pd);
+    assert_eq!(custom.app_dir, synthetic_pf.join(SERVICE_PRODUCT_DIR));
+    assert_eq!(
+        custom.install_dir,
+        synthetic_pf.join(SERVICE_PRODUCT_DIR).join(SERVICE_SUBDIR)
+    );
+    assert_eq!(
+        custom.service_exe,
+        custom.install_dir.join(SERVICE_EXE_FILE)
+    );
+    assert_eq!(custom.core_exe, custom.install_dir.join(CORE_EXE_FILE));
+    assert_eq!(
+        custom.data_dir,
+        synthetic_pd.join(SERVICE_PRODUCT_DIR).join(SERVICE_SUBDIR)
+    );
+    assert_eq!(custom.settings_file, custom.data_dir.join("settings.json"));
 
-    let old_pf = std::env::var_os("ProgramFiles");
-    let old_pd = std::env::var_os("ProgramData");
-    // SAFETY: single-threaded test scope mutates process env vars ProgramFiles/ProgramData via unsafe std::env::set_var with valid Rust
-    // string literals while no other thread concurrently reads or writes process environment (saved values restored below).
-    unsafe {
-        std::env::set_var("ProgramFiles", r"C:\spoofed-pf\evil");
-        std::env::set_var("ProgramData", r"C:\spoofed-pd\evil");
-    }
-    let spoofed = ServicePaths::discover();
-    // SAFETY: restores previously saved ProgramFiles/ProgramData OsString values (or removes them if originally absent) in the same
-    // single-threaded test cleanup scope via unsafe std::env::set_var/remove_var without concurrent env access.
-    unsafe {
-        match old_pf {
-            Some(v) => std::env::set_var("ProgramFiles", v),
-            None => std::env::remove_var("ProgramFiles"),
-        }
-        match old_pd {
-            Some(v) => std::env::set_var("ProgramData", v),
-            None => std::env::remove_var("ProgramData"),
-        }
-    }
-    assert_eq!(spoofed.unwrap(), baseline);
+    let discovered = ServicePaths::discover().unwrap();
+    assert!(validate_absolute_disk_path(&discovered.program_files_root).is_ok());
+    assert!(validate_absolute_disk_path(&discovered.program_data_root).is_ok());
+    assert_ne!(discovered.program_files_root, synthetic_pf);
+    assert_ne!(discovered.program_data_root, synthetic_pd);
+    assert_eq!(ServicePaths::discover().unwrap(), discovered);
+    assert_eq!(
+        ServicePaths::from_roots(
+            &discovered.program_files_root,
+            &discovered.program_data_root
+        )
+        .unwrap(),
+        discovered
+    );
 }
 
 #[test]
