@@ -273,7 +273,7 @@ pub fn elevate_runas_and_wait(
     // SAFETY: info.cbSize, pointers and fMask are initialized as required by ShellExecuteExW.
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
-        // SAFETY: GetLastError has no preconditions and is read immediately after ShellExecuteExW failed.
+        // SAFETY: ShellExecuteExW just failed (returned 0) on this thread; GetLastError has no preconditions and reads its last-error.
         let os_error = unsafe { GetLastError() };
         let hinst = info.hInstApp as isize;
         if os_error == ERROR_CANCELLED || hinst == SE_ERR_ACCESSDENIED as isize {
@@ -313,8 +313,7 @@ pub fn elevate_runas_and_wait(
             if unsafe { GetExitCodeProcess(process.as_raw(), &mut exit_code) } != 0 {
                 return Ok(exit_code);
             }
-            // SAFETY: GetLastError has no preconditions and follows GetExitCodeProcess failure.
-            // SAFETY: GetLastError has no preconditions and follows the failed Win32 call above.
+            // SAFETY: GetExitCodeProcess just failed; GetLastError has no preconditions and is read immediately on the same thread.
             let os_error = unsafe { GetLastError() };
             return Err(ElevateAndWaitError::Failed {
                 shell_error: 0,
@@ -322,8 +321,7 @@ pub fn elevate_runas_and_wait(
             });
         }
         if rc != WAIT_TIMEOUT {
-            // SAFETY: GetLastError has no preconditions and follows WaitForSingleObject failure.
-            // SAFETY: GetLastError has no preconditions and follows the failed Win32 call above.
+            // SAFETY: WaitForSingleObject just returned an unexpected result on this thread; GetLastError has no preconditions and reads last-error.
             let os_error = unsafe { GetLastError() };
             return Err(ElevateAndWaitError::Failed {
                 shell_error: 0,

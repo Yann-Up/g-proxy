@@ -37,7 +37,7 @@ pub unsafe fn final_path_for_handle(handle: HANDLE) -> io::Result<String> {
             )
         };
         if len == 0 {
-            // SAFETY: GetLastError has no preconditions and is called immediately after the failing API.
+            // GetFinalPathNameByHandleW returned 0 on failure; read thread-local last-error immediately.
             return Err(io::Error::last_os_error());
         }
         let written = len as usize;

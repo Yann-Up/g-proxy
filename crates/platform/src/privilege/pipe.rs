@@ -424,7 +424,9 @@ fn create_pipe_with_sddl_inner(
     let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
     let name_w = wide_null(pipe_name)
         .map_err(|_| PipeSecurityError::InvalidPipeName("pipe name contains NUL"))?;
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: name_w is NUL-terminated and alive for CreateNamedPipeW; &sa points to a stack SECURITY_ATTRIBUTES whose
+    // lpSecurityDescriptor belongs to live `descriptor` LocalSecurityDescriptor guard (alive for the entire call); returned
+    // non-null handle is a fresh owned pipe handle moved immediately into HandleGuard (closed once on drop) inside ServicePipeServer.
     unsafe {
         let handle = CreateNamedPipeW(
             name_w.as_ptr(),
@@ -443,7 +445,6 @@ fn create_pipe_with_sddl_inner(
             });
         }
         Ok(ServicePipeServer {
-            // SAFETY: CreateFileW/CreateNamedPipeW returned a valid non-null handle not owned elsewhere; wrapped immediately in HandleGuard.
             handle: HandleGuard::from_raw_handle(handle),
             pipe_name: pipe_name.to_string(),
             sddl: sddl_owned,
@@ -548,9 +549,9 @@ pub fn open_service_pipe_client_io(pipe_name: &str) -> io::Result<OverlappedPipe
         io::Error::new(io::ErrorKind::InvalidInput, reason)
     })?;
     let name_w = wide_null(pipe_name)?;
-    // SAFETY: name_w is NUL-terminated and alive for the call; returned raw handle is wrapped in
-    // HandleGuard immediately on success so it is closed exactly once.
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: name_w is NUL-terminated and alive for CreateFileW; null security attributes and null template handle are valid;
+    // returned non-null `raw` is a fresh client pipe handle exclusively owned by HandleGuard (wrapped in OverlappedPipeHandle,
+    // closed once with CloseHandle on drop), and GetLastError on failure reads thread-local last-error.
     unsafe {
         let raw = CreateFileW(
             name_w.as_ptr(),
@@ -564,7 +565,6 @@ pub fn open_service_pipe_client_io(pipe_name: &str) -> io::Result<OverlappedPipe
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(io::Error::from_raw_os_error(GetLastError() as i32));
         }
-        // SAFETY: CreateFileW/CreateNamedPipeW returned a valid non-null handle not owned elsewhere; wrapped immediately in HandleGuard.
         Ok(OverlappedPipeHandle(HandleGuard::from_raw_handle(raw)))
     }
 }
@@ -642,7 +642,8 @@ pub unsafe fn inspect_service_pipe_security(
     pipe_handle: HANDLE,
     authorized_user_sid: &str,
 ) -> Result<ServicePipeSecurityReport, PipeSecurityError> {
-    // SAFETY: pipe handle is a valid open pipe handle and out pointers point to live variables or null.
+    // SAFETY: pipe_handle is a valid open pipe handle per caller # Safety contract; inspect_service_pipe_security_with_policy
+    // only borrows it read-only and never closes it.
     unsafe {
         inspect_service_pipe_security_with_policy(
             pipe_handle,
@@ -665,7 +666,8 @@ pub unsafe fn inspect_service_pipe_security_with_policy(
             code: 6,
         });
     }
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: pipe_handle was checked non-null/non-INVALID above and is borrowed from caller (alive for block); &mut flags is a
+    // valid stack u32 for GetNamedPipeInfo (other out pointers null per optional args); read_handle_acl borrows the handle read-only.
     unsafe {
         let mut flags = 0u32;
         let ok = GetNamedPipeInfo(

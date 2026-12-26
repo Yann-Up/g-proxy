@@ -283,13 +283,14 @@ pub trait ScmBackend {
 pub struct WindowsScmBackend;
 
 fn open_sc_manager(access: u32) -> Result<ScHandleGuard, u32> {
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: OpenSCManagerW called with null computer/database names opens local SCM by value and returns a fresh SCM handle on
+    // success (non-null) whose exclusive ownership moves immediately into ScHandleGuard (closed once by CloseServiceHandle on drop);
+    // on null failure GetLastError reads thread-local last-error.
     unsafe {
         let handle = OpenSCManagerW(ptr::null(), ptr::null(), access);
         if handle.is_null() {
             return Err(GetLastError());
         }
-        // SAFETY: OpenSCManagerW/OpenServiceW returned a fresh non-null SCM handle exclusively owned here.
         Ok(ScHandleGuard::from_raw_handle(handle))
     }
 }
@@ -300,13 +301,14 @@ fn open_service(
     access: u32,
 ) -> Result<ScHandleGuard, u32> {
     let name_w = wide_null(service_name).map_err(|_| 87u32)?;
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: manager.as_raw() is a borrowed live SC_MANAGER handle owned by `manager` ScHandleGuard and kept open for the call;
+    // name_w is NUL-terminated and alive for OpenServiceW; returned non-null handle is a fresh owned SC_HANDLE transferred
+    // exclusively to ScHandleGuard (closed once on drop), with GetLastError read on thread on failure.
     unsafe {
         let handle = OpenServiceW(manager.as_raw(), name_w.as_ptr(), access);
         if handle.is_null() {
             return Err(GetLastError());
         }
-        // SAFETY: OpenSCManagerW/OpenServiceW returned a fresh non-null SCM handle exclusively owned here.
         Ok(ScHandleGuard::from_raw_handle(handle))
     }
 }
@@ -317,7 +319,9 @@ impl ScmBackend for WindowsScmBackend {
         let name_w = wide_null(&params.service_name).map_err(|_| 87u32)?;
         let display_w = wide_null(&params.display_name).map_err(|_| 87u32)?;
         let bin_w = wide_null(&params.binary_path_quoted).map_err(|_| 87u32)?;
-        // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+        // SAFETY: scm.as_raw() is a borrowed live SC_MANAGER handle owned by `scm` guard; name_w, display_w and bin_w are NUL-terminated
+        // and alive for CreateServiceW; null optional dependency/account/password out-pointers and null tag pointer follow CreateServiceW
+        // optional pointer contract; returned non-null SC_HANDLE is wrapped in ScHandleGuard and dropped once via CloseServiceHandle.
         unsafe {
             let handle = CreateServiceW(
                 scm.as_raw(),
@@ -337,7 +341,6 @@ impl ScmBackend for WindowsScmBackend {
             if handle.is_null() {
                 return Err(GetLastError());
             }
-            // SAFETY: CreateServiceW returned a fresh non-null SC_HANDLE exclusively owned by this guard.
             drop(ScHandleGuard::from_raw_handle(handle));
             Ok(())
         }
@@ -350,7 +353,9 @@ impl ScmBackend for WindowsScmBackend {
             assert!(std::mem::align_of::<QUERY_SERVICE_CONFIGW>() <= std::mem::align_of::<usize>());
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_QUERY_CONFIG)?;
-        // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+        // SAFETY: service.as_raw() is a borrowed live SC_HANDLE with SERVICE_QUERY_CONFIG owned by `service` guard for the block;
+        // QueryServiceConfigW size probe passes null buffer and valid &mut needed; subsequent reads pass a live usize-backed buffer
+        // aligned for QUERY_SERVICE_CONFIGW and capacity <= 16 MiB, and strings are read only within [buf_start, valid_bytes).
         unsafe {
             let mut needed = 0u32;
             let first = QueryServiceConfigW(service.as_raw(), ptr::null_mut(), 0, &mut needed);
@@ -416,7 +421,8 @@ impl ScmBackend for WindowsScmBackend {
     fn start_service(&self, service_name: &str) -> Result<(), u32> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_START | SERVICE_QUERY_STATUS)?;
-        // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+        // SAFETY: service.as_raw() is a borrowed live SC_HANDLE with SERVICE_START access owned by `service` guard; StartServiceW
+        // receives dwNumServiceArgs=0 and null lpServiceArgVectors (documented valid when argument count is zero) and only borrows handle.
         unsafe {
             if StartServiceW(service.as_raw(), 0, ptr::null()) == 0 {
                 return Err(GetLastError());
@@ -428,7 +434,8 @@ impl ScmBackend for WindowsScmBackend {
     fn stop_service(&self, service_name: &str) -> Result<(), u32> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_STOP | SERVICE_QUERY_STATUS)?;
-        // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+        // SAFETY: service.as_raw() is a borrowed live SC_HANDLE with SERVICE_STOP access owned by `service` guard; ControlService
+        // receives SERVICE_CONTROL_STOP and &mut status pointing to a live stack SERVICE_STATUS zeroed for the call.
         unsafe {
             let mut status = std::mem::zeroed();
             if ControlService(service.as_raw(), SERVICE_CONTROL_STOP, &mut status) == 0 {
@@ -441,7 +448,8 @@ impl ScmBackend for WindowsScmBackend {
     fn query_service_status(&self, service_name: &str) -> Result<ServiceStatusInfo, u32> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_QUERY_STATUS)?;
-        // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+        // SAFETY: service.as_raw() is a borrowed live SC_HANDLE with SERVICE_QUERY_STATUS owned by `service` guard; QueryServiceStatusEx
+        // writes at most size_of::<SERVICE_STATUS_PROCESS>() bytes into live stack `raw` and writes byte count to &mut needed.
         unsafe {
             let mut raw: SERVICE_STATUS_PROCESS = std::mem::zeroed();
             let mut needed = 0u32;
@@ -487,7 +495,11 @@ impl ScmBackend for WindowsScmBackend {
         }
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let name_w = wide_null(service_name).map_err(|_| ERROR_INVALID_PARAMETER_CODE)?;
-        // SAFETY: scm handle is valid; name_w is NUL-terminated and alive for the OpenServiceW call.
+        // SAFETY: scm.as_raw() is a borrowed live SC_HANDLE (SC_MANAGER_CONNECT) owned by `scm` guard; name_w is NUL-terminated and alive
+        // for OpenServiceW. On success OpenServiceW returns a fresh, exclusively owned SC_HANDLE transferred immediately to
+        // ScHandleGuard::from_raw_handle (closed once on drop via CloseServiceHandle). The borrowed `service.as_raw()` handle passed to
+        // ChangeServiceConfigW is kept open and alive by that guard; SERVICE_NO_CHANGE and null optional string/dependency/tag arguments
+        // are documented by ChangeServiceConfigW for parameters not modified (only dwStartType changes).
         unsafe {
             let handle = OpenServiceW(scm.as_raw(), name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
             if handle.is_null() {
@@ -616,7 +628,8 @@ fn bounded_wide_in_buffer(ptr: *const u16, buf_start: usize, buf_end: usize) -> 
     let max_units = ((buf_end - addr) / size_of::<u16>()).min(32768);
     let mut units = Vec::with_capacity(max_units.min(256));
     for i in 0..max_units {
-        // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
+        // SAFETY: addr (ptr) was checked non-null, 2-byte aligned and in [buf_start, buf_end); max_units = min((buf_end-addr)/2, 32768)
+        // bounds every i in 0..max_units so ptr.add(i) is within the live buf allocation and u16-aligned for read().
         let unit = unsafe { ptr.add(i).read() };
         if unit == 0 {
             return String::from_utf16(&units).ok();

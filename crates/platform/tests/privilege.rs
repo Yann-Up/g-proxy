@@ -570,7 +570,8 @@ fn shell_execute_classification_and_prelaunch_validation_never_trigger_uac() {
         elevate_runas(Path::new(r"\\server\share\installer.exe"), &[]),
         Err(ElevationError::InvalidTarget(_))
     ));
-    // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
+    // SAFETY: hwnd ptr::null_mut() is NULL (valid optional parent); exe is an absolute local drive path literal; args
+    // contains NUL specifically to exercise pre-launch argument validation which returns before ShellExecuteW/UAC.
     let invalid_arg = unsafe {
         elevate_runas_with(
             Path::new(r"C:\Program Files\gpui-proxy\setup.exe"),
@@ -1135,7 +1136,8 @@ fn live_service_pipe_has_expected_acl_rejects_remote_and_accepts_local_authorize
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: server pipe handle belongs to a live ServicePipeServer guard and remains open for the call.
+    // SAFETY: other_wide is NUL-terminated and alive for CreateNamedPipeW; &sa references a live stack SECURITY_ATTRIBUTES with valid
+    // SD for the call; raw_pipe is a fresh owned pipe handle borrowed by inspect_service_pipe_security and closed once via CloseHandle.
     unsafe {
         let raw_pipe = windows_sys::Win32::System::Pipes::CreateNamedPipeW(
             other_wide.as_ptr(),
@@ -1416,7 +1418,8 @@ fn ancestor_acl_policy_rejects_untrusted_write_and_delete_child_on_all_ancestors
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: handle belongs to a live pinned File guard opened with READ_CONTROL and stays open for the call.
+    // SAFETY: w is NUL-terminated and alive for CreateFileW; returned non-null `h` is a fresh file handle kept open for read_file_handle_acl
+    // and closed once with CloseHandle before block ends; read_path_acl uses independent path `f` wide buffer.
     unsafe {
         let h = CreateFileW(
             w.as_ptr(),
@@ -1645,7 +1648,8 @@ fn service_pipe_first_instance_flag_blocks_pipe_squatting() {
 #[test]
 fn acl_and_sid_parsers_reject_corrupt_sizes_and_sids_without_oob() {
     use gpui_proxy_platform::privilege::acl::snapshot_from_security_descriptor;
-    // SAFETY: security descriptor pointer belongs to a live RAII guard and remains valid.
+    // SAFETY: deliberately probes snapshot_from_security_descriptor input validation with null and with `garbage` (a 64-word live aligned
+    // Vec<u64> outliving both calls); this function checks null and IsValidSecurityDescriptor before dereferencing descriptor internals.
     unsafe {
         assert_eq!(
             snapshot_from_security_descriptor(ptr::null_mut()).unwrap_err(),
@@ -1667,7 +1671,9 @@ fn acl_and_sid_parsers_reject_corrupt_sizes_and_sids_without_oob() {
 
     // Case A: ACE AceSize too small (< 8 bytes).
     let mut aligned_copy = vec![0usize; sd_bytes.div_ceil(size_of::<usize>())];
-    // SAFETY: security descriptor pointer is valid, aligned and alive for the call; out slots are stack variables.
+    // SAFETY: sd is a live LocalSecurityDescriptor guard providing sd_bytes valid source bytes; `aligned_copy` is a mutable Vec<usize>
+    // sized >= sd_bytes with usize alignment outliving the block; sd_copy/dacl/ace_ptr are interior pointers into `aligned_copy` used while
+    // `aligned_copy` is alive and un-reallocated (byte writes only at computed offsets within sd_bytes, no reallocation).
     unsafe {
         ptr::copy_nonoverlapping(
             sd.as_ptr().cast::<u8>(),
@@ -1735,13 +1741,15 @@ fn service_paths_discover_uses_known_folders_not_env_vars() {
 
     let old_pf = std::env::var_os("ProgramFiles");
     let old_pd = std::env::var_os("ProgramData");
-    // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
+    // SAFETY: single-threaded test scope mutates process env vars ProgramFiles/ProgramData via unsafe std::env::set_var with valid Rust
+    // string literals while no other thread concurrently reads or writes process environment (saved values restored below).
     unsafe {
         std::env::set_var("ProgramFiles", r"C:\spoofed-pf\evil");
         std::env::set_var("ProgramData", r"C:\spoofed-pd\evil");
     }
     let spoofed = ServicePaths::discover();
-    // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
+    // SAFETY: restores previously saved ProgramFiles/ProgramData OsString values (or removes them if originally absent) in the same
+    // single-threaded test cleanup scope via unsafe std::env::set_var/remove_var without concurrent env access.
     unsafe {
         match old_pf {
             Some(v) => std::env::set_var("ProgramFiles", v),
@@ -1937,7 +1945,9 @@ fn apply_protected_acl_precheck_rejects_invalid_inputs_without_any_modification(
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: security descriptor pointer belongs to a live RAII guard and remains valid.
+        // SAFETY: w is NUL-terminated and alive for GetNamedSecurityInfoW; &mut owner/&mut dacl/&mut sd are valid stack out-pointers; returned
+        // non-null `sd` is a fresh LocalAlloc security descriptor of GetSecurityDescriptorLength(sd) bytes, copied into `out` Vec before being
+        // freed exactly once with LocalFree before returning `out`.
         unsafe {
             let mut owner = ptr::null_mut();
             let mut dacl = ptr::null_mut();
@@ -2109,7 +2119,8 @@ fn live_security_descriptor_with_mutated_ace_type_99_rejected_on_snapshot() {
 
     let sddl_with_owner = format!("O:SY{}", service_runtime_dacl_sddl());
     let sd = LocalSecurityDescriptor::from_sddl(&sddl_with_owner).unwrap();
-    // SAFETY: security descriptor pointer belongs to a live RAII guard and remains valid.
+    // SAFETY: sd is a live LocalSecurityDescriptor guard whose pointer stays valid for GetSecurityDescriptorLength and copy; `aligned`
+    // is a mutable Vec<usize> with capacity >= sd_bytes rounded up to usize that outlives the copy and subsequent parser calls on it.
     unsafe {
         let sd_bytes =
             windows_sys::Win32::Security::GetSecurityDescriptorLength(sd.as_ptr()) as usize;
@@ -2213,9 +2224,10 @@ fn users_write_programdata_child_acl_fails_closed_live_and_pure() {
     );
     {
         let pinned = open_pinned_directory(&sub, WRITE_DAC).unwrap();
-        // SAFETY: handle belongs to a live pinned File guard opened with READ_CONTROL and stays open for the call.
+        // SAFETY: pinned.handle() is a live directory handle borrowed from `pinned` opened with WRITE_DAC|READ_CONTROL (open_pinned_directory adds
+        // READ_CONTROL to WRITE_DAC) and stays open for apply_file_handle_dacl; sddl_users_write is a valid Rust &str copied by callee.
         unsafe { apply_file_handle_dacl(pinned.handle(), &sddl_users_write) }.unwrap();
-        // SAFETY: handle belongs to a live pinned File guard opened with READ_CONTROL and stays open for the call.
+        // SAFETY: pinned.handle() is a live handle borrowed from `pinned` opened with READ_CONTROL access and remains open for read_file_handle_acl.
         let snap = unsafe { read_file_handle_acl(pinned.handle()) }.unwrap();
         assert!(
             evaluate_protected_acl(&snap, ProtectedAclPolicy::default(), AclTarget::Directory)

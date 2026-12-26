@@ -118,7 +118,8 @@ struct RegKey(HKEY);
 impl Drop for RegKey {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: subkey string is NUL-terminated and alive; out key slot is a valid stack pointer wrapped in RAII on success.
+            // SAFETY: self.0 is a live open registry key handle (HKEY) opened by RegOpenKeyExW and owned exclusively by this RegKey guard;
+            // Drop closes it exactly once with RegCloseKey and never uses the handle afterwards.
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -129,7 +130,8 @@ impl Drop for RegKey {
 fn open_internet_settings(access: REG_SAM_FLAGS) -> Result<RegKey> {
     let subkey = wide_null(INTERNET_SETTINGS_SUBKEY)?;
     let mut raw: HKEY = ptr::null_mut();
-    // SAFETY: subkey string is NUL-terminated and alive; out key slot is a valid stack pointer wrapped in RAII on success.
+    // SAFETY: subkey is NUL-terminated and alive for RegOpenKeyExW; HKEY_CURRENT_USER is a predefined root handle and &mut raw is
+    // a valid stack HKEY out-pointer; on success raw is non-null and wrapped in RegKey (closed once by RegCloseKey on drop).
     let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut raw) };
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status as i32))
@@ -146,7 +148,8 @@ fn query_value(key: &RegKey, proxy_key: ProxyKey) -> Result<Option<RegistryValue
     for _ in 0..8 {
         let mut reg_type: REG_VALUE_TYPE = 0;
         let mut size: u32 = 0;
-        // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
+        // SAFETY: key.0 is a live HKEY borrowed from `key` guard (open with KEY_READ) and name is NUL-terminated and alive; &mut reg_type
+        // and &mut size are valid stack u32 slots and lpData is null on this size-only RegQueryValueExW query.
         let status = unsafe {
             RegQueryValueExW(
                 key.0,
@@ -182,7 +185,8 @@ fn query_value(key: &RegKey, proxy_key: ProxyKey) -> Result<Option<RegistryValue
         } else {
             buffer.as_mut_ptr()
         };
-        // SAFETY: all pointers/buffers passed to this call refer to valid allocations alive for the duration of the call.
+        // SAFETY: key.0 is a live HKEY borrowed from `key` guard and name is NUL-terminated and alive; `buffer` is a live Vec<u8> of `size`
+        // bytes and `actual` is initialized to buffer capacity with data_ptr pointing into buffer (or null if size is 0) for RegQueryValueExW.
         let status = unsafe {
             RegQueryValueExW(
                 key.0,

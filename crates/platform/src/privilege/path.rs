@@ -565,7 +565,9 @@ fn open_pinned_handle(
     if expect_directory {
         flags |= FILE_FLAG_BACKUP_SEMANTICS;
     }
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: wide is NUL-terminated and alive for CreateFileW; null security attributes and null template handle are valid
+    // inputs; on success `raw` is a fresh non-null file/directory handle owned exclusively via File::from_raw_handle (closed once
+    // when `file` drops); GetFileInformationByHandle writes into stack `info` and final_path_for_handle only borrows the open handle.
     unsafe {
         let raw = CreateFileW(
             wide.as_ptr(),
@@ -642,7 +644,8 @@ pub fn validate_ancestor_chain_by_handle(
     let mut chain: Vec<(PathBuf, AclSnapshot)> = Vec::new();
     for dir in ancestor_paths_through(target_dir)? {
         let pinned = open_pinned_handle(&dir, 0, true)?;
-        // SAFETY: handle is valid; DACL/owner pointers belong to live RAII guards that outlive the call.
+        // SAFETY: pinned.handle() is a borrowed handle from live `pinned` File (retained in `pinned_dirs`) with READ_CONTROL access;
+        // read_file_handle_acl borrows the handle read-only and manages returned security info via its own LocalFreeGuard.
         let snapshot = unsafe { read_file_handle_acl(pinned.handle()) }?;
         chain.push((dir, snapshot));
         pinned_dirs.push(pinned);
@@ -698,7 +701,8 @@ pub fn apply_protected_acl_by_handle(
     };
     evaluate_protected_acl(&candidate_snapshot, policy, target)?;
 
-    // SAFETY: handle comes from a live pinned File/handle guard with READ_CONTROL access and stays open for the call.
+    // SAFETY: pinned.handle() is a live handle owned by `pinned` File with WRITE_DAC (and WRITE_OWNER when owner_sid is Some) access;
+    // owner and dacl_sddl are valid Rust &str values alive for the duration of apply_file_handle_* which copies them into wide buffers.
     unsafe {
         match owner_sid {
             Some(owner) => {
@@ -709,7 +713,7 @@ pub fn apply_protected_acl_by_handle(
             }
         }
     }
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: pinned.handle() borrows the handle of live `pinned` File (still open, opened with READ_CONTROL) for read_file_handle_acl.
     let snapshot = unsafe { read_file_handle_acl(pinned.handle()) }?;
     evaluate_protected_acl(&snapshot, policy, target)?;
     Ok(())
@@ -723,11 +727,13 @@ pub fn read_verified_protected_file(
     max_bytes: usize,
 ) -> Result<Vec<u8>, PathBoundaryError> {
     let pinned = open_pinned_handle(path, GENERIC_READ, false)?;
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: pinned.handle() borrows the handle of live `pinned` File (still open, opened with READ_CONTROL) for read_file_handle_acl.
     let acl = unsafe { read_file_handle_acl(pinned.handle()) }?;
     evaluate_protected_acl(&acl, policy, AclTarget::File)?;
 
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: pinned.handle() is a live file handle owned by `pinned` opened with GENERIC_READ and without FILE_FLAG_OVERLAPPED (so
+    // null lpOverlapped is valid); &mut size and &mut read point to valid stack variables; chunk is a 64 KiB stack array alive for
+    // the whole loop and ReadFile writes at most chunk.len() bytes into it.
     unsafe {
         let mut size: i64 = 0;
         if GetFileSizeEx(pinned.handle(), &mut size) == 0 {

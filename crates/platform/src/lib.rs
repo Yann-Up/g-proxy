@@ -76,7 +76,6 @@ pub fn current_user_sid() -> anyhow::Result<String> {
         if token.is_null() {
             bail!("OpenProcessToken succeeded with a null token handle");
         }
-        // SAFETY: OpenProcessToken/ConvertSidToStringSidW succeeded; returned handle/allocation is fresh and exclusively owned by this guard.
         let token = crate::windows::HandleGuard::from_raw_handle(token);
 
         let mut needed = 0u32;
@@ -133,7 +132,6 @@ pub fn current_user_sid() -> anyhow::Result<String> {
             bail!("ConvertSidToStringSidW returned a null string");
         }
 
-        // SAFETY: OpenProcessToken/ConvertSidToStringSidW succeeded; returned handle/allocation is fresh and exclusively owned by this guard.
         let sid_text_guard =
             crate::windows::LocalFreeGuard::from_raw_handle(sid_string.cast::<c_void>());
         wide_to_string(sid_text_guard.as_ptr::<u16>(), 256)

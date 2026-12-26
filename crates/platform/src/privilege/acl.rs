@@ -428,7 +428,9 @@ impl LocalSecurityDescriptor {
             });
         }
         let sddl_w = wide_null(sddl)?;
-        // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+        // SAFETY: sddl_w is NUL-terminated and alive for ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        // &mut sd is a valid stack out-pointer receiving a fresh LocalAlloc-family security descriptor on success
+        // (wrapped in LocalFreeGuard and freed with LocalFree), and GetLastError reads thread-local last-error on failure.
         unsafe {
             let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -444,7 +446,6 @@ impl LocalSecurityDescriptor {
                     code: windows_sys::Win32::Foundation::GetLastError(),
                 });
             }
-            // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
             Ok(Self(LocalFreeGuard::from_raw_handle(sd)))
         }
     }
@@ -459,7 +460,8 @@ impl LocalSecurityDescriptor {
     }
 
     pub fn dacl_ptr(&self) -> Result<*mut ACL, SecurityDescriptorError> {
-        // SAFETY: security descriptor pointer is valid, aligned and alive for the call; out slots are stack variables.
+        // SAFETY: self.0.as_raw() is a live security descriptor owned by the self.0 LocalFreeGuard and kept alive
+        // for GetSecurityDescriptorDacl; &mut present, &mut dacl and &mut defaulted are valid stack out-pointers.
         unsafe {
             let mut present = 0;
             let mut dacl: *mut ACL = ptr::null_mut();
@@ -497,7 +499,9 @@ pub unsafe fn apply_file_handle_dacl(
     }
     let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
     let dacl = sd.dacl_ptr()?;
-    // SAFETY: handle is valid; DACL/owner pointers belong to live RAII guards that outlive the call.
+    // SAFETY: handle is a valid open file handle with WRITE_DAC access per function contract and valid_handle check;
+    // dacl points inside the live `sd` LocalSecurityDescriptor guard (alive across SetSecurityInfo), and owner/group/sacl
+    // pointers are null (not requested in security info mask).
     unsafe {
         let rc = SetSecurityInfo(
             handle,
@@ -540,7 +544,8 @@ pub unsafe fn apply_file_handle_owner_and_dacl(
     }
     let owner_w = wide_null(owner_sid)?;
     let mut owner: PSID = ptr::null_mut();
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: owner_w is NUL-terminated and alive for ConvertStringSidToSidW; &mut owner is a valid stack PSID out-pointer
+    // receiving a fresh LocalAlloc SID on success; GetLastError reads thread-local last-error on failure.
     unsafe {
         if ConvertStringSidToSidW(owner_w.as_ptr(), &mut owner) == 0 || owner.is_null() {
             return Err(SecurityDescriptorError::Os {
@@ -549,11 +554,14 @@ pub unsafe fn apply_file_handle_owner_and_dacl(
             });
         }
     }
-    // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
+    // SAFETY: ConvertStringSidToSidW above just produced a non-null `owner` LocalAlloc SID owned by no one else;
+    // exclusive ownership transfers to LocalFreeGuard which frees it once with LocalFree on drop.
     let owner_guard = unsafe { LocalFreeGuard::from_raw_handle(owner) };
     let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
     let dacl = sd.dacl_ptr()?;
-    // SAFETY: handle is valid; DACL/owner pointers belong to live RAII guards that outlive the call.
+    // SAFETY: handle is a valid open file handle with WRITE_DAC and WRITE_OWNER access (owner_sid validated strict SID);
+    // owner_guard.as_raw() is a live SID owned by `owner_guard` and dacl points into live `sd` LocalSecurityDescriptor;
+    // both guards outlive SetSecurityInfo and sacl/group pointers are null per flags.
     unsafe {
         let rc = SetSecurityInfo(
             handle,
@@ -586,7 +594,8 @@ pub fn apply_protected_dacl(
     let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
     let dacl = sd.dacl_ptr()?;
     let name_w = wide_null(&object_name.to_string_lossy())?;
-    // SAFETY: object name is NUL-terminated and alive; DACL pointer belongs to live LocalSecurityDescriptor guard.
+    // SAFETY: name_w is NUL-terminated and alive for SetNamedSecurityInfoW; dacl points into the live `sd`
+    // LocalSecurityDescriptor guard which outlives the call; object_type matches the caller-supplied object type.
     unsafe {
         let rc = SetNamedSecurityInfoW(
             name_w.as_ptr(),
@@ -617,7 +626,8 @@ pub fn read_path_acl(path: &Path) -> Result<AclSnapshot, SecurityDescriptorError
 pub unsafe fn read_handle_acl(
     handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
-    // SAFETY: handle is valid; out pointers point to live stack variables and returned SD is freed via LocalFreeGuard.
+    // SAFETY: handle is a valid open kernel object handle per caller # Safety contract; read_security_info_for_handle
+    // borrows it read-only and wraps/frees the returned security descriptor internally.
     unsafe { read_security_info_for_handle(handle, SE_KERNEL_OBJECT) }
 }
 
@@ -629,7 +639,8 @@ pub unsafe fn read_handle_acl(
 pub unsafe fn read_file_handle_acl(
     handle: windows_sys::Win32::Foundation::HANDLE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
-    // SAFETY: handle is valid; out pointers point to live stack variables and returned SD is freed via LocalFreeGuard.
+    // SAFETY: handle is a valid open file/directory handle with READ_CONTROL access per caller # Safety contract;
+    // read_security_info_for_handle borrows it read-only and wraps/frees the returned security descriptor internally.
     unsafe { read_security_info_for_handle(handle, SE_FILE_OBJECT) }
 }
 
@@ -637,7 +648,9 @@ unsafe fn read_security_info_for_handle(
     handle: windows_sys::Win32::Foundation::HANDLE,
     object_type: SE_OBJECT_TYPE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
-    // SAFETY: handle is valid; out pointers point to live stack variables and returned SD is freed via LocalFreeGuard.
+    // SAFETY: handle is a valid open handle borrowed from caller and alive for the call; &mut owner, &mut dacl and &mut sd
+    // are valid stack out-pointers for GetSecurityInfo; returned sd is a fresh LocalAlloc security descriptor moved into
+    // LocalFreeGuard (LocalFree on drop) and stays alive during snapshot_from_security_descriptor(guard.as_raw()).
     unsafe {
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -658,7 +671,6 @@ unsafe fn read_security_info_for_handle(
                 code: rc,
             });
         }
-        // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
         let guard = LocalFreeGuard::from_raw_handle(sd);
         snapshot_from_security_descriptor(guard.as_raw())
     }
@@ -668,7 +680,9 @@ fn read_named_acl(
     name_w: &[u16],
     object_type: SE_OBJECT_TYPE,
 ) -> Result<AclSnapshot, SecurityDescriptorError> {
-    // SAFETY: object name is NUL-terminated and alive; out pointers are valid stack slots and SD is freed via LocalFreeGuard.
+    // SAFETY: name_w is a valid NUL-terminated string alive for GetNamedSecurityInfoW; &mut owner, &mut dacl and &mut sd
+    // are valid stack out-pointers; on rc==0 `sd` is a fresh LocalAlloc descriptor owned solely by `guard` (LocalFreeGuard)
+    // and remains alive throughout snapshot_from_security_descriptor(guard.as_raw()).
     unsafe {
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -689,7 +703,6 @@ fn read_named_acl(
                 code: rc,
             });
         }
-        // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
         let guard = LocalFreeGuard::from_raw_handle(sd);
         snapshot_from_security_descriptor(guard.as_raw())
     }
@@ -701,7 +714,8 @@ fn read_named_acl(
 /// # Safety
 /// `sid` must point to at least a readable 8-byte SID header (or be a valid PSID).
 pub unsafe fn validated_sid_length(sid: PSID) -> Result<usize, SecurityDescriptorError> {
-    // SAFETY: SID pointer is non-null and within a validated security descriptor or token buffer.
+    // SAFETY: caller guarantees `sid` points to a readable SID header; IsValidSid checks validity before GetLengthSid
+    // reads sub-authority count, and IsValidSid/GetLengthSid only read the borrowed SID pointer.
     unsafe {
         if sid.is_null() || IsValidSid(sid) == 0 {
             return Err(SecurityDescriptorError::InvalidSid);
@@ -727,7 +741,9 @@ pub unsafe fn snapshot_from_security_descriptor(
     if sd.is_null() {
         return Err(SecurityDescriptorError::NullDescriptor);
     }
-    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
+    // SAFETY: caller guarantees `sd` is a readable security descriptor alive for the whole block; IsValidSecurityDescriptor
+    // and IsValidAcl/IsValidSid gate structure parsing; GetSecurityDescriptorControl/Owner/Dacl and GetAce write only to valid
+    // stack out-pointers and return interior pointers into the live `sd` buffer, never closed or freed here.
     unsafe {
         if IsValidSecurityDescriptor(sd) == 0 {
             return Err(SecurityDescriptorError::InvalidDescriptor);
@@ -816,7 +832,9 @@ pub unsafe fn snapshot_from_security_descriptor(
 /// # Safety
 /// `sid` must be a valid, readable SID pointer containing at least `GetLengthSid(sid)` bytes.
 pub unsafe fn sid_to_string(sid: PSID) -> Result<String, SecurityDescriptorError> {
-    // SAFETY: sid validity pre-checked by validated_sid_length; out string is wrapped in LocalFreeGuard.
+    // SAFETY: sid readability is validated by validated_sid_length before ConvertSidToStringSidW; &mut out is a valid stack
+    // out-pointer receiving a fresh LocalAlloc wide string wrapped in LocalFreeGuard (freed once on scope exit); bounded loop
+    // and slice::from_raw_parts read at most 256 readable units stopping at NUL.
     unsafe {
         validated_sid_length(sid)?;
         let mut out: *mut u16 = ptr::null_mut();
@@ -828,7 +846,7 @@ pub unsafe fn sid_to_string(sid: PSID) -> Result<String, SecurityDescriptorError
                 code: windows_sys::Win32::Foundation::GetLastError(),
             });
         }
-        // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
+        // out is a fresh ConvertSidToStringSidW LocalAlloc string allocation owned exclusively by this LocalFreeGuard.
         let guard = LocalFreeGuard::from_raw_handle(out.cast::<c_void>());
         let slice_ptr = guard.as_ptr::<u16>();
         let mut len = 0usize;
