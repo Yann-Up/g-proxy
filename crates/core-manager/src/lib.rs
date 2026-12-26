@@ -25,6 +25,7 @@ pub mod settings;
 pub mod subscription;
 pub mod supervisor;
 pub mod transaction;
+pub mod yaml_bounds;
 
 pub use download::{DownloadOptions, DownloadedSubscription, SubscriptionDownloader};
 pub use error::{
@@ -49,3 +50,4 @@ pub use transaction::{
     CommittedMetadata, CommittedMetadataHost, LastOperation, OperationStatus, PendingOperation,
     RuntimeState, RuntimeStore, reconcile_committed_metadata_for_host,
 };
+pub use yaml_bounds::parse_yaml_value_bounded;

@@ -3,15 +3,19 @@
 //! loopback `external-controller` and the service-owned mihomo secret (design §10.4, §11).
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use core_manager::download::{is_blocked_domain_name, is_blocked_ip};
 use core_manager::merge::{
     MAX_FINAL_YAML_BYTES, MAX_SEMANTIC_CANDIDATE_BYTES, deep_merge, inject_host_runtime,
-    parse_yaml_mapping, validate_static_config,
+    parse_yaml_mapping, sanitize_dangerous_config_fields, validate_static_config,
 };
 use core_manager::subscription::{ParseLimits, check_value_bounds};
+use core_manager::yaml_bounds::parse_yaml_value_bounded;
 use serde_norway::{Mapping, Value};
 use service_ipc::{CoreSettingsSnapshot, ServiceError, ServiceErrorCode, sha256_hex};
+use url::{Host, Url};
 
 pub const TUN_DEFAULT_YAML: &str = r#"tun:
   enable: true
@@ -161,6 +165,19 @@ fn is_valid_inline_pem(s: &str) -> bool {
             .any(|b| b.is_ascii_control() && !matches!(b, b'\r' | b'\n'))
 }
 
+fn is_inline_pem_or_list(v: &Value) -> bool {
+    match v {
+        Value::String(s) => is_valid_inline_pem(s),
+        Value::Sequence(seq) => {
+            !seq.is_empty()
+                && seq
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(is_valid_inline_pem))
+        }
+        _ => false,
+    }
+}
+
 fn reject_non_inline_certs(item: &Mapping, context: &str) -> Result<(), ServiceError> {
     for key in INLINE_PEM_KEYS {
         if let Some(v) = item.get(Value::String(key.to_string())) {
@@ -171,6 +188,40 @@ fn reject_non_inline_certs(item: &Mapping, context: &str) -> Result<(), ServiceE
             if !ok {
                 return Err(invalid(format!(
                     "{key} in {context} must be inline PEM content in service mode; file paths are unsupported"
+                )));
+            }
+        }
+    }
+    for key in ["ca", "custom-certificates"] {
+        if let Some(v) = item.get(Value::String(key.to_string()))
+            && !v.is_null()
+            && !is_inline_pem_or_list(v)
+        {
+            return Err(invalid(format!(
+                "{key} in {context} must be inline PEM content in service mode; file references are unsupported"
+            )));
+        }
+    }
+    if let Some(opts) = item.get(Value::String("tls-opts".to_string()))
+        && !opts.is_null()
+    {
+        match opts {
+            Value::Mapping(m) => {
+                reject_non_inline_certs(m, &format!("{context} tls-opts"))?;
+            }
+            Value::Sequence(seq) => {
+                for entry in seq {
+                    let m = entry.as_mapping().ok_or_else(|| {
+                        invalid(format!(
+                            "tls-opts entries in {context} must be mappings without file references"
+                        ))
+                    })?;
+                    reject_non_inline_certs(m, &format!("{context} tls-opts"))?;
+                }
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "tls-opts in {context} must not reference files in service mode"
                 )));
             }
         }
@@ -190,6 +241,43 @@ fn reject_non_inline_certs(item: &Mapping, context: &str) -> Result<(), ServiceE
             .ok_or_else(|| invalid(format!("realm-opts in {context} must be a mapping")))?;
         let nested_context = format!("{context} realm-opts");
         reject_non_inline_certs(realm_map, &nested_context)?;
+    }
+    Ok(())
+}
+
+fn validate_http_provider_url(prov_map: &Mapping, section: &str) -> Result<(), ServiceError> {
+    let is_http = prov_map
+        .get(Value::String("type".to_string()))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("http"));
+    if !is_http {
+        return Ok(());
+    }
+    let raw_url = prov_map
+        .get(Value::String("url".to_string()))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{section} type:http provider requires a string url"
+            ))
+        })?;
+    let url = Url::parse(raw_url)
+        .map_err(|_| invalid(format!("{section} type:http provider url is invalid")))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(invalid(format!(
+            "{section} type:http provider url scheme must be http or https"
+        )));
+    }
+    let blocked = match url.host() {
+        Some(Host::Ipv4(v4)) => is_blocked_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => is_blocked_ip(IpAddr::V6(v6)),
+        Some(Host::Domain(domain)) => is_blocked_domain_name(domain),
+        None => true,
+    };
+    if blocked {
+        return Err(invalid(format!(
+            "{section} type:http provider url targets a disallowed host or address"
+        )));
     }
     Ok(())
 }
@@ -314,6 +402,7 @@ pub fn compile_service_candidate(
         Some(_) => return Err(invalid("dns must be a mapping")),
     };
     validate_no_arbitrary_listeners(&map, dns_existing.as_ref())?;
+    reject_non_inline_certs(&map, "root")?;
 
     let prefixed_keys: Vec<Value> = map
         .keys()
@@ -334,16 +423,11 @@ pub fn compile_service_candidate(
         "redir-port",
         "tproxy-port",
         "listeners",
-        "script",
-        "tunnels",
         "tls",
-        "tuic-server",
-        "geox-url",
-        "geo-update-interval",
     ] {
         map.remove(Value::String(key.to_string()));
     }
-    map.insert(Value::String("geo-auto-update".into()), Value::Bool(false));
+    sanitize_dangerous_config_fields(&mut map);
     map.insert(Value::String("port".into()), Value::Number(0.into()));
     map.insert(Value::String("socks-port".into()), Value::Number(0.into()));
     map.insert(Value::String("redir-port".into()), Value::Number(0.into()));
@@ -420,6 +504,8 @@ pub fn compile_service_candidate(
                 })?;
                 reject_non_inline_certs(override_map, "provider override")?;
             }
+            reject_non_inline_certs(prov_map, section)?;
+            validate_http_provider_url(prov_map, section)?;
             if section == "proxy-providers" {
                 validate_proxy_provider_payload(prov_map)?;
             }
@@ -452,8 +538,8 @@ pub fn compile_service_candidate(
         map.insert(section_key, Value::Mapping(rewritten));
     }
 
-    let tun_defaults_doc: Value =
-        serde_norway::from_str(TUN_DEFAULT_YAML).map_err(|_| invalid("invalid tun defaults"))?;
+    let tun_defaults_doc = parse_yaml_value_bounded(TUN_DEFAULT_YAML, &ParseLimits::default())
+        .map_err(|_| invalid("invalid tun defaults"))?;
     let tun_defaults = tun_defaults_doc
         .get("tun")
         .cloned()
@@ -486,14 +572,13 @@ pub fn compile_service_candidate(
     if hijack_empty {
         tun_merged.insert(
             Value::String("dns-hijack".to_string()),
-            serde_norway::from_str::<Value>("['any:53']")
-                .map_err(|_| invalid("default dns-hijack"))?,
+            Value::Sequence(vec![Value::String("any:53".to_string())]),
         );
     }
     map.insert(Value::String("tun".to_string()), Value::Mapping(tun_merged));
 
-    let dns_defaults_doc: Value =
-        serde_norway::from_str(DNS_DEFAULT_YAML).map_err(|_| invalid("invalid dns defaults"))?;
+    let dns_defaults_doc = parse_yaml_value_bounded(DNS_DEFAULT_YAML, &ParseLimits::default())
+        .map_err(|_| invalid("invalid dns defaults"))?;
     let dns_defaults = dns_defaults_doc
         .get("dns")
         .cloned()
@@ -931,5 +1016,89 @@ rules:
                 .unwrap()
                 .contains("BEGIN CERTIFICATE")
         );
+    }
+
+    #[test]
+    fn ca_custom_certificates_and_tls_opts_file_references_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        for snippet in [
+            "ca: C:\\foo.pem\n",
+            "ca: /etc/ssl/ca.pem\n",
+            "custom-certificates: C:\\custom.pem\n",
+            "custom-certificates:\n  - C:\\one.pem\n",
+            "tls-opts: C:\\tls-opts.yaml\n",
+            "tls-opts: ./tls-opts.yaml\n",
+            "tls-opts:\n  ca: C:\\foo.pem\n",
+            "tls-opts:\n  - custom-certificates: /tmp/c.pem\n",
+        ] {
+            let yaml = format!("{snippet}{BASE_TAIL}");
+            assert!(
+                compile(&yaml, Some("p1"), tmp.path()).is_err(),
+                "accepted file reference: {snippet}"
+            );
+        }
+
+        let proxy_ca = format!(
+            "proxies:\n  - name: P\n    type: ss\n    server: example.com\n    port: 8388\n    ca: C:\\foo.pem\n{BASE_TAIL}"
+        );
+        assert!(compile(&proxy_ca, Some("p1"), tmp.path()).is_err());
+
+        let inline_ca = "ca: |\n  -----BEGIN CERTIFICATE-----\n  MIIBszCCAVygAwIBAgIUBM\n  -----END CERTIFICATE-----\n";
+        let yaml = format!("{inline_ca}{BASE_TAIL}");
+        assert!(compile(&yaml, Some("p1"), tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn http_provider_urls_restrict_scheme_and_target_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        for url in [
+            "http://127.0.0.1:8080/p.yaml",
+            "http://127.1:8080/p.yaml",
+            "http://[::1]:8080/p.yaml",
+            "http://localhost:8080/p.yaml",
+            "http://sub.local/p.yaml",
+            "file:///C:/Windows/win.ini",
+            "file://127.0.0.1/share/p.yaml",
+            "ftp://example.com/p.yaml",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.1.2.3/p.yaml",
+            "http://192.168.1.1/p.yaml",
+            "http://172.16.0.2/p.yaml",
+            "http://100.64.1.1/p.yaml",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[64:ff9b::7f00:1]/p.yaml",
+            "http://[2002:7f00:1::]/p.yaml",
+        ] {
+            for section in ["proxy-providers", "rule-providers"] {
+                let yaml =
+                    format!("{section}:\n  p:\n    type: http\n    url: \"{url}\"\n{BASE_TAIL}");
+                let result = compile(&yaml, Some("p1"), tmp.path());
+                let Err(err) = result else {
+                    panic!("expected rejection for {url}");
+                };
+                assert!(
+                    matches!(
+                        err.code,
+                        ServiceErrorCode::InvalidRequest | ServiceErrorCode::InvalidPath
+                    ),
+                    "{url} gave {:?}",
+                    err.code
+                );
+                assert!(!err.message.contains("win.ini"));
+            }
+        }
+
+        for good in [
+            "https://example.invalid/sub.yaml?token=abc",
+            "http://www.gstatic.com/generate_204",
+            "https://[2606:4700:4700::1111]/sub.yaml",
+        ] {
+            let yaml =
+                format!("proxy-providers:\n  p:\n    type: http\n    url: \"{good}\"\n{BASE_TAIL}");
+            assert!(
+                compile(&yaml, Some("p1"), tmp.path()).is_ok(),
+                "rejected legitimate provider url {good}"
+            );
+        }
     }
 }

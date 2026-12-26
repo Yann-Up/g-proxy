@@ -27,6 +27,7 @@ struct MockResponse {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     delay_before_response: Duration,
+    stall_before_body: Duration,
     trickle: Option<(usize, Duration)>,
 }
 
@@ -37,6 +38,7 @@ impl MockResponse {
             headers: Vec::new(),
             body: body.into(),
             delay_before_response: Duration::ZERO,
+            stall_before_body: Duration::ZERO,
             trickle: None,
         }
     }
@@ -48,6 +50,11 @@ impl MockResponse {
 
     fn delay(mut self, d: Duration) -> Self {
         self.delay_before_response = d;
+        self
+    }
+
+    fn stall_body(mut self, d: Duration) -> Self {
+        self.stall_before_body = d;
         self
     }
 
@@ -160,6 +167,10 @@ where
                 head.push_str("Connection: close\r\n\r\n");
 
                 if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                if !resp.stall_before_body.is_zero() {
+                    tokio::time::sleep(resp.stall_before_body).await;
                     return;
                 }
                 if let Some((chunk_size, interval)) = resp.trickle {
@@ -680,7 +691,7 @@ async fn explicit_redirect_status_url_scheme_errors() {
 }
 
 #[tokio::test]
-async fn decompressed_gzip_and_plain_and_default_5mib_size_limits() {
+async fn encoded_contract_and_plain_and_default_5mib_size_limits() {
     let uncompressed = vec![b'a'; 4 * 1024 * 1024];
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(&uncompressed).unwrap();
@@ -692,14 +703,13 @@ async fn decompressed_gzip_and_plain_and_default_5mib_size_limits() {
     );
 
     let five_mib_plus_one = vec![b'b'; 5 * 1024 * 1024 + 1];
-    let server = start_server(move |target| {
-        if target == "/gzip" {
-            MockResponse::new(200, gz_body.clone()).header("Content-Encoding", "gzip")
-        } else if target == "/plain-large" {
-            MockResponse::new(200, vec![b'z'; 2 * 1024 * 1024])
-        } else {
-            MockResponse::new(200, five_mib_plus_one.clone())
+    let server = start_server(move |target| match target {
+        "/gzip" => MockResponse::new(200, gz_body.clone()).header("Content-Encoding", "gzip"),
+        "/identity" => {
+            MockResponse::new(200, SAMPLE_YAML.as_bytes()).header("Content-Encoding", "identity")
         }
+        "/plain-large" => MockResponse::new(200, vec![b'z'; 2 * 1024 * 1024]),
+        _ => MockResponse::new(200, five_mib_plus_one.clone()),
     })
     .await;
 
@@ -714,8 +724,15 @@ async fn decompressed_gzip_and_plain_and_default_5mib_size_limits() {
         .await
         .unwrap_err();
     assert!(
-        matches!(gz_err, DownloadError::BodyTooLarge { limit, actual } if limit == 1024 * 1024 && actual > 1024 * 1024)
+        matches!(gz_err, DownloadError::Transport { ref detail } if detail.contains("Content-Encoding")),
+        "small non-identity compressed response must be explicitly rejected, got {gz_err:?}"
     );
+
+    let identity_ok = small_limit_dl
+        .download(&format!("{}/identity", server.base_url))
+        .await
+        .unwrap();
+    assert_eq!(identity_ok.body(), SAMPLE_YAML.as_bytes());
 
     let plain_err = small_limit_dl
         .download(&format!("{}/plain-large", server.base_url))
@@ -1058,4 +1075,262 @@ async fn refresh_by_profile_survives_store_reopen_without_caller_holding_url() {
         local_err,
         SubscriptionError::Store(core_manager::StoreError::RemoteUrlMissing { .. })
     ));
+}
+
+#[tokio::test]
+async fn policy_redirect_and_download_limits_never_trigger_fallback_proxy() {
+    let origin_proxy = start_server(|target| {
+        if target.ends_with("/to-loopback") {
+            MockResponse::new(302, Vec::new()).header("Location", "http://127.0.0.1:9/internal")
+        } else if target.ends_with("/to-localhost") {
+            MockResponse::new(302, Vec::new()).header("Location", "http://localhost:9/internal")
+        } else if target.ends_with("/to-metadata") {
+            MockResponse::new(302, Vec::new())
+                .header("Location", "http://169.254.169.254/latest/meta-data")
+        } else if target.ends_with("/bad-scheme") {
+            MockResponse::new(302, Vec::new()).header("Location", "file:///C:/Windows/win.ini")
+        } else if target.ends_with("/missing-loc") {
+            MockResponse::new(302, Vec::new())
+        } else if target.ends_with("/loop") {
+            MockResponse::new(302, Vec::new()).header("Location", "http://origin.invalid/loop")
+        } else if target.ends_with("/too-big") {
+            MockResponse::new(200, Vec::new()).header("Content-Length", "999999")
+        } else {
+            MockResponse::new(200, SAMPLE_YAML.as_bytes())
+        }
+    })
+    .await;
+
+    let proxy_sink = start_server(|_| MockResponse::new(200, SAMPLE_YAML.as_bytes())).await;
+
+    let opts = DownloadOptions {
+        allow_private_addresses: false,
+        max_redirects: 2,
+        max_body_bytes: 64 * 1024,
+        total_timeout: Duration::from_secs(5),
+        ..DownloadOptions::default()
+    };
+    let direct = SubscriptionDownloader::via_local_proxy(opts.clone(), origin_proxy.port).unwrap();
+    let fallback = SubscriptionDownloader::via_local_proxy(opts, proxy_sink.port).unwrap();
+
+    for path in [
+        "/to-loopback",
+        "/to-localhost",
+        "/to-metadata",
+        "/bad-scheme",
+        "/missing-loc",
+        "/loop",
+        "/too-big",
+    ] {
+        let url = format!("http://origin.invalid{path}");
+        let err = direct
+            .download_with_fallback(&url, Some(&fallback), None)
+            .await
+            .expect_err("expected direct download failure");
+        match path {
+            "/to-loopback" | "/to-localhost" | "/to-metadata" => {
+                assert!(
+                    matches!(err, DownloadError::BlockedAddress),
+                    "{path}: {err:?}"
+                );
+            }
+            "/bad-scheme" | "/missing-loc" => {
+                assert!(
+                    matches!(err, DownloadError::Redirect { .. }),
+                    "{path}: {err:?}"
+                );
+            }
+            "/loop" => {
+                assert!(
+                    matches!(err, DownloadError::TooManyRedirects { limit: 2 }),
+                    "{path}: {err:?}"
+                );
+            }
+            "/too-big" => {
+                assert!(
+                    matches!(err, DownloadError::BodyTooLarge { .. }),
+                    "{path}: {err:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert!(!err.to_string().contains("origin.invalid"));
+        assert!(!err.to_string().contains("127.0.0.1"));
+    }
+
+    let literal_err = direct
+        .download_with_fallback("http://127.0.0.1:9/direct-blocked", Some(&fallback), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(literal_err, DownloadError::BlockedAddress));
+
+    assert!(
+        proxy_sink.records.lock().unwrap().is_empty(),
+        "policy redirect or size/redirect error reached fallback proxy: {:?}",
+        proxy_sink.records.lock().unwrap()
+    );
+    let origin_targets: Vec<String> = origin_proxy
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.target.clone())
+        .collect();
+    assert!(
+        origin_targets
+            .iter()
+            .all(|t| t.starts_with("http://origin.invalid/")),
+        "blocked redirect target was still requested via origin proxy: {origin_targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn real_gzip_br_zstd_declared_oversize_stalled_body_fail_fast_and_zero_fallback() {
+    const MAX_BODY: u64 = 1024 * 1024;
+    const DECLARED_CL: u64 = 3 * 1024 * 1024;
+
+    let origin = start_server(|target| {
+        let enc = match target {
+            "/gzip" => "gzip",
+            "/br" => "br",
+            _ => "zstd",
+        };
+        MockResponse::new(200, Vec::new())
+            .header("Content-Encoding", enc)
+            .header("Content-Length", DECLARED_CL.to_string())
+            .stall_body(Duration::from_secs(4))
+    })
+    .await;
+    let proxy_sink = start_server(|_| MockResponse::new(200, SAMPLE_YAML.as_bytes())).await;
+
+    let opts = DownloadOptions {
+        max_body_bytes: MAX_BODY,
+        total_timeout: Duration::from_secs(8),
+        connect_timeout: Duration::from_secs(2),
+        ..local_opts()
+    };
+    let direct = SubscriptionDownloader::new(opts.clone()).unwrap();
+    let fallback = SubscriptionDownloader::via_local_proxy(opts, proxy_sink.port).unwrap();
+
+    for path in ["/gzip", "/br", "/zstd"] {
+        let url = format!("{}{path}", origin.base_url);
+        let start = Instant::now();
+        let err = direct
+            .download_with_fallback(&url, Some(&fallback), None)
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(
+                err,
+                DownloadError::BodyTooLarge { limit, actual }
+                    if limit == 2 * MAX_BODY && actual == DECLARED_CL
+            ),
+            "{path} expected immediate BodyTooLarge, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{path} waited on stalled body ({elapsed:?})"
+        );
+    }
+
+    assert!(
+        proxy_sink.records.lock().unwrap().is_empty(),
+        "oversize compressed preflight failure must not reach via_local_proxy fallback"
+    );
+    assert_eq!(
+        origin.records.lock().unwrap().len(),
+        3,
+        "expected exactly one request per encoding and zero retries"
+    );
+}
+
+#[tokio::test]
+async fn small_real_compressed_responses_rejected_before_body_and_never_reach_yaml() {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(SAMPLE_YAML.as_bytes()).unwrap();
+    let gz_body = encoder.finish().unwrap();
+    assert!(gz_body.len() < SAMPLE_YAML.len());
+
+    let server = start_server(move |target| {
+        let (enc, body): (&str, Vec<u8>) = match target {
+            "/gzip" => ("gzip", gz_body.clone()),
+            "/br" => ("br", b"brotli-bytes".to_vec()),
+            _ => ("zstd", b"zstd-frame-bytes".to_vec()),
+        };
+        MockResponse::new(200, body)
+            .header("Content-Encoding", enc)
+            .stall_body(Duration::from_secs(3))
+    })
+    .await;
+
+    let dl = SubscriptionDownloader::new(DownloadOptions {
+        max_body_bytes: 1024 * 1024,
+        total_timeout: Duration::from_secs(6),
+        ..local_opts()
+    })
+    .unwrap();
+
+    for path in ["/gzip", "/br", "/zstd"] {
+        let url = format!("{}{path}", server.base_url);
+        let start = Instant::now();
+        let err = dl.download(&url).await.unwrap_err();
+        assert!(
+            matches!(err, DownloadError::Transport { ref detail } if detail.contains("Content-Encoding")),
+            "{path} expected explicit encoding rejection, got {err:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let service = ProfileService::new(ProfileStore::new(dir.path()), dl);
+    let err = service
+        .refresh_remote(
+            &RemoteFetchRequest {
+                profile_id: None,
+                name_hint: "compressed",
+                url: &format!("{}/gzip", server.base_url),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SubscriptionError::Download(DownloadError::Transport { .. })
+        ),
+        "compressed bytes must fail at download stage before YAML parse, got {err:?}"
+    );
+    assert!(
+        !dir.path().join("profiles").exists()
+            || fs::read_dir(dir.path().join("profiles"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+}
+
+#[test]
+fn extended_ipv6_ranges_blocked_by_public_helper() {
+    use core_manager::download::is_blocked_ipv6;
+    for s in [
+        "64:ff9b::1",
+        "64:ff9b:1::abcd",
+        "2002:7f00:1::",
+        "2001::1",
+        "fec0::1234",
+        "100::abcd",
+    ] {
+        let ip: std::net::Ipv6Addr = s.parse().unwrap();
+        assert!(is_blocked_ipv6(ip), "expected {s} blocked");
+    }
+    for s in [
+        "2001:4860:4860::8888",
+        "2606:4700:4700::1111",
+        "64:ff9b:2::1",
+    ] {
+        let ip: std::net::Ipv6Addr = s.parse().unwrap();
+        assert!(!is_blocked_ipv6(ip), "expected {s} allowed");
+    }
 }

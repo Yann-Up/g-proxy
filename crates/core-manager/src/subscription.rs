@@ -7,6 +7,7 @@ use crate::link_parse::{
     SkippedEntry, decode_base64_flexible, is_share_link_line, parse_share_links,
     share_links_to_config,
 };
+use crate::yaml_bounds::parse_yaml_value_bounded;
 
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 5 * 1024 * 1024;
 pub const DEFAULT_MAX_YAML_DEPTH: usize = 32;
@@ -124,7 +125,7 @@ pub fn parse_subscription(
     }
 
     let mut yaml_error: Option<ParseError> = None;
-    match serde_norway::from_str::<Value>(text) {
+    match parse_yaml_value_bounded(text, limits) {
         Ok(Value::Mapping(map)) if has_mihomo_keys(&map) => {
             return normalize_yaml_map(Value::Mapping(map), SourceFormat::MihomoYaml, limits);
         }
@@ -144,12 +145,10 @@ pub fn parse_subscription(
             return try_non_yaml_text(&s, text, limits);
         }
         Ok(_) => {}
-        Err(err) => {
-            yaml_error = Some(ParseError::InvalidYaml {
-                line: err.location().map(|l| l.line()),
-                column: err.location().map(|l| l.column()),
-            });
+        Err(err @ ParseError::InvalidYaml { .. }) => {
+            yaml_error = Some(err);
         }
+        Err(err) => return Err(err),
     }
 
     if is_share_link_line(trimmed)
@@ -217,10 +216,11 @@ fn try_decoded_text(
     decoded: &str,
     limits: &ParseLimits,
 ) -> Result<NormalizedSubscription, ParseError> {
-    match serde_norway::from_str::<Value>(decoded) {
+    match parse_yaml_value_bounded(decoded, limits) {
         Ok(Value::Mapping(map)) if has_mihomo_keys(&map) => {
             return normalize_yaml_map(Value::Mapping(map), SourceFormat::MihomoYaml, limits);
         }
+        Err(err) if !matches!(err, ParseError::InvalidYaml { .. }) => return Err(err),
         _ => {}
     }
     try_share_links_text(decoded, limits)
@@ -370,10 +370,25 @@ pub fn check_value_bounds(
 }
 
 pub fn direct_only_template() -> Value {
-    serde_norway::from_str::<Value>(
-        "proxies: []\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,Proxy\n",
-    )
-    .expect("static DIRECT template is valid YAML")
+    let mut group = Mapping::new();
+    group.insert(Value::String("name".into()), Value::String("Proxy".into()));
+    group.insert(Value::String("type".into()), Value::String("select".into()));
+    group.insert(
+        Value::String("proxies".into()),
+        Value::Sequence(vec![Value::String("DIRECT".into())]),
+    );
+
+    let mut root = Mapping::new();
+    root.insert(Value::String("proxies".into()), Value::Sequence(Vec::new()));
+    root.insert(
+        Value::String("proxy-groups".into()),
+        Value::Sequence(vec![Value::Mapping(group)]),
+    );
+    root.insert(
+        Value::String("rules".into()),
+        Value::Sequence(vec![Value::String("MATCH,Proxy".into())]),
+    );
+    Value::Mapping(root)
 }
 
 #[cfg(test)]
@@ -571,5 +586,21 @@ mod tests {
         };
         let err = parse_subscription(doc.as_bytes(), &limits).unwrap_err();
         assert_eq!(err, ParseError::YamlTooManyNodes { max_nodes: 500 });
+    }
+
+    #[test]
+    fn large_anchor_alias_bomb_rejected_via_subscription_parser() {
+        let big = "B".repeat(500 * 1024);
+        let mut doc = format!("proxies: []\nanchor: &big {big}\nrefs:\n");
+        for _ in 0..2000 {
+            doc.push_str("  - *big\n");
+        }
+        let start = std::time::Instant::now();
+        let err = parse_subscription(doc.as_bytes(), &ParseLimits::default()).unwrap_err();
+        assert!(
+            matches!(err, ParseError::NormalizedTooLarge { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }
