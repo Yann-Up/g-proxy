@@ -243,21 +243,35 @@ fn read_secret_via_pinned_handle(
         // SAFETY: guard.into_raw() moves ownership out without closing; File becomes sole owner.
         unsafe { std::fs::File::from_raw_handle(guard.into_raw()) }
     };
-    let mut raw = ZeroizingString::new();
-    read_secret_limited(file, &mut raw).map_err(|e| {
+    let mut bytes = ZeroizingBytes::new();
+    read_bytes_limited(file, &mut bytes).map_err(|e| {
         PinnedSecretError::Host(HostError::ProtectedPath {
             path: path.to_path_buf(),
             detail: format!("read secret from verified handle: {e}"),
         })
     })?;
-    Ok(raw)
+    decode_secret_utf8(bytes).map_err(|detail| {
+        PinnedSecretError::Host(HostError::ProtectedPath {
+            path: path.to_path_buf(),
+            detail,
+        })
+    })
 }
 
-fn read_secret_limited<R: Read>(reader: R, out: &mut ZeroizingString) -> std::io::Result<()> {
+fn read_bytes_limited<R: Read>(reader: R, out: &mut ZeroizingBytes) -> std::io::Result<()> {
     reader
         .take(MAX_SECRET_FILE_BYTES)
-        .read_to_string(&mut out.value)
+        .read_to_end(&mut out.value)
         .map(|_| ())
+}
+
+fn decode_secret_utf8(bytes: ZeroizingBytes) -> Result<ZeroizingString, String> {
+    // On invalid UTF-8, bytes drops here on early return and wipes every initialized byte read;
+    // the error string is static and never embeds secret content.
+    let text = std::str::from_utf8(bytes.as_slice())
+        .map_err(|_| "secret file is not valid UTF-8".to_string())?;
+    // Both buffers wipe on drop: `bytes` on scope exit below, returned ZeroizingString on its Drop.
+    Ok(ZeroizingString::from_str(text))
 }
 
 fn move_file_replace(src: &Path, dst: &Path) -> Result<(), HostError> {
@@ -344,8 +358,41 @@ impl Drop for ServiceSecret {
     }
 }
 
-// Owns a raw secret read buffer and always wipes its bytes on Drop. Never Clone and never exposes
-// ownership extraction, so moving the wrapper cannot leave an unzeroized copy behind.
+// Owns a raw secret byte buffer and always wipes every initialized byte (the whole Vec length) on
+// Drop, so error paths never rely on UTF-8-adjusted lengths. Never Clone and never exposes ownership
+// extraction, so moving the wrapper cannot leave an unzeroized copy behind.
+struct ZeroizingBytes {
+    value: Vec<u8>,
+    #[cfg(test)]
+    drop_probe: Option<std::rc::Rc<std::cell::RefCell<Vec<u8>>>>,
+}
+
+impl ZeroizingBytes {
+    fn new() -> Self {
+        Self {
+            value: Vec::new(),
+            #[cfg(test)]
+            drop_probe: None,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.value
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zero_slice(self.value.as_mut_slice());
+        #[cfg(test)]
+        if let Some(probe) = &self.drop_probe {
+            probe.borrow_mut().extend_from_slice(self.value.as_slice());
+        }
+    }
+}
+
+// Owns a validated UTF-8 secret string and always wipes its bytes on Drop. Never Clone and never
+// exposes ownership extraction, so moving the wrapper cannot leave an unzeroized copy behind.
 struct ZeroizingString {
     value: String,
     #[cfg(test)]
@@ -353,9 +400,9 @@ struct ZeroizingString {
 }
 
 impl ZeroizingString {
-    fn new() -> Self {
+    fn from_str(text: &str) -> Self {
         Self {
-            value: String::new(),
+            value: text.to_owned(),
             #[cfg(test)]
             drop_probe: None,
         }
@@ -363,14 +410,6 @@ impl ZeroizingString {
 
     fn as_str(&self) -> &str {
         &self.value
-    }
-
-    #[cfg(test)]
-    fn with_drop_probe(probe: std::rc::Rc<std::cell::RefCell<Vec<u8>>>) -> Self {
-        Self {
-            value: String::new(),
-            drop_probe: Some(probe),
-        }
     }
 }
 
@@ -480,22 +519,28 @@ mod tests {
     #[test]
     fn zeroizing_wrapper_erases_success_discard_and_move_paths() {
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        {
-            let mut z = ZeroizingString::with_drop_probe(probe.clone());
-            read_secret_limited(hex.as_bytes(), &mut z).unwrap();
-            assert_eq!(z.as_str(), hex);
-            let moved = z;
-            drop(moved);
-        }
-        assert_probe_all_zero(&probe, hex.len());
+        let byte_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let string_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut z = {
+            let mut bytes = ZeroizingBytes {
+                value: Vec::new(),
+                drop_probe: Some(byte_probe.clone()),
+            };
+            read_bytes_limited(hex.as_bytes(), &mut bytes).unwrap();
+            decode_secret_utf8(bytes).unwrap()
+        };
+        assert_eq!(z.as_str(), hex);
+        z.drop_probe = Some(string_probe.clone());
+        let moved = z;
+        drop(moved);
+        assert_probe_all_zero(&byte_probe, hex.len());
+        assert_probe_all_zero(&string_probe, hex.len());
 
         let discard_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let read_result: Result<ZeroizingString, ()> = {
-            let mut z = ZeroizingString::with_drop_probe(discard_probe.clone());
-            read_secret_limited(hex.as_bytes(), &mut z).unwrap();
-            Ok(z)
-        };
+        let read_result: Result<ZeroizingString, ()> = Ok(ZeroizingString {
+            value: hex.to_string(),
+            drop_probe: Some(discard_probe.clone()),
+        });
         match read_result {
             Ok(existing) => drop(existing),
             Err(_) => panic!("expected successful read"),
@@ -507,33 +552,39 @@ mod tests {
     fn zeroizing_wrapper_erases_partial_reads_on_error_and_early_return() {
         const PARTIAL: &str = "0123456789abcdef0123456789";
 
-        let probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let mut z = ZeroizingString::with_drop_probe(probe.clone());
-        let res = read_secret_limited(
+        let byte_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut bytes = ZeroizingBytes {
+            value: Vec::new(),
+            drop_probe: Some(byte_probe.clone()),
+        };
+        let res = read_bytes_limited(
             PartialFailReader {
                 chunk: PARTIAL.as_bytes(),
                 sent: false,
             },
-            &mut z,
+            &mut bytes,
         );
         assert!(res.is_err());
         assert_eq!(
-            z.as_str(),
-            PARTIAL,
+            bytes.as_slice(),
+            PARTIAL.as_bytes(),
             "partial secret bytes present before drop"
         );
-        drop(z);
-        assert_probe_all_zero(&probe, PARTIAL.len());
+        drop(bytes);
+        assert_probe_all_zero(&byte_probe, PARTIAL.len());
 
         let early_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let early: Result<(), ()> = (|| {
-            let mut z = ZeroizingString::with_drop_probe(early_probe.clone());
-            read_secret_limited(
+            let mut bytes = ZeroizingBytes {
+                value: Vec::new(),
+                drop_probe: Some(early_probe.clone()),
+            };
+            read_bytes_limited(
                 PartialFailReader {
                     chunk: PARTIAL.as_bytes(),
                     sent: false,
                 },
-                &mut z,
+                &mut bytes,
             )
             .map_err(|_| ())?;
             Ok(())
@@ -543,8 +594,12 @@ mod tests {
 
         let parse_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let parse_result = {
-            let mut z = ZeroizingString::with_drop_probe(parse_probe.clone());
-            read_secret_limited("not-hex-secret".as_bytes(), &mut z).unwrap();
+            let mut z = decode_secret_utf8(ZeroizingBytes {
+                value: b"not-hex-secret".to_vec(),
+                drop_probe: None,
+            })
+            .unwrap();
+            z.drop_probe = Some(parse_probe.clone());
             parse_secret_hex(z.as_str(), "malformed")
         };
         assert!(parse_result.is_err());
@@ -552,14 +607,54 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_byte_buffer_wipes_all_initialized_bytes() {
+        let input = b"0123456789abcdef\xff\xfe";
+        let byte_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut bytes = ZeroizingBytes {
+            value: Vec::with_capacity(50),
+            drop_probe: Some(byte_probe.clone()),
+        };
+        read_bytes_limited(&input[..], &mut bytes).unwrap();
+        assert_eq!(bytes.as_slice(), input);
+        assert_eq!(bytes.value.len(), 18);
+        assert!(
+            bytes.value.capacity() >= 50,
+            "capacity stays allocated past original String-style length reset"
+        );
+        let decoded = decode_secret_utf8(bytes);
+        let err = match decoded {
+            Err(err) => err,
+            Ok(_) => panic!("expected invalid UTF-8 rejection"),
+        };
+        assert_eq!(err, "secret file is not valid UTF-8");
+        assert!(!err.contains("0123456789abcdef"));
+        assert_probe_all_zero(&byte_probe, input.len());
+
+        let drop_probe = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        {
+            let mut raw = ZeroizingBytes {
+                value: Vec::with_capacity(50),
+                drop_probe: Some(drop_probe.clone()),
+            };
+            read_bytes_limited(&input[..], &mut raw).unwrap();
+        }
+        assert_probe_all_zero(&drop_probe, input.len());
+    }
+
+    #[test]
     fn pinned_read_invalid_utf8_error_returns_err_cleanly() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("secret");
         std::fs::write(&path, b"0123456789abcdef\xff\xfe").unwrap();
-        assert!(matches!(
-            read_secret_via_pinned_handle(&path, false),
-            Err(PinnedSecretError::Host(_))
-        ));
+        match read_secret_via_pinned_handle(&path, false) {
+            Err(PinnedSecretError::Host(err)) => {
+                let msg = err.to_string();
+                assert!(msg.contains("not valid UTF-8"), "{msg}");
+                assert!(!msg.contains("0123456789abcdef"), "{msg}");
+            }
+            Err(_) => panic!("expected Host error"),
+            Ok(_) => panic!("expected invalid UTF-8 rejection"),
+        }
     }
 
     #[test]
