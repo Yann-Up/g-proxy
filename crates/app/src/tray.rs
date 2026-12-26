@@ -123,7 +123,13 @@ pub fn build_tray(events: Sender<UiEvent>, tray_actions: Sender<TrayAction>) -> 
 }
 
 impl AppTray {
-    pub fn update_state(&self, snapshot: &AppSnapshot, core_busy: bool, sysproxy_busy: bool) {
+    pub fn update_state(
+        &self,
+        snapshot: &AppSnapshot,
+        core_busy: bool,
+        sysproxy_busy: bool,
+        tun_busy: bool,
+    ) {
         let core_running = snapshot.core.is_running();
         let switching = snapshot.host_switch.is_some() || snapshot.tun.switching;
         let tun_on = snapshot.tun.active && snapshot.active_host == HostKind::Service;
@@ -181,7 +187,7 @@ impl AppTray {
             "开启 TUN 模式"
         });
         self.tun_item
-            .set_enabled(snapshot.phase == ActorPhase::Ready && !switching);
+            .set_enabled(snapshot.phase == ActorPhase::Ready && !switching && !tun_busy);
         let _ = self
             .tray_icon
             .set_tooltip(Some(format!("GProxy · {core_text} · {mode_text}")));

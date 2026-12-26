@@ -11,11 +11,8 @@ use gpui_proxy_app_service::{
 };
 
 use crate::theme;
-use crate::tun::{
-    self, BannerTone, ElevatedServiceAction, ElevationUiState, SERVICE_RECONNECT_BUSY_KEY,
-    SERVICE_REFRESH_BUSY_KEY, TUN_BUSY_KEY, TUN_STACK_BUSY_KEY, TUN_STACKS,
-};
-use crate::ui::{AppView, card, pill, setting_row};
+use crate::tun::{self, BannerTone, ElevatedServiceAction, ElevationUiState, TUN_STACKS};
+use crate::ui::{AppView, BusyOp, card, pill, setting_row};
 
 #[derive(Clone, Copy)]
 pub(crate) enum GuideFocusTarget {
@@ -33,30 +30,29 @@ impl AppView {
     }
 
     fn focus_handle_in_window(&mut self, target: GuideFocusTarget, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(25))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let valid = match target {
-                    GuideFocusTarget::TunConfirm => this.tun_confirm_enable,
-                    GuideFocusTarget::ElevationConfirm => this.elevation_confirm.is_some(),
-                    GuideFocusTarget::InstallGuide => this.service_guide_open,
-                };
-                if !valid {
-                    return;
-                }
-                let handle = match target {
-                    GuideFocusTarget::TunConfirm => this.tun_confirm_btn_focus.clone(),
-                    GuideFocusTarget::ElevationConfirm => this.elevation_confirm_btn_focus.clone(),
-                    GuideFocusTarget::InstallGuide => this.service_guide_install_focus.clone(),
-                };
-                let _ = this.window_handle.update(cx, move |_, window, app| {
-                    window.focus(&handle, app);
+        let weak = self.self_weak.clone();
+        let _ = self.window_handle.update(cx, move |_, window, _| {
+            window.on_next_frame(move |window, app| {
+                let _ = weak.update(app, |this, cx| {
+                    let valid = match target {
+                        GuideFocusTarget::TunConfirm => this.tun_confirm_enable,
+                        GuideFocusTarget::ElevationConfirm => this.elevation_confirm.is_some(),
+                        GuideFocusTarget::InstallGuide => this.service_guide_open,
+                    };
+                    if !valid {
+                        return;
+                    }
+                    let handle = match target {
+                        GuideFocusTarget::TunConfirm => this.tun_confirm_btn_focus.clone(),
+                        GuideFocusTarget::ElevationConfirm => {
+                            this.elevation_confirm_btn_focus.clone()
+                        }
+                        GuideFocusTarget::InstallGuide => this.service_guide_install_focus.clone(),
+                    };
+                    window.focus(&handle, cx);
                 });
             });
-        })
-        .detach();
+        });
     }
 
     pub(crate) fn has_dismissible_tun_overlay(&self) -> bool {
@@ -120,7 +116,7 @@ impl AppView {
     }
 
     pub(crate) fn request_tun_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if tun::tun_switch_disabled(&self.snapshot, self.local_busy.contains(TUN_BUSY_KEY)) {
+        if tun::tun_switch_disabled(&self.snapshot, self.local_busy.contains(&BusyOp::TunSwitch)) {
             if self.snapshot.host_switch.is_some() || self.snapshot.tun.switching {
                 self.apply_status(
                     "宿主切换仍在进行中，请等待完成或点击「重试切换/对账」".to_owned(),
@@ -177,14 +173,15 @@ impl AppView {
     }
 
     pub(crate) fn set_tun_enabled_confirmed(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.local_busy.contains(TUN_BUSY_KEY) || self.snapshot.phase != ActorPhase::Ready {
+        if self.local_busy.contains(&BusyOp::TunSwitch) || self.snapshot.phase != ActorPhase::Ready
+        {
             return;
         }
         if let Err(msg) = tun::can_direct_set_tun_enabled(&self.snapshot) {
             self.apply_status(msg.to_owned(), NotificationLevel::Warning, cx);
             return;
         }
-        self.local_busy.insert(TUN_BUSY_KEY.to_owned());
+        self.local_busy.insert(BusyOp::TunSwitch);
         self.tun_confirm_enable = false;
         self.tun_action_error = None;
         self.status = if enabled {
@@ -193,8 +190,12 @@ impl AppView {
             "正在关闭 TUN 并返回普通本地模式：显式停止服务、确认路由回收并启动普通内核…".to_owned()
         };
         self.status_level = NotificationLevel::Info;
-        self.tray
-            .update_state(&self.snapshot, self.local_busy.contains("core"), true);
+        self.tray.update_state(
+            &self.snapshot,
+            self.local_busy.contains(&BusyOp::Core),
+            true,
+            self.local_busy.contains(&BusyOp::TunSwitch),
+        );
         self.push_log(
             "INFO",
             if enabled {
@@ -210,12 +211,13 @@ impl AppView {
             let result = actor.set_tun_enabled(enabled).await;
             let latest = actor.snapshot();
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove(TUN_BUSY_KEY);
+                this.local_busy.remove(&BusyOp::TunSwitch);
                 this.apply_snapshot(latest, cx);
                 this.tray.update_state(
                     &this.snapshot,
-                    this.local_busy.contains("core"),
-                    this.local_busy.contains("sysproxy"),
+                    this.local_busy.contains(&BusyOp::Core),
+                    this.local_busy.contains(&BusyOp::Sysproxy),
+                    this.local_busy.contains(&BusyOp::TunSwitch),
                 );
                 match result {
                     Ok(()) if enabled && this.snapshot.tun.active && this.snapshot.active_host == HostKind::Service => {
@@ -228,7 +230,7 @@ impl AppView {
                         );
                     }
                     Ok(()) if enabled => {
-                        let msg = "TUN 开启请求已返回，但快照尚未确认服务 TUN 提交（tun.active 未为真）；界面不会提前显示 TUN 已启用，可刷新服务状态或重试。".to_owned();
+                        let msg = "TUN 开启请求已返回，但快照尚未确认服务 TUN 提交（TUN 尚未确认激活）；界面不会提前显示 TUN 已启用，可刷新服务状态或重试。".to_owned();
                         this.tun_action_error = Some(msg.clone());
                         this.apply_status(msg, NotificationLevel::Warning, cx);
                     }
@@ -268,8 +270,8 @@ impl AppView {
         if !TUN_STACKS.contains(&stack) || stack == self.snapshot.tun.stack {
             return;
         }
-        if self.local_busy.contains(TUN_STACK_BUSY_KEY)
-            || self.local_busy.contains(TUN_BUSY_KEY)
+        if self.local_busy.contains(&BusyOp::TunStack)
+            || self.local_busy.contains(&BusyOp::TunSwitch)
             || self.snapshot.tun.switching
             || self.snapshot.host_switch.is_some()
         {
@@ -281,7 +283,7 @@ impl AppView {
             return;
         }
         let stack = stack.to_owned();
-        self.local_busy.insert(TUN_STACK_BUSY_KEY.to_owned());
+        self.local_busy.insert(BusyOp::TunStack);
         self.tun_stack_pending = Some(stack.clone());
         self.tun_action_error = None;
         self.apply_status(
@@ -294,7 +296,7 @@ impl AppView {
             let result = actor.set_tun_stack(&stack).await;
             let latest = actor.snapshot();
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove(TUN_STACK_BUSY_KEY);
+                this.local_busy.remove(&BusyOp::TunStack);
                 this.tun_stack_pending = None;
                 this.apply_snapshot(latest, cx);
                 match result {
@@ -321,10 +323,11 @@ impl AppView {
     }
 
     pub(crate) fn retry_host_switch_action(&mut self, cx: &mut Context<Self>) {
-        if self.local_busy.contains(TUN_BUSY_KEY) || self.snapshot.phase != ActorPhase::Ready {
+        if self.local_busy.contains(&BusyOp::TunSwitch) || self.snapshot.phase != ActorPhase::Ready
+        {
             return;
         }
-        self.local_busy.insert(TUN_BUSY_KEY.to_owned());
+        self.local_busy.insert(BusyOp::TunSwitch);
         self.apply_status(
             "正在重试 / 对账未完成的 TUN 宿主切换（会查询服务操作日志，不会重复盲目启动）…"
                 .to_owned(),
@@ -336,7 +339,7 @@ impl AppView {
             let result = actor.retry_host_switch().await;
             let latest = actor.snapshot();
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove(TUN_BUSY_KEY);
+                this.local_busy.remove(&BusyOp::TunSwitch);
                 this.apply_snapshot(latest, cx);
                 match result {
                     Ok(()) if this.snapshot.host_switch.is_none() && this.snapshot.recoverable_error.is_none() => {
@@ -349,7 +352,7 @@ impl AppView {
                         this.apply_status(msg, NotificationLevel::Success, cx);
                     }
                     Ok(()) => {
-                        let msg = "重试已执行，但 host_switch 或错误记录仍存在，请根据持久提示继续处理或安全返回普通模式。".to_owned();
+                        let msg = "重试已执行，但宿主切换保护或错误记录仍存在，请根据下方提示继续处理或安全返回普通模式。".to_owned();
                         this.apply_status(msg, NotificationLevel::Warning, cx);
                     }
                     Err(err) => {
@@ -364,13 +367,12 @@ impl AppView {
     }
 
     pub(crate) fn reconnect_service_action(&mut self, cx: &mut Context<Self>) {
-        if self.local_busy.contains(SERVICE_RECONNECT_BUSY_KEY)
+        if self.local_busy.contains(&BusyOp::ServiceReconnect)
             || self.snapshot.phase != ActorPhase::Ready
         {
             return;
         }
-        self.local_busy
-            .insert(SERVICE_RECONNECT_BUSY_KEY.to_owned());
+        self.local_busy.insert(BusyOp::ServiceReconnect);
         self.apply_status(
             "正在重新连接特权服务管道并对账服务内核状态…".to_owned(),
             NotificationLevel::Info,
@@ -381,7 +383,7 @@ impl AppView {
             let result = actor.reconnect_service().await;
             let latest = actor.snapshot();
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove(SERVICE_RECONNECT_BUSY_KEY);
+                this.local_busy.remove(&BusyOp::ServiceReconnect);
                 this.apply_snapshot(latest, cx);
                 match result {
                     Ok(()) if this.snapshot.service.connected => {
@@ -413,12 +415,12 @@ impl AppView {
     }
 
     pub(crate) fn refresh_service_status_action(&mut self, cx: &mut Context<Self>) {
-        if self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY)
+        if self.local_busy.contains(&BusyOp::ServiceRefresh)
             || self.snapshot.phase != ActorPhase::Ready
         {
             return;
         }
-        self.local_busy.insert(SERVICE_REFRESH_BUSY_KEY.to_owned());
+        self.local_busy.insert(BusyOp::ServiceRefresh);
         self.service_status_query_seq = self.service_status_query_seq.wrapping_add(1);
         let query_seq = self.service_status_query_seq;
         self.post_exit_refresh
@@ -434,7 +436,7 @@ impl AppView {
             let latest = actor.snapshot();
             let core_version = latest.core.version.clone();
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove(SERVICE_REFRESH_BUSY_KEY);
+                this.local_busy.remove(&BusyOp::ServiceRefresh);
                 this.apply_snapshot(latest, cx);
                 match result {
                     Ok(service) => {
@@ -551,6 +553,7 @@ impl AppView {
         self.service_guide_open = !self.service_guide_open;
         if !self.service_guide_open {
             self.elevation_confirm = None;
+            self.elevation_preview = None;
         } else if !self.snapshot.service.installed {
             self.focus_handle_in_window(GuideFocusTarget::InstallGuide, cx);
         }
@@ -560,6 +563,7 @@ impl AppView {
     pub(crate) fn open_service_guide_for(&mut self, cx: &mut Context<Self>) {
         self.service_guide_open = true;
         self.elevation_confirm = None;
+        self.elevation_preview = None;
         self.focus_handle_in_window(GuideFocusTarget::InstallGuide, cx);
         cx.notify();
     }
@@ -567,6 +571,7 @@ impl AppView {
     pub(crate) fn close_service_guide(&mut self, cx: &mut Context<Self>) {
         self.service_guide_open = false;
         self.elevation_confirm = None;
+        self.elevation_preview = None;
         cx.notify();
     }
 
@@ -577,6 +582,12 @@ impl AppView {
     ) {
         self.service_guide_open = true;
         self.post_exit_refresh.cancel();
+        self.elevation_exe_path = std::env::current_exe().ok();
+        self.elevation_preview = Some(tun::build_elevation_preview(
+            action,
+            tun::service_installer_env_override(),
+            self.elevation_exe_path.as_deref(),
+        ));
         self.elevation_confirm = Some(action);
         self.apply_status(
             format!(
@@ -591,6 +602,7 @@ impl AppView {
     }
 
     pub(crate) fn cancel_elevation_confirm(&mut self, cx: &mut Context<Self>) {
+        self.elevation_preview = None;
         if self.elevation_confirm.take().is_some() {
             self.apply_status(
                 "已取消提权确认，未弹出 UAC，服务状态未改变".to_owned(),
@@ -616,17 +628,17 @@ impl AppView {
         action: ElevatedServiceAction,
         cx: &mut Context<Self>,
     ) {
-        if self.local_busy.contains(crate::tun::ELEVATION_BUSY_KEY) {
+        if self.local_busy.contains(&BusyOp::Elevation) {
             return;
         }
         self.elevation_confirm = None;
+        self.elevation_preview = None;
         self.service_guide_open = false;
-        self.local_busy
-            .insert(crate::tun::ELEVATION_BUSY_KEY.to_owned());
+        self.local_busy.insert(BusyOp::Elevation);
         self.elevation_state = ElevationUiState::Running(action);
         self.apply_status(
             format!(
-                "正在通过 ShellExecuteExW runas 请求 UAC 授权以{}（请在 Windows 对话框中选择）…",
+                "正在请求 Windows UAC 管理员授权以{}（请在系统授权对话框中确认）…",
                 action.label()
             ),
             NotificationLevel::Info,
@@ -640,12 +652,12 @@ impl AppView {
         let request = match tun::build_service_elevation_request(
             action,
             tun::service_installer_env_override(),
-            std::env::current_exe().ok().as_deref(),
+            self.elevation_exe_path.as_deref(),
         ) {
             Ok(req) => req,
             Err(err) => {
                 self.post_exit_refresh.cancel();
-                self.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
+                self.local_busy.remove(&BusyOp::Elevation);
                 let detail = format!(
                     "无法解析当前非提权用户的 SID，已在弹出 UAC 前终止提权操作（{err}）。未启动安装器，服务状态未改变。"
                 );
@@ -690,7 +702,7 @@ impl AppView {
             });
         if let Err(err) = worker {
             self.post_exit_refresh.cancel();
-            self.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
+            self.local_busy.remove(&BusyOp::Elevation);
             let msg = format!("{}安装器工作线程启动失败：{err}", action.label());
             self.elevation_state = ElevationUiState::LaunchFailed {
                 action,
@@ -703,7 +715,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let received = rx.recv().await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove(crate::tun::ELEVATION_BUSY_KEY);
+                this.local_busy.remove(&BusyOp::Elevation);
                 let (result, context) = match received {
                     Ok(pair) => pair,
                     Err(_) => (
@@ -768,8 +780,10 @@ impl AppView {
     }
 
     pub(crate) fn render_header_tun_switch(&self, cx: &mut Context<Self>) -> AnyElement {
-        let presentation =
-            tun::tun_status_presentation(&self.snapshot, self.local_busy.contains(TUN_BUSY_KEY));
+        let presentation = tun::tun_status_presentation(
+            &self.snapshot,
+            self.local_busy.contains(&BusyOp::TunSwitch),
+        );
         let active = presentation.switch_checked;
         h_flex()
             .items_center()
@@ -875,8 +889,8 @@ impl AppView {
                     .label("安全返回普通模式")
                     .accessibility_label("安全返回普通模式：显式停止服务并关闭 TUN，切换到普通本地内核，不开启系统代理")
                     .accessibility_id("tun-issue-return-ordinary")
-                    .disabled(self.local_busy.contains(TUN_BUSY_KEY))
-                    .loading(self.local_busy.contains(TUN_BUSY_KEY))
+                    .disabled(self.local_busy.contains(&BusyOp::TunSwitch))
+                    .loading(self.local_busy.contains(&BusyOp::TunSwitch))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_tun_enabled_confirmed(false, cx)
                     })),
@@ -889,9 +903,9 @@ impl AppView {
                     .small()
                     .h_9()
                     .label("重新连接服务")
-                    .accessibility_label("重新连接特权服务 IPC 管道并同步状态")
+                    .accessibility_label("重新连接特权服务通信管道并同步状态")
                     .accessibility_id("tun-issue-reconnect-service")
-                    .disabled(self.local_busy.contains(SERVICE_RECONNECT_BUSY_KEY))
+                    .disabled(self.local_busy.contains(&BusyOp::ServiceReconnect))
                     .on_click(cx.listener(|this, _, _, cx| this.reconnect_service_action(cx))),
             );
         }
@@ -904,7 +918,7 @@ impl AppView {
                     .label("重试切换 / 对账")
                     .accessibility_label("重试宿主切换并对账未完成的切换记录")
                     .accessibility_id("tun-issue-retry-switch")
-                    .disabled(self.local_busy.contains(TUN_BUSY_KEY))
+                    .disabled(self.local_busy.contains(&BusyOp::TunSwitch))
                     .on_click(cx.listener(|this, _, _, cx| this.retry_host_switch_action(cx))),
             );
         }
@@ -1062,7 +1076,7 @@ impl AppView {
                         "放弃提权流程并返回普通模式（关闭 TUN 并保持系统代理关闭）",
                     )
                     .accessibility_id("elevation-banner-ordinary")
-                    .disabled(self.local_busy.contains(TUN_BUSY_KEY))
+                    .disabled(self.local_busy.contains(&BusyOp::TunSwitch))
                     .on_click(
                         cx.listener(|this, _, _, cx| this.set_tun_enabled_confirmed(false, cx)),
                     ),
@@ -1077,8 +1091,8 @@ impl AppView {
                     .label("刷新服务状态")
                     .accessibility_label("刷新服务安装状态以确认提权安装器是否完成")
                     .accessibility_id("elevation-banner-refresh")
-                    .loading(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
-                    .disabled(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
+                    .loading(self.local_busy.contains(&BusyOp::ServiceRefresh))
+                    .disabled(self.local_busy.contains(&BusyOp::ServiceRefresh))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_service_status_action(cx))),
             );
         }
@@ -1091,8 +1105,8 @@ impl AppView {
                     .label("重试切换 / 对账")
                     .accessibility_label("重试未完成的宿主切换并对账，对账完成前不能直切普通模式")
                     .accessibility_id("elevation-banner-reconcile")
-                    .disabled(self.local_busy.contains(TUN_BUSY_KEY))
-                    .loading(self.local_busy.contains(TUN_BUSY_KEY))
+                    .disabled(self.local_busy.contains(&BusyOp::TunSwitch))
+                    .loading(self.local_busy.contains(&BusyOp::TunSwitch))
                     .on_click(cx.listener(|this, _, _, cx| this.retry_host_switch_action(cx))),
             );
         }
@@ -1461,12 +1475,10 @@ impl AppView {
                                     .primary()
                                     .small()
                                     .label("立即重试切换 / 对账")
-                                    .accessibility_label(
-                                        "重试未完成的宿主切换并对账 host_switch 记录",
-                                    )
+                                    .accessibility_label("重试未完成的宿主切换并核对后台切换记录")
                                     .accessibility_id("progress-retry-switch")
-                                    .disabled(self.local_busy.contains(TUN_BUSY_KEY))
-                                    .loading(self.local_busy.contains(TUN_BUSY_KEY))
+                                    .disabled(self.local_busy.contains(&BusyOp::TunSwitch))
+                                    .loading(self.local_busy.contains(&BusyOp::TunSwitch))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.retry_host_switch_action(cx)
                                     })),
@@ -1479,7 +1491,7 @@ impl AppView {
                                     .accessibility_label("先重新连接特权服务再重试对账")
                                     .disabled(
                                         !self.snapshot.service.installed
-                                            || self.local_busy.contains(SERVICE_RECONNECT_BUSY_KEY),
+                                            || self.local_busy.contains(&BusyOp::ServiceReconnect),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.reconnect_service_action(cx)
@@ -1495,7 +1507,7 @@ impl AppView {
         if !self.service_guide_open {
             return div().into_any_element();
         }
-        let busy_elevation = self.local_busy.contains(crate::tun::ELEVATION_BUSY_KEY);
+        let busy_elevation = self.local_busy.contains(&BusyOp::Elevation);
         let service_pill = if self.snapshot.service.installed && self.snapshot.service.connected {
             (
                 "服务已连接",
@@ -1632,26 +1644,14 @@ impl AppView {
         dialog = dialog.child(buttons);
 
         if let Some(action) = self.elevation_confirm {
-            let req_preview = tun::build_service_elevation_request(
-                action,
-                tun::service_installer_env_override(),
-                std::env::current_exe().ok().as_deref(),
-            );
-            let (preview_text, sid_resolved) = match &req_preview {
-                Ok(req) => (
-                    format!(
-                        "将执行（runas）：\"{}\" {}",
-                        req.exe.display(),
-                        req.args.join(" ")
-                    ),
-                    true,
-                ),
-                Err(_) => (
-                    "当前非提权用户 SID 解析失败：确认按钮已禁用，不会弹出 UAC 或启动安装器，避免将服务管道权限授予错误的用户。"
-                        .to_owned(),
-                    false,
-                ),
-            };
+            let (preview_text, sid_resolved) = self
+                .elevation_preview
+                .as_ref()
+                .filter(|preview| preview.action == action)
+                .map_or_else(
+                    || ("确认信息尚未就绪，请重新打开提权确认。".to_owned(), false),
+                    |preview| (preview.preview_text.clone(), preview.sid_resolved),
+                );
             dialog = dialog.child(
                 v_flex()
                     .id("elevation-confirm-subcard")
@@ -1743,7 +1743,7 @@ impl AppView {
                 div()
                     .text_xs()
                     .text_color(rgb(theme::colors().muted_text))
-                    .child("安装器目标：固定绝对路径 gpui-proxy-service-setup.exe（仅接受本机磁盘绝对 .exe 路径），通过 ShellExecuteExW「runas」动词启动并等待退出码。按 Esc 或点击遮罩可关闭。"),
+                    .child("安装器位置：固定安装目录中的 gpui-proxy-service-setup.exe（仅允许本机磁盘的程序绝对路径），通过 Windows 管理员授权启动并等待退出结果。按 Esc 或点击遮罩可关闭。"),
             );
 
         div()
@@ -1776,8 +1776,10 @@ impl AppView {
     }
 
     pub(crate) fn render_tun_service_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let presentation =
-            tun::tun_status_presentation(&self.snapshot, self.local_busy.contains(TUN_BUSY_KEY));
+        let presentation = tun::tun_status_presentation(
+            &self.snapshot,
+            self.local_busy.contains(&BusyOp::TunSwitch),
+        );
         let (_, badge_fg) = presentation.tone.colors();
         let badge_bg = match presentation.tone {
             BannerTone::Info => theme::colors().hover,
@@ -1785,12 +1787,12 @@ impl AppView {
             BannerTone::Warning => theme::colors().warning_soft,
             BannerTone::Danger => theme::colors().danger_soft,
         };
-        let stack_busy = self.local_busy.contains(TUN_STACK_BUSY_KEY)
-            || self.local_busy.contains(TUN_BUSY_KEY)
+        let stack_busy = self.local_busy.contains(&BusyOp::TunStack)
+            || self.local_busy.contains(&BusyOp::TunSwitch)
             || self.snapshot.host_switch.is_some()
             || self.snapshot.tun.switching;
-        let service_refresh_busy = self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY)
-            || self.snapshot.service.reconnecting;
+        let service_refresh_busy =
+            self.local_busy.contains(&BusyOp::ServiceRefresh) || self.snapshot.service.reconnecting;
 
         let service_pill = if self.snapshot.service.installed && self.snapshot.service.connected {
             (
@@ -2010,7 +2012,7 @@ impl AppView {
                                     .accessibility_label("刷新特权服务状态")
                                     .accessibility_id("service-refresh-btn")
                                     .disabled(service_refresh_busy)
-                                    .loading(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
+                                    .loading(self.local_busy.contains(&BusyOp::ServiceRefresh))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_service_status_action(cx)
                                     })),
@@ -2026,7 +2028,7 @@ impl AppView {
                                     .disabled(
                                         service_refresh_busy || !self.snapshot.service.installed,
                                     )
-                                    .loading(self.local_busy.contains(SERVICE_RECONNECT_BUSY_KEY))
+                                    .loading(self.local_busy.contains(&BusyOp::ServiceReconnect))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.reconnect_service_action(cx)
                                     })),
@@ -2065,15 +2067,17 @@ impl AppView {
     }
 
     pub(crate) fn render_settings_tun_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let sysproxy_busy = self.local_busy.contains("sysproxy");
+        let sysproxy_busy = self.local_busy.contains(&BusyOp::Sysproxy);
         let sysproxy_disabled = tun::sysproxy_switch_disabled(&self.snapshot, sysproxy_busy);
         let base_proxy_desc = super::ui::sysproxy_description(&self.snapshot.system_proxy);
         let proxy_desc = match tun::system_proxy_mutex_hint(&self.snapshot) {
             Some(hint) => format!("{base_proxy_desc}。{hint}"),
             None => base_proxy_desc,
         };
-        let presentation =
-            tun::tun_status_presentation(&self.snapshot, self.local_busy.contains(TUN_BUSY_KEY));
+        let presentation = tun::tun_status_presentation(
+            &self.snapshot,
+            self.local_busy.contains(&BusyOp::TunSwitch),
+        );
         vec![
             setting_row(
                 "系统代理",
@@ -2127,8 +2131,8 @@ impl AppView {
                             .label("刷新服务状态")
                             .accessibility_label("在设置页刷新特权服务状态")
                             .accessibility_id("settings-refresh-service")
-                            .disabled(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
-                            .loading(self.local_busy.contains(SERVICE_REFRESH_BUSY_KEY))
+                            .disabled(self.local_busy.contains(&BusyOp::ServiceRefresh))
+                            .loading(self.local_busy.contains(&BusyOp::ServiceRefresh))
                             .on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.refresh_service_status_action(cx)

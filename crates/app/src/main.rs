@@ -17,10 +17,7 @@ mod tests_tun;
 
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -131,6 +128,74 @@ pub(crate) fn service_pipe_env_override() -> Option<String> {
     }
 }
 
+struct SingleInstancePipe {
+    command_server: Option<CommandServerHandle>,
+    async_rx: Option<async_channel::Receiver<InstanceCommand>>,
+    bridge_join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SingleInstancePipe {
+    fn start(pipe_name: Option<&str>) -> Self {
+        let mut listener = Self {
+            command_server: None,
+            async_rx: None,
+            bridge_join: None,
+        };
+        let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<InstanceCommand>(32);
+        let (async_tx, async_rx) = async_channel::bounded::<InstanceCommand>(32);
+        let spawn_res = pipe_server_options(pipe_name)
+            .map_err(|err| err.to_string())
+            .and_then(|opts| {
+                let bridge = std::thread::Builder::new()
+                    .name("deep-link-pipe-bridge".to_owned())
+                    .spawn(move || {
+                        while let Ok(command) = std_rx.recv() {
+                            if async_tx.send_blocking(command).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|err| err.to_string())?;
+                match spawn_command_listener(opts, std_tx) {
+                    Ok(handle) => Ok((handle, bridge)),
+                    Err(err) => {
+                        drop(bridge);
+                        Err(err.to_string())
+                    }
+                }
+            });
+        match spawn_res {
+            Ok((handle, bridge)) => {
+                listener.command_server = Some(handle);
+                listener.bridge_join = Some(bridge);
+                listener.async_rx = Some(async_rx);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "single-instance pipe listener unavailable");
+            }
+        }
+        listener
+    }
+
+    fn stop(&mut self) {
+        if let Some(rx) = self.async_rx.take() {
+            rx.close();
+        }
+        if let Some(server) = self.command_server.take() {
+            server.stop();
+        }
+        if let Some(bridge) = self.bridge_join.take() {
+            let _ = bridge.join();
+        }
+    }
+}
+
+impl Drop for SingleInstancePipe {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn main() -> Result<()> {
     let started_at = Instant::now();
     let raw_args: Vec<String> = std::env::args().collect();
@@ -159,7 +224,7 @@ fn main() -> Result<()> {
     };
     let pipe_name_override = pipe_name_env_override();
 
-    let _instance_guard = match acquire_single_instance()? {
+    let instance_guard = match acquire_single_instance()? {
         InstanceStatus::Primary(guard) => {
             if launch.exit {
                 tracing::info!("--exit requested with no running primary instance");
@@ -183,6 +248,8 @@ fn main() -> Result<()> {
         }
     };
 
+    let mut pipe_listener = SingleInstancePipe::start(pipe_name_override.as_deref());
+
     let runtime = AppRuntime::new(2)?;
     let runtime_handle = runtime.handle();
     let mut actor_options = AppActorOptions::default();
@@ -203,57 +270,22 @@ fn main() -> Result<()> {
     }
     let actor = AppActor::spawn(&runtime_handle, actor_options)?;
 
-    let mut pipe_async_rx: Option<async_channel::Receiver<InstanceCommand>> = None;
-    let mut command_server: Option<CommandServerHandle> = None;
-    let mut pipe_bridge_join: Option<std::thread::JoinHandle<()>> = None;
-    let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<InstanceCommand>(32);
-    let (async_tx, async_rx) = async_channel::bounded::<InstanceCommand>(32);
-    let spawn_res = pipe_server_options(pipe_name_override.as_deref())
-        .map_err(|err| err.to_string())
-        .and_then(|opts| {
-            let bridge = std::thread::Builder::new()
-                .name("deep-link-pipe-bridge".to_owned())
-                .spawn(move || {
-                    while let Ok(command) = std_rx.recv() {
-                        if async_tx.send_blocking(command).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .map_err(|err| err.to_string())?;
-            match spawn_command_listener(opts, std_tx) {
-                Ok(handle) => Ok((handle, bridge)),
-                Err(err) => {
-                    drop(bridge);
-                    Err(err.to_string())
-                }
-            }
-        });
-    match spawn_res {
-        Ok((handle, bridge)) => {
-            command_server = Some(handle);
-            pipe_bridge_join = Some(bridge);
-            pipe_async_rx = Some(async_rx);
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "single-instance pipe listener unavailable");
-        }
-    }
-
     let (events_tx, events_rx) = bounded_events();
     let (tray_actions_tx, tray_actions_rx) = async_channel::bounded::<TrayAction>(16);
     let tray = tray::build_tray(events_tx.clone(), tray_actions_tx)?;
     let close_to_tray = Arc::new(AtomicBool::new(true));
     let exit_done = Arc::new(AtomicBool::new(false));
     let shutdown_actor = actor.clone();
-    let pipe_async_rx_for_view = pipe_async_rx.clone();
+    let pipe_async_rx_for_view = pipe_listener.async_rx.clone();
+    let theme_preset_path = theme::preset_path_for_root(&data_root);
+    let initial_theme_preset = theme::load_preset(&theme_preset_path);
     let initial_theme_colors = theme::load_initial_colors(&theme::colors_path());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            theme::configure(initial_theme_colors, cx);
+            theme::configure(initial_theme_colors, initial_theme_preset, cx);
             theme::watch_colors(events_tx.clone());
             cx.set_quit_mode(QuitMode::Explicit);
             cx.bind_keys([
@@ -278,9 +310,8 @@ fn main() -> Result<()> {
                 ..TitleBar::window_options()
             };
 
-            let close_to_tray_for_window = close_to_tray.clone();
-            let exit_done_for_window = exit_done.clone();
             let initial_import_for_view = initial_import_url.clone();
+            let theme_preset_path_for_view = theme_preset_path.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 platform_window::set_icon(window);
                 let view = cx.new(|cx| {
@@ -292,6 +323,7 @@ fn main() -> Result<()> {
                         exit_done,
                         events_tx.clone(),
                         started_at,
+                        theme_preset_path_for_view,
                         cx,
                     )
                 });
@@ -317,18 +349,9 @@ fn main() -> Result<()> {
                 });
 
                 window.on_window_should_close(cx, move |window, app| {
-                    if exit_done_for_window.load(Ordering::SeqCst) {
-                        return true;
-                    }
-                    if close_to_tray_for_window.load(Ordering::SeqCst) {
-                        platform_window::hide_to_tray(window);
-                        let _ = view_weak.update(app, |view, cx| {
-                            view.note_window_visibility_changed(false, cx);
-                        });
-                        return false;
-                    }
-                    let _ = view_weak.update(app, |view, cx| view.request_exit(false, cx));
-                    false
+                    view_weak
+                        .update(app, |view, cx| view.handle_window_close_request(window, cx))
+                        .unwrap_or(false)
                 });
 
                 if let Some(initial_focus) = view.read(cx).initial_focus_handle(cx) {
@@ -355,7 +378,7 @@ fn main() -> Result<()> {
                                     Err(err) => {
                                         tracing::warn!(error = %err, "theme hot reload failed");
                                         view.apply_status(
-                                            format!("主题颜色热重载失败：{err}"),
+                                            "主题颜色热重载失败，已保留当前主题配色".to_string(),
                                             gpui_proxy_app_service::NotificationLevel::Warning,
                                             cx,
                                         );
@@ -368,7 +391,7 @@ fn main() -> Result<()> {
                             UiEvent::HideWindow => window_handle.update(cx, |_, window, app| {
                                 platform_window::hide_to_tray(window);
                                 let _ = view_weak_events.update(app, |view, cx| {
-                                    view.note_window_visibility_changed(false, cx);
+                                    view.note_window_hidden_to_tray(cx);
                                 });
                             }),
                             UiEvent::ShowWindow => window_handle.update(cx, |_, window, app| {
@@ -381,7 +404,11 @@ fn main() -> Result<()> {
                                 platform_window::toggle(window);
                                 let shown = platform_window::is_presentable(window);
                                 let _ = view_weak_events.update(app, |view, cx| {
-                                    view.note_window_visibility_changed(shown, cx);
+                                    if shown {
+                                        view.note_window_visibility_changed(true, cx);
+                                    } else {
+                                        view.note_window_hidden_to_tray(cx);
+                                    }
                                 });
                             }),
                             UiEvent::ExitRequested => {
@@ -467,19 +494,13 @@ fn main() -> Result<()> {
             .detach_and_log_err(cx);
         });
 
-    if let Some(server) = command_server.take() {
-        server.stop();
-    }
-    drop(pipe_async_rx);
-    if let Some(bridge) = pipe_bridge_join.take() {
-        let _ = bridge.join();
-    }
-
     runtime
         .handle()
         .tokio_handle()
         .block_on(async move { shutdown_actor.shutdown().await.ok() });
+    pipe_listener.stop();
     drop(runtime);
+    drop(instance_guard);
     tracing::info!("gpui-proxy exited cleanly");
     Ok(())
 }

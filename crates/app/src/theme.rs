@@ -11,8 +11,26 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, px, rgb, rgba};
+use gpui_kit::{App, Rgba, px, rgb, rgba};
 use gpui_proxy_app_service::UiEvent;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbToken(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbaToken(pub u32);
+
+impl RgbToken {
+    pub fn to_color(self) -> Rgba {
+        rgb(self.0)
+    }
+}
+
+impl RgbaToken {
+    pub fn to_color(self) -> Rgba {
+        rgba(self.0)
+    }
+}
 
 macro_rules! define_theme_colors {
     ($($field:ident => $name:literal = $default:expr),* $(,)?) => {
@@ -76,10 +94,9 @@ define_theme_colors! {
     hero => "hero" = 0x0e1c36,
     hero_end => "hero_end" = 0x161436,
     hero_border => "hero_border" = 0x1f5273,
-    hero_badge_start => "hero_badge_start" = 0x0c2036,
-    hero_badge_end => "hero_badge_end" = 0x13132e,
     nav_hover => "nav_hover" = 0x121e36,
     nav_active => "nav_active" = 0x0d2b3f,
+    node_active_hover => "node_active_hover" = 0x10354d,
     nav_text => "nav_text" = 0xe2e8f0,
     sidebar_muted => "sidebar_muted" = 0x64748b,
     warning => "warning" = 0xfbbf24,
@@ -93,7 +110,6 @@ define_theme_colors! {
     danger_hover => "danger_hover" = 0xf43f5e,
     danger_active => "danger_active" = 0xbe123c,
     danger_foreground => "danger_foreground" = 0xffffff,
-    running_border => "running_border" = 0x134e3e,
     running_border_alt => "running_border_alt" = 0x155744,
     log_background => "log_background" = 0x050811,
     log_muted => "log_muted" = 0x64748b,
@@ -117,6 +133,7 @@ define_theme_colors! {
 
 static COLORS: RwLock<ThemeColors> = RwLock::new(ThemeColors::DEFAULT);
 static BASE_COLORS: RwLock<ThemeColors> = RwLock::new(ThemeColors::DEFAULT);
+static CURRENT_PRESET: RwLock<ThemePreset> = RwLock::new(ThemePreset::DeepOcean);
 static PENDING_RELOAD: Mutex<Option<Result<ThemeColors, String>>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,6 +152,25 @@ impl ThemePreset {
         Self::MidnightViolet,
         Self::Daylight,
     ];
+
+    pub const fn storage_key(self) -> &'static str {
+        match self {
+            Self::DeepOcean => "deep_ocean",
+            Self::ObsidianEmerald => "obsidian_emerald",
+            Self::MidnightViolet => "midnight_violet",
+            Self::Daylight => "daylight",
+        }
+    }
+
+    pub fn from_storage_key(key: &str) -> Option<Self> {
+        match key {
+            "deep_ocean" => Some(Self::DeepOcean),
+            "obsidian_emerald" => Some(Self::ObsidianEmerald),
+            "midnight_violet" => Some(Self::MidnightViolet),
+            "daylight" => Some(Self::Daylight),
+            _ => None,
+        }
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -212,13 +248,11 @@ impl ThemePreset {
                 hero: 0x0e1c1a,
                 hero_end: 0x101821,
                 hero_border: 0x1e5346,
-                hero_badge_start: 0x0c211d,
-                hero_badge_end: 0x111922,
                 nav_hover: 0x141c24,
                 nav_active: 0x0d2b24,
+                node_active_hover: 0x12382b,
                 nav_text: 0xe2e8f0,
                 sidebar_muted: 0x64748b,
-                running_border: 0x134e3e,
                 running_border_alt: 0x155744,
                 log_background: 0x06080b,
                 selection: 0x10b98144,
@@ -269,10 +303,9 @@ impl ThemePreset {
                 hero: 0x1a1238,
                 hero_end: 0x241236,
                 hero_border: 0x4c3688,
-                hero_badge_start: 0x1c133d,
-                hero_badge_end: 0x28153d,
                 nav_hover: 0x1a1533,
                 nav_active: 0x241a4a,
+                node_active_hover: 0x2e215c,
                 nav_text: 0xe7e5f7,
                 log_background: 0x06040e,
                 selection: 0x8b5cf644,
@@ -325,10 +358,9 @@ impl ThemePreset {
                 hero: 0xeef6ff,
                 hero_end: 0xf3f0ff,
                 hero_border: 0xbae6fd,
-                hero_badge_start: 0xe0f2fe,
-                hero_badge_end: 0xede9fe,
                 nav_hover: 0xf1f5f9,
                 nav_active: 0xe0f2fe,
+                node_active_hover: 0xd4ebfd,
                 nav_text: 0x334155,
                 sidebar_muted: 0x94a3b8,
                 warning: 0xd97706,
@@ -342,7 +374,6 @@ impl ThemePreset {
                 danger_hover: 0xbe123c,
                 danger_active: 0x9f1239,
                 danger_foreground: 0xffffff,
-                running_border: 0x86efac,
                 running_border_alt: 0x86efac,
                 log_background: 0xf8fafc,
                 log_muted: 0x64748b,
@@ -450,102 +481,102 @@ pub fn load_initial_colors(path: &Path) -> ThemeColors {
 fn apply(colors: ThemeColors, cx: &mut App) {
     *COLORS.write().unwrap_or_else(|err| err.into_inner()) = colors;
     Theme::update(cx, move |theme| {
-        theme.background = rgb(colors.surface_subtle).into();
-        theme.foreground = rgb(colors.text).into();
-        theme.popover = rgb(colors.surface_elevated).into();
-        theme.popover_foreground = rgb(colors.text).into();
-        theme.border = rgb(colors.border).into();
-        theme.input = rgb(colors.border_strong).into();
-        theme.ring = rgb(colors.cyan).into();
-        theme.caret = rgb(colors.cyan).into();
-        theme.selection = rgba(colors.selection).into();
+        theme.background = RgbToken(colors.surface_subtle).to_color().into();
+        theme.foreground = RgbToken(colors.text).to_color().into();
+        theme.popover = RgbToken(colors.surface_elevated).to_color().into();
+        theme.popover_foreground = RgbToken(colors.text).to_color().into();
+        theme.border = RgbToken(colors.border).to_color().into();
+        theme.input = RgbToken(colors.border_strong).to_color().into();
+        theme.ring = RgbToken(colors.cyan).to_color().into();
+        theme.caret = RgbToken(colors.cyan).to_color().into();
+        theme.selection = RgbaToken(colors.selection).to_color().into();
 
-        theme.primary = rgb(colors.primary).into();
-        theme.primary_hover = rgb(colors.primary_hover).into();
-        theme.primary_active = rgb(colors.primary_active).into();
-        theme.primary_foreground = rgb(colors.primary_text).into();
+        theme.primary = RgbToken(colors.primary).to_color().into();
+        theme.primary_hover = RgbToken(colors.primary_hover).to_color().into();
+        theme.primary_active = RgbToken(colors.primary_active).to_color().into();
+        theme.primary_foreground = RgbToken(colors.primary_text).to_color().into();
 
-        theme.secondary = rgb(colors.surface_elevated).into();
-        theme.secondary_hover = rgb(colors.hover).into();
-        theme.secondary_active = rgb(colors.border_strong).into();
-        theme.secondary_foreground = rgb(colors.text).into();
+        theme.secondary = RgbToken(colors.surface_elevated).to_color().into();
+        theme.secondary_hover = RgbToken(colors.hover).to_color().into();
+        theme.secondary_active = RgbToken(colors.border_strong).to_color().into();
+        theme.secondary_foreground = RgbToken(colors.text).to_color().into();
 
-        theme.muted = rgb(colors.hover).into();
-        theme.muted_foreground = rgb(colors.muted_text).into();
+        theme.muted = RgbToken(colors.hover).to_color().into();
+        theme.muted_foreground = RgbToken(colors.muted_text).to_color().into();
 
-        theme.accent = rgb(colors.primary_soft).into();
-        theme.accent_foreground = rgb(colors.cyan_text).into();
+        theme.accent = RgbToken(colors.primary_soft).to_color().into();
+        theme.accent_foreground = RgbToken(colors.cyan_text).to_color().into();
 
-        theme.success = rgb(colors.accent).into();
-        theme.success_hover = rgb(colors.accent_bright).into();
-        theme.success_active = rgb(colors.success_active).into();
-        theme.success_foreground = rgb(colors.success_foreground).into();
+        theme.success = RgbToken(colors.accent).to_color().into();
+        theme.success_hover = RgbToken(colors.accent_bright).to_color().into();
+        theme.success_active = RgbToken(colors.success_active).to_color().into();
+        theme.success_foreground = RgbToken(colors.success_foreground).to_color().into();
 
-        theme.warning = rgb(colors.warning).into();
-        theme.warning_hover = rgb(colors.warning_hover).into();
-        theme.warning_active = rgb(colors.warning_active).into();
-        theme.warning_foreground = rgb(colors.warning_foreground).into();
+        theme.warning = RgbToken(colors.warning).to_color().into();
+        theme.warning_hover = RgbToken(colors.warning_hover).to_color().into();
+        theme.warning_active = RgbToken(colors.warning_active).to_color().into();
+        theme.warning_foreground = RgbToken(colors.warning_foreground).to_color().into();
 
-        theme.danger = rgb(colors.danger_component).into();
-        theme.danger_hover = rgb(colors.danger_hover).into();
-        theme.danger_active = rgb(colors.danger_active).into();
-        theme.danger_foreground = rgb(colors.danger_foreground).into();
+        theme.danger = RgbToken(colors.danger_component).to_color().into();
+        theme.danger_hover = RgbToken(colors.danger_hover).to_color().into();
+        theme.danger_active = RgbToken(colors.danger_active).to_color().into();
+        theme.danger_foreground = RgbToken(colors.danger_foreground).to_color().into();
 
-        theme.info = rgb(colors.primary).into();
-        theme.info_hover = rgb(colors.primary_hover).into();
-        theme.info_active = rgb(colors.primary_active).into();
-        theme.info_foreground = rgb(colors.primary_text).into();
+        theme.info = RgbToken(colors.primary).to_color().into();
+        theme.info_hover = RgbToken(colors.primary_hover).to_color().into();
+        theme.info_active = RgbToken(colors.primary_active).to_color().into();
+        theme.info_foreground = RgbToken(colors.primary_text).to_color().into();
 
-        theme.button = rgb(colors.surface_elevated).into();
-        theme.button_foreground = rgb(colors.text).into();
-        theme.button_hover = rgb(colors.hover).into();
-        theme.button_active = rgb(colors.border_strong).into();
+        theme.button = RgbToken(colors.surface_elevated).to_color().into();
+        theme.button_foreground = RgbToken(colors.text).to_color().into();
+        theme.button_hover = RgbToken(colors.hover).to_color().into();
+        theme.button_active = RgbToken(colors.border_strong).to_color().into();
 
-        theme.button_primary = rgb(colors.primary).into();
-        theme.button_primary_hover = rgb(colors.primary_hover).into();
-        theme.button_primary_active = rgb(colors.primary_active).into();
-        theme.button_primary_foreground = rgb(colors.primary_text).into();
+        theme.button_primary = RgbToken(colors.primary).to_color().into();
+        theme.button_primary_hover = RgbToken(colors.primary_hover).to_color().into();
+        theme.button_primary_active = RgbToken(colors.primary_active).to_color().into();
+        theme.button_primary_foreground = RgbToken(colors.primary_text).to_color().into();
 
-        theme.button_secondary = rgb(colors.surface_elevated).into();
-        theme.button_secondary_hover = rgb(colors.hover).into();
-        theme.button_secondary_active = rgb(colors.border_strong).into();
-        theme.button_secondary_foreground = rgb(colors.text).into();
+        theme.button_secondary = RgbToken(colors.surface_elevated).to_color().into();
+        theme.button_secondary_hover = RgbToken(colors.hover).to_color().into();
+        theme.button_secondary_active = RgbToken(colors.border_strong).to_color().into();
+        theme.button_secondary_foreground = RgbToken(colors.text).to_color().into();
 
-        theme.sidebar = rgb(colors.sidebar_bg).into();
-        theme.sidebar_accent = rgb(colors.nav_hover).into();
-        theme.sidebar_accent_foreground = rgb(colors.nav_text).into();
-        theme.sidebar_border = rgb(colors.border).into();
-        theme.sidebar_foreground = rgb(colors.nav_text).into();
-        theme.sidebar_primary = rgb(colors.primary).into();
-        theme.sidebar_primary_foreground = rgb(colors.primary_text).into();
+        theme.sidebar = RgbToken(colors.sidebar_bg).to_color().into();
+        theme.sidebar_accent = RgbToken(colors.nav_hover).to_color().into();
+        theme.sidebar_accent_foreground = RgbToken(colors.nav_text).to_color().into();
+        theme.sidebar_border = RgbToken(colors.border).to_color().into();
+        theme.sidebar_foreground = RgbToken(colors.nav_text).to_color().into();
+        theme.sidebar_primary = RgbToken(colors.primary).to_color().into();
+        theme.sidebar_primary_foreground = RgbToken(colors.primary_text).to_color().into();
 
-        theme.title_bar = rgb(colors.sidebar_bg).into();
-        theme.title_bar_border = rgb(colors.border).into();
-        theme.window_border = rgb(colors.border_strong).into();
+        theme.title_bar = RgbToken(colors.sidebar_bg).to_color().into();
+        theme.title_bar_border = RgbToken(colors.border).to_color().into();
+        theme.window_border = RgbToken(colors.border_strong).to_color().into();
 
-        theme.switch = rgb(colors.border_strong).into();
-        theme.switch_thumb = rgb(colors.text).into();
+        theme.switch = RgbToken(colors.border_strong).to_color().into();
+        theme.switch_thumb = RgbToken(colors.text).to_color().into();
 
-        theme.scrollbar = rgba(colors.scrollbar).into();
-        theme.scrollbar_thumb = rgba(colors.scrollbar_thumb).into();
-        theme.scrollbar_thumb_hover = rgba(colors.scrollbar_thumb_hover).into();
+        theme.scrollbar = RgbaToken(colors.scrollbar).to_color().into();
+        theme.scrollbar_thumb = RgbaToken(colors.scrollbar_thumb).to_color().into();
+        theme.scrollbar_thumb_hover = RgbaToken(colors.scrollbar_thumb_hover).to_color().into();
 
-        theme.colors.list = rgb(colors.surface).into();
-        theme.list_even = rgb(colors.surface_subtle).into();
-        theme.list_hover = rgb(colors.hover).into();
-        theme.list_active = rgb(colors.primary_soft).into();
-        theme.list_active_border = rgb(colors.primary).into();
+        theme.colors.list = RgbToken(colors.surface).to_color().into();
+        theme.list_even = RgbToken(colors.surface_subtle).to_color().into();
+        theme.list_hover = RgbToken(colors.hover).to_color().into();
+        theme.list_active = RgbToken(colors.primary_soft).to_color().into();
+        theme.list_active_border = RgbToken(colors.primary).to_color().into();
 
-        theme.table = rgb(colors.surface).into();
-        theme.table_head = rgb(colors.surface_subtle).into();
-        theme.table_head_foreground = rgb(colors.muted_text).into();
-        theme.table_even = rgb(colors.surface_subtle).into();
-        theme.table_hover = rgb(colors.hover).into();
-        theme.table_active = rgb(colors.primary_soft).into();
-        theme.table_active_border = rgb(colors.primary).into();
-        theme.table_row_border = rgb(colors.border).into();
+        theme.table = RgbToken(colors.surface).to_color().into();
+        theme.table_head = RgbToken(colors.surface_subtle).to_color().into();
+        theme.table_head_foreground = RgbToken(colors.muted_text).to_color().into();
+        theme.table_even = RgbToken(colors.surface_subtle).to_color().into();
+        theme.table_hover = RgbToken(colors.hover).to_color().into();
+        theme.table_active = RgbToken(colors.primary_soft).to_color().into();
+        theme.table_active_border = RgbToken(colors.primary).to_color().into();
+        theme.table_row_border = RgbToken(colors.border).to_color().into();
 
-        theme.overlay = rgba(colors.overlay).into();
+        theme.overlay = RgbaToken(colors.overlay).to_color().into();
 
         theme.radius = px(10.);
         theme.radius_lg = px(14.);
@@ -553,15 +584,56 @@ fn apply(colors: ThemeColors, cx: &mut App) {
     });
 }
 
-pub fn configure(colors: ThemeColors, cx: &mut App) {
+pub fn configure(colors: ThemeColors, preset: ThemePreset, cx: &mut App) {
     *BASE_COLORS.write().unwrap_or_else(|err| err.into_inner()) = colors;
-    Theme::change(ThemeMode::Dark, None, cx);
-    apply(colors, cx);
+    *CURRENT_PRESET
+        .write()
+        .unwrap_or_else(|err| err.into_inner()) = preset;
+    Theme::change(preset.mode(), None, cx);
+    apply(preset.colors(), cx);
 }
 
 pub fn apply_preset(preset: ThemePreset, cx: &mut App) {
+    *CURRENT_PRESET
+        .write()
+        .unwrap_or_else(|err| err.into_inner()) = preset;
     Theme::change(preset.mode(), None, cx);
     apply(preset.colors(), cx);
+}
+
+pub fn current_preset() -> ThemePreset {
+    *CURRENT_PRESET.read().unwrap_or_else(|err| err.into_inner())
+}
+
+pub fn preset_path_for_root(root: &Path) -> PathBuf {
+    root.join("theme-preset.json")
+}
+
+pub fn load_preset(path: &Path) -> ThemePreset {
+    match fs::read_to_string(path) {
+        Ok(json) => match serde_json::from_str::<serde_json::Value>(&json) {
+            Ok(value) => value
+                .get("theme_preset")
+                .and_then(|value| value.as_str())
+                .and_then(ThemePreset::from_storage_key)
+                .unwrap_or_default(),
+            Err(err) => {
+                tracing::warn!(error = %err, path = %path.display(), "invalid theme preset file; using default");
+                ThemePreset::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ThemePreset::default(),
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "failed to read theme preset; using default");
+            ThemePreset::default()
+        }
+    }
+}
+
+pub fn save_preset(path: &Path, preset: ThemePreset) -> Result<(), String> {
+    let json = serde_json::json!({ "theme_preset": preset.storage_key() }).to_string();
+    core_manager::atomic_write::atomic_write_bytes(path, json.as_bytes())
+        .map_err(|err| format!("保存主题偏好失败：{err}"))
 }
 
 fn take_pending_reload() -> Option<Result<ThemeColors, String>> {
@@ -582,11 +654,13 @@ pub fn apply_pending_reload(cx: &mut App) -> Result<bool, String> {
     };
     let colors = result?;
     *BASE_COLORS.write().unwrap_or_else(|err| err.into_inner()) = colors;
-    if colors == self::colors() {
+    let preset = current_preset();
+    let next = preset.colors();
+    if next == self::colors() {
         return Ok(false);
     }
-    Theme::change(ThemeMode::Dark, None, cx);
-    apply(colors, cx);
+    Theme::change(preset.mode(), None, cx);
+    apply(next, cx);
     Ok(true)
 }
 
@@ -598,7 +672,7 @@ fn file_signature(path: &Path) -> Option<(SystemTime, u64)> {
 
 #[cfg(debug_assertions)]
 fn watch_colors_at(path: PathBuf, events: async_channel::Sender<UiEvent>) {
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("theme-colors-watch".to_string())
         .spawn(move || {
             let mut previous = file_signature(&path);
@@ -618,8 +692,10 @@ fn watch_colors_at(path: PathBuf, events: async_channel::Sender<UiEvent>) {
                     break;
                 }
             }
-        })
-        .expect("spawn theme colors watcher");
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(error = %err, "failed to spawn theme colors watcher");
+    }
 }
 
 pub fn watch_colors(events: async_channel::Sender<UiEvent>) {
@@ -647,6 +723,11 @@ mod tests {
     fn presets_expose_distinct_palettes_and_modes() {
         assert_eq!(ThemePreset::DeepOcean.mode(), ThemeMode::Dark);
         assert_eq!(ThemePreset::Daylight.mode(), ThemeMode::Light);
+        assert_ne!(
+            ThemePreset::Daylight.colors().node_active_hover,
+            ThemeColors::DEFAULT.node_active_hover
+        );
+        assert_ne!(ThemePreset::Daylight.colors().node_active_hover, 0x10354d);
         assert_ne!(
             ThemePreset::DeepOcean.colors().canvas,
             ThemePreset::Daylight.colors().canvas
@@ -735,5 +816,40 @@ mod tests {
         assert_eq!(colors.primary, 0x010204);
         drop(rx);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dead_tokens_are_rejected_and_new_hover_token_is_accepted() {
+        for dead in ["hero_badge_start", "hero_badge_end", "running_border"] {
+            assert!(parse_colors(&format!(r##"{{"{dead}":"#112233"}}"##)).is_err());
+        }
+        let parsed = parse_colors(r##"{"node_active_hover":"#10354d"}"##).unwrap();
+        assert_eq!(parsed.node_active_hover, 0x10354d);
+        assert_eq!(RgbToken(parsed.primary).to_color(), rgb(parsed.primary));
+        assert_eq!(
+            RgbaToken(parsed.selection).to_color(),
+            rgba(parsed.selection)
+        );
+    }
+
+    #[test]
+    fn theme_preset_persists_atomically_and_falls_back_on_invalid() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-proxy-theme-preset-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = preset_path_for_root(&dir);
+        assert_eq!(load_preset(&path), ThemePreset::DeepOcean);
+        save_preset(&path, ThemePreset::Daylight).unwrap();
+        assert_eq!(load_preset(&path), ThemePreset::Daylight);
+        assert!(fs::read_to_string(&path).unwrap().contains("daylight"));
+        fs::write(&path, b"not json").unwrap();
+        assert_eq!(load_preset(&path), ThemePreset::DeepOcean);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

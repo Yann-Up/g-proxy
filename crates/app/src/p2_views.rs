@@ -22,13 +22,13 @@ use crate::{
         connection_chains, connection_process, connection_rule, filter_log_indices,
         filter_sort_connections, filter_sort_rules, format_rate, log_drop_stats_text,
         log_snapshot_needs_ui_update, normalize_log_level, rule_position, series_points,
-        traffic_stats,
+        traffic_stats, traffic_window_samples,
     },
     theme,
     ui::{
-        AppView, LogsViewMode, Page, PendingClose, card, core_path_editable, format_bytes,
-        label_caption, labeled_input, mode_label, pill, section_heading, stat_card_accent,
-        stream_status_text, validate_subscription_url,
+        AppView, BusyOp, LogsViewMode, Page, PendingClose, apply_visibility_flags, card,
+        core_path_editable, format_bytes, label_caption, labeled_input, mode_label, pill,
+        section_heading, stat_card_accent, stream_status_text, validate_subscription_url,
     },
 };
 
@@ -141,9 +141,17 @@ impl AppView {
         self.log_filtered_cache = Arc::new(indices);
     }
 
+    fn store_traffic_snapshot(&mut self, traffic: TrafficSnapshot) {
+        let samples = traffic_window_samples(&traffic.samples);
+        let stats = traffic_stats(&samples);
+        self.traffic_display = traffic;
+        self.traffic_samples_cache = samples;
+        self.traffic_stats_cache = stats;
+    }
+
     pub(crate) fn on_traffic_snapshot(&mut self, traffic: TrafficSnapshot, cx: &mut Context<Self>) {
         if !self.traffic_paused {
-            self.traffic_display = traffic;
+            self.store_traffic_snapshot(traffic);
             if self.window_visible {
                 cx.notify();
             }
@@ -175,7 +183,8 @@ impl AppView {
     pub(crate) fn toggle_traffic_paused(&mut self, cx: &mut Context<Self>) {
         self.traffic_paused = !self.traffic_paused;
         if !self.traffic_paused {
-            self.traffic_display = self.actor.traffic_snapshot();
+            let traffic = self.actor.traffic_snapshot();
+            self.store_traffic_snapshot(traffic);
         }
         let message = if self.traffic_paused {
             "流量趋势已暂停显示（后台采样继续，按 P 或点击恢复）"
@@ -186,12 +195,29 @@ impl AppView {
     }
 
     pub(crate) fn note_window_visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.set_window_visibility(visible, false, cx);
+    }
+
+    pub(crate) fn note_window_hidden_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.set_window_visibility(false, true, cx);
+    }
+
+    fn set_window_visibility(
+        &mut self,
+        visible: bool,
+        hidden_to_tray: bool,
+        cx: &mut Context<Self>,
+    ) {
+        apply_visibility_flags(visible, &mut self.visibility_poll_paused, hidden_to_tray);
+        if visible {
+            let _ = self.visibility_poll_wake.try_send(());
+        }
         if self.window_visible != visible {
             self.window_visible = visible;
             self.status = if visible {
                 "窗口已恢复显示".to_owned()
             } else {
-                "窗口已隐藏或最小化：已通知 actor 停止连接轮询".to_owned()
+                "窗口已隐藏或最小化：已暂停后台连接轮询".to_owned()
             };
             if visible && !self.log_paused && self.page == Page::Logs {
                 let snap = self.actor.logs_snapshot();
@@ -221,14 +247,6 @@ impl AppView {
                 self.log_table_scroll.scroll_to_bottom();
             }
         }
-        if next != Page::Connections {
-            let actor = self.actor.clone();
-            cx.spawn(async move |_this, _cx| {
-                let _ = actor.set_connections_page_visible(false).await;
-            })
-            .detach();
-        }
-
         let actor = self.actor.clone();
         let leave_connections = next != Page::Connections;
         let enter_connections = next == Page::Connections;
@@ -293,10 +311,10 @@ impl AppView {
     }
 
     pub(crate) fn refresh_connections_now(&mut self, cx: &mut Context<Self>) {
-        if self.local_busy.contains("fetch-connections") {
+        if self.local_busy.contains(&BusyOp::FetchConnections) {
             return;
         }
-        self.local_busy.insert("fetch-connections".to_owned());
+        self.local_busy.insert(BusyOp::FetchConnections);
         self.status = "正在获取最新连接列表…".to_owned();
         self.status_level = NotificationLevel::Info;
         cx.notify();
@@ -305,7 +323,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.refresh_connections().await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("fetch-connections");
+                this.local_busy.remove(&BusyOp::FetchConnections);
                 match result {
                     Ok(snap) if snap.core_generation == expect_gen => {
                         this.apply_status(
@@ -339,10 +357,10 @@ impl AppView {
     }
 
     pub(crate) fn refresh_rules_now(&mut self, cx: &mut Context<Self>) {
-        if self.local_busy.contains("fetch-rules") {
+        if self.local_busy.contains(&BusyOp::FetchRules) {
             return;
         }
-        self.local_busy.insert("fetch-rules".to_owned());
+        self.local_busy.insert(BusyOp::FetchRules);
         self.status = "正在获取最新分流规则…".to_owned();
         self.status_level = NotificationLevel::Info;
         cx.notify();
@@ -351,7 +369,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.refresh_rules().await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("fetch-rules");
+                this.local_busy.remove(&BusyOp::FetchRules);
                 match result {
                     Ok(snap) if snap.core_generation == expect_gen => {
                         this.apply_status(
@@ -524,7 +542,7 @@ impl AppView {
 
     pub(crate) fn render_connections(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let conns = &self.snapshot.connections;
-        let stats = traffic_stats(&self.traffic_display.samples);
+        let stats = &self.traffic_stats_cache;
         let loaded = conns.connections.len();
         let filtered = self.conn_filtered_cache.len();
 
@@ -648,13 +666,17 @@ impl AppView {
                                         .secondary()
                                         .small()
                                         .h_9()
-                                        .label(if self.local_busy.contains("fetch-connections") {
-                                            "刷新中…"
-                                        } else {
-                                            "立即刷新"
-                                        })
+                                        .label(
+                                            if self.local_busy.contains(&BusyOp::FetchConnections) {
+                                                "刷新中…"
+                                            } else {
+                                                "立即刷新"
+                                            },
+                                        )
                                         .icon(Icon::new(IconName::RefreshCw).size_4())
-                                        .loading(self.local_busy.contains("fetch-connections"))
+                                        .loading(
+                                            self.local_busy.contains(&BusyOp::FetchConnections),
+                                        )
                                         .disabled(!self.snapshot.core.is_running())
                                         .accessibility_label("立即刷新连接列表")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1075,15 +1097,9 @@ impl AppView {
     }
 
     fn render_traffic_card(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let samples = if self.traffic_display.samples.len() > TRAFFIC_SAMPLE_CAPACITY {
-            self.traffic_display.samples
-                [self.traffic_display.samples.len() - TRAFFIC_SAMPLE_CAPACITY..]
-                .to_vec()
-        } else {
-            self.traffic_display.samples.clone()
-        };
-        let stats = traffic_stats(&samples);
-        let max_y = chart_max_y(&samples);
+        let samples = &self.traffic_samples_cache;
+        let stats = &self.traffic_stats_cache;
+        let max_y = chart_max_y(samples);
         let focus_border = if self.traffic_focus.is_focused(window) {
             theme::colors().cyan
         } else {
@@ -1113,7 +1129,7 @@ impl AppView {
             }
         );
 
-        let paint_samples = samples.clone();
+        let paint_samples = Arc::clone(&self.traffic_samples_cache);
         let chart = canvas(
             move |bounds: Bounds<Pixels>, _window, _app| {
                 let w = f32::from(bounds.size.width);
@@ -1547,13 +1563,13 @@ impl AppView {
                                 Button::new("refresh-rules")
                                     .secondary()
                                     .h_10()
-                                    .label(if self.local_busy.contains("fetch-rules") {
+                                    .label(if self.local_busy.contains(&BusyOp::FetchRules) {
                                         "刷新中…"
                                     } else {
                                         "刷新规则"
                                     })
                                     .icon(Icon::new(IconName::RefreshCw).size_4())
-                                    .loading(self.local_busy.contains("fetch-rules"))
+                                    .loading(self.local_busy.contains(&BusyOp::FetchRules))
                                     .disabled(!self.snapshot.core.is_running())
                                     .accessibility_label("刷新实时规则列表")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2153,7 +2169,7 @@ impl AppView {
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(rgb(theme::colors().muted_text))
-                                        .child("MIHOMO LIVE CONSOLE"),
+                                        .child("内核实时日志"),
                                 ),
                         )
                         .child(
@@ -2219,9 +2235,9 @@ impl AppView {
             .collect();
         let filters = [
             (None, "全部"),
-            (Some("INFO"), "INFO"),
-            (Some("WARN"), "WARN"),
-            (Some("ERROR"), "ERROR"),
+            (Some("INFO"), "提示"),
+            (Some("WARN"), "警告"),
+            (Some("ERROR"), "错误"),
         ];
         let mut card_el = card().v_flex().w_full().p_5().gap_3().child(
             h_flex()
@@ -2387,7 +2403,7 @@ impl AppView {
     }
 
     pub(crate) fn render_share_link_import_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let importing = self.local_busy.contains("import-links");
+        let importing = self.local_busy.contains(&BusyOp::ImportLinks);
         let preview = self.links_preview.clone().unwrap_or_default();
         let candidate_count = preview.items.len();
         let skipped_count = preview.skipped.len();
@@ -2558,7 +2574,7 @@ impl AppView {
     }
 
     pub(crate) fn submit_local_links(&mut self, cx: &mut Context<Self>) {
-        if self.local_busy.contains("import-links") {
+        if self.local_busy.contains(&BusyOp::ImportLinks) {
             return;
         }
         let text = self.links_input.read(cx).value().to_string();
@@ -2582,7 +2598,7 @@ impl AppView {
         };
         let activate = self.activate_links;
         self.links_error = None;
-        self.local_busy.insert("import-links".to_owned());
+        self.local_busy.insert(BusyOp::ImportLinks);
         self.status = format!("正在解析并提交 {} 行分享链接…", preview.items.len());
         self.status_level = NotificationLevel::Info;
         cx.notify();
@@ -2593,7 +2609,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.import_local_links(name, text, activate).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("import-links");
+                this.local_busy.remove(&BusyOp::ImportLinks);
                 match result {
                     Ok(res) => {
                         let skipped_note: Vec<String> = res
@@ -2639,8 +2655,12 @@ impl AppView {
         }
         let profile_id = profile.id.clone();
         let profile_name = profile.name.clone();
-        let auto_busy = self.local_busy.contains(&format!("auto-upd:{profile_id}"));
-        let interval_busy = self.local_busy.contains(&format!("interval:{profile_id}"))
+        let auto_busy = self
+            .local_busy
+            .contains(&BusyOp::ProfileAutoUpdate(profile_id.clone()));
+        let interval_busy = self
+            .local_busy
+            .contains(&BusyOp::ProfileInterval(profile_id.clone()))
             || self.snapshot.auto_update.running_profile_id.as_deref() == Some(profile.id.as_str());
         let current_interval = profile.interval_hours;
 
@@ -2730,7 +2750,7 @@ impl AppView {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        let key = format!("auto-upd:{profile_id}");
+        let key = BusyOp::ProfileAutoUpdate(profile_id.clone());
         if self.local_busy.contains(&key) {
             return;
         }
@@ -2770,7 +2790,7 @@ impl AppView {
         hours: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        let key = format!("interval:{profile_id}");
+        let key = BusyOp::ProfileInterval(profile_id.clone());
         if self.local_busy.contains(&key) {
             return;
         }
@@ -2803,10 +2823,10 @@ impl AppView {
     }
 
     pub(crate) fn set_auto_launch_preference(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.local_busy.contains("auto-launch") {
+        if self.local_busy.contains(&BusyOp::AutoLaunch) {
             return;
         }
-        self.local_busy.insert("auto-launch".to_owned());
+        self.local_busy.insert(BusyOp::AutoLaunch);
         self.status = "正在写入并回读验证开机自启设置…".to_owned();
         self.status_level = NotificationLevel::Info;
         cx.notify();
@@ -2814,7 +2834,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.set_auto_launch(enabled).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("auto-launch");
+                this.local_busy.remove(&BusyOp::AutoLaunch);
                 match result {
                     Ok(status) if status.enabled == enabled && status.entry_present == enabled => {
                         this.apply_status(
@@ -2851,10 +2871,10 @@ impl AppView {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.local_busy.contains("deep-link-reg") {
+        if self.local_busy.contains(&BusyOp::DeepLinkRegistration) {
             return;
         }
-        self.local_busy.insert("deep-link-reg".to_owned());
+        self.local_busy.insert(BusyOp::DeepLinkRegistration);
         self.status = "正在更新 clash:// 协议注册并回读…".to_owned();
         self.status_level = NotificationLevel::Info;
         cx.notify();
@@ -2862,7 +2882,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.set_deep_link_registration(enabled).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("deep-link-reg");
+                this.local_busy.remove(&BusyOp::DeepLinkRegistration);
                 match result {
                     Ok(status) if status.registered == enabled => this.apply_status(
                         if enabled {
@@ -2890,7 +2910,7 @@ impl AppView {
     }
 
     pub(crate) fn apply_custom_core_path(&mut self, clear: bool, cx: &mut Context<Self>) {
-        if self.local_busy.contains("custom-core") {
+        if self.local_busy.contains(&BusyOp::CustomCore) {
             return;
         }
         if !core_path_editable(self.snapshot.core.state) {
@@ -2915,7 +2935,7 @@ impl AppView {
             Some(PathBuf::from(raw))
         };
         self.custom_core_error = None;
-        self.local_busy.insert("custom-core".to_owned());
+        self.local_busy.insert(BusyOp::CustomCore);
         self.status = "正在验证并保存自定义内核路径…".to_owned();
         self.status_level = NotificationLevel::Info;
         cx.notify();
@@ -2926,7 +2946,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.set_custom_core_path(path.clone()).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("custom-core");
+                this.local_busy.remove(&BusyOp::CustomCore);
                 match result {
                     Ok(settings) => {
                         let display = settings
@@ -2962,7 +2982,7 @@ impl AppView {
     }
 
     pub(crate) fn render_custom_core_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let busy = self.local_busy.contains("custom-core");
+        let busy = self.local_busy.contains(&BusyOp::CustomCore);
         card()
             .v_flex()
             .w_full()
@@ -3039,6 +3059,26 @@ impl AppView {
 
     pub(crate) fn render_resource_status_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let status = &self.resource_status;
+        let geoip = status
+            .geodata
+            .iter()
+            .find(|item| item.name == "geoip.metadb")
+            .or_else(|| status.geodata.first());
+        let geosite = status
+            .geodata
+            .iter()
+            .find(|item| item.name == "geosite.dat")
+            .or_else(|| status.geodata.get(1));
+        let geoip_present = geoip.is_some_and(|item| item.present);
+        let geosite_present = geosite.is_some_and(|item| item.present);
+        let geoip_detail = geoip.filter(|item| item.present).map_or_else(
+            || "geoip.metadb 未找到".to_owned(),
+            |item| format_bytes(item.bytes),
+        );
+        let geosite_detail = geosite.filter(|item| item.present).map_or_else(
+            || "geosite.dat 未找到".to_owned(),
+            |item| format_bytes(item.bytes),
+        );
         let core_detail = if status.core_exists {
             format!("文件就绪（{}）", format_bytes(status.core_bytes))
         } else {
@@ -3063,13 +3103,13 @@ impl AppView {
                             .secondary()
                             .small()
                             .h_9()
-                            .label(if self.local_busy.contains("resource-check") {
+                            .label(if self.local_busy.contains(&BusyOp::ResourceCheck) {
                                 "检查中…"
                             } else {
                                 "重新检查资源"
                             })
-                            .loading(self.local_busy.contains("resource-check"))
-                            .disabled(self.local_busy.contains("resource-check"))
+                            .loading(self.local_busy.contains(&BusyOp::ResourceCheck))
+                            .disabled(self.local_busy.contains(&BusyOp::ResourceCheck))
                             .accessibility_label("重新检查内核与资源文件状态")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_resource_status_async(cx);
@@ -3098,23 +3138,15 @@ impl AppView {
                     ))
                     .child(stat_card_accent(
                         "GeoIP 数据库",
-                        if status.geodata[0].present {
-                            "已就绪"
-                        } else {
-                            "缺失"
-                        },
-                        if status.geodata[0].present {
-                            format_bytes(status.geodata[0].bytes)
-                        } else {
-                            "geoip.metadb 未找到".to_owned()
-                        },
+                        if geoip_present { "已就绪" } else { "缺失" },
+                        geoip_detail,
                         IconName::Globe,
-                        if status.geodata[0].present {
+                        if geoip_present {
                             theme::colors().accent_bright
                         } else {
                             theme::colors().warning
                         },
-                        if status.geodata[0].present {
+                        if geoip_present {
                             theme::colors().accent_soft
                         } else {
                             theme::colors().warning_soft
@@ -3122,23 +3154,19 @@ impl AppView {
                     ))
                     .child(stat_card_accent(
                         "GeoSite 数据库",
-                        if status.geodata[1].present {
+                        if geosite_present {
                             "已就绪"
                         } else {
                             "可选/缺失"
                         },
-                        if status.geodata[1].present {
-                            format_bytes(status.geodata[1].bytes)
-                        } else {
-                            "geosite.dat 未找到".to_owned()
-                        },
+                        geosite_detail,
                         IconName::HardDrive,
-                        if status.geodata[1].present {
+                        if geosite_present {
                             theme::colors().violet_bright
                         } else {
                             theme::colors().warning
                         },
-                        if status.geodata[1].present {
+                        if geosite_present {
                             theme::colors().violet_soft
                         } else {
                             theme::colors().warning_soft
@@ -3164,8 +3192,8 @@ impl AppView {
                             .secondary()
                             .small()
                             .h_9()
-                            .label("打开 Core 资源目录")
-                            .accessibility_label("在资源管理器中打开 Core 资源目录")
+                            .label("打开内核资源目录")
+                            .accessibility_label("在资源管理器中打开内核资源目录")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_directory_in_explorer(home_core_dir.clone(), cx);
                             })),
@@ -3227,10 +3255,10 @@ impl AppView {
     }
 
     fn request_import_url_via_actor(&mut self, url: &str, external: bool, cx: &mut Context<Self>) {
-        if self.local_busy.contains("request-url-import") {
+        if self.local_busy.contains(&BusyOp::RequestUrlImport) {
             return;
         }
-        self.local_busy.insert("request-url-import".to_owned());
+        self.local_busy.insert(BusyOp::RequestUrlImport);
         self.status = "正在校验导入地址并生成确认请求…".to_owned();
         self.status_level = NotificationLevel::Info;
         cx.notify();
@@ -3239,7 +3267,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.request_import_url(&url).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("request-url-import");
+                this.local_busy.remove(&BusyOp::RequestUrlImport);
                 match result {
                     Ok(prompt) => {
                         this.deep_link_error = None;

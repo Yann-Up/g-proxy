@@ -91,21 +91,56 @@ pub(crate) fn filter_sort_connections(
     ascending: bool,
 ) -> Vec<usize> {
     let q = query.trim().to_lowercase();
+    let sort_keys: Vec<String> =
+        if matches!(sort, ConnectionSort::Upload | ConnectionSort::Download) {
+            Vec::new()
+        } else {
+            rows.iter()
+                .map(|entry| match sort {
+                    ConnectionSort::Target => entry.target_display().to_lowercase(),
+                    ConnectionSort::Network => entry.network.to_lowercase(),
+                    ConnectionSort::Process => connection_process(entry).to_lowercase(),
+                    ConnectionSort::Rule => connection_rule(entry).to_lowercase(),
+                    ConnectionSort::Chains => connection_chains(entry).to_lowercase(),
+                    ConnectionSort::Upload | ConnectionSort::Download => String::new(),
+                })
+                .collect()
+        };
+    let search_keys: Vec<String> = if q.is_empty() {
+        Vec::new()
+    } else {
+        rows.iter()
+            .map(|entry| {
+                let mut text = String::new();
+                for part in [
+                    &entry.host,
+                    &entry.destination_ip,
+                    &entry.process,
+                    &entry.process_path,
+                    &entry.rule,
+                    &entry.rule_payload,
+                    &entry.id,
+                ] {
+                    text.push_str(&part.to_lowercase());
+                    text.push('\n');
+                }
+                let target = entry.target_display().to_lowercase();
+                text.push_str(&target);
+                text.push('\n');
+                for chain in &entry.chains {
+                    text.push_str(&chain.to_lowercase());
+                    text.push('\n');
+                }
+                text
+            })
+            .collect()
+    };
+
     let mut indices: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, entry)| {
-            network.matches(entry)
-                && (q.is_empty()
-                    || entry.host.to_lowercase().contains(&q)
-                    || entry.destination_ip.to_lowercase().contains(&q)
-                    || entry.target_display().to_lowercase().contains(&q)
-                    || entry.process.to_lowercase().contains(&q)
-                    || entry.process_path.to_lowercase().contains(&q)
-                    || entry.rule.to_lowercase().contains(&q)
-                    || entry.rule_payload.to_lowercase().contains(&q)
-                    || entry.chains.iter().any(|c| c.to_lowercase().contains(&q))
-                    || entry.id.to_lowercase().contains(&q))
+        .filter(|(index, entry)| {
+            network.matches(entry) && (q.is_empty() || search_keys[*index].contains(&q))
         })
         .map(|(index, _)| index)
         .collect();
@@ -114,24 +149,13 @@ pub(crate) fn filter_sort_connections(
         let left = &rows[a];
         let right = &rows[b];
         let ordering = match sort {
-            ConnectionSort::Target => left
-                .target_display()
-                .to_lowercase()
-                .cmp(&right.target_display().to_lowercase()),
-            ConnectionSort::Network => left
-                .network
-                .to_lowercase()
-                .cmp(&right.network.to_lowercase())
+            ConnectionSort::Target
+            | ConnectionSort::Process
+            | ConnectionSort::Rule
+            | ConnectionSort::Chains => sort_keys[a].cmp(&sort_keys[b]),
+            ConnectionSort::Network => sort_keys[a]
+                .cmp(&sort_keys[b])
                 .then_with(|| left.connection_type.cmp(&right.connection_type)),
-            ConnectionSort::Process => connection_process(left)
-                .to_lowercase()
-                .cmp(&connection_process(right).to_lowercase()),
-            ConnectionSort::Rule => connection_rule(left)
-                .to_lowercase()
-                .cmp(&connection_rule(right).to_lowercase()),
-            ConnectionSort::Chains => connection_chains(left)
-                .to_lowercase()
-                .cmp(&connection_chains(right).to_lowercase()),
             ConnectionSort::Upload => left.upload.cmp(&right.upload),
             ConnectionSort::Download => left.download.cmp(&right.download),
         };
@@ -190,16 +214,25 @@ pub(crate) fn filter_sort_rules(
     ascending: bool,
 ) -> Vec<usize> {
     let q = query.trim().to_lowercase();
+    let search_keys: Vec<String> = if q.is_empty() {
+        Vec::new()
+    } else {
+        rows.iter()
+            .map(|rule| {
+                format!(
+                    "{}\n{}\n{}\n{}",
+                    rule.rule_type.to_lowercase(),
+                    rule.payload.to_lowercase(),
+                    rule.proxy.to_lowercase(),
+                    rule_position(rule)
+                )
+            })
+            .collect()
+    };
     let mut indices: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, rule)| {
-            q.is_empty()
-                || rule.rule_type.to_lowercase().contains(&q)
-                || rule.payload.to_lowercase().contains(&q)
-                || rule.proxy.to_lowercase().contains(&q)
-                || rule_position(rule).to_string().contains(&q)
-        })
+        .filter(|(index, _)| q.is_empty() || search_keys[*index].contains(&q))
         .map(|(index, _)| index)
         .collect();
 
@@ -234,15 +267,16 @@ pub(crate) struct TrafficStats {
     pub(crate) down_trend: &'static str,
 }
 
-fn rate_trend(samples: &[f64]) -> &'static str {
+fn rate_trend(samples: &[(f64, f64)], upload: bool) -> &'static str {
     if samples.len() < 4 {
         return "平稳 →";
     }
     let window = samples.len().min(20) / 2;
+    let pick = |s: &(f64, f64)| if upload { s.0 } else { s.1 };
     let recent = &samples[samples.len() - window..];
     let prior = &samples[samples.len() - 2 * window..samples.len() - window];
-    let recent_avg = recent.iter().sum::<f64>() / recent.len() as f64;
-    let prior_avg = prior.iter().sum::<f64>() / prior.len() as f64;
+    let recent_avg = recent.iter().map(pick).sum::<f64>() / recent.len() as f64;
+    let prior_avg = prior.iter().map(pick).sum::<f64>() / prior.len() as f64;
     let threshold = prior_avg.max(1024.0) * 0.08;
     if recent_avg > prior_avg + threshold {
         "上升 ↑"
@@ -254,26 +288,29 @@ fn rate_trend(samples: &[f64]) -> &'static str {
 }
 
 pub(crate) fn traffic_stats(samples: &[(f64, f64)]) -> TrafficStats {
-    let window: Vec<(f64, f64)> = samples.iter().rev().take(10).rev().copied().collect();
-    let count = window.len().max(1) as f64;
+    let window = samples.iter().rev().take(10);
+    let count = window.clone().count().max(1) as f64;
+    let (sum_up, sum_down) = window.fold((0.0, 0.0), |(up, down), s| (up + s.0, down + s.1));
     let current_up = samples.last().map_or(0.0, |s| s.0);
     let current_down = samples.last().map_or(0.0, |s| s.1);
-    let avg_up = window.iter().map(|s| s.0).sum::<f64>() / count;
-    let avg_down = window.iter().map(|s| s.1).sum::<f64>() / count;
     let peak_up = samples.iter().map(|s| s.0).fold(0.0_f64, f64::max);
     let peak_down = samples.iter().map(|s| s.1).fold(0.0_f64, f64::max);
-    let ups: Vec<f64> = samples.iter().map(|s| s.0).collect();
-    let downs: Vec<f64> = samples.iter().map(|s| s.1).collect();
     TrafficStats {
         current_up,
         current_down,
-        avg_up,
-        avg_down,
+        avg_up: sum_up / count,
+        avg_down: sum_down / count,
         peak_up,
         peak_down,
-        up_trend: rate_trend(&ups),
-        down_trend: rate_trend(&downs),
+        up_trend: rate_trend(samples, true),
+        down_trend: rate_trend(samples, false),
     }
+}
+
+pub(crate) fn traffic_window_samples(samples: &[(f64, f64)]) -> std::sync::Arc<[(f64, f64)]> {
+    let capacity = gpui_proxy_app_service::TRAFFIC_SAMPLE_CAPACITY;
+    let start = samples.len().saturating_sub(capacity);
+    std::sync::Arc::from(&samples[start..])
 }
 
 pub(crate) fn chart_max_y(samples: &[(f64, f64)]) -> f64 {
@@ -345,10 +382,10 @@ impl LogLevelFilter {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::All => "全部",
-            Self::Debug => "DEBUG",
-            Self::Info => "INFO",
-            Self::Warning => "WARNING",
-            Self::Error => "ERROR",
+            Self::Debug => "调试",
+            Self::Info => "提示",
+            Self::Warning => "警告",
+            Self::Error => "错误",
         }
     }
 

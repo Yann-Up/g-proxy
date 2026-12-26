@@ -12,13 +12,7 @@ use gpui_proxy_platform::privilege::{
     shell_error_description,
 };
 
-use crate::theme;
-
-pub(crate) const TUN_BUSY_KEY: &str = "tun-switch";
-pub(crate) const TUN_STACK_BUSY_KEY: &str = "tun-stack";
-pub(crate) const SERVICE_RECONNECT_BUSY_KEY: &str = "service-reconnect";
-pub(crate) const SERVICE_REFRESH_BUSY_KEY: &str = "service-refresh";
-pub(crate) const ELEVATION_BUSY_KEY: &str = "service-elevate";
+use crate::{theme, ui::BusyOp};
 
 pub(crate) const TUN_STACKS: [&str; 3] = ["mixed", "system", "gvisor"];
 #[cfg(any(test, debug_assertions))]
@@ -153,6 +147,48 @@ pub(crate) fn build_service_elevation_request_with_sid(
         exe: resolve_service_installer_exe(env_override, current_exe),
         args: action.args(user_sid),
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ElevationPreviewData {
+    pub(crate) action: ElevatedServiceAction,
+    pub(crate) preview_text: String,
+    pub(crate) sid_resolved: bool,
+}
+
+pub(crate) fn build_elevation_preview(
+    action: ElevatedServiceAction,
+    env_override: Option<OsString>,
+    current_exe: Option<&Path>,
+) -> ElevationPreviewData {
+    build_elevation_preview_from_result(
+        action,
+        build_service_elevation_request(action, env_override, current_exe),
+    )
+}
+
+pub(crate) fn build_elevation_preview_from_result(
+    action: ElevatedServiceAction,
+    request: Result<ServiceElevationRequest, ElevationError>,
+) -> ElevationPreviewData {
+    match request {
+        Ok(request) => ElevationPreviewData {
+            action: request.action,
+            preview_text: format!(
+                "将执行（管理员权限）：\"{}\" {}",
+                request.exe.display(),
+                request.args.join(" ")
+            ),
+            sid_resolved: true,
+        },
+        Err(_) => ElevationPreviewData {
+            action,
+            preview_text:
+                "当前非提权用户 SID 解析失败：确认按钮已禁用，不会弹出 UAC 或启动安装器，避免将服务管道权限授予错误的用户。"
+                    .to_owned(),
+            sid_resolved: false,
+        },
+    }
 }
 
 pub(crate) fn validate_service_installer_exe(exe: &Path) -> Result<(), ElevationError> {
@@ -1144,11 +1180,11 @@ pub(crate) struct IssueBusyState {
     pub(crate) refresh_service: bool,
 }
 
-pub(crate) fn issue_busy_state(local_busy: &std::collections::BTreeSet<String>) -> IssueBusyState {
+pub(crate) fn issue_busy_state(local_busy: &std::collections::BTreeSet<BusyOp>) -> IssueBusyState {
     IssueBusyState {
-        retry_switch: local_busy.contains(TUN_BUSY_KEY),
-        reconnect_service: local_busy.contains(SERVICE_RECONNECT_BUSY_KEY),
-        refresh_service: local_busy.contains(SERVICE_REFRESH_BUSY_KEY),
+        retry_switch: local_busy.contains(&BusyOp::TunSwitch),
+        reconnect_service: local_busy.contains(&BusyOp::ServiceReconnect),
+        refresh_service: local_busy.contains(&BusyOp::ServiceRefresh),
     }
 }
 

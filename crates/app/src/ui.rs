@@ -10,7 +10,8 @@ use std::{
 use crate::{
     p2::{
         ConnectionNetworkFilter, ConnectionSort, GeoResourceState, LogLevelFilter, RuleSort,
-        filter_log_indices, format_rate, reconcile_connection_selection, traffic_stats,
+        TrafficStats, filter_log_indices, format_rate, reconcile_connection_selection,
+        traffic_stats, traffic_window_samples,
     },
     theme,
     tray::AppTray,
@@ -127,21 +128,38 @@ enum DelayProbeProgress {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BusyOp {
+    RecoverStartup,
+    Core,
+    Sysproxy,
+    AddSubscription,
+    Profile { id: String, kind: ProfileActionKind },
+    Mode,
+    GroupDelay(String),
+    Settings,
+    ResourceCheck,
+    FetchConnections,
+    FetchRules,
+    ImportLinks,
+    ProfileAutoUpdate(String),
+    ProfileInterval(String),
+    AutoLaunch,
+    DeepLinkRegistration,
+    CustomCore,
+    RequestUrlImport,
+    TunSwitch,
+    TunStack,
+    ServiceReconnect,
+    ServiceRefresh,
+    Elevation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ProfileActionKind {
     Activate,
     Refresh,
     Delete,
-}
-
-impl ProfileActionKind {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Activate => "activate",
-            Self::Refresh => "refresh",
-            Self::Delete => "delete",
-        }
-    }
 }
 
 struct OptimisticSelection {
@@ -452,6 +470,8 @@ pub struct AppView {
     pub(crate) rule_filtered_cache: Arc<Vec<usize>>,
     pub(crate) traffic_paused: bool,
     pub(crate) traffic_display: TrafficSnapshot,
+    pub(crate) traffic_stats_cache: TrafficStats,
+    pub(crate) traffic_samples_cache: Arc<[(f64, f64)]>,
     pub(crate) traffic_focus: FocusHandle,
     pub(crate) memory_display: MemorySnapshot,
     pub(crate) log_level_filter: LogLevelFilter,
@@ -481,8 +501,16 @@ pub struct AppView {
     auto_launch_read_seq: u64,
     pub(crate) app_home_dir: std::path::PathBuf,
     pub(crate) window_visible: bool,
+    pub(crate) visibility_poll_paused: bool,
+    pub(crate) visibility_poll_wake: async_channel::Sender<()>,
     selection_state: NodeSelectionState,
-    pub(crate) local_busy: BTreeSet<String>,
+    pub(crate) local_busy: BTreeSet<BusyOp>,
+    pub(crate) node_visible_indices: Arc<Vec<usize>>,
+    node_cache_proxies: Option<Arc<ProxiesSnapshot>>,
+    node_cache_group: Option<String>,
+    node_cache_filter: NodeDelayFilter,
+    node_cache_query: String,
+    theme_preset_path: std::path::PathBuf,
     pub(crate) ui_logs: VecDeque<LogEntry>,
     last_notification_seq: u64,
     last_seen_core_state: CoreLifecycleState,
@@ -492,6 +520,8 @@ pub struct AppView {
     pub(crate) tun_confirm_enable: bool,
     pub(crate) service_guide_open: bool,
     pub(crate) elevation_confirm: Option<ElevatedServiceAction>,
+    pub(crate) elevation_exe_path: Option<std::path::PathBuf>,
+    pub(crate) elevation_preview: Option<tun::ElevationPreviewData>,
     pub(crate) elevation_state: ElevationUiState,
     pub(crate) disconnect_tracker: tun::DisconnectIncidentTracker,
     pub(crate) service_status_query_seq: u64,
@@ -534,6 +564,7 @@ impl AppView {
         exit_done_flag: Arc<AtomicBool>,
         ui_events: async_channel::Sender<UiEvent>,
         started_at: Instant,
+        theme_preset_path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut snap_rx = actor.subscribe_snapshots();
@@ -603,10 +634,13 @@ impl AppView {
             &app_home_dir,
         );
         let initial_window_visible = crate::platform_window::is_presentable(window);
+        let (visibility_poll_wake, visibility_poll_rx) = async_channel::bounded::<()>(1);
         let self_weak = cx.weak_entity();
         let initial_conn_rows = initial.connections.connections.clone();
         let initial_rule_rows = initial.rules.rules.clone();
         let initial_traffic = actor.traffic_snapshot();
+        let initial_traffic_stats = traffic_stats(&initial_traffic.samples);
+        let initial_traffic_samples = traffic_window_samples(&initial_traffic.samples);
         let initial_memory = actor.memory_snapshot();
         let initial_logs = actor.logs_snapshot();
         let initial_log_entries = Arc::new(initial_logs.entries.clone());
@@ -706,7 +740,7 @@ impl AppView {
 
         close_to_tray_flag.store(initial.settings.close_to_tray, Ordering::SeqCst);
         let window_handle = window.window_handle();
-        tray.update_state(&initial, false, false);
+        tray.update_state(&initial, false, false, false);
         let selected_group = initial
             .proxies
             .groups
@@ -718,7 +752,7 @@ impl AppView {
             filter: NodeDelayFilter::All,
             selected_group,
             snapshot: initial,
-            status: "已连接 AppActor 状态通道，正在检查运行环境…".to_owned(),
+            status: "正在初始化界面状态，检查运行环境…".to_owned(),
             status_level: NotificationLevel::Info,
             subscription_error: None,
             settings_error: None,
@@ -759,6 +793,8 @@ impl AppView {
             rule_filtered_cache: Arc::new(Vec::new()),
             traffic_paused: false,
             traffic_display: initial_traffic,
+            traffic_stats_cache: initial_traffic_stats,
+            traffic_samples_cache: initial_traffic_samples,
             traffic_focus: cx.focus_handle(),
             memory_display: initial_memory,
             log_level_filter: LogLevelFilter::All,
@@ -788,8 +824,16 @@ impl AppView {
             auto_launch_read_seq: 0,
             app_home_dir,
             window_visible: initial_window_visible,
+            visibility_poll_paused: false,
+            visibility_poll_wake,
             selection_state: NodeSelectionState::default(),
             local_busy: BTreeSet::new(),
+            node_visible_indices: Arc::new(Vec::new()),
+            node_cache_proxies: None,
+            node_cache_group: None,
+            node_cache_filter: NodeDelayFilter::All,
+            node_cache_query: String::new(),
+            theme_preset_path,
             ui_logs: VecDeque::with_capacity(MAX_UI_LOGS),
             last_notification_seq: initial_notification_seq,
             last_seen_core_state: initial_core_state,
@@ -799,6 +843,8 @@ impl AppView {
             tun_confirm_enable: false,
             service_guide_open: false,
             elevation_confirm: None,
+            elevation_exe_path: std::env::current_exe().ok(),
+            elevation_preview: None,
             elevation_state: ElevationUiState::Idle,
             disconnect_tracker: tun::DisconnectIncidentTracker::default(),
             service_status_query_seq: 0,
@@ -819,7 +865,7 @@ impl AppView {
             bypass_input,
             nav_focus: cx.focus_handle(),
             sidebar_collapsed: false,
-            theme_preset: theme::ThemePreset::DeepOcean,
+            theme_preset: theme::current_preset(),
             theme_menu_open: false,
             ui_events,
             close_to_tray_flag,
@@ -836,9 +882,10 @@ impl AppView {
         };
         view.rebuild_connection_cache();
         view.rebuild_rule_cache();
+        view.refresh_node_filter_cache_if_needed(cx);
         view.refresh_resource_status_async(cx);
-        view.push_log("INFO", "界面已启动，加载 AppActor 初始快照".to_owned());
-        view.local_busy.insert("recover".to_owned());
+        view.push_log("INFO", "界面已启动，正在加载初始状态".to_owned());
+        view.local_busy.insert(BusyOp::RecoverStartup);
 
         let mut traffic_rx = view.actor.subscribe_traffic();
         cx.spawn(async move |this, cx| {
@@ -905,10 +952,22 @@ impl AppView {
 
         cx.spawn(async move |this, cx| {
             loop {
+                let paused = this
+                    .update(cx, |this, _| this.visibility_poll_paused)
+                    .unwrap_or(true);
+                if paused {
+                    if visibility_poll_rx.recv().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
                 let step = this.update(cx, |this, cx| {
+                    if this.visibility_poll_paused {
+                        return None;
+                    }
                     let shown = this
                         .window_handle
                         .update(cx, |_, window, _| crate::platform_window::is_presentable(window))
@@ -988,7 +1047,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = startup_actor.recover_startup().await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("recover");
+                this.local_busy.remove(&BusyOp::RecoverStartup);
                 match result {
                     Ok(report) => {
                         if let CoreRecoveryStatus::Failed(err) = &report.core {
@@ -1053,6 +1112,7 @@ impl AppView {
         level: NotificationLevel,
         cx: &mut Context<Self>,
     ) {
+        let message = sanitize_user_message(message);
         self.push_log(log_level_tag(level), message.clone());
         self.status = message;
         self.status_level = level;
@@ -1126,11 +1186,10 @@ impl AppView {
             .store(snapshot.settings.close_to_tray, Ordering::SeqCst);
 
         if let Some(note) = &snapshot.last_notification
-            && note.seq > self.last_notification_seq
+            && let Some((seq, level, message)) =
+                resolve_notification_message(note, self.last_notification_seq)
         {
-            self.last_notification_seq = note.seq;
-            let level = note.level;
-            let message = note.message.clone();
+            self.last_notification_seq = seq;
             self.status = message.clone();
             self.status_level = level;
             self.push_log(log_level_tag(level), message.clone());
@@ -1139,8 +1198,9 @@ impl AppView {
 
         self.tray.update_state(
             &snapshot,
-            self.local_busy.contains("core"),
-            self.local_busy.contains("sysproxy"),
+            self.local_busy.contains(&BusyOp::Core),
+            self.local_busy.contains(&BusyOp::Sysproxy),
+            self.local_busy.contains(&BusyOp::TunSwitch),
         );
         let mut selected_conn = self.selected_connection_id.clone();
         if reconcile_connection_selection(&mut selected_conn, &snapshot.connections.connections) {
@@ -1202,14 +1262,18 @@ impl AppView {
     }
 
     fn clear_pending_core(&mut self) {
-        self.local_busy.remove("core");
+        self.local_busy.remove(&BusyOp::Core);
         self.pending_core_action.take();
-        self.tray
-            .update_state(&self.snapshot, false, self.local_busy.contains("sysproxy"));
+        self.tray.update_state(
+            &self.snapshot,
+            false,
+            self.local_busy.contains(&BusyOp::Sysproxy),
+            self.local_busy.contains(&BusyOp::TunSwitch),
+        );
     }
 
     pub(crate) fn submit_subscription(&mut self, cx: &mut Context<Self>) {
-        if self.local_busy.contains("add-sub") {
+        if self.local_busy.contains(&BusyOp::AddSubscription) {
             return;
         }
         let url = self.url_input.read(cx).value().trim().to_string();
@@ -1227,7 +1291,7 @@ impl AppView {
         };
         let activate = self.activate_on_add;
         self.subscription_error = None;
-        self.local_busy.insert("add-sub".to_owned());
+        self.local_busy.insert(BusyOp::AddSubscription);
         self.status = "正在下载、解析并应用订阅配置…".to_owned();
         self.status_level = NotificationLevel::Info;
         self.push_log("INFO", "开始提交添加订阅请求（地址不写入日志）".to_owned());
@@ -1240,7 +1304,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.add_subscription(url, name, activate).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("add-sub");
+                this.local_busy.remove(&BusyOp::AddSubscription);
                 match result {
                     Ok(added) => {
                         let message = if added.skipped_count > 0 {
@@ -1282,7 +1346,10 @@ impl AppView {
         kind: ProfileActionKind,
         cx: &mut Context<Self>,
     ) {
-        let key = profile_busy_key(&profile_id, kind);
+        let key = BusyOp::Profile {
+            id: profile_id.clone(),
+            kind,
+        };
         if self.profile_action_busy(&profile_id) {
             return;
         }
@@ -1338,8 +1405,9 @@ impl AppView {
     }
 
     fn profile_action_busy(&self, profile_id: &str) -> bool {
-        let prefix = format!("profile:{profile_id}:");
-        self.local_busy.iter().any(|key| key.starts_with(&prefix))
+        self.local_busy
+            .iter()
+            .any(|op| matches!(op, BusyOp::Profile { id, .. } if id == profile_id))
             || self.snapshot.busy.refreshing_profiles.contains(profile_id)
             || self
                 .snapshot
@@ -1351,15 +1419,15 @@ impl AppView {
     }
 
     fn profile_specific_busy(&self, profile_id: &str, kind: ProfileActionKind) -> bool {
-        self.local_busy
-            .contains(&profile_busy_key(profile_id, kind))
-            || (kind == ProfileActionKind::Refresh
-                && self.snapshot.busy.refreshing_profiles.contains(profile_id))
+        self.local_busy.iter().any(
+            |op| matches!(op, BusyOp::Profile { id, kind: k } if id == profile_id && *k == kind),
+        ) || (kind == ProfileActionKind::Refresh
+            && self.snapshot.busy.refreshing_profiles.contains(profile_id))
     }
 
     pub(crate) fn run_core_action(&mut self, action: CoreAction, cx: &mut Context<Self>) {
-        if self.local_busy.contains("core")
-            || self.local_busy.contains("recover")
+        if self.local_busy.contains(&BusyOp::Core)
+            || self.local_busy.contains(&BusyOp::RecoverStartup)
             || self.snapshot.phase != ActorPhase::Ready
         {
             return;
@@ -1373,7 +1441,7 @@ impl AppView {
             );
             return;
         }
-        self.local_busy.insert("core".to_owned());
+        self.local_busy.insert(BusyOp::Core);
         self.pending_core_action = Some(action);
         self.action_error = None;
         let loading = match action {
@@ -1384,8 +1452,12 @@ impl AppView {
         };
         self.status = loading.to_owned();
         self.status_level = NotificationLevel::Info;
-        self.tray
-            .update_state(&self.snapshot, true, self.local_busy.contains("sysproxy"));
+        self.tray.update_state(
+            &self.snapshot,
+            true,
+            self.local_busy.contains(&BusyOp::Sysproxy),
+            self.local_busy.contains(&BusyOp::TunSwitch),
+        );
         cx.notify();
 
         let actor = self.actor.clone();
@@ -1430,7 +1502,7 @@ impl AppView {
     }
 
     pub(crate) fn set_system_proxy(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.local_busy.contains("sysproxy") || self.snapshot.phase != ActorPhase::Ready {
+        if self.local_busy.contains(&BusyOp::Sysproxy) || self.snapshot.phase != ActorPhase::Ready {
             return;
         }
         if enabled && tun::sysproxy_blocked_by_tun(&self.snapshot) {
@@ -1443,7 +1515,7 @@ impl AppView {
             self.apply_status(message, NotificationLevel::Warning, cx);
             return;
         }
-        self.local_busy.insert("sysproxy".to_owned());
+        self.local_busy.insert(BusyOp::Sysproxy);
         self.status = if enabled {
             "正在开启系统代理…"
         } else {
@@ -1451,17 +1523,25 @@ impl AppView {
         }
         .to_owned();
         self.status_level = NotificationLevel::Info;
-        self.tray
-            .update_state(&self.snapshot, self.local_busy.contains("core"), true);
+        self.tray.update_state(
+            &self.snapshot,
+            self.local_busy.contains(&BusyOp::Core),
+            true,
+            self.local_busy.contains(&BusyOp::TunSwitch),
+        );
         cx.notify();
 
         let actor = self.actor.clone();
         cx.spawn(async move |this, cx| {
             let result = actor.set_system_proxy(enabled).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("sysproxy");
-                this.tray
-                    .update_state(&this.snapshot, this.local_busy.contains("core"), false);
+                this.local_busy.remove(&BusyOp::Sysproxy);
+                this.tray.update_state(
+                    &this.snapshot,
+                    this.local_busy.contains(&BusyOp::Core),
+                    false,
+                    this.local_busy.contains(&BusyOp::TunSwitch),
+                );
                 match result {
                     Ok(()) => {
                         let message = if enabled {
@@ -1483,10 +1563,10 @@ impl AppView {
     }
 
     pub(crate) fn set_proxy_mode(&mut self, mode: ProxyMode, cx: &mut Context<Self>) {
-        if self.local_busy.contains("mode") || mode == self.snapshot.settings.mode {
+        if self.local_busy.contains(&BusyOp::Mode) || mode == self.snapshot.settings.mode {
             return;
         }
-        self.local_busy.insert("mode".to_owned());
+        self.local_busy.insert(BusyOp::Mode);
         self.pending_mode = Some(mode);
         self.status = format!("正在切换为{}模式…", mode_label(mode));
         self.status_level = NotificationLevel::Info;
@@ -1496,7 +1576,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.set_mode(mode).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("mode");
+                this.local_busy.remove(&BusyOp::Mode);
                 this.pending_mode = None;
                 match result {
                     Ok(()) => this.apply_status(
@@ -1553,7 +1633,9 @@ impl AppView {
     }
 
     fn group_delay_busy(&self, group: &str) -> bool {
-        self.local_busy.contains(&group_test_key(group))
+        self.local_busy
+            .iter()
+            .any(|op| matches!(op, BusyOp::GroupDelay(g) if g == group))
             || self.snapshot.busy.testing_groups.contains(group)
     }
 
@@ -1590,7 +1672,7 @@ impl AppView {
             .proxies
             .find_group(&group)
             .map_or(0, |g| g.nodes.len());
-        self.local_busy.insert(group_test_key(&group));
+        self.local_busy.insert(BusyOp::GroupDelay(group.clone()));
         self.delay_probe_seq = self.delay_probe_seq.wrapping_add(1);
         let probe_seq = self.delay_probe_seq;
         self.delay_probe_progress = Some(DelayProbeProgress::SingleGroup {
@@ -1605,7 +1687,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.test_group_delay(&group, None, None).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove(&group_test_key(&group));
+                this.local_busy.remove(&BusyOp::GroupDelay(group.clone()));
                 match result {
                     Ok(delay) => {
                         let available = delay.delays.len();
@@ -1747,7 +1829,7 @@ impl AppView {
         if self.settings_busy() {
             return;
         }
-        self.local_busy.insert("settings".to_owned());
+        self.local_busy.insert(BusyOp::Settings);
         let submitted_seq = match origin {
             SettingsPatchOrigin::Form => Some(self.settings_edit_seq),
             SettingsPatchOrigin::Preference => None,
@@ -1764,7 +1846,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.update_settings(patch).await;
             let _ = this.update(cx, |this, cx| {
-                this.local_busy.remove("settings");
+                this.local_busy.remove(&BusyOp::Settings);
                 match result {
                     Ok(settings) => {
                         let resolution = resolve_settings_save(
@@ -1799,7 +1881,7 @@ impl AppView {
     }
 
     fn settings_busy(&self) -> bool {
-        self.local_busy.contains("settings")
+        self.local_busy.contains(&BusyOp::Settings)
             || self.snapshot.busy.active.as_ref().is_some_and(|active| {
                 matches!(
                     active.kind,
@@ -1865,6 +1947,23 @@ impl AppView {
         self.apply_status(message, NotificationLevel::Error, cx);
     }
 
+    pub(crate) fn handle_window_close_request(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.exit_done_flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.close_to_tray_flag.load(Ordering::SeqCst) {
+            crate::platform_window::hide_to_tray(window);
+            self.note_window_hidden_to_tray(cx);
+            return false;
+        }
+        self.request_exit(false, cx);
+        false
+    }
+
     pub(crate) fn request_exit(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.shutdown_in_progress {
             return;
@@ -1926,7 +2025,7 @@ impl AppView {
         self.resource_status_seq = self.resource_status_seq.wrapping_add(1);
         let seq = self.resource_status_seq;
         let actor = self.actor.clone();
-        self.local_busy.insert("resource-check".to_owned());
+        self.local_busy.insert(BusyOp::ResourceCheck);
         self.resource_status.source_label = "正在后台检查…".to_owned();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1935,7 +2034,7 @@ impl AppView {
                 if this.resource_status_seq != seq {
                     return;
                 }
-                this.local_busy.remove("resource-check");
+                this.local_busy.remove(&BusyOp::ResourceCheck);
                 if let Ok(status) = result {
                     this.resource_status = crate::p2::CoreResourceStatus {
                         resolved_core: status.resolved_core,
@@ -2009,7 +2108,7 @@ impl AppView {
     }
 
     pub(crate) fn on_theme_reloaded(&mut self, cx: &mut Context<Self>) {
-        self.theme_preset = theme::ThemePreset::DeepOcean;
+        self.theme_preset = theme::current_preset();
         cx.notify();
     }
 
@@ -2017,6 +2116,17 @@ impl AppView {
         self.theme_preset = preset;
         self.theme_menu_open = false;
         theme::apply_preset(preset, cx);
+        let preset_path = self.theme_preset_path.clone();
+        cx.spawn(async move |_this, cx| {
+            let bg = cx.background_executor();
+            let result = bg
+                .spawn(async move { theme::save_preset(&preset_path, preset) })
+                .await;
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "failed to persist theme preset");
+            }
+        })
+        .detach();
         self.apply_status(
             format!("已切换主题：{}", preset.label()),
             NotificationLevel::Info,
@@ -2061,8 +2171,6 @@ impl AppView {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let close_to_tray = self.close_to_tray_flag.clone();
-        let exit_done = self.exit_done_flag.clone();
         let weak = self.self_weak.clone();
         let sidebar_icon = if self.sidebar_collapsed {
             IconName::PanelLeftOpen
@@ -2079,17 +2187,11 @@ impl AppView {
             .border_color(rgb(theme::colors().border))
             .text_color(rgb(theme::colors().text))
             .on_close_window(move |_, window, app| {
-                if exit_done.load(Ordering::SeqCst) {
+                let should_close = weak
+                    .update(app, |view, cx| view.handle_window_close_request(window, cx))
+                    .unwrap_or(false);
+                if should_close {
                     app.quit();
-                    return;
-                }
-                if close_to_tray.load(Ordering::SeqCst) {
-                    crate::platform_window::hide_to_tray(window);
-                    let _ = weak.update(app, |view, cx| {
-                        view.note_window_visibility_changed(false, cx);
-                    });
-                } else {
-                    let _ = weak.update(app, |view, cx| view.request_exit(false, cx));
                 }
             })
             .child(
@@ -2317,7 +2419,7 @@ impl AppView {
 
     fn render_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
         let running = self.snapshot.core.is_running();
-        let stats = traffic_stats(&self.traffic_display.samples);
+        let stats = &self.traffic_stats_cache;
         let collapsed = self.sidebar_collapsed;
 
         let sidebar = v_flex()
@@ -2553,7 +2655,7 @@ impl AppView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let sysproxy_busy = self.local_busy.contains("sysproxy")
+        let sysproxy_busy = self.local_busy.contains(&BusyOp::Sysproxy)
             || self.snapshot.system_proxy.ownership == SystemProxyOwnership::WriteInProgress;
         let running = self.snapshot.core.is_running();
         h_flex()
@@ -3159,8 +3261,8 @@ impl AppView {
     }
 
     fn core_action_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
-        let core_busy = self.local_busy.contains("core")
-            || self.local_busy.contains("recover")
+        let core_busy = self.local_busy.contains(&BusyOp::Core)
+            || self.local_busy.contains(&BusyOp::RecoverStartup)
             || self.pending_core_action.is_some();
         let running = self.snapshot.core.is_running();
         let ready = self.snapshot.phase == ActorPhase::Ready
@@ -3277,7 +3379,7 @@ impl AppView {
 
     fn mode_button(&self, mode: ProxyMode, cx: &mut Context<Self>) -> Button {
         let selected = self.snapshot.settings.mode == mode;
-        let mode_busy = self.local_busy.contains("mode");
+        let mode_busy = self.local_busy.contains(&BusyOp::Mode);
         let button = Button::new(("mode", mode as usize))
             .small()
             .h_9()
@@ -3612,19 +3714,9 @@ impl AppView {
     }
 
     fn render_group_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let group = self.selected_group_snapshot();
-        let search = self.search_input.read(cx).value().trim().to_lowercase();
-        let (total, visible) = if let Some(group) = group {
-            let total = group.nodes.len();
-            let visible = group
-                .nodes
-                .iter()
-                .filter(|node| self.node_matches_filter(group, node, &search))
-                .count();
-            (total, visible)
-        } else {
-            (0, 0)
-        };
+        let (total, visible) = self.selected_group_snapshot().map_or((0, 0), |group| {
+            (group.nodes.len(), self.node_visible_indices.len())
+        });
 
         card()
             .h_flex()
@@ -3682,6 +3774,36 @@ impl AppView {
             .into_any_element()
     }
 
+    fn refresh_node_filter_cache_if_needed(&mut self, cx: &App) {
+        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let group_name = self.selected_group_name().map(str::to_owned);
+        if let Some(cached_proxies) = &self.node_cache_proxies
+            && Arc::ptr_eq(cached_proxies, &self.snapshot.proxies)
+            && self.node_cache_group == group_name
+            && self.node_cache_filter == self.filter
+            && self.node_cache_query == query
+        {
+            return;
+        }
+        let indices = self
+            .selected_group_snapshot()
+            .map(|group| {
+                group
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| self.node_matches_filter(group, node, &query))
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.node_visible_indices = Arc::new(indices);
+        self.node_cache_proxies = Some(Arc::clone(&self.snapshot.proxies));
+        self.node_cache_group = group_name;
+        self.node_cache_filter = self.filter;
+        self.node_cache_query = query;
+    }
+
     fn node_matches_filter(
         &self,
         _group: &ProxyGroupSnapshot,
@@ -3705,13 +3827,7 @@ impl AppView {
         let Some(group) = self.selected_group_snapshot() else {
             return div().into_any_element();
         };
-        let search = self.search_input.read(cx).value().trim().to_lowercase();
-        let visible: Vec<(usize, &ProxyNodeSnapshot)> = group
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| self.node_matches_filter(group, node, &search))
-            .collect();
+        let visible = &self.node_visible_indices;
 
         if visible.is_empty() {
             return card()
@@ -3742,12 +3858,14 @@ impl AppView {
         let mut rows = Vec::new();
         for row in visible.chunks(4) {
             let mut row_element = h_flex().w_full().gap_3();
-            for (node_index, node) in row.iter().copied() {
-                let node_snapshot = node.clone();
+            for node_index in row.iter().copied() {
+                let Some(node) = group.nodes.get(node_index) else {
+                    continue;
+                };
                 row_element = row_element.child(div().flex_1().min_w_0().child(self.node_card(
                     node_index,
                     group_name.clone(),
-                    node_snapshot,
+                    node,
                     selected_name.as_deref(),
                     selecting,
                     cx,
@@ -3765,7 +3883,7 @@ impl AppView {
         &self,
         index: usize,
         group_name: String,
-        node: ProxyNodeSnapshot,
+        node: &ProxyNodeSnapshot,
         selected_name: Option<&str>,
         selecting_group: bool,
         cx: &mut Context<Self>,
@@ -3820,7 +3938,7 @@ impl AppView {
                     .foreground(rgb(theme::colors().text).into())
                     .hover(
                         rgb(if selected {
-                            0x10354d
+                            theme::colors().node_active_hover
                         } else {
                             theme::colors().surface_elevated
                         })
@@ -3917,7 +4035,7 @@ impl AppView {
     }
 
     fn render_profiles(&self, cx: &mut Context<Self>) -> AnyElement {
-        let adding = self.local_busy.contains("add-sub");
+        let adding = self.local_busy.contains(&BusyOp::AddSubscription);
         let profiles = &self.snapshot.profiles.profiles;
         let mut list = v_flex().w_full().gap_4().child(
             h_flex()
@@ -4666,7 +4784,7 @@ impl AppView {
                             .checked(effective_auto_launch_enabled(&self.snapshot.auto_launch))
                             .small()
                             .color(rgb(theme::colors().primary))
-                            .disabled(self.local_busy.contains("auto-launch"))
+                            .disabled(self.local_busy.contains(&BusyOp::AutoLaunch))
                             .accessibility_label("切换开机自启")
                             .on_click(cx.listener(|this, checked, _, cx| {
                                 this.set_auto_launch_preference(*checked, cx);
@@ -4681,7 +4799,7 @@ impl AppView {
                             .checked(self.snapshot.deep_link.registered)
                             .small()
                             .color(rgb(theme::colors().primary))
-                            .disabled(self.local_busy.contains("deep-link-reg"))
+                            .disabled(self.local_busy.contains(&BusyOp::DeepLinkRegistration))
                             .accessibility_label("切换 clash:// 深链协议注册")
                             .on_click(cx.listener(|this, checked, _, cx| {
                                 this.set_deep_link_registration_preference(*checked, cx);
@@ -4806,6 +4924,7 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_node_filter_cache_if_needed(cx);
         if !self.first_render_logged {
             self.first_render_logged = true;
             tracing::info!(
@@ -4963,14 +5082,6 @@ pub(crate) fn validate_port(raw: &str) -> Result<u16, &'static str> {
     }
 }
 
-fn profile_busy_key(profile_id: &str, kind: ProfileActionKind) -> String {
-    format!("profile:{profile_id}:{}", kind.tag())
-}
-
-fn group_test_key(group: &str) -> String {
-    format!("group-test:{group}")
-}
-
 fn log_level_tag(level: NotificationLevel) -> &'static str {
     match level {
         NotificationLevel::Warning => "WARN",
@@ -4981,7 +5092,7 @@ fn log_level_tag(level: NotificationLevel) -> &'static str {
 
 fn status_badge_label(level: NotificationLevel) -> &'static str {
     match level {
-        NotificationLevel::Info => "INFO",
+        NotificationLevel::Info => "提示",
         NotificationLevel::Success => "成功",
         NotificationLevel::Warning => "警告",
         NotificationLevel::Error => "错误",
@@ -5074,8 +5185,53 @@ fn format_expire_time(timestamp: i64) -> String {
     }
 }
 
+pub(crate) fn sanitize_user_message(message: String) -> String {
+    if message.contains("host_switch")
+        || message.contains("ShellExecuteExW")
+        || message.contains("AppActor")
+        || message.contains("Core")
+        || message.contains("IPC")
+        || message.contains("通知 actor")
+        || message.contains("通过 actor")
+    {
+        message
+            .replace("ShellExecuteExW runas", "Windows 管理员授权")
+            .replace("host_switch", "宿主切换保护记录")
+            .replace("ShellExecuteExW", "Windows 提权调用")
+            .replace("AppActor", "后台状态服务")
+            .replace("Core", "内核")
+            .replace("IPC", "进程间通信")
+            .replace("通知 actor", "通知后台服务")
+            .replace("通过 actor", "通过后台服务")
+    } else {
+        message
+    }
+}
+
+pub(crate) fn resolve_notification_message(
+    note: &gpui_proxy_app_service::AppNotification,
+    last_seq: u64,
+) -> Option<(u64, NotificationLevel, String)> {
+    if note.seq <= last_seq {
+        return None;
+    }
+    Some((
+        note.seq,
+        note.level,
+        sanitize_user_message(note.message.clone()),
+    ))
+}
+
+pub(crate) fn apply_visibility_flags(visible: bool, poll_paused: &mut bool, hidden_to_tray: bool) {
+    if visible {
+        *poll_paused = false;
+    } else if hidden_to_tray {
+        *poll_paused = true;
+    }
+}
+
 pub(crate) fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
@@ -5167,7 +5323,7 @@ fn auto_launch_status_text(status: &gpui_proxy_app_service::AutoLaunchSnapshot) 
     } else if status.enabled {
         "开机自启注册表项已通过回读验证（指向当前程序）".to_owned()
     } else {
-        "关闭时不会写入 Run 键；开启后通过 actor 写入并回读验证".to_owned()
+        "关闭时不会写入开机自启项；开启后会自动写入并回读验证".to_owned()
     }
 }
 
