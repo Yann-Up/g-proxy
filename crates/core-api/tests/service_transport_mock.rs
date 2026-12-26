@@ -2988,6 +2988,100 @@ async fn immediate_events_after_subscribe_response_are_routed_before_close() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscribe_burst_log_end_then_eof_never_loses_or_strands_stream() {
+    const ROUNDS: u32 = 32;
+    let mut pipe = start_mock_pipe("immediate-burst-eof");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::connect_with_options(test_options(&pipe.name))
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let server_fut = async {
+        for round in 0..ROUNDS {
+            let mut conn = next_server(&mut pipe).await;
+            let sub = conn.read_req_or_panic(Duration::from_secs(3)).await;
+            assert!(matches!(sub.command, ServiceCommand::SubscribeEvents(_)));
+            let sid = Uuid::new_v4();
+            let resp = sub.ok_response(ServiceResult::SubscribeEvents(SubscribeEventsResult {
+                core_generation: core_gen,
+                streams: vec![SubscribedStream {
+                    stream_id: sid,
+                    kind: EventStreamKind::Logs,
+                    level: Some(service_ipc::LogLevel::Info),
+                }],
+            }));
+            let ev_log = EventEnvelope::new(
+                core_gen,
+                sid,
+                ServiceEvent::Log {
+                    level: service_ipc::LogLevel::Info,
+                    payload: format!("round-{round}-eof"),
+                },
+            );
+            let ev_end = EventEnvelope::new(
+                core_gen,
+                sid,
+                ServiceEvent::StreamEnded {
+                    reason: StreamEndReason::CoreStopped,
+                },
+            );
+            let mut burst = service_ipc::encode_response_frame(&resp).unwrap();
+            burst.extend_from_slice(&service_ipc::encode_event_frame(&ev_log).unwrap());
+            burst.extend_from_slice(&service_ipc::encode_event_frame(&ev_end).unwrap());
+            conn.send_raw(&burst).await;
+            drop(conn);
+        }
+    };
+
+    let client_fut = async {
+        for round in 0..ROUNDS {
+            let stream =
+                tokio::time::timeout(Duration::from_secs(3), client.logs_stream(LogLevel::Info))
+                    .await
+                    .expect("logs_stream returns without hanging")
+                    .unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.recv())
+                .await
+                .expect("first burst log must arrive before close")
+                .expect("stream yields log event");
+            assert_eq!(first.payload.payload, format!("round-{round}-eof"));
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut rx = stream.watch_status();
+                loop {
+                    if matches!(
+                        *rx.borrow_and_update(),
+                        core_api::StreamStatus::Closed { .. }
+                    ) {
+                        break;
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("stream reaches Closed and never stays Connected indefinitely");
+
+            assert_eq!(stream.dropped_count(), 0);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), stream.recv())
+                    .await
+                    .expect("output channel closes")
+                    .is_none(),
+                "no duplicate delivery after burst close"
+            );
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(server_fut, client_fut);
+    })
+    .await
+    .expect("all immediate burst + EOF rounds complete");
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn frame_too_large_maps_actual_server_and_context_limits() {
     let mut pipe = start_mock_pipe("frame-too-large-limit");
     let core_gen = Uuid::new_v4();
