@@ -2986,8 +2986,10 @@ name = "gpui-proxy-core-manager"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-compression",
  "base64 0.22.1",
  "flate2",
+ "futures-util",
  "gpui-proxy-core-api",
  "gpui-proxy-service-ipc",
  "percent-encoding",

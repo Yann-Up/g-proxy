@@ -1,13 +1,18 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZstdDecoder};
+use futures_util::StreamExt;
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, LOCATION, USER_AGENT};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, LOCATION, USER_AGENT};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
@@ -19,6 +24,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 5 * 1024 * 1024;
+const SUPPORTED_ACCEPT_ENCODING: &str = "gzip, br, zstd";
+const ZSTD_HTTP_WINDOW_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+const ZSTD_WINDOW_TOO_LARGE_DETAIL: &str = "Frame requires too much memory for decoding";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadOptions {
@@ -203,6 +211,7 @@ impl SubscriptionDownloader {
                         | DownloadError::Redirect { .. }
                         | DownloadError::TooManyRedirects { .. }
                         | DownloadError::BodyTooLarge { .. }
+                        | DownloadError::UnsupportedEncoding { .. }
                 ) || cancel.is_some_and(CancellationToken::is_cancelled)
                 {
                     return Err(first_err);
@@ -267,6 +276,7 @@ impl SubscriptionDownloader {
             let response = client
                 .get(current_url.clone())
                 .header(USER_AGENT, &self.options.user_agent)
+                .header(ACCEPT_ENCODING, SUPPORTED_ACCEPT_ENCODING)
                 .send()
                 .await
                 .map_err(|err| DownloadError::from_reqwest(err, TimeoutKind::Request))?;
@@ -306,74 +316,229 @@ impl SubscriptionDownloader {
                 });
             }
 
-            let mut has_content_encoding = false;
-            for value in response.headers().get_all(CONTENT_ENCODING).iter() {
-                match value.to_str() {
-                    Ok(s) => {
-                        if s.split(',')
-                            .map(str::trim)
-                            .any(|t| !t.is_empty() && !t.eq_ignore_ascii_case("identity"))
-                        {
-                            has_content_encoding = true;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        has_content_encoding = true;
-                        break;
-                    }
-                }
-            }
+            let encoding = parse_content_encoding(response.headers())?;
             if let Some(len) = response
                 .headers()
                 .get(CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
             {
-                if !has_content_encoding && len > self.options.max_body_bytes {
-                    return Err(DownloadError::BodyTooLarge {
-                        limit: self.options.max_body_bytes,
-                        actual: len,
-                    });
+                let limit = match encoding {
+                    BodyEncoding::Identity => self.options.max_body_bytes,
+                    BodyEncoding::Gzip | BodyEncoding::Brotli | BodyEncoding::Zstd => {
+                        self.options.max_body_bytes.saturating_mul(2)
+                    }
+                };
+                if len > limit {
+                    return Err(DownloadError::BodyTooLarge { limit, actual: len });
                 }
-                let encoded_cap = self.options.max_body_bytes.saturating_mul(2);
-                if has_content_encoding && len > encoded_cap {
-                    return Err(DownloadError::BodyTooLarge {
-                        limit: encoded_cap,
-                        actual: len,
-                    });
-                }
-            }
-            if has_content_encoding {
-                return Err(DownloadError::Transport {
-                    detail: "compressed Content-Encoding response is not supported when streaming decompression is disabled".to_string(),
-                });
-            }
-
-            let mut body = Vec::new();
-            let mut response = response;
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|err| DownloadError::from_reqwest(err, TimeoutKind::Total))?
-            {
-                let next_len = body.len().saturating_add(chunk.len());
-                if next_len as u64 > self.options.max_body_bytes {
-                    return Err(DownloadError::BodyTooLarge {
-                        limit: self.options.max_body_bytes,
-                        actual: next_len as u64,
-                    });
-                }
-                body.extend_from_slice(&chunk);
             }
 
             let metadata = SubscriptionMetadata::from_headers(response.headers());
+            let max_body = self.options.max_body_bytes;
+            let body = match encoding {
+                BodyEncoding::Identity => {
+                    let mut body = Vec::new();
+                    let mut response = response;
+                    while let Some(chunk) = response
+                        .chunk()
+                        .await
+                        .map_err(|err| DownloadError::from_reqwest(err, TimeoutKind::Total))?
+                    {
+                        let next_len = body.len().saturating_add(chunk.len());
+                        if next_len as u64 > max_body {
+                            return Err(DownloadError::BodyTooLarge {
+                                limit: max_body,
+                                actual: next_len as u64,
+                            });
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    body
+                }
+                BodyEncoding::Gzip | BodyEncoding::Brotli | BodyEncoding::Zstd => {
+                    read_decompressed_body(response, encoding, max_body).await?
+                }
+            };
+
             return Ok(DownloadedSubscription {
                 status: status.as_u16(),
                 metadata,
                 body,
             });
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyEncoding {
+    Identity,
+    Gzip,
+    Brotli,
+    Zstd,
+}
+
+fn parse_content_encoding(
+    headers: &reqwest::header::HeaderMap,
+) -> Result<BodyEncoding, DownloadError> {
+    let mut tokens = Vec::new();
+    for value in headers.get_all(CONTENT_ENCODING).iter() {
+        let text = value
+            .to_str()
+            .map_err(|_| DownloadError::UnsupportedEncoding {
+                encoding: "non-ascii".to_string(),
+            })?;
+        for token in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            tokens.push(token);
+        }
+    }
+    if tokens.is_empty() || tokens.iter().all(|t| t.eq_ignore_ascii_case("identity")) {
+        return Ok(BodyEncoding::Identity);
+    }
+    if tokens.len() == 1 {
+        let token = tokens[0];
+        if token.eq_ignore_ascii_case("gzip") {
+            return Ok(BodyEncoding::Gzip);
+        }
+        if token.eq_ignore_ascii_case("br") {
+            return Ok(BodyEncoding::Brotli);
+        }
+        if token.eq_ignore_ascii_case("zstd") {
+            return Ok(BodyEncoding::Zstd);
+        }
+    }
+    Err(DownloadError::UnsupportedEncoding {
+        encoding: sanitize_encoding_label(&tokens.join(", ")),
+    })
+}
+
+fn sanitize_encoding_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | ','))
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug)]
+struct RawBodyTooLarge {
+    limit: u64,
+    actual: u64,
+}
+
+impl fmt::Display for RawBodyTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "encoded subscription body exceeded {} bytes", self.limit)
+    }
+}
+
+impl std::error::Error for RawBodyTooLarge {}
+
+async fn read_decompressed_body(
+    response: reqwest::Response,
+    encoding: BodyEncoding,
+    max_body_bytes: u64,
+) -> Result<Vec<u8>, DownloadError> {
+    let raw_cap = max_body_bytes.saturating_mul(2);
+    let mut raw_seen = 0u64;
+    let stream = response.bytes_stream().map(move |item| match item {
+        Ok(bytes) => {
+            raw_seen = raw_seen.saturating_add(bytes.len() as u64);
+            if raw_seen > raw_cap {
+                Err(io::Error::other(RawBodyTooLarge {
+                    limit: raw_cap,
+                    actual: raw_seen,
+                }))
+            } else {
+                Ok(bytes)
+            }
+        }
+        Err(err) => {
+            let err = err.without_url();
+            if err.is_timeout() {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "subscription body read timed out",
+                ))
+            } else {
+                Err(io::Error::other(err.to_string()))
+            }
+        }
+    });
+    let reader = StreamReader::new(stream);
+    match encoding {
+        BodyEncoding::Gzip => {
+            let mut decoder = GzipDecoder::new(reader);
+            decoder.multiple_members(true);
+            read_decoded_capped(decoder, max_body_bytes).await
+        }
+        BodyEncoding::Brotli => {
+            read_decoded_capped(BrotliDecoder::new(reader), max_body_bytes).await
+        }
+        BodyEncoding::Zstd => {
+            let mut decoder = ZstdDecoder::new_for_http(reader);
+            decoder.multiple_members(true);
+            read_decoded_capped(decoder, max_body_bytes).await
+        }
+        BodyEncoding::Identity => Err(DownloadError::Transport {
+            detail: "internal error: identity body routed to decompressor".to_string(),
+        }),
+    }
+}
+
+async fn read_decoded_capped<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_body_bytes: u64,
+) -> Result<Vec<u8>, DownloadError> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await.map_err(map_body_read_error)?;
+        if n == 0 {
+            break;
+        }
+        let next_len = body.len().saturating_add(n);
+        if next_len as u64 > max_body_bytes {
+            return Err(DownloadError::BodyTooLarge {
+                limit: max_body_bytes,
+                actual: next_len as u64,
+            });
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    Ok(body)
+}
+
+fn map_body_read_error(err: io::Error) -> DownloadError {
+    if let Some(raw) = err
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<RawBodyTooLarge>())
+    {
+        return DownloadError::BodyTooLarge {
+            limit: raw.limit,
+            actual: raw.actual,
+        };
+    }
+    if err.kind() == io::ErrorKind::TimedOut {
+        return DownloadError::Timeout {
+            kind: TimeoutKind::Total,
+        };
+    }
+    if err.kind() == io::ErrorKind::Other && err.to_string().contains(ZSTD_WINDOW_TOO_LARGE_DETAIL)
+    {
+        return DownloadError::BodyTooLarge {
+            limit: ZSTD_HTTP_WINDOW_LIMIT_BYTES,
+            actual: ZSTD_HTTP_WINDOW_LIMIT_BYTES.saturating_add(1),
+        };
+    }
+    DownloadError::Transport {
+        detail: err.to_string(),
     }
 }
 
@@ -887,5 +1052,45 @@ mod tests {
         }
         let aaaa_url = Url::parse("http://v4compat-loop.example.test/sub").unwrap();
         assert!(dl.validate_target(&aaaa_url, false, false).await.is_err());
+    }
+
+    #[test]
+    fn content_encoding_parser_handles_supported_and_unsupported_values() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        let parse = |vals: &[&str]| {
+            let mut map = HeaderMap::new();
+            for v in vals {
+                map.append(CONTENT_ENCODING, HeaderValue::from_str(v).unwrap());
+            }
+            parse_content_encoding(&map)
+        };
+
+        assert_eq!(parse(&[]).ok(), Some(BodyEncoding::Identity));
+        assert_eq!(parse(&["identity"]).ok(), Some(BodyEncoding::Identity));
+        assert_eq!(parse(&[" Identity "]).ok(), Some(BodyEncoding::Identity));
+        assert_eq!(parse(&["gzip"]).ok(), Some(BodyEncoding::Gzip));
+        assert_eq!(parse(&["GZIP"]).ok(), Some(BodyEncoding::Gzip));
+        assert_eq!(parse(&["br"]).ok(), Some(BodyEncoding::Brotli));
+        assert_eq!(parse(&["zstd"]).ok(), Some(BodyEncoding::Zstd));
+        for vals in [
+            &["deflate"][..],
+            &["x-gzip"][..],
+            &["compress"][..],
+            &["gzip, br"][..],
+            &["gzip", "zstd"][..],
+        ] {
+            assert!(
+                matches!(parse(vals), Err(DownloadError::UnsupportedEncoding { .. })),
+                "expected UnsupportedEncoding for {vals:?}"
+            );
+        }
+
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.append(CONTENT_ENCODING, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert!(matches!(
+            parse_content_encoding(&non_ascii),
+            Err(DownloadError::UnsupportedEncoding { .. })
+        ));
     }
 }

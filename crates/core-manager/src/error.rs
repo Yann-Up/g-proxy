@@ -33,6 +33,10 @@ pub enum DownloadError {
         "subscription response exceeds decompressed size limit of {limit} bytes (received at least {actual} bytes)"
     )]
     BodyTooLarge { limit: u64, actual: u64 },
+    #[error(
+        "subscription response uses unsupported Content-Encoding '{encoding}' (supported: identity, gzip, br, zstd)"
+    )]
+    UnsupportedEncoding { encoding: String },
     #[error("subscription download was cancelled")]
     Cancelled,
     #[error("subscription network transport error: {detail}")]
