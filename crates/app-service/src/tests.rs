@@ -149,6 +149,9 @@ struct MockCoreShared {
     op_gate: Option<Arc<MockOpGate>>,
     stop_gate: Option<Arc<MockOpGate>>,
     fail_shutdowns: bool,
+    closed: bool,
+    close_on_shutdown: bool,
+    stop_error_detail: Option<String>,
 }
 
 struct MockOpGate {
@@ -222,6 +225,9 @@ impl MockCore {
                 op_gate: None,
                 stop_gate: None,
                 fail_shutdowns: false,
+                closed: false,
+                close_on_shutdown: false,
+                stop_error_detail: None,
             })),
         }
         .with_running_gen(initial_gen)
@@ -253,6 +259,10 @@ impl MockCore {
             core_generation: gen_uuid.to_string(),
         };
         g.status.desired_running = true;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.shared.lock().unwrap().closed
     }
 
     fn gen_string(g: &MockCoreShared) -> String {
@@ -323,7 +333,15 @@ impl CoreBackend for MockCore {
             }
             let _guard = self.enter();
             let mut g = self.shared.lock().unwrap();
+            if g.closed {
+                return Err(SupervisorError::ChannelClosed);
+            }
             g.stop_calls += 1;
+            if let Some(detail) = &g.stop_error_detail {
+                return Err(SupervisorError::Unhealthy {
+                    detail: detail.clone(),
+                });
+            }
             g.status.state = CoreState::Stopped;
             g.status.desired_running = false;
             g.status.pid = None;
@@ -344,6 +362,9 @@ impl CoreBackend for MockCore {
         Box::pin(async move {
             let mut g = self.shared.lock().unwrap();
             g.shutdown_calls += 1;
+            if g.closed {
+                return Err(SupervisorError::ChannelClosed);
+            }
             if g.fail_shutdowns {
                 return Err(SupervisorError::CleanupFailed {
                     detail: "injected supervisor shutdown failure".to_string(),
@@ -352,6 +373,9 @@ impl CoreBackend for MockCore {
             g.status.state = CoreState::Stopped;
             g.status.desired_running = false;
             g.status.pid = None;
+            if g.close_on_shutdown {
+                g.closed = true;
+            }
             Ok(g.status.clone())
         })
     }
@@ -482,6 +506,9 @@ impl MockCore {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         let mut g = self.shared.lock().unwrap();
+        if g.closed {
+            return Err(SupervisorError::ChannelClosed);
+        }
         g.candidate_modes.push((
             input.settings.mode.clone(),
             input.profile_id.clone(),
@@ -2668,4 +2695,304 @@ async fn select_node_coalesce_direct_queue_out_of_order_tie_missing_and_routing(
     assert_eq!(cs[1].operation_id, "op-1");
     assert_eq!(cs[1].op_seq, 2);
     assert_node_selected(&cs[1], "seq2-node", 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_closed_backend_cleared_before_shutdown_retry() {
+    let env = make_env(original_proxy_snapshot(), true);
+    env.core.shared.lock().unwrap().close_on_shutdown = true;
+    let runtime = rt();
+    let opts = actor_options(&env);
+    opts.fail_last_exit_clean_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let handle = AppActor::spawn(&runtime.handle(), opts).unwrap();
+
+    let r1 = handle.shutdown().await.unwrap();
+    assert!(
+        !r1.clean_exit && r1.core_stopped && r1.sysproxy_restored,
+        "only last_exit_clean persistence should fail: {r1:?}"
+    );
+    assert_eq!(handle.snapshot().phase, ActorPhase::Ready);
+    assert!(env.core.is_closed());
+    assert_eq!(env.core.shared.lock().unwrap().stop_calls, 1);
+    assert_eq!(env.core.shared.lock().unwrap().shutdown_calls, 1);
+
+    let r2 = handle.shutdown().await.unwrap();
+    assert!(
+        r2.clean_exit,
+        "retry must persist last_exit_clean without touching closed backend: {r2:?}"
+    );
+    assert_eq!(handle.snapshot().phase, ActorPhase::Stopped);
+    assert_eq!(
+        env.core.shared.lock().unwrap().stop_calls,
+        1,
+        "retry Shutdown must not stop a closed SupervisorCoreBackend"
+    );
+    assert_eq!(env.core.shared.lock().unwrap().shutdown_calls, 1);
+    let ui_after: Value =
+        serde_json::from_slice(&std::fs::read(env.paths.root().join("ui-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(ui_after["last_exit_clean"], Value::Bool(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn channel_closed_backend_lazy_rebuilt_on_start_core_after_failed_shutdown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let env = make_env(original_proxy_snapshot(), true);
+    let first = env.core.clone();
+    first.shared.lock().unwrap().close_on_shutdown = true;
+    let second = MockCore::new(Uuid::new_v4());
+    second.force_stopped();
+    let built = Arc::new(AtomicUsize::new(0));
+
+    let mut opts = actor_options(&env);
+    opts.fail_last_exit_clean_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first_factory = first.clone();
+    let second_factory = second.clone();
+    let built_factory = built.clone();
+    opts = opts.with_core_factory_for_test(move |_paths, _settings, _opts| {
+        let call = built_factory.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(if call == 0 {
+            first_factory.clone()
+        } else {
+            second_factory.clone()
+        }))
+    });
+
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), opts).unwrap();
+    assert_eq!(built.load(Ordering::SeqCst), 1);
+
+    let r1 = handle.shutdown().await.unwrap();
+    assert!(!r1.clean_exit);
+    assert_eq!(handle.snapshot().phase, ActorPhase::Ready);
+    assert!(first.is_closed());
+
+    let started = handle.start_core().await.unwrap();
+    assert!(
+        matches!(started.state, CoreLifecycleState::Running),
+        "StartCore after supervisor shutdown must run a fresh backend: {started:?}"
+    );
+    assert_eq!(
+        built.load(Ordering::SeqCst),
+        2,
+        "closed local backend references must not be reused"
+    );
+    assert!(
+        first.shared.lock().unwrap().candidate_modes.is_empty(),
+        "closed backend must never receive candidate apply/start"
+    );
+    assert_eq!(second.shared.lock().unwrap().candidate_modes.len(), 1);
+
+    let r2 = handle.shutdown().await.unwrap();
+    assert!(r2.clean_exit, "clean shutdown of rebuilt backend: {r2:?}");
+}
+
+mod log_capture {
+    use std::fmt;
+    use std::sync::{OnceLock, PoisonError};
+    use tracing::field::{Field, Visit};
+    use tracing::level_filters::LevelFilter;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    use super::*;
+
+    struct CaptureSubscriber {
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct FieldVisitor(Vec<String>);
+
+    impl Visit for FieldVisitor {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.push(format!("{}={value}", field.name()));
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    impl Subscriber for CaptureSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() > Level::WARN {
+                return;
+            }
+            let mut visitor = FieldVisitor(Vec::new());
+            event.record(&mut visitor);
+            self.lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(visitor.0.join(" "));
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(LevelFilter::WARN)
+        }
+    }
+
+    fn captured_lines() -> &'static Arc<Mutex<Vec<String>>> {
+        static CELL: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+        CELL.get_or_init(|| {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::set_global_default(CaptureSubscriber {
+                lines: Arc::clone(&lines),
+            })
+            .expect("install global tracing capture for app-service tests");
+            lines
+        })
+    }
+
+    fn assert_redacted_marker_lines(marker: &str, forbidden: &[&str]) -> Vec<String> {
+        let lines: Vec<String> = captured_lines()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|line| line.contains(marker))
+            .cloned()
+            .collect();
+        assert!(
+            !lines.is_empty(),
+            "expected production warning containing {marker} to be captured"
+        );
+        for line in &lines {
+            for item in forbidden {
+                assert!(!line.contains(item), "log leaked {item}: {line}");
+            }
+        }
+        lines
+    }
+
+    struct FailingStatusClient {
+        detail: String,
+    }
+
+    impl ServiceClient for FailingStatusClient {
+        fn status(&self) -> ServiceFut<'_, service_ipc::ServiceStatus> {
+            Box::pin(async move {
+                Err(ApiError::new(ApiErrorKind::Transport {
+                    detail: self.detail.clone(),
+                }))
+            })
+        }
+
+        fn operation_status(
+            &self,
+            _operation_id: Uuid,
+        ) -> ServiceFut<'_, service_ipc::OperationStatusReport> {
+            Box::pin(async move { Err(ApiError::new(ApiErrorKind::Timeout)) })
+        }
+
+        fn start_core(
+            &self,
+            _cmd: service_ipc::StartCoreCommand,
+        ) -> ServiceFut<'_, service_ipc::StartCoreResult> {
+            Box::pin(async move { Err(ApiError::new(ApiErrorKind::Timeout)) })
+        }
+
+        fn apply_config(
+            &self,
+            _cmd: service_ipc::ApplyConfigCommand,
+        ) -> ServiceFut<'_, service_ipc::ApplyConfigResult> {
+            Box::pin(async move { Err(ApiError::new(ApiErrorKind::Timeout)) })
+        }
+
+        fn stop_core(&self) -> ServiceUnitFut<'_> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn restart_core(&self) -> ServiceUnitFut<'_> {
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn supervisor_store_and_service_errors_do_not_leak_secret_or_credentialed_url() {
+        const MARKER_SUPERVISOR: &str = "markerSupervisorLogAlpha";
+        const MARKER_API: &str = "markerServiceApiLogBeta";
+        let secret = "0123456789abcdef".repeat(4);
+        let url_pw = "UrlPasswordSecret987";
+        let query_secret = "QueryTokenSecret654";
+        let credentialed_url = format!(
+            "http://proxyuser:{url_pw}@proxy.example.test:8080/sub/path?token={query_secret}"
+        );
+        captured_lines();
+
+        let runtime = rt();
+        let env = make_env(original_proxy_snapshot(), true);
+        let store = SettingsStore::from_paths(env.paths.clone());
+        let mut settings = store.load().unwrap();
+        settings.controller_secret = secret.clone();
+        store.save(&settings).unwrap();
+        env.core.shared.lock().unwrap().stop_error_detail = Some(format!(
+            "{MARKER_SUPERVISOR} controller={secret} proxy={credentialed_url} password={secret}"
+        ));
+        let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+        let report = handle.shutdown().await.unwrap();
+        assert!(!report.clean_exit);
+        assert!(
+            report.errors.iter().all(|e| !e.message.contains(&secret)
+                && !e.message.contains(url_pw)
+                && !e.message.contains(query_secret)),
+            "report errors must also be redacted: {report:?}"
+        );
+        assert_redacted_marker_lines(
+            MARKER_SUPERVISOR,
+            &[&secret, url_pw, query_secret, "proxyuser:"],
+        );
+        env.core.shared.lock().unwrap().stop_error_detail = None;
+        let clean = handle.shutdown().await.unwrap();
+        assert!(clean.clean_exit);
+
+        let detail =
+            format!("{MARKER_API} proxy={credentialed_url} password={secret} token={query_secret}");
+        let service_backend = crate::backend::ServiceCoreBackend::new(
+            Arc::new(FailingStatusClient { detail }),
+            service_ipc::ServiceStatus::default(),
+            "mixed".to_string(),
+            false,
+        );
+        let make_input = || CandidateInput {
+            source_yaml: Some(proxies_yaml("LogNode")),
+            merge_yaml: None,
+            settings: AppSettings::default().core_settings_snapshot(),
+            profile_id: None,
+            source_revision: None,
+            settings_revision: 1,
+            op_seq: 1,
+        };
+        let _start_res = service_backend.start(make_input()).await;
+        let _apply_res = service_backend.apply(make_input()).await;
+        assert_redacted_marker_lines(MARKER_API, &[&secret, url_pw, query_secret, "proxyuser:"]);
+
+        let store_err = core_manager::StoreError::Io {
+            operation: "open",
+            path: std::path::PathBuf::from(credentialed_url),
+            source: std::io::Error::other(format!("io failed password={secret}")),
+        };
+        let converted = AppError::from_store(&store_err, &secret);
+        assert!(!converted.message.contains(&secret));
+        assert!(!converted.message.contains(url_pw));
+        assert!(!converted.message.contains(query_secret));
+        assert!(!format!("{converted:?}").contains(&secret));
+    }
 }
