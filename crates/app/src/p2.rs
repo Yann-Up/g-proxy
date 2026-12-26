@@ -391,186 +391,6 @@ pub(crate) fn filter_log_indices(
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShareLinkPreviewItem {
-    pub(crate) line: usize,
-    pub(crate) scheme: String,
-    pub(crate) display_name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShareLinkSkipItem {
-    pub(crate) line: usize,
-    pub(crate) scheme: String,
-    pub(crate) reason: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ShareLinkPreview {
-    pub(crate) items: Vec<ShareLinkPreviewItem>,
-    pub(crate) skipped: Vec<ShareLinkSkipItem>,
-}
-
-pub(crate) fn is_share_link_scheme(scheme: &str) -> bool {
-    let mut chars = scheme.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(hi), Some(lo)) = (hi, lo) {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn decode_base64_flexible(input: &str) -> Option<Vec<u8>> {
-    let mut table = [255u8; 256];
-    for (i, ch) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        .iter()
-        .enumerate()
-    {
-        table[*ch as usize] = i as u8;
-    }
-    for (i, ch) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        .iter()
-        .enumerate()
-    {
-        table[*ch as usize] = i as u8;
-    }
-    let cleaned: Vec<u8> = input.bytes().filter(|b| !b" \t\r\n".contains(b)).collect();
-    if cleaned.is_empty() || cleaned.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(cleaned.len() * 3 / 4 + 3);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for b in cleaned {
-        if b == b'=' {
-            break;
-        }
-        let val = table[b as usize];
-        if val == 255 {
-            return None;
-        }
-        acc = (acc << 6) | val as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn extract_json_ps(json_text: &str) -> Option<String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json_text.trim_start_matches('\u{feff}')).ok()?;
-    for key in ["ps", "name"] {
-        if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn sanitize_preview_name(raw: &str, fallback: String) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return fallback;
-    }
-    let safe: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control() && *c != '@')
-        .take(48)
-        .collect();
-    if safe.is_empty() { fallback } else { safe }
-}
-
-pub(crate) fn preview_share_links(text: &str) -> ShareLinkPreview {
-    let mut preview = ShareLinkPreview::default();
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((scheme_raw, body)) = line.split_once("://") else {
-            preview.skipped.push(ShareLinkSkipItem {
-                line: line_no,
-                scheme: "—".to_owned(),
-                reason: "不是 scheme:// 格式的分享链接".to_owned(),
-            });
-            continue;
-        };
-        let scheme = scheme_raw.to_ascii_lowercase();
-        if !is_share_link_scheme(&scheme) || body.trim().is_empty() {
-            preview.skipped.push(ShareLinkSkipItem {
-                line: line_no,
-                scheme: "—".to_owned(),
-                reason: "分享链接格式无效或内容为空".to_owned(),
-            });
-            continue;
-        }
-        let fragment = line.split_once('#').map(|(_, frag)| percent_decode(frag));
-        let display_name = match scheme.as_str() {
-            "ss" => fragment.unwrap_or_else(|| format!("SS 节点 {line_no}")),
-            "trojan" | "vless" => {
-                let label = if scheme == "trojan" {
-                    "Trojan"
-                } else {
-                    "VLESS"
-                };
-                fragment.unwrap_or_else(|| format!("{label} 节点 {line_no}"))
-            }
-            "vmess" => {
-                let Some(decoded) = decode_base64_flexible(body.split('#').next().unwrap_or(body))
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                else {
-                    preview.skipped.push(ShareLinkSkipItem {
-                        line: line_no,
-                        scheme: scheme.clone(),
-                        reason: "vmess 内容不是有效的 Base64/UTF-8 文本".to_owned(),
-                    });
-                    continue;
-                };
-                extract_json_ps(&decoded).unwrap_or_else(|| format!("VMess 节点 {line_no}"))
-            }
-            _ => {
-                preview.skipped.push(ShareLinkSkipItem {
-                    line: line_no,
-                    scheme: scheme.clone(),
-                    reason: "暂不支持的分享链接协议（支持 ss/vmess/trojan/vless）".to_owned(),
-                });
-                continue;
-            }
-        };
-        let fallback = format!("{} 节点 {line_no}", scheme.to_ascii_uppercase());
-        preview.items.push(ShareLinkPreviewItem {
-            line: line_no,
-            scheme,
-            display_name: sanitize_preview_name(&display_name, fallback),
-        });
-    }
-    preview
-}
-
 pub(crate) fn format_rate(bytes_per_sec: f64) -> String {
     if !bytes_per_sec.is_finite() || bytes_per_sec < 0.0 {
         return "0 B/s".to_owned();
@@ -583,7 +403,7 @@ pub(crate) fn format_rate(bytes_per_sec: f64) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GeoResourceState {
-    pub(crate) name: &'static str,
+    pub(crate) name: String,
     pub(crate) present: bool,
     pub(crate) bytes: u64,
 }
@@ -592,93 +412,9 @@ pub(crate) struct GeoResourceState {
 pub(crate) struct CoreResourceStatus {
     pub(crate) resolved_core: std::path::PathBuf,
     pub(crate) core_exists: bool,
-    pub(crate) source_label: &'static str,
+    pub(crate) source_label: String,
     pub(crate) core_bytes: u64,
     pub(crate) geodata: Vec<GeoResourceState>,
-}
-
-fn make_absolute_with_cwd(path: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    if std::env::current_dir().ok().as_deref() == Some(cwd)
-        && let Ok(abs) = std::path::absolute(path)
-    {
-        return abs;
-    }
-    cwd.join(path)
-}
-
-// Mirrors AppActor's private `resolve_core_path` for the standard backend branch
-// (main.rs never sets `supervisor_options`): custom and explicit paths are returned
-// unconditionally, otherwise first `.exists()` candidate, else candidates[0].
-pub(crate) fn inspect_core_resources(
-    custom_core: Option<&std::path::Path>,
-    explicit_core: Option<&std::path::Path>,
-    app_home: &std::path::Path,
-    exe_dir: Option<&std::path::Path>,
-    cwd: &std::path::Path,
-    repo_core: &std::path::Path,
-) -> CoreResourceStatus {
-    let user_core_dir = app_home.join("core");
-    let user_core_candidate = (
-        user_core_dir.join("mihomo.exe"),
-        "用户 Core 目录（安装器同步）",
-    );
-
-    let forced: Option<(std::path::PathBuf, &'static str)> = custom_core
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| (make_absolute_with_cwd(p, cwd), "自定义内核路径"))
-        .or_else(|| explicit_core.map(|p| (make_absolute_with_cwd(p, cwd), "环境变量指定内核")));
-
-    let (resolved_core, source_label) = if let Some(pair) = forced {
-        pair
-    } else {
-        let mut candidates: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
-        candidates.push(user_core_candidate);
-        if let Some(dir) = exe_dir {
-            candidates.push((
-                dir.join("resources").join("core").join("mihomo.exe"),
-                "安装程序资源目录",
-            ));
-            candidates.push((dir.join("mihomo.exe"), "可执行文件同级目录"));
-        }
-        candidates.push((repo_core.to_path_buf(), "仓库内置资源"));
-        candidates.push((
-            make_absolute_with_cwd(std::path::Path::new("resources/core/mihomo.exe"), cwd),
-            "工作目录 resources/core",
-        ));
-        candidates
-            .iter()
-            .find(|(path, _)| path.exists())
-            .cloned()
-            .unwrap_or_else(|| candidates[0].clone())
-    };
-
-    let core_bytes = std::fs::metadata(&resolved_core).map_or(0, |m| m.len());
-    let mut geodata = Vec::new();
-    for name in ["geoip.metadb", "geosite.dat", "country.mmdb"] {
-        let in_user = user_core_dir.join(name);
-        let next_to_exe = resolved_core.parent().unwrap_or(&user_core_dir).join(name);
-        let chosen = if in_user.is_file() {
-            in_user
-        } else {
-            next_to_exe
-        };
-        let bytes = std::fs::metadata(&chosen).map_or(0, |m| m.len());
-        geodata.push(GeoResourceState {
-            name,
-            present: bytes > 0,
-            bytes,
-        });
-    }
-    CoreResourceStatus {
-        core_exists: resolved_core.is_file() && core_bytes > 0,
-        resolved_core,
-        source_label,
-        core_bytes,
-        geodata,
-    }
 }
 
 pub(crate) fn pending_core_resource_status(
@@ -694,12 +430,12 @@ pub(crate) fn pending_core_resource_status(
     CoreResourceStatus {
         core_exists: false,
         resolved_core,
-        source_label: "正在后台检查内核资源…",
+        source_label: "正在后台检查内核资源…".to_owned(),
         core_bytes: 0,
         geodata: ["geoip.metadb", "geosite.dat", "country.mmdb"]
             .into_iter()
             .map(|name| GeoResourceState {
-                name,
+                name: name.to_owned(),
                 present: false,
                 bytes: 0,
             })

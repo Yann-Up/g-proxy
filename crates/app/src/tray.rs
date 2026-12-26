@@ -1,5 +1,5 @@
+use crate::platform_window::ICON_RESOURCE_ID;
 use crate::tun;
-use crate::window::ICON_RESOURCE_ID;
 use anyhow::{Context, Result};
 use async_channel::Sender;
 use gpui_proxy_app_service::{ActorPhase, AppSnapshot, CoreLifecycleState, HostKind, UiEvent};

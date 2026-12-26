@@ -682,6 +682,32 @@ fn installer_resolution_and_validation_boundaries() {
 }
 
 #[test]
+fn app_platform_boundaries_and_release_override_guards_hold_in_sources() {
+    let tun_src = include_str!("tun.rs");
+    assert!(!tun_src.contains(concat!("windows", "_sys")));
+    assert!(!tun_src.contains(concat!("un", "safe")));
+
+    let main_src = include_str!("main.rs");
+    assert!(main_src.contains("pub(crate) fn pipe_name_env_override()"));
+    assert!(main_src.contains("pub(crate) fn service_pipe_env_override()"));
+
+    let tun_views_src = include_str!("tun_views.rs");
+    assert!(tun_views_src.contains("tun::service_installer_env_override()"));
+    assert!(!tun_views_src.contains("var_os(SERVICE_INSTALLER_ENV)"));
+
+    let win32_src = include_str!("platform_window/win32.rs");
+    assert!(win32_src.starts_with("#![cfg(windows)]"));
+    assert!(win32_src.contains("ICON_SMALL"));
+    assert!(win32_src.contains("SMALL_ICON_PX"));
+    let win32_mod_src = include_str!("platform_window/mod.rs");
+    assert!(win32_mod_src.contains("#[cfg(windows)]"));
+
+    assert_eq!(tun::service_installer_env_override(), None);
+    assert!(crate::pipe_name_env_override().is_none());
+    assert!(crate::service_pipe_env_override().is_none());
+}
+
+#[test]
 fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
     let mut snap = base_snapshot();
     snap.service.installed = true;
