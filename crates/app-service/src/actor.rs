@@ -1283,7 +1283,6 @@ struct ActorState {
     service_status_cache: Option<ServiceStatus>,
     service_core_backend: Option<Arc<ServiceCoreBackend>>,
     local_core: Option<Arc<dyn CoreBackend>>,
-    shutdown_joined_core: Option<Arc<dyn CoreBackend>>,
     host_switch: Option<HostSwitchRecord>,
     cleared_host_switch_operation_id: Option<String>,
     recoverable_error: Option<RecoverableErrorSnapshot>,
@@ -1458,7 +1457,6 @@ impl ActorState {
             service_status_cache: None,
             service_core_backend: None,
             local_core: None,
-            shutdown_joined_core: None,
             host_switch: initial_host_switch.clone(),
             cleared_host_switch_operation_id: None,
             recoverable_error: None,
@@ -2432,8 +2430,9 @@ impl ActorState {
                 && !matches!(e, SupervisorError::NotRunning)
             {
                 stop_failed = true;
-                tracing::warn!(error = %e, "core stop during shutdown failed");
-                errors.push(AppError::from_supervisor(e, &secret));
+                let err = AppError::from_supervisor(e, &secret);
+                tracing::warn!(error = %err, "core stop during shutdown failed");
+                errors.push(err);
             }
             if finalize_core {
                 let (shutdown_res, shutdown_events) = {
@@ -2445,18 +2444,19 @@ impl ActorState {
                 }
                 match shutdown_res {
                     Ok(status) => {
-                        self.shutdown_joined_core = Some(core.clone());
                         core_stopped = !matches!(
                             status.state,
                             CoreState::Running { .. }
                                 | CoreState::Starting { .. }
                                 | CoreState::Restarting { .. }
                         );
+                        self.clear_terminated_local_core(&core);
                     }
                     Err(e) => {
                         core_stopped = false;
-                        tracing::warn!(error = %e, "core supervisor shutdown during cleanup failed");
-                        errors.push(AppError::from_supervisor(&e, &secret));
+                        let err = AppError::from_supervisor(&e, &secret);
+                        tracing::warn!(error = %err, "core supervisor shutdown during cleanup failed");
+                        errors.push(err);
                     }
                 }
             } else {
@@ -2526,6 +2526,24 @@ impl ActorState {
         })
     }
 
+    fn clear_terminated_local_core(&mut self, terminated: &Arc<dyn CoreBackend>) {
+        let active_matches = self
+            .core
+            .as_ref()
+            .is_some_and(|core| Arc::ptr_eq(core, terminated));
+        if active_matches {
+            self.core = None;
+            self.core_events_rx = None;
+        }
+        if self
+            .local_core
+            .as_ref()
+            .is_some_and(|core| Arc::ptr_eq(core, terminated))
+        {
+            self.local_core = None;
+        }
+    }
+
     fn write_last_exit_clean(&self, clean: bool) -> Result<(), AppError> {
         #[cfg(test)]
         if self
@@ -2551,13 +2569,6 @@ impl ActorState {
         let Some(core) = self.core.clone() else {
             return Ok(());
         };
-        if self
-            .shutdown_joined_core
-            .as_ref()
-            .is_some_and(|joined| Arc::ptr_eq(joined, &core))
-        {
-            return Ok(());
-        }
         let secret = self.settings.controller_secret.clone();
         let (res, events) = {
             let events_rx = self.core_events_rx.clone();
@@ -2568,12 +2579,13 @@ impl ActorState {
         }
         match res {
             Ok(_) => {
-                self.shutdown_joined_core = Some(core);
+                self.clear_terminated_local_core(&core);
                 Ok(())
             }
             Err(e) => {
-                tracing::warn!(error = %e, "joining core supervisor failed");
-                Err(AppError::from_supervisor(&e, &secret))
+                let err = AppError::from_supervisor(&e, &secret);
+                tracing::warn!(error = %err, "joining core supervisor failed");
+                Err(err)
             }
         }
     }
@@ -2605,6 +2617,11 @@ impl ActorState {
                             .sysproxy_mgr
                             .recover_startup(&mut self.sysproxy_backend)
                     {
+                        let err = AppError::from_anyhow(
+                            AppErrorKind::SystemProxyFailed,
+                            &err,
+                            &[&self.settings.controller_secret],
+                        );
                         tracing::warn!(error = %err, "system proxy startup recovery attempt failed");
                     }
                 }
@@ -2761,6 +2778,11 @@ impl ActorState {
                         .sysproxy_mgr
                         .recover_startup(&mut self.sysproxy_backend)
                     {
+                        let err = AppError::from_anyhow(
+                            AppErrorKind::SystemProxyFailed,
+                            &err,
+                            &[&self.settings.controller_secret],
+                        );
                         tracing::warn!(error = %err, "system proxy recovery retry failed");
                     }
                     continue;
@@ -4313,6 +4335,11 @@ impl ActorState {
                             .sysproxy_mgr
                             .recover_startup(&mut self.sysproxy_backend)
                         {
+                            let err = AppError::from_anyhow(
+                                AppErrorKind::SystemProxyFailed,
+                                &err,
+                                &[&self.settings.controller_secret],
+                            );
                             tracing::warn!(error = %err, "system proxy startup recovery attempt failed");
                         }
                         continue;

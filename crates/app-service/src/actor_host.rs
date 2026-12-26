@@ -754,18 +754,18 @@ impl ActorState {
         &mut self,
         record: HostSwitchRecord,
     ) -> Result<(), AppError> {
+        let op_id = Uuid::parse_str(&record.operation_id).map_err(|_| {
+            AppError::new(
+                AppErrorKind::StorageFailed,
+                "host_switch operation_id is invalid",
+            )
+        })?;
         self.host_switch = Some(record.clone());
         self.snapshot.host_switch = Some(record.clone());
         self.refresh_host_snapshots();
         self.publish();
 
         if record.to_host == HostKind::Service {
-            let op_id = Uuid::parse_str(&record.operation_id).map_err(|_| {
-                AppError::new(
-                    AppErrorKind::StorageFailed,
-                    "host_switch operation_id is invalid",
-                )
-            })?;
             let mut report = self.operation_status_bounded(op_id).await?;
             let deadline = TokioInstant::now() + self.options.host_switch_reconcile_timeout;
             while report.state == OperationState::InProgress {
@@ -817,23 +817,12 @@ impl ActorState {
             return self.compensate_switch(&record, reason, None).await;
         }
 
-        match Uuid::parse_str(&record.operation_id) {
-            Ok(op_id) => {
-                if let Err(err) = self.operation_status_bounded(op_id).await {
-                    tracing::warn!(
-                        operation_id = %record.operation_id,
-                        error = %err,
-                        "operation_status query during local host switch reconcile failed"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    operation_id = %record.operation_id,
-                    error = %err,
-                    "persisted host switch operation_id is not a valid UUID"
-                );
-            }
+        if let Err(err) = self.operation_status_bounded(op_id).await {
+            tracing::warn!(
+                operation_id = %op_id,
+                error = %err,
+                "operation_status query during local host switch reconcile failed"
+            );
         }
         if record.phase == HostSwitchPhase::Committed {
             let st = self.query_and_record_service_status(false).await?;
@@ -1699,6 +1688,10 @@ impl ActorState {
                         if let Err(err) =
                             tokio::time::timeout(Duration::from_secs(1), &mut join).await
                         {
+                            let err = redact_text(
+                                &err.to_string(),
+                                &[&self.settings.controller_secret],
+                            );
                             tracing::warn!(error = %err, "timed out joining aborted service start task");
                         }
                         break 'wait Err(AppError::new(
@@ -1795,6 +1788,10 @@ impl ActorState {
                     if TokioInstant::now() >= deadline {
                         join.abort();
                         if let Err(err) = join.await {
+                            let err = redact_text(
+                                &err.to_string(),
+                                &[&self.settings.controller_secret],
+                            );
                             tracing::warn!(error = %err, "aborted local start task join failed");
                         }
                         let stop_budget = self
@@ -1804,6 +1801,10 @@ impl ActorState {
                         match tokio::time::timeout(stop_budget, backend.stop()).await {
                             Ok(Ok(_)) => {}
                             Ok(Err(stop_err)) => {
+                                let stop_err = AppError::from_supervisor(
+                                    &stop_err,
+                                    &self.settings.controller_secret,
+                                );
                                 tracing::warn!(error = %stop_err, "local target stop after start timeout failed");
                             }
                             Err(_) => {
@@ -1978,6 +1979,10 @@ impl ActorState {
                             Err(off_err) => {
                                 self.settings.system_proxy_enabled = true;
                                 if let Err(save_err) = self.settings_store.save(&self.settings) {
+                                    let save_err = AppError::from_store(
+                                        &save_err,
+                                        &self.settings.controller_secret,
+                                    );
                                     tracing::error!(
                                         error = %save_err,
                                         "saving system_proxy_enabled=true during rollback failed"
@@ -2038,6 +2043,7 @@ impl ActorState {
             match tokio::time::timeout(Duration::from_secs(10), temp.stop()).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => {
+                    let err = AppError::from_supervisor(&err, &self.settings.controller_secret);
                     tracing::warn!(error = %err, "temporary local core stop failed during compensation");
                 }
                 Err(_) => {
@@ -2063,6 +2069,7 @@ impl ActorState {
                 && !matches!(temp.status().state, CoreState::Stopped)
                 && let Err(err) = temp.stop().await
             {
+                let err = AppError::from_supervisor(&err, &self.settings.controller_secret);
                 tracing::warn!(error = %err, "temporary local core stop failed before compensation");
             }
             if let Err(proxy_err) = self.close_system_proxy_with_retries().await {
@@ -2230,6 +2237,7 @@ impl ActorState {
             match tokio::time::timeout(Duration::from_secs(2), temp.stop()).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => {
+                    let err = AppError::from_supervisor(&err, &self.settings.controller_secret);
                     tracing::warn!(error = %err, "temporary local stop in unreachable rollback failed");
                 }
                 Err(_) => {
@@ -2971,6 +2979,95 @@ impl ActorState {
             sysproxy_restored: proxy_coordinated,
             clean_exit,
             errors,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use core_manager::AppPaths;
+    use core_manager::settings::{AppSettings, SettingsStore};
+    use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+    use tokio::sync::watch;
+
+    use super::super::{ActorState, initial_placeholder_snapshot};
+    use crate::host_switch::{HostKind, HostSwitchPhase, HostSwitchRecord};
+    use crate::streams::StreamsRuntime;
+    use crate::{AppActorOptions, AppError, AppErrorKind};
+
+    struct NoopProxy;
+
+    impl ProxyBackend for NoopProxy {
+        fn read_snapshot(&mut self) -> anyhow::Result<ProxySnapshot> {
+            Ok(ProxySnapshot::default())
+        }
+
+        fn write_value(
+            &mut self,
+            _key: ProxyKey,
+            _value: &Option<RegistryValue>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn refresh(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_persisted_operation_id_returns_storage_failed_without_logging_raw_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("home"));
+        SettingsStore::from_paths(paths.clone())
+            .save(&AppSettings::default())
+            .unwrap();
+        let options = AppActorOptions {
+            paths: Some(paths),
+            ..AppActorOptions::default()
+        }
+        .with_sysproxy_backend(NoopProxy)
+        .with_service_installed(false);
+
+        let (event_tx, _event_rx) = async_channel::bounded(64);
+        let (snapshot_tx, _snapshot_rx) = watch::channel(initial_placeholder_snapshot());
+        let (streams_rt, stream_bus) = StreamsRuntime::new(Duration::from_millis(100));
+        let mut state = ActorState::init(
+            options,
+            event_tx,
+            snapshot_tx,
+            streams_rt,
+            stream_bus.notices,
+        )
+        .await
+        .unwrap();
+
+        let invalid_id = format!("not-a-uuid-{}", "0123456789abcdef".repeat(4));
+        for (from_host, to_host) in [
+            (HostKind::Service, HostKind::Local),
+            (HostKind::Local, HostKind::Service),
+        ] {
+            let record = HostSwitchRecord {
+                operation_id: invalid_id.clone(),
+                from_host,
+                to_host,
+                phase: HostSwitchPhase::Prepared,
+                prev_system_proxy_enabled: false,
+            };
+            let err = state
+                .reconcile_persisted_host_switch(record)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                AppError::new(
+                    AppErrorKind::StorageFailed,
+                    "host_switch operation_id is invalid",
+                )
+            );
+            assert!(!err.message.contains(&invalid_id));
         }
     }
 }

@@ -482,6 +482,7 @@ impl CoreBackend for ServiceCoreBackend {
             )
             .map_err(|e| semantic_candidate_config_error(&e))?;
             if let Err(err) = self.refresh().await {
+                let err = AppError::from_service_api(AppErrorKind::ServiceUnavailable, &err);
                 tracing::warn!(error = %err, "service status refresh before start_core failed");
             }
             let cmd = StartCoreCommand {
@@ -521,6 +522,7 @@ impl CoreBackend for ServiceCoreBackend {
             )
             .map_err(|e| semantic_candidate_config_error(&e))?;
             if let Err(err) = self.refresh().await {
+                let err = AppError::from_service_api(AppErrorKind::ServiceUnavailable, &err);
                 tracing::warn!(error = %err, "service status refresh before apply_config failed");
             }
             let expected = self
