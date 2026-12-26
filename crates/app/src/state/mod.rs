@@ -1,0 +1,279 @@
+pub(crate) mod busy;
+mod contexts;
+pub(crate) mod exit;
+pub(crate) mod formatting;
+mod inputs;
+pub(crate) mod selection;
+mod sync;
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::*;
+use gpui_proxy_app_service::{AppActorHandle, AppSnapshot, NotificationLevel, UiEvent};
+
+use crate::state::busy::BusyTracker;
+use crate::state::contexts::ConnectionsState;
+use crate::state::contexts::DeepLinkModalState;
+use crate::state::contexts::LifecycleFlags;
+use crate::state::contexts::LogsState;
+use crate::state::contexts::ProfilesState;
+use crate::state::contexts::ProxiesState;
+use crate::state::contexts::RulesState;
+use crate::state::contexts::SettingsState;
+use crate::state::contexts::ShellState;
+use crate::state::contexts::TunState;
+use crate::state::contexts::resolve_app_home_dir;
+use crate::tray::AppTray;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    Proxies,
+    Connections,
+    Profiles,
+    Rules,
+    Logs,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeDelayFilter {
+    All,
+    Available,
+    Pending,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoreAction {
+    Start,
+    Stop,
+    Restart,
+    Recover,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DelayProbeProgress {
+    Batch {
+        current_group: String,
+        finished: usize,
+        total: usize,
+    },
+    SingleGroup {
+        group: String,
+        total_nodes: usize,
+    },
+    Finished {
+        summary: String,
+        success: bool,
+    },
+}
+
+pub(crate) enum PendingClose {
+    Connection(String),
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogsViewMode {
+    Core,
+    UiEvents,
+}
+
+pub(crate) struct LogEntry {
+    pub(crate) stamp: String,
+    pub(crate) level: &'static str,
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsPatchOrigin {
+    Form,
+    Preference,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingsCompletion {
+    pub(crate) next_dirty: bool,
+    pub(crate) sync_inputs: bool,
+    pub(crate) status: &'static str,
+    pub(crate) level: NotificationLevel,
+}
+
+pub(crate) fn resolve_settings_save(
+    origin: SettingsPatchOrigin,
+    submitted_seq: Option<u64>,
+    current_seq: u64,
+    current_dirty: bool,
+) -> SettingsCompletion {
+    match origin {
+        SettingsPatchOrigin::Preference => SettingsCompletion {
+            next_dirty: current_dirty,
+            sync_inputs: false,
+            status: "偏好设置已保存",
+            level: NotificationLevel::Success,
+        },
+        SettingsPatchOrigin::Form => {
+            if submitted_seq == Some(current_seq) {
+                SettingsCompletion {
+                    next_dirty: false,
+                    sync_inputs: true,
+                    status: "设置已保存并提交生效",
+                    level: NotificationLevel::Success,
+                }
+            } else {
+                SettingsCompletion {
+                    next_dirty: true,
+                    sync_inputs: false,
+                    status: "已保存刚提交的值；保存期间的新输入尚未保存",
+                    level: NotificationLevel::Info,
+                }
+            }
+        }
+    }
+}
+
+impl Page {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Proxies,
+        Self::Connections,
+        Self::Profiles,
+        Self::Rules,
+        Self::Logs,
+        Self::Settings,
+    ];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Proxies => "代理",
+            Self::Connections => "连接",
+            Self::Profiles => "订阅",
+            Self::Rules => "规则",
+            Self::Logs => "日志",
+            Self::Settings => "设置",
+        }
+    }
+
+    pub(crate) fn icon(self) -> IconName {
+        match self {
+            Self::Proxies => IconName::Globe,
+            Self::Connections => IconName::Activity,
+            Self::Profiles => IconName::Layers,
+            Self::Rules => IconName::Waypoints,
+            Self::Logs => IconName::Terminal,
+            Self::Settings => IconName::SlidersHorizontal,
+        }
+    }
+}
+
+impl NodeDelayFilter {
+    pub(crate) const ALL: [Self; 3] = [Self::All, Self::Available, Self::Pending];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Available => "有延迟",
+            Self::Pending => "未测/超时",
+        }
+    }
+}
+
+pub(crate) const MAX_UI_LOGS: usize = 200;
+
+pub struct AppView {
+    pub(crate) snapshot: AppSnapshot,
+    pub(crate) self_weak: WeakEntity<Self>,
+    pub(crate) actor: AppActorHandle,
+    pub(crate) tray: AppTray,
+    pub(crate) window_handle: AnyWindowHandle,
+    pub(crate) ui_events: async_channel::Sender<UiEvent>,
+    pub(crate) _subscriptions: Vec<Subscription>,
+    pub(crate) shell: ShellState,
+    pub(crate) proxies: ProxiesState,
+    pub(crate) connections: ConnectionsState,
+    pub(crate) profiles: ProfilesState,
+    pub(crate) rules: RulesState,
+    pub(crate) logs: LogsState,
+    pub(crate) settings: SettingsState,
+    pub(crate) tun: TunState,
+    pub(crate) deep_link: DeepLinkModalState,
+    pub(crate) lifecycle: LifecycleFlags,
+    pub(crate) busy: BusyTracker,
+}
+
+gpui_kit::actions!(gproxy, [QuitApp, ToggleTrafficPause, ToggleTun]);
+
+impl AppView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        window: &mut Window,
+        actor: AppActorHandle,
+        tray: AppTray,
+        close_to_tray_flag: Arc<AtomicBool>,
+        exit_done_flag: Arc<AtomicBool>,
+        ui_events: async_channel::Sender<UiEvent>,
+        started_at: Instant,
+        theme_preset_path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut snap_rx = actor.subscribe_snapshots();
+        let initial = snap_rx.borrow_and_update().clone();
+        let initial_traffic = actor.traffic_snapshot();
+        let initial_memory = actor.memory_snapshot();
+        let initial_logs = actor.logs_snapshot();
+        let (visibility_poll_wake, visibility_poll_rx) = async_channel::bounded::<()>(1);
+        let self_weak = cx.weak_entity();
+        let window_handle = window.window_handle();
+        let app_home_dir = resolve_app_home_dir();
+        close_to_tray_flag.store(initial.settings.close_to_tray, Ordering::SeqCst);
+        tray.update_state(&initial, false, false, false);
+
+        let shell = ShellState::new(theme_preset_path, cx);
+        let proxies = ProxiesState::new(window, &initial, cx);
+        let connections =
+            ConnectionsState::new(window, &initial, initial_traffic, initial_memory, cx);
+        let profiles = ProfilesState::new(window, cx);
+        let rules = RulesState::new(window, &initial, cx);
+        let logs = LogsState::new(initial_logs, window, cx);
+        let settings = SettingsState::new(window, &initial, &app_home_dir, cx);
+        let tun = TunState::new(cx);
+        let deep_link = DeepLinkModalState::new(window, cx);
+        let lifecycle = LifecycleFlags::new(
+            window,
+            close_to_tray_flag,
+            exit_done_flag,
+            visibility_poll_wake,
+            app_home_dir,
+            started_at,
+            &initial,
+        );
+        let mut view = Self {
+            snapshot: initial,
+            actor,
+            tray,
+            ui_events,
+            self_weak,
+            window_handle,
+            _subscriptions: Vec::new(),
+            shell,
+            proxies,
+            connections,
+            profiles,
+            rules,
+            logs,
+            settings,
+            tun,
+            deep_link,
+            lifecycle,
+            busy: BusyTracker::default(),
+        };
+        view.subscribe_inputs(cx);
+        view.finish_initialization(cx, snap_rx, visibility_poll_rx);
+        view
+    }
+}

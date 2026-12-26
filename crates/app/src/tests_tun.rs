@@ -9,11 +9,12 @@ use gpui_proxy_app_service::{
 };
 use gpui_proxy_platform::privilege::ElevationError;
 
-use crate::p2::{MemoryAutoLaunchBackend, MemoryDeepLinkBackend, MemoryProxyBackend};
-use crate::tun::{
-    self, ElevatedServiceAction, ElevationLauncher, ElevationUiState, ScriptedElevationLauncher,
-    WindowsElevationLauncher,
+use crate::test_support::{
+    MemoryAutoLaunchBackend, MemoryDeepLinkBackend, MemoryProxyBackend, ScriptedElevationLauncher,
+    default_app_snapshot,
 };
+use crate::tun::elevation::{ElevatedServiceAction, ElevationLauncher, WindowsElevationLauncher};
+use crate::tun::{self, ElevationUiState};
 
 struct TempDirGuard(PathBuf);
 
@@ -101,19 +102,8 @@ fn spawn_ready_actor(label: &str, installed: bool) -> (AppRuntime, AppActorHandl
 }
 
 fn base_snapshot() -> AppSnapshot {
-    let tmp = TempDirGuard::new("snap");
-    let runtime = AppRuntime::new(2).unwrap();
-    let rt = runtime.handle();
-    let paths = AppPaths::new(tmp.path().join("ui-home"));
-    let opts = base_actor_options(&paths)
-        .with_service_installed(false)
-        .with_service_pipe_name(unique_pipe_name("snap"));
-    let actor = AppActor::spawn(&rt, opts).unwrap();
-    let mut snap = actor.snapshot();
-    let _ = rt.tokio_handle().block_on(actor.shutdown());
-    drop(runtime);
-    snap.recoverable_error = None;
-    snap.service.recoverable_error = None;
+    let mut snap = default_app_snapshot();
+    snap.phase = gpui_proxy_app_service::ActorPhase::Ready;
     snap
 }
 
@@ -134,16 +124,16 @@ fn tun_switch_never_shows_active_before_commit_and_locks_sysproxy() {
     snap.service.install_required = false;
     snap.service.install_requirement = ServiceInstallRequirement::NotRequired;
 
-    let ordinary = tun::tun_status_presentation(&snap, false);
+    let ordinary = tun::presentation::tun_status_presentation(&snap, false);
     assert!(!ordinary.switch_checked);
     assert!(!ordinary.switch_disabled);
     assert_eq!(ordinary.badge_text, "普通本地模式");
-    assert!(!tun::sysproxy_blocked_by_tun(&snap));
+    assert!(!tun::presentation::sysproxy_blocked_by_tun(&snap));
 
     snap.tun.enabled = true;
     snap.active_host = HostKind::Service;
     snap.tun.active = false;
-    let pending_flag = tun::tun_status_presentation(&snap, false);
+    let pending_flag = tun::presentation::tun_status_presentation(&snap, false);
     assert!(
         !pending_flag.switch_checked,
         "never show TUN on from flag alone"
@@ -156,7 +146,7 @@ fn tun_switch_never_shows_active_before_commit_and_locks_sysproxy() {
         HostKind::Local,
         HostKind::Service,
     ));
-    let mid_commit = tun::tun_status_presentation(&snap, false);
+    let mid_commit = tun::presentation::tun_status_presentation(&snap, false);
     assert!(
         !mid_commit.switch_checked,
         "uncommitted host_switch must stay off"
@@ -164,32 +154,32 @@ fn tun_switch_never_shows_active_before_commit_and_locks_sysproxy() {
     assert!(mid_commit.switch_disabled);
 
     snap.host_switch = None;
-    let committed = tun::tun_status_presentation(&snap, false);
+    let committed = tun::presentation::tun_status_presentation(&snap, false);
     assert!(committed.switch_checked);
     assert!(committed.headline.contains("已提交"));
     assert_eq!(committed.tone, tun::BannerTone::Success);
-    assert!(tun::sysproxy_switch_disabled(&snap, false));
-    let hint = tun::system_proxy_mutex_hint(&snap).unwrap();
+    assert!(tun::presentation::sysproxy_switch_disabled(&snap, false));
+    let hint = tun::presentation::system_proxy_mutex_hint(&snap).unwrap();
     assert!(hint.contains("互斥") && hint.contains("HKCU"));
 
     snap.system_proxy.enabled = true;
     assert!(
-        !tun::sysproxy_switch_disabled(&snap, false),
+        !tun::presentation::sysproxy_switch_disabled(&snap, false),
         "user must still be able to switch OFF an anomalous active sysproxy"
     );
-    assert!(tun::sysproxy_blocked_by_tun(&snap));
+    assert!(tun::presentation::sysproxy_blocked_by_tun(&snap));
 
     snap.tun.active = false;
     snap.active_host = HostKind::Local;
     snap.tun.enabled = false;
     snap.service.desired_running = true;
     assert!(
-        tun::sysproxy_blocked_by_tun(&snap),
+        tun::presentation::sysproxy_blocked_by_tun(&snap),
         "service desired_running must also hold sysproxy mutex"
     );
     snap.service.desired_running = false;
     snap.service.state = CoreLifecycleState::Running;
-    assert!(tun::sysproxy_blocked_by_tun(&snap));
+    assert!(tun::presentation::sysproxy_blocked_by_tun(&snap));
 }
 
 #[test]
@@ -197,7 +187,7 @@ fn host_switch_phases_render_monotonic_progress_and_honest_labels() {
     let phases = HostSwitchPhase::ALL;
     for (idx, phase) in phases.into_iter().enumerate() {
         let rec = sample_record(phase, HostKind::Local, HostKind::Service);
-        let view = tun::host_switch_progress_presentation(&rec);
+        let view = tun::presentation::host_switch_progress_presentation(&rec);
         assert_eq!(view.fraction_num, (idx + 1) as u32);
         assert_eq!(view.fraction_den, 4);
         assert!(view.step_label.contains(&format!("{}/4", idx + 1)));
@@ -208,15 +198,15 @@ fn host_switch_phases_render_monotonic_progress_and_honest_labels() {
         let mut snap = base_snapshot();
         snap.host_switch = Some(rec);
         snap.tun.switching = true;
-        assert!(tun::tun_switch_disabled(&snap, false));
-        assert!(tun::sysproxy_switch_disabled(&snap, false));
+        assert!(tun::presentation::tun_switch_disabled(&snap, false));
+        assert!(tun::presentation::sysproxy_switch_disabled(&snap, false));
         assert!(
-            tun::system_proxy_mutex_hint(&snap)
+            tun::presentation::system_proxy_mutex_hint(&snap)
                 .unwrap()
                 .contains("宿主切换进行中")
         );
     }
-    let back = tun::host_switch_progress_presentation(&sample_record(
+    let back = tun::presentation::host_switch_progress_presentation(&sample_record(
         HostSwitchPhase::OldStopped,
         HostKind::Service,
         HostKind::Local,
@@ -228,14 +218,14 @@ fn empty_maintenance_context() -> tun::MaintenanceContext {
     let svc = gpui_proxy_app_service::ServiceSnapshot::default();
     tun::MaintenanceContext {
         before: tun::ServiceMaintenanceSnapshot::capture(&svc, None),
-        after_hashes: tun::BinaryHashes::default(),
+        after_hashes: tun::elevation::BinaryHashes::default(),
     }
 }
 
 #[test]
 fn elevation_results_distinguish_cancel_failure_launch_and_confirmed_install() {
     let launcher = ScriptedElevationLauncher::from_script("cancel,ok,exit:9,fail").unwrap();
-    let req = tun::build_service_elevation_request(
+    let req = tun::elevation::build_service_elevation_request(
         ElevatedServiceAction::Install,
         Some("C:\\Program Files\\gpui-proxy\\gpui-proxy-service-setup.exe".into()),
         None,
@@ -373,7 +363,7 @@ fn repair_and_upgrade_launch_from_installed_stay_pending_until_post_launch_refre
         before.core_exe_sha256 = Some("core-v1".into());
         let context = tun::MaintenanceContext {
             before,
-            after_hashes: tun::BinaryHashes {
+            after_hashes: tun::elevation::BinaryHashes {
                 service_exe: Some("svc-v1".into()),
                 core_exe: Some("core-v1".into()),
             },
@@ -465,7 +455,7 @@ fn nonzero_exit_and_unchanged_upgrade_never_report_false_success() {
             &before,
             Some(&svc_ready),
             Some("1.19.35"),
-            &tun::BinaryHashes {
+            &tun::elevation::BinaryHashes {
                 service_exe: Some("svc-a".into()),
                 core_exe: Some("core-a".into()),
             },
@@ -480,7 +470,7 @@ fn nonzero_exit_and_unchanged_upgrade_never_report_false_success() {
         &before,
         Some(&svc_ready),
         Some("1.19.35"),
-        &tun::BinaryHashes {
+        &tun::elevation::BinaryHashes {
             service_exe: Some("svc-a".into()),
             core_exe: Some("core-a".into()),
         },
@@ -492,7 +482,7 @@ fn nonzero_exit_and_unchanged_upgrade_never_report_false_success() {
 
     let context = tun::MaintenanceContext {
         before: before.clone(),
-        after_hashes: tun::BinaryHashes {
+        after_hashes: tun::elevation::BinaryHashes {
             service_exe: Some("svc-a".into()),
             core_exe: Some("core-a".into()),
         },
@@ -517,7 +507,7 @@ fn nonzero_exit_and_unchanged_upgrade_never_report_false_success() {
 
     let bin_changed = tun::MaintenanceContext {
         before,
-        after_hashes: tun::BinaryHashes {
+        after_hashes: tun::elevation::BinaryHashes {
             service_exe: Some("svc-b".into()),
             core_exe: Some("core-a".into()),
         },
@@ -543,10 +533,10 @@ fn nonzero_exit_and_unchanged_upgrade_never_report_false_success() {
         recoverable: true,
         target_host: Some(HostKind::Service),
     });
-    let issue = tun::tun_issue_presentation(
+    let issue = tun::presentation::tun_issue_presentation(
         &local_uninstalled,
         None,
-        tun::IssueBusyState::default(),
+        tun::presentation::IssueBusyState::default(),
         false,
     )
     .unwrap();
@@ -567,7 +557,7 @@ fn ots_elevation_request_passes_current_user_sid_and_fails_honestly_without_sid(
     );
 
     for action in ElevatedServiceAction::ALL {
-        let req = tun::build_service_elevation_request(
+        let req = tun::elevation::build_service_elevation_request(
             action,
             Some(r"C:\Install Dir With Space\gpui-proxy-service-setup.exe".into()),
             None,
@@ -590,7 +580,7 @@ fn ots_elevation_request_passes_current_user_sid_and_fails_honestly_without_sid(
         );
 
         let explicit_sid = "S-1-5-21-1000-2000-3000-1005";
-        let explicit_req = tun::build_service_elevation_request_with_sid(
+        let explicit_req = tun::elevation::build_service_elevation_request_with_sid(
             action,
             None,
             Some(Path::new(r"D:\Apps\gpui-proxy\gpui-proxy.exe")),
@@ -608,7 +598,10 @@ fn ots_elevation_request_passes_current_user_sid_and_fails_honestly_without_sid(
 
         for bad_sid in ["", "   ", "not-a-sid", "S-1-5-21-x"] {
             assert!(
-                tun::build_service_elevation_request_with_sid(action, None, None, bad_sid).is_err(),
+                tun::elevation::build_service_elevation_request_with_sid(
+                    action, None, None, bad_sid
+                )
+                .is_err(),
                 "malformed SID must fail before launching: {bad_sid:?}"
             );
         }
@@ -638,20 +631,27 @@ fn test_core_paths_have_no_hardcoded_developer_fallbacks() {
 fn installer_resolution_and_validation_boundaries() {
     let cwd = PathBuf::from("D:\\Tools\\app\\gpui-proxy.exe");
     assert_eq!(
-        tun::resolve_service_installer_exe(None, Some(&cwd)),
+        tun::elevation::resolve_service_installer_exe(None, Some(&cwd)),
         PathBuf::from("D:\\Tools\\app\\gpui-proxy-service-setup.exe")
     );
     assert_eq!(
-        tun::resolve_service_installer_exe(Some("   ".into()), Some(&cwd)),
+        tun::elevation::resolve_service_installer_exe(Some("   ".into()), Some(&cwd)),
         PathBuf::from("D:\\Tools\\app\\gpui-proxy-service-setup.exe")
     );
     assert_eq!(
-        tun::resolve_service_installer_exe(Some("D:\\setup\\svc.exe".into()), Some(&cwd)),
+        tun::elevation::resolve_service_installer_exe(
+            Some("D:\\setup\\svc.exe".into()),
+            Some(&cwd)
+        ),
         PathBuf::from("D:\\setup\\svc.exe")
     );
-    assert!(tun::validate_service_installer_exe(Path::new("setup.exe")).is_err());
-    assert!(tun::validate_service_installer_exe(Path::new("C:\\tmp\\setup.ps1")).is_err());
-    assert!(tun::validate_service_installer_exe(Path::new("C:\\tmp\\setup.EXE")).is_ok());
+    assert!(tun::elevation::validate_service_installer_exe(Path::new("setup.exe")).is_err());
+    assert!(
+        tun::elevation::validate_service_installer_exe(Path::new("C:\\tmp\\setup.ps1")).is_err()
+    );
+    assert!(
+        tun::elevation::validate_service_installer_exe(Path::new("C:\\tmp\\setup.EXE")).is_ok()
+    );
     assert_eq!(ElevatedServiceAction::Repair.verb_arg(), "--repair-service");
     assert_eq!(
         ElevatedServiceAction::Upgrade.verb_arg(),
@@ -659,7 +659,7 @@ fn installer_resolution_and_validation_boundaries() {
     );
     assert!(matches!(
         WindowsElevationLauncher.run(
-            &tun::build_service_elevation_request(
+            &tun::elevation::build_service_elevation_request(
                 ElevatedServiceAction::Repair,
                 Some("relative-setup.exe".into()),
                 None,
@@ -670,7 +670,7 @@ fn installer_resolution_and_validation_boundaries() {
     ));
     assert!(matches!(
         WindowsElevationLauncher.run(
-            &tun::build_service_elevation_request(
+            &tun::elevation::build_service_elevation_request(
                 ElevatedServiceAction::Upgrade,
                 Some(r"D:\nonexistent-m24-test-dir\missing-setup.exe".into()),
                 None,
@@ -712,13 +712,13 @@ fn elevation_preview_cached_once_and_render_reads_only_cache() {
     let sid = "S-1-5-21-1000-2000-3000-1005";
 
     for action in ElevatedServiceAction::ALL {
-        let built = tun::build_service_elevation_request_with_sid(
+        let built = tun::elevation::build_service_elevation_request_with_sid(
             action,
             installer.clone(),
             Some(current_exe),
             sid,
         );
-        let preview = tun::build_elevation_preview_from_result(action, built);
+        let preview = tun::elevation::build_elevation_preview_from_result(action, built);
         assert_eq!(preview.action, action);
         assert!(preview.sid_resolved);
         assert!(
@@ -732,13 +732,13 @@ fn elevation_preview_cached_once_and_render_reads_only_cache() {
         assert!(!preview.preview_text.contains("ShellExecute"));
 
         for bad_sid in ["", "   ", "not-a-sid", "S-1-5-21-x"] {
-            let bad_req = tun::build_service_elevation_request_with_sid(
+            let bad_req = tun::elevation::build_service_elevation_request_with_sid(
                 action,
                 installer.clone(),
                 Some(current_exe),
                 bad_sid,
             );
-            let bad_preview = tun::build_elevation_preview_from_result(action, bad_req);
+            let bad_preview = tun::elevation::build_elevation_preview_from_result(action, bad_req);
             assert!(!bad_preview.sid_resolved);
             assert!(bad_preview.preview_text.contains("SID 解析失败"));
             let trimmed = bad_sid.trim();
@@ -748,13 +748,20 @@ fn elevation_preview_cached_once_and_render_reads_only_cache() {
         }
     }
 
-    let real_preview =
-        tun::build_elevation_preview(ElevatedServiceAction::Install, installer, Some(current_exe));
+    let real_preview = tun::elevation::build_elevation_preview(
+        ElevatedServiceAction::Install,
+        installer,
+        Some(current_exe),
+    );
     assert!(real_preview.sid_resolved);
     assert!(real_preview.preview_text.contains("S-1-5-"));
 
-    let tun_views_src = include_str!("tun_views.rs");
-    let render_body = extract_fn_body(tun_views_src, "fn render_service_guide_modal(");
+    let tun_views_src = [
+        include_str!("tun/guide.rs"),
+        include_str!("tun/elevation.rs"),
+    ]
+    .concat();
+    let render_body = extract_fn_body(&tun_views_src, "fn render_service_guide_modal(");
     for forbidden in [
         "build_service_elevation_request(",
         "build_service_elevation_request_with_sid(",
@@ -773,20 +780,20 @@ fn elevation_preview_cached_once_and_render_reads_only_cache() {
     assert!(render_body.contains("preview.action == action"));
     assert!(render_body.contains("preview.sid_resolved"));
 
-    let begin_body = extract_fn_body(tun_views_src, "fn begin_elevation_confirm(");
+    let begin_body = extract_fn_body(&tun_views_src, "fn begin_elevation_confirm(");
     assert!(begin_body.contains("tun::build_elevation_preview("));
     assert!(begin_body.contains("tun::service_installer_env_override()"));
-    assert!(begin_body.contains("self.elevation_preview = Some("));
+    assert!(begin_body.contains("self.tun.elevation_preview = Some("));
 
-    let confirm_body = extract_fn_body(tun_views_src, "fn confirm_elevation_action(");
+    let confirm_body = extract_fn_body(&tun_views_src, "fn confirm_elevation_action(");
     assert!(confirm_body.contains("tun::build_service_elevation_request("));
     assert!(confirm_body.contains("tun::service_installer_env_override()"));
-    assert!(confirm_body.contains("self.elevation_preview = None"));
+    assert!(confirm_body.contains("self.tun.elevation_preview = None"));
 }
 
 #[test]
 fn issue_busy_state_uses_only_typed_busy_op_mapping() {
-    use crate::ui::BusyOp;
+    use crate::state::busy::BusyOp;
 
     let busy = std::collections::BTreeSet::from([
         BusyOp::TunSwitch,
@@ -794,21 +801,26 @@ fn issue_busy_state_uses_only_typed_busy_op_mapping() {
         BusyOp::Core,
         BusyOp::TunStack,
     ]);
-    let state = tun::issue_busy_state(&busy);
+    let state = tun::presentation::issue_busy_state(&busy);
     assert_eq!(
         state,
-        tun::IssueBusyState {
+        tun::presentation::IssueBusyState {
             retry_switch: true,
             reconnect_service: false,
             refresh_service: true,
         }
     );
     assert_eq!(
-        tun::issue_busy_state(&std::collections::BTreeSet::new()),
-        tun::IssueBusyState::default()
+        tun::presentation::issue_busy_state(&std::collections::BTreeSet::new()),
+        tun::presentation::IssueBusyState::default()
     );
 
-    let tun_src = include_str!("tun.rs");
+    let tun_src = [
+        include_str!("tun/mod.rs"),
+        include_str!("tun/elevation.rs"),
+        include_str!("tun/presentation.rs"),
+    ]
+    .concat();
     for removed in [
         "TUN_BUSY_KEY",
         "TUN_STACK_BUSY_KEY",
@@ -822,23 +834,37 @@ fn issue_busy_state_uses_only_typed_busy_op_mapping() {
             "legacy busy symbol remains: {removed}"
         );
     }
-    let tun_views_src = include_str!("tun_views.rs");
+    let tun_views_src = [
+        include_str!("tun/actions.rs"),
+        include_str!("tun/overlays.rs"),
+        include_str!("tun/widgets.rs"),
+        include_str!("tun/guide.rs"),
+    ]
+    .concat();
     assert!(!tun_views_src.contains("const _:"));
-    assert!(tun_views_src.contains("tun::issue_busy_state(&self.local_busy)"));
+    assert!(tun_views_src.contains("tun::issue_busy_state(&self.busy.ops)"));
     assert!(!tun_views_src.contains("fn issue_busy_state(&self)"));
 }
 
 #[test]
 fn app_platform_boundaries_and_release_override_guards_hold_in_sources() {
-    let tun_src = include_str!("tun.rs");
+    let tun_src = [
+        include_str!("tun/mod.rs"),
+        include_str!("tun/elevation.rs"),
+        include_str!("tun/presentation.rs"),
+    ]
+    .concat();
     assert!(!tun_src.contains(concat!("windows", "_sys")));
     assert!(!tun_src.contains(concat!("un", "safe")));
 
-    let main_src = include_str!("main.rs");
+    let main_src = [include_str!("main.rs"), include_str!("bootstrap.rs")].concat();
     assert!(main_src.contains("pub(crate) fn pipe_name_env_override()"));
     assert!(main_src.contains("pub(crate) fn service_pipe_env_override()"));
 
-    let tun_views_src = include_str!("tun_views.rs");
+    let tun_views_src = extract_fn_body(
+        include_str!("tun/elevation.rs"),
+        "fn confirm_elevation_action(",
+    );
     assert!(tun_views_src.contains("tun::service_installer_env_override()"));
     assert!(!tun_views_src.contains("var_os(SERVICE_INSTALLER_ENV)"));
 
@@ -849,7 +875,7 @@ fn app_platform_boundaries_and_release_override_guards_hold_in_sources() {
     let win32_mod_src = include_str!("platform_window/mod.rs");
     assert!(win32_mod_src.contains("#[cfg(windows)]"));
 
-    assert_eq!(tun::service_installer_env_override(), None);
+    assert_eq!(tun::elevation::service_installer_env_override(), None);
     assert!(crate::pipe_name_env_override().is_none());
     assert!(crate::service_pipe_env_override().is_none());
 }
@@ -864,8 +890,13 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
         recoverable: true,
         target_host: Some(HostKind::Service),
     });
-    let issue =
-        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false).unwrap();
+    let issue = tun::presentation::tun_issue_presentation(
+        &snap,
+        None,
+        tun::presentation::IssueBusyState::default(),
+        false,
+    )
+    .unwrap();
     assert_eq!(issue.kind_code, "ServiceNotInstalled");
     assert!(issue.open_install_guide && issue.retry_switch);
     assert!(!issue.return_ordinary, "already on ordinary local host");
@@ -873,10 +904,10 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
     assert!(issue.safety_text.contains("当前宿主：普通本地"));
     assert!(issue.announcement.contains("ServiceNotInstalled"));
 
-    let busy_issue = tun::tun_issue_presentation(
+    let busy_issue = tun::presentation::tun_issue_presentation(
         &snap,
         None,
-        tun::IssueBusyState {
+        tun::presentation::IssueBusyState {
             retry_switch: true,
             ..Default::default()
         },
@@ -890,7 +921,13 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
 
     snap.recoverable_error = None;
     assert!(
-        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false).is_none()
+        tun::presentation::tun_issue_presentation(
+            &snap,
+            None,
+            tun::presentation::IssueBusyState::default(),
+            false
+        )
+        .is_none()
     );
 
     snap.host_switch = Some(sample_record(
@@ -905,8 +942,13 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
         recoverable: true,
         target_host: Some(HostKind::Service),
     });
-    let unresolved =
-        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false).unwrap();
+    let unresolved = tun::presentation::tun_issue_presentation(
+        &snap,
+        None,
+        tun::presentation::IssueBusyState::default(),
+        false,
+    )
+    .unwrap();
     assert!(unresolved.retry_switch && unresolved.reconnect_service);
     assert!(
         !unresolved.return_ordinary,
@@ -914,7 +956,7 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
     );
     assert_eq!(unresolved.tone, tun::BannerTone::Warning);
     assert!(
-        tun::tun_status_presentation(&snap, false)
+        tun::presentation::tun_status_presentation(&snap, false)
             .badge_text
             .contains("待对账")
     );
@@ -929,17 +971,22 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
     snap.service.connected = false;
     snap.service.reconnecting = true;
     snap.service.connection = ServiceConnectionState::Reconnecting;
-    let disconnected =
-        tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false).unwrap();
+    let disconnected = tun::presentation::tun_issue_presentation(
+        &snap,
+        None,
+        tun::presentation::IssueBusyState::default(),
+        false,
+    )
+    .unwrap();
     assert_eq!(disconnected.tone, tun::BannerTone::Warning);
     assert!(disconnected.reconnect_service && disconnected.return_ordinary);
     assert!(!disconnected.has_recoverable);
 
     let mut local_snap = base_snapshot();
-    let local_issue = tun::tun_issue_presentation(
+    let local_issue = tun::presentation::tun_issue_presentation(
         &local_snap,
         Some("系统代理开启未执行：TUN 互斥"),
-        tun::IssueBusyState::default(),
+        tun::presentation::IssueBusyState::default(),
         false,
     )
     .unwrap();
@@ -951,14 +998,14 @@ fn persistent_recoverable_issues_expose_retry_return_and_dismiss_truthfully() {
     assert!(local_issue.message.contains("互斥"));
 
     local_snap.active_host = HostKind::Service;
-    assert!(tun::sysproxy_blocked_by_tun(&local_snap));
+    assert!(tun::presentation::sysproxy_blocked_by_tun(&local_snap));
 }
 
 #[test]
 fn service_summary_never_claims_tun_confirmed_before_commit_or_connection() {
     let mut snap = base_snapshot();
     snap.service.installed = false;
-    assert!(tun::service_status_summary(&snap).starts_with("未安装"));
+    assert!(tun::presentation::service_status_summary(&snap).starts_with("未安装"));
 
     snap.service = gpui_proxy_app_service::ServiceSnapshot {
         installed: true,
@@ -969,7 +1016,7 @@ fn service_summary_never_claims_tun_confirmed_before_commit_or_connection() {
         connection: ServiceConnectionState::Disconnected,
         ..Default::default()
     };
-    let disconnected_text = tun::service_status_summary(&snap);
+    let disconnected_text = tun::presentation::service_status_summary(&snap);
     assert!(!disconnected_text.contains("已确认运行"));
     assert!(!disconnected_text.contains("等待提交确认"));
 
@@ -983,7 +1030,7 @@ fn service_summary_never_claims_tun_confirmed_before_commit_or_connection() {
         HostKind::Local,
         HostKind::Service,
     ));
-    let target_started = tun::service_status_summary(&snap);
+    let target_started = tun::presentation::service_status_summary(&snap);
     assert!(
         target_started.contains("目标内核进程已启动，等待提交确认"),
         "TargetStarted + connected + service.tun_active must use awaiting-commit wording: {target_started}"
@@ -992,7 +1039,7 @@ fn service_summary_never_claims_tun_confirmed_before_commit_or_connection() {
         !target_started.contains("已确认运行") && !target_started.contains("已提交运行"),
         "TargetStarted must never claim confirmed/active TUN: {target_started}"
     );
-    assert!(!tun::tun_status_presentation(&snap, false).switch_checked);
+    assert!(!tun::presentation::tun_status_presentation(&snap, false).switch_checked);
 
     snap.host_switch = Some(sample_record(
         HostSwitchPhase::Committed,
@@ -1000,12 +1047,12 @@ fn service_summary_never_claims_tun_confirmed_before_commit_or_connection() {
         HostKind::Service,
     ));
     snap.tun.active = false;
-    assert!(!tun::service_status_summary(&snap).contains("已确认运行"));
+    assert!(!tun::presentation::service_status_summary(&snap).contains("已确认运行"));
 
     snap.host_switch = None;
     snap.active_host = HostKind::Service;
     snap.tun.active = true;
-    let committed_text = tun::service_status_summary(&snap);
+    let committed_text = tun::presentation::service_status_summary(&snap);
     assert!(
         committed_text.contains("服务 TUN 已提交并确认运行") && committed_text.contains("PID 4242"),
         "committed TUN may show confirmed wording: {committed_text}"
@@ -1027,10 +1074,10 @@ fn disconnect_incident_dismissal_vs_recovery_and_new_incident() {
     tracker.observe(&snap);
     assert!(tracker.active && !tracker.dismissed);
     assert!(
-        tun::tun_issue_presentation(
+        tun::presentation::tun_issue_presentation(
             &snap,
             None,
-            tun::IssueBusyState::default(),
+            tun::presentation::IssueBusyState::default(),
             tracker.dismissed
         )
         .is_some()
@@ -1044,10 +1091,10 @@ fn disconnect_incident_dismissal_vs_recovery_and_new_incident() {
         "observing same incident must not undo dismissal"
     );
     assert!(
-        tun::tun_issue_presentation(
+        tun::presentation::tun_issue_presentation(
             &snap,
             None,
-            tun::IssueBusyState::default(),
+            tun::presentation::IssueBusyState::default(),
             tracker.dismissed
         )
         .is_none(),
@@ -1062,10 +1109,10 @@ fn disconnect_incident_dismissal_vs_recovery_and_new_incident() {
         "Disconnected <-> Reconnecting flip within one incident must not re-pop banner"
     );
     assert!(
-        tun::tun_issue_presentation(
+        tun::presentation::tun_issue_presentation(
             &snap,
             None,
-            tun::IssueBusyState::default(),
+            tun::presentation::IssueBusyState::default(),
             tracker.dismissed
         )
         .is_none()
@@ -1078,10 +1125,10 @@ fn disconnect_incident_dismissal_vs_recovery_and_new_incident() {
         target_host: None,
     });
     assert!(
-        tun::tun_issue_presentation(
+        tun::presentation::tun_issue_presentation(
             &snap,
             None,
-            tun::IssueBusyState::default(),
+            tun::presentation::IssueBusyState::default(),
             tracker.dismissed
         )
         .is_some(),
@@ -1107,10 +1154,10 @@ fn disconnect_incident_dismissal_vs_recovery_and_new_incident() {
         "new incident after recovery gets new sequence"
     );
     assert!(
-        tun::tun_issue_presentation(
+        tun::presentation::tun_issue_presentation(
             &snap,
             None,
-            tun::IssueBusyState::default(),
+            tun::presentation::IssueBusyState::default(),
             tracker.dismissed
         )
         .is_some(),
@@ -1154,7 +1201,7 @@ fn refresh_started_during_running_cannot_confirm_after_launcher_ok() {
         before.service_exe_sha256 = Some("svc-a".into());
         let ctx = tun::MaintenanceContext {
             before,
-            after_hashes: tun::BinaryHashes {
+            after_hashes: tun::elevation::BinaryHashes {
                 service_exe: Some("svc-b".into()),
                 core_exe: None,
             },
@@ -1283,17 +1330,22 @@ fn actor_not_installed_tun_flow_records_and_clears_recoverable_error() {
         );
         assert!(!snap.tun.enabled && !snap.tun.active);
         assert!(snap.host_switch.is_none());
-        let issue = tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false)
-            .unwrap();
+        let issue = tun::presentation::tun_issue_presentation(
+            &snap,
+            None,
+            tun::presentation::IssueBusyState::default(),
+            false,
+        )
+        .unwrap();
         assert!(issue.open_install_guide && !issue.return_ordinary);
 
         actor.clear_recoverable_error().await.expect("clear error");
         assert!(actor.snapshot().recoverable_error.is_none());
         assert!(
-            tun::tun_issue_presentation(
+            tun::presentation::tun_issue_presentation(
                 &actor.snapshot(),
                 None,
-                tun::IssueBusyState::default(),
+                tun::presentation::IssueBusyState::default(),
                 false
             )
             .is_none()
@@ -1356,8 +1408,13 @@ fn unreachable_service_switch_failure_stays_persistent_until_safe_return_or_dism
             snap.recoverable_error.is_some(),
             "failure must persist in snapshot"
         );
-        let issue = tun::tun_issue_presentation(&snap, None, tun::IssueBusyState::default(), false)
-            .unwrap();
+        let issue = tun::presentation::tun_issue_presentation(
+            &snap,
+            None,
+            tun::presentation::IssueBusyState::default(),
+            false,
+        )
+        .unwrap();
         assert!(issue.has_recoverable && !issue.message.is_empty());
         assert!(!issue.announcement.is_empty());
 
@@ -1503,8 +1560,8 @@ fn real_console_service_switch_ui_restart_reconnect_and_ordinary_return() {
                 .expect("apply memory sysproxy");
             let before = actor1.snapshot();
             assert_eq!(before.system_proxy.ownership, SystemProxyOwnership::Applied);
-            assert!(!tun::sysproxy_blocked_by_tun(&before));
-            assert!(!tun::sysproxy_switch_disabled(&before, false));
+            assert!(!tun::presentation::sysproxy_blocked_by_tun(&before));
+            assert!(!tun::presentation::sysproxy_switch_disabled(&before, false));
 
             actor1
                 .set_tun_enabled(true)
@@ -1522,9 +1579,9 @@ fn real_console_service_switch_ui_restart_reconnect_and_ordinary_return() {
                 on_snap.system_proxy.ownership,
                 SystemProxyOwnership::Unowned
             );
-            assert!(tun::sysproxy_blocked_by_tun(&on_snap));
-            assert!(tun::sysproxy_switch_disabled(&on_snap, false));
-            assert!(tun::tun_status_presentation(&on_snap, false).switch_checked);
+            assert!(tun::presentation::sysproxy_blocked_by_tun(&on_snap));
+            assert!(tun::presentation::sysproxy_switch_disabled(&on_snap, false));
+            assert!(tun::presentation::tun_status_presentation(&on_snap, false).switch_checked);
             let service_pid = on_snap.service.pid.expect("service mihomo pid");
             assert_ne!(service_pid, local_pid);
 
@@ -1570,7 +1627,7 @@ fn real_console_service_switch_ui_restart_reconnect_and_ordinary_return() {
                 Some(service_pid),
                 "reconnects original service core, no duplicate mihomo"
             );
-            assert!(tun::sysproxy_blocked_by_tun(&re_snap));
+            assert!(tun::presentation::sysproxy_blocked_by_tun(&re_snap));
 
             actor2
                 .set_tun_enabled(false)
@@ -1584,8 +1641,13 @@ fn real_console_service_switch_ui_restart_reconnect_and_ordinary_return() {
             assert!(!off_snap.system_proxy.enabled);
             assert!(!off_snap.service.desired_running);
             assert!(
-                tun::tun_issue_presentation(&off_snap, None, tun::IssueBusyState::default(), false)
-                    .is_none()
+                tun::presentation::tun_issue_presentation(
+                    &off_snap,
+                    None,
+                    tun::presentation::IssueBusyState::default(),
+                    false
+                )
+                .is_none()
             );
 
             let report2 = actor2.shutdown().await.expect("shutdown ui2");

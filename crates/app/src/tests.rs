@@ -16,12 +16,15 @@ use gpui_proxy_app_service::{
     ShutdownReport,
 };
 
-use crate::ui::{
-    BusyOp, ExitResolution, NodeSelectionState, SettingsPatchOrigin, accessible_delay_label,
-    apply_visibility_flags, format_bytes, overview_delay_presentation, resolve_exit_report,
-    resolve_notification_message, resolve_settings_save, sanitize_user_message, validate_http_url,
-    validate_port, validate_subscription_url,
+use crate::state::busy::BusyOp;
+use crate::state::exit::{ExitResolution, apply_visibility_flags, resolve_exit_report};
+use crate::state::formatting::{
+    accessible_delay_label, format_bytes, overview_delay_presentation,
+    resolve_notification_message, sanitize_user_message, validate_http_url, validate_port,
+    validate_subscription_url,
 };
+use crate::state::selection::NodeSelectionState;
+use crate::state::{SettingsPatchOrigin, resolve_settings_save};
 
 #[test]
 fn subscription_url_validation_accepts_http_and_https_only() {
@@ -86,7 +89,7 @@ fn tray_toggle_visibility_pauses_and_resumes_polling() {
     apply_visibility_flags(true, &mut paused, false);
     assert!(!paused);
 
-    let main_src = include_str!("main.rs");
+    let main_src = [include_str!("main.rs"), include_str!("bootstrap.rs")].concat();
     let toggle_start = main_src
         .find("UiEvent::ToggleWindow =>")
         .expect("toggle window branch");
@@ -99,7 +102,7 @@ fn tray_toggle_visibility_pauses_and_resumes_polling() {
     assert!(toggle_branch.contains("view.note_window_visibility_changed(true, cx)"));
     assert!(toggle_branch.contains("view.note_window_hidden_to_tray(cx)"));
 
-    let p2_views_src = include_str!("p2_views.rs");
+    let p2_views_src = include_str!("state/exit.rs");
     let hide_body = extract_fn_body(p2_views_src, "fn note_window_hidden_to_tray(");
     assert!(hide_body.contains("self.set_window_visibility(false, true, cx)"));
     let normal_body = extract_fn_body(p2_views_src, "fn note_window_visibility_changed(");
@@ -145,7 +148,7 @@ fn snapshot_notification_sanitizes_before_status_log_and_toast() {
     let clean = "订阅更新完成：导入 12 个节点".to_owned();
     assert_eq!(sanitize_user_message(clean.clone()), clean);
 
-    let ui_src = include_str!("ui.rs");
+    let ui_src = include_str!("state/sync.rs");
     let apply_body = extract_fn_body(ui_src, "pub(crate) fn apply_snapshot(");
     let start = apply_body
         .find("if let Some(note) = &snapshot.last_notification")
@@ -155,8 +158,10 @@ fn snapshot_notification_sanitizes_before_status_log_and_toast() {
         .map(|i| start + i)
         .expect("notification block end");
     let block = &apply_body[start..end];
-    assert!(block.contains("resolve_notification_message(note, self.last_notification_seq)"));
-    assert!(block.contains("self.status = message.clone()"));
+    assert!(
+        block.contains("resolve_notification_message(note, self.lifecycle.last_notification_seq)")
+    );
+    assert!(block.contains("self.shell.status = message.clone()"));
     assert!(block.contains("self.push_log(log_level_tag(level), message.clone())"));
     assert!(block.contains("self.push_toast(level, message, cx)"));
     assert!(!block.contains("note.message.clone()"));
@@ -778,13 +783,19 @@ use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, Regis
 
 use core_manager::preview_share_links;
 
-use crate::p2::{
-    ConnectionNetworkFilter, ConnectionSort, LogLevelFilter, MemoryAutoLaunchBackend,
-    MemoryDeepLinkBackend, MemoryProxyBackend, RuleSort, chart_max_y, filter_log_indices,
-    filter_sort_connections, filter_sort_rules, log_drop_stats_text, log_snapshot_needs_ui_update,
-    normalize_log_level, reconcile_connection_selection, rule_position, series_points,
-    traffic_stats, traffic_window_samples,
+use crate::pages::connections::model::{
+    ConnectionNetworkFilter, ConnectionSort, filter_sort_connections,
+    reconcile_connection_selection,
 };
+use crate::pages::connections::traffic_chart::{
+    chart_max_y, series_points, traffic_stats, traffic_window_samples,
+};
+use crate::pages::logs::model::{
+    LogLevelFilter, filter_log_indices, log_drop_stats_text, log_snapshot_needs_ui_update,
+    normalize_log_level,
+};
+use crate::pages::rules::model::{RuleSort, filter_sort_rules, rule_position};
+use crate::test_support::{MemoryAutoLaunchBackend, MemoryDeepLinkBackend, MemoryProxyBackend};
 
 fn fixture_connection(index: usize) -> ConnectionEntry {
     let host = if index.is_multiple_of(7) {
@@ -903,15 +914,15 @@ fn p2_traffic_window_samples_and_typed_busy_keys() {
     let mut busy = std::collections::BTreeSet::new();
     let profile_a = BusyOp::Profile {
         id: "a".to_owned(),
-        kind: crate::ui::ProfileActionKind::Refresh,
+        kind: crate::state::busy::ProfileActionKind::Refresh,
     };
     let profile_a_delete = BusyOp::Profile {
         id: "a".to_owned(),
-        kind: crate::ui::ProfileActionKind::Delete,
+        kind: crate::state::busy::ProfileActionKind::Delete,
     };
     let profile_b = BusyOp::Profile {
         id: "b".to_owned(),
-        kind: crate::ui::ProfileActionKind::Refresh,
+        kind: crate::state::busy::ProfileActionKind::Refresh,
     };
     assert!(busy.insert(profile_a.clone()));
     assert!(!busy.insert(profile_a));
@@ -1745,7 +1756,8 @@ fn launch_args_and_secondary_actions_match_packaging_contract() {
 
 #[test]
 fn log_snapshot_clone_gate_only_runs_for_visible_active_log_view() {
-    use crate::ui::{LogsViewMode, Page, should_clone_log_snapshot};
+    use crate::state::formatting::should_clone_log_snapshot;
+    use crate::state::{LogsViewMode, Page};
     assert!(should_clone_log_snapshot(
         false,
         true,
@@ -1780,7 +1792,7 @@ fn log_snapshot_clone_gate_only_runs_for_visible_active_log_view() {
 
 #[test]
 fn crashed_core_allows_custom_path_change_and_live_auto_launch_uses_registry_state() {
-    use crate::ui::{core_path_editable, effective_auto_launch_enabled};
+    use crate::state::formatting::{core_path_editable, effective_auto_launch_enabled};
     use gpui_proxy_app_service::AutoLaunchSnapshot;
 
     assert!(core_path_editable(CoreLifecycleState::Stopped));
@@ -1811,23 +1823,33 @@ fn crashed_core_allows_custom_path_change_and_live_auto_launch_uses_registry_sta
         std::process::id()
     ));
     let custom = missing_dir.join("custom-mihomo.exe");
-    let pending = crate::p2::pending_core_resource_status(Some(&custom), None, &missing_dir);
+    let pending = crate::pages::settings::core_resources::pending_core_resource_status(
+        Some(&custom),
+        None,
+        &missing_dir,
+    );
     assert_eq!(pending.resolved_core, custom);
     assert!(!pending.core_exists);
     assert_eq!(pending.geodata.len(), 3);
 
-    let runtime_conn_widths = crate::p2_views::CONN_COL_WIDTHS.to_vec();
+    let runtime_conn_widths = crate::pages::connections::table::CONN_COL_WIDTHS.to_vec();
     let runtime_conn_table_width =
-        crate::p2_views::compute_table_content_width(&runtime_conn_widths, 24.0);
-    assert_eq!(crate::p2_views::CONN_TABLE_WIDTH, runtime_conn_table_width);
+        crate::components::table::compute_table_content_width(&runtime_conn_widths, 24.0);
+    assert_eq!(
+        crate::pages::connections::table::CONN_TABLE_WIDTH,
+        runtime_conn_table_width
+    );
     assert!(
         runtime_conn_table_width > 1080.0,
         "table content width must exceed min window width so horizontal scroll engages"
     );
-    let runtime_rule_widths = crate::p2_views::RULE_COL_WIDTHS.to_vec();
+    let runtime_rule_widths = crate::pages::rules::model::RULE_COL_WIDTHS.to_vec();
     let runtime_rule_table_width =
-        crate::p2_views::compute_table_content_width(&runtime_rule_widths, 32.0);
-    assert_eq!(crate::p2_views::RULE_TABLE_WIDTH, runtime_rule_table_width);
+        crate::components::table::compute_table_content_width(&runtime_rule_widths, 32.0);
+    assert_eq!(
+        crate::pages::rules::model::RULE_TABLE_WIDTH,
+        runtime_rule_table_width
+    );
     assert!(
         runtime_rule_table_width <= 838.0,
         "rules table must fit within min window viewport (1100 - 212 sidebar - 48 padding - 2 border) without horizontal scroll"
