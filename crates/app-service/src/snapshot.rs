@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use core_api::{ConnectionInfo, RuleInfo};
 
@@ -459,6 +460,18 @@ pub struct RulesSnapshot {
     pub last_error: Option<String>,
 }
 
+impl PartialEq<ConnectionsSnapshot> for Arc<ConnectionsSnapshot> {
+    fn eq(&self, other: &ConnectionsSnapshot) -> bool {
+        self.as_ref() == other
+    }
+}
+
+impl PartialEq<RulesSnapshot> for Arc<RulesSnapshot> {
+    fn eq(&self, other: &RulesSnapshot) -> bool {
+        self.as_ref() == other
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VisibilitySnapshot {
     pub connections_page_visible: bool,
@@ -774,14 +787,14 @@ pub struct AppSnapshot {
     pub host_switch: Option<HostSwitchRecord>,
     pub recoverable_error: Option<RecoverableErrorSnapshot>,
     pub core: CoreStatusSnapshot,
-    pub profiles: ProfilesSnapshot,
-    pub proxies: ProxiesSnapshot,
+    pub profiles: Arc<ProfilesSnapshot>,
+    pub proxies: Arc<ProxiesSnapshot>,
     pub settings: SettingsSnapshot,
     pub system_proxy: SystemProxySnapshot,
     pub busy: BusySnapshot,
     pub last_notification: Option<AppNotification>,
-    pub connections: ConnectionsSnapshot,
-    pub rules: RulesSnapshot,
+    pub connections: Arc<ConnectionsSnapshot>,
+    pub rules: Arc<RulesSnapshot>,
     pub visibility: VisibilitySnapshot,
     pub streams: StreamsSnapshot,
     pub auto_update: AutoUpdateSnapshot,
