@@ -327,8 +327,11 @@ impl ProfileStore {
             }
         })?;
         let text = std::str::from_utf8(&bytes).map_err(|_| StoreError::InvalidRevisionYaml)?;
-        let value: serde_norway::Value =
-            serde_norway::from_str(text).map_err(|_| StoreError::InvalidRevisionYaml)?;
+        let value = crate::yaml_bounds::parse_yaml_value_bounded(
+            text,
+            &crate::subscription::ParseLimits::default(),
+        )
+        .map_err(|_| StoreError::InvalidRevisionYaml)?;
         if !value.is_mapping() {
             return Err(StoreError::InvalidRevisionYaml);
         }

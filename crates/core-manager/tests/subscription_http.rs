@@ -1059,3 +1059,177 @@ async fn refresh_by_profile_survives_store_reopen_without_caller_holding_url() {
         SubscriptionError::Store(core_manager::StoreError::RemoteUrlMissing { .. })
     ));
 }
+
+#[tokio::test]
+async fn policy_redirect_and_download_limits_never_trigger_fallback_proxy() {
+    let origin_proxy = start_server(|target| {
+        if target.ends_with("/to-loopback") {
+            MockResponse::new(302, Vec::new()).header("Location", "http://127.0.0.1:9/internal")
+        } else if target.ends_with("/to-localhost") {
+            MockResponse::new(302, Vec::new()).header("Location", "http://localhost:9/internal")
+        } else if target.ends_with("/to-metadata") {
+            MockResponse::new(302, Vec::new())
+                .header("Location", "http://169.254.169.254/latest/meta-data")
+        } else if target.ends_with("/bad-scheme") {
+            MockResponse::new(302, Vec::new()).header("Location", "file:///C:/Windows/win.ini")
+        } else if target.ends_with("/missing-loc") {
+            MockResponse::new(302, Vec::new())
+        } else if target.ends_with("/loop") {
+            MockResponse::new(302, Vec::new()).header("Location", "http://origin.invalid/loop")
+        } else if target.ends_with("/too-big") {
+            MockResponse::new(200, Vec::new()).header("Content-Length", "999999")
+        } else {
+            MockResponse::new(200, SAMPLE_YAML.as_bytes())
+        }
+    })
+    .await;
+
+    let proxy_sink = start_server(|_| MockResponse::new(200, SAMPLE_YAML.as_bytes())).await;
+
+    let opts = DownloadOptions {
+        allow_private_addresses: false,
+        max_redirects: 2,
+        max_body_bytes: 64 * 1024,
+        total_timeout: Duration::from_secs(5),
+        ..DownloadOptions::default()
+    };
+    let direct = SubscriptionDownloader::via_local_proxy(opts.clone(), origin_proxy.port).unwrap();
+    let fallback = SubscriptionDownloader::via_local_proxy(opts, proxy_sink.port).unwrap();
+
+    for path in [
+        "/to-loopback",
+        "/to-localhost",
+        "/to-metadata",
+        "/bad-scheme",
+        "/missing-loc",
+        "/loop",
+        "/too-big",
+    ] {
+        let url = format!("http://origin.invalid{path}");
+        let err = direct
+            .download_with_fallback(&url, Some(&fallback), None)
+            .await
+            .expect_err("expected direct download failure");
+        match path {
+            "/to-loopback" | "/to-localhost" | "/to-metadata" => {
+                assert!(
+                    matches!(err, DownloadError::BlockedAddress),
+                    "{path}: {err:?}"
+                );
+            }
+            "/bad-scheme" | "/missing-loc" => {
+                assert!(
+                    matches!(err, DownloadError::Redirect { .. }),
+                    "{path}: {err:?}"
+                );
+            }
+            "/loop" => {
+                assert!(
+                    matches!(err, DownloadError::TooManyRedirects { limit: 2 }),
+                    "{path}: {err:?}"
+                );
+            }
+            "/too-big" => {
+                assert!(
+                    matches!(err, DownloadError::BodyTooLarge { .. }),
+                    "{path}: {err:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert!(!err.to_string().contains("origin.invalid"));
+        assert!(!err.to_string().contains("127.0.0.1"));
+    }
+
+    let literal_err = direct
+        .download_with_fallback("http://127.0.0.1:9/direct-blocked", Some(&fallback), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(literal_err, DownloadError::BlockedAddress));
+
+    assert!(
+        proxy_sink.records.lock().unwrap().is_empty(),
+        "policy redirect or size/redirect error reached fallback proxy: {:?}",
+        proxy_sink.records.lock().unwrap()
+    );
+    let origin_targets: Vec<String> = origin_proxy
+        .records
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.target.clone())
+        .collect();
+    assert!(
+        origin_targets
+            .iter()
+            .all(|t| t.starts_with("http://origin.invalid/")),
+        "blocked redirect target was still requested via origin proxy: {origin_targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn compressed_declared_length_precheck_rejects_before_body_and_fallback() {
+    let proxy_sink = start_server(|_| MockResponse::new(200, SAMPLE_YAML.as_bytes())).await;
+    let server = start_server(|target| match target {
+        "/deflate" => MockResponse::new(200, b"tiny".to_vec())
+            .header("Content-Encoding", "deflate")
+            .header("Content-Length", "2097153"),
+        "/x-gzip" => MockResponse::new(200, b"tiny".to_vec())
+            .header("Content-Encoding", "x-gzip")
+            .header("Content-Length", "2097153"),
+        "/compress" => MockResponse::new(200, b"tiny".to_vec())
+            .header("Content-Encoding", "compress")
+            .header("Content-Length", "2097153"),
+        _ => MockResponse::new(200, SAMPLE_YAML.as_bytes()),
+    })
+    .await;
+
+    let opts = DownloadOptions {
+        max_body_bytes: 1024 * 1024,
+        ..local_opts()
+    };
+    let direct = SubscriptionDownloader::new(opts.clone()).unwrap();
+    let fallback = SubscriptionDownloader::via_local_proxy(opts, proxy_sink.port).unwrap();
+
+    for path in ["/deflate", "/x-gzip", "/compress"] {
+        let url = format!("{}{path}", server.base_url);
+        let direct_err = direct.download(&url).await.unwrap_err();
+        assert!(
+            matches!(direct_err, DownloadError::BodyTooLarge { limit, .. } if limit == 2 * 1024 * 1024),
+            "{path} direct gave {direct_err:?}"
+        );
+        let err = direct
+            .download_with_fallback(&url, Some(&fallback), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DownloadError::BodyTooLarge { limit, .. } if limit == 2 * 1024 * 1024),
+            "{path} gave {err:?}"
+        );
+    }
+    assert!(proxy_sink.records.lock().unwrap().is_empty());
+}
+
+#[test]
+fn extended_ipv6_ranges_blocked_by_public_helper() {
+    use core_manager::download::is_blocked_ipv6;
+    for s in [
+        "64:ff9b::1",
+        "64:ff9b:1::abcd",
+        "2002:7f00:1::",
+        "2001::1",
+        "fec0::1234",
+        "100::abcd",
+    ] {
+        let ip: std::net::Ipv6Addr = s.parse().unwrap();
+        assert!(is_blocked_ipv6(ip), "expected {s} blocked");
+    }
+    for s in [
+        "2001:4860:4860::8888",
+        "2606:4700:4700::1111",
+        "64:ff9b:2::1",
+    ] {
+        let ip: std::net::Ipv6Addr = s.parse().unwrap();
+        assert!(!is_blocked_ipv6(ip), "expected {s} allowed");
+    }
+}

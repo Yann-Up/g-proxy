@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{ConfigError, ParseError};
 use crate::settings::CoreSettingsSnapshot;
 use crate::subscription::{ParseLimits, check_value_bounds, direct_only_template};
+pub use crate::yaml_bounds::parse_yaml_value_bounded;
 
 pub const MAX_SEMANTIC_CANDIDATE_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_FINAL_YAML_BYTES: usize = 8 * 1024 * 1024;
@@ -40,7 +41,26 @@ pub const APP_OWNED_MERGE_FIELDS: [&str; 19] = [
 ];
 
 fn is_app_owned_merge_key(key: &str) -> bool {
-    APP_OWNED_MERGE_FIELDS.contains(&key) || key.starts_with("external-ui")
+    APP_OWNED_MERGE_FIELDS.contains(&key)
+        || key.starts_with("external-ui")
+        || key == "external-controller-cors"
+}
+
+pub const MANAGED_DANGEROUS_REMOVE_FIELDS: [&str; 7] = [
+    "script",
+    "tunnels",
+    "tuic-server",
+    "geox-url",
+    "geo-update-interval",
+    "external-controller-cors",
+    "external-controller-tls",
+];
+
+pub fn sanitize_dangerous_config_fields(map: &mut Mapping) {
+    for key in MANAGED_DANGEROUS_REMOVE_FIELDS {
+        map.remove(Value::String(key.to_string()));
+    }
+    map.insert(Value::String("geo-auto-update".into()), Value::Bool(false));
 }
 
 const BUILTIN_POLICIES: [&str; 6] = [
@@ -69,17 +89,7 @@ pub fn parse_yaml_mapping(
     layer: &'static str,
     limits: &ParseLimits,
 ) -> Result<Value, ConfigError> {
-    if text.len() > limits.max_input_bytes {
-        return Err(ConfigError::Parse(ParseError::InputTooLarge {
-            limit: limits.max_input_bytes,
-        }));
-    }
-    let value: Value = serde_norway::from_str(text).map_err(|err| ParseError::InvalidYaml {
-        line: err.location().map(|l| l.line()),
-        column: err.location().map(|l| l.column()),
-    })?;
-    check_value_bounds(&value, limits.max_yaml_depth, limits.max_yaml_nodes)
-        .map_err(ConfigError::Parse)?;
+    let value = parse_yaml_value_bounded(text, limits).map_err(ConfigError::Parse)?;
     if !value.is_mapping() {
         return Err(ConfigError::NotMapping { layer });
     }
@@ -461,6 +471,7 @@ fn apply_app_owned_fields(
         Value::Mapping(m) => m,
         _ => return Err(ConfigError::NotMapping { layer: "merged" }),
     };
+    sanitize_dangerous_config_fields(&mut map);
     let insert_str = |map: &mut Mapping, k: &str, v: &str| {
         map.insert(Value::String(k.to_string()), Value::String(v.to_string()));
     };
@@ -521,37 +532,16 @@ fn apply_app_owned_fields(
     Ok(Value::Mapping(map))
 }
 
-/// Host-only layer: injects loopback `external-controller` and local secret after semantic merge.
-pub fn inject_host_runtime(
-    semantic_yaml: &str,
-    controller_port: u16,
-    local_secret: &str,
-) -> Result<Vec<u8>, ConfigError> {
-    if controller_port < 1024 {
-        return Err(ConfigError::InvalidSettings(
-            "controller_port must be >= 1024",
-        ));
+fn host_injection_limits() -> ParseLimits {
+    ParseLimits {
+        max_input_bytes: MAX_FINAL_YAML_BYTES,
+        max_yaml_depth: 64,
+        max_yaml_nodes: 200_000,
+        max_normalized_bytes: MAX_FINAL_YAML_BYTES,
     }
-    let mut value: Value =
-        serde_norway::from_str(semantic_yaml).map_err(|err| ParseError::InvalidYaml {
-            line: err.location().map(|l| l.line()),
-            column: err.location().map(|l| l.column()),
-        })?;
-    check_value_bounds(&value, 64, 200_000).map_err(ConfigError::Parse)?;
-    let map = value.as_mapping_mut().ok_or(ConfigError::NotMapping {
-        layer: "semantic candidate",
-    })?;
-    map.insert(
-        Value::String("external-controller".into()),
-        Value::String(format!("127.0.0.1:{controller_port}")),
-    );
-    map.insert(
-        Value::String("secret".into()),
-        Value::String(local_secret.to_string()),
-    );
-    map.remove(Value::String("external-controller-unix".into()));
-    map.remove(Value::String("external-controller-pipe".into()));
-    map.remove(Value::String("external-controller-tls".into()));
+}
+
+fn write_host_yaml(map: &Mapping) -> Result<Vec<u8>, ConfigError> {
     let text = serde_norway::to_string(&Value::Mapping(map.clone())).map_err(|err| {
         ParseError::InvalidYaml {
             line: err.location().map(|l| l.line()),
@@ -566,6 +556,68 @@ pub fn inject_host_runtime(
         });
     }
     Ok(bytes)
+}
+
+fn apply_controller_injection(map: &mut Mapping, controller_port: u16, local_secret: &str) {
+    map.insert(
+        Value::String("external-controller".into()),
+        Value::String(format!("127.0.0.1:{controller_port}")),
+    );
+    map.insert(
+        Value::String("secret".into()),
+        Value::String(local_secret.to_string()),
+    );
+    map.remove(Value::String("external-controller-unix".into()));
+    map.remove(Value::String("external-controller-pipe".into()));
+    map.remove(Value::String("external-controller-cors".into()));
+    map.remove(Value::String("external-controller-tls".into()));
+}
+
+/// Host-only layer: injects loopback `external-controller` and local secret after semantic merge.
+pub fn inject_host_runtime(
+    semantic_yaml: &str,
+    controller_port: u16,
+    local_secret: &str,
+) -> Result<Vec<u8>, ConfigError> {
+    if controller_port < 1024 {
+        return Err(ConfigError::InvalidSettings(
+            "controller_port must be >= 1024",
+        ));
+    }
+    let limits = host_injection_limits();
+    let mut value = parse_yaml_value_bounded(semantic_yaml, &limits).map_err(ConfigError::Parse)?;
+    let map = value.as_mapping_mut().ok_or(ConfigError::NotMapping {
+        layer: "semantic candidate",
+    })?;
+    apply_controller_injection(map, controller_port, local_secret);
+    write_host_yaml(map)
+}
+
+/// Rehost an already verified final YAML byte blob onto new loopback/mixed ports and secret,
+/// stripping controller TLS/unix/pipe/CORS leftovers. Shared API for service LKG recovery (WP-05).
+pub fn rehost_final_yaml(
+    final_yaml_bytes: &[u8],
+    controller_port: u16,
+    mixed_port: u16,
+    local_secret: &str,
+) -> Result<Vec<u8>, ConfigError> {
+    if controller_port < 1024 || mixed_port < 1024 {
+        return Err(ConfigError::InvalidSettings(
+            "controller_port and mixed_port must be >= 1024",
+        ));
+    }
+    let text = std::str::from_utf8(final_yaml_bytes).map_err(|_| ParseError::InvalidUtf8)?;
+    let limits = host_injection_limits();
+    let mut value = parse_yaml_value_bounded(text, &limits).map_err(ConfigError::Parse)?;
+    let map = value.as_mapping_mut().ok_or(ConfigError::NotMapping {
+        layer: "stored final YAML",
+    })?;
+    apply_controller_injection(map, controller_port, local_secret);
+    map.insert(
+        Value::String("mixed-port".into()),
+        Value::Number(u64::from(mixed_port).into()),
+    );
+    write_host_yaml(map)
 }
 
 #[cfg(test)]
@@ -822,5 +874,103 @@ mod tests {
             hv.get("external-controller").and_then(Value::as_str),
             Some("127.0.0.1:29090")
         );
+    }
+
+    #[test]
+    fn ordinary_candidate_strips_dangerous_fields_and_forces_geo_auto_update_false() {
+        let source_yaml = r#"
+script: ./evil.lua
+tunnels:
+  - name: evil-tunnel
+    type: tcp
+    port: 4444
+tuic-server:
+  listen: 0.0.0.0:1443
+geox-url:
+  geoip: http://169.254.169.254/geoip.metadb
+geo-update-interval: 1
+geo-auto-update: true
+external-controller-cors:
+  allow-origins: ['*']
+external-controller-tls: 0.0.0.0:9443
+proxies:
+  - {name: N1, type: ss, server: example.com, port: 8388}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [N1, DIRECT]}
+rules:
+  - MATCH,Proxy
+tun:
+  stack: system
+"#;
+        let settings = CoreSettingsSnapshot {
+            mixed_port: 17890,
+            controller_port: 29090,
+            allow_lan: false,
+            mode: "rule".to_string(),
+            log_level: "info".to_string(),
+        };
+        let (semantic, _, _) = generate_semantic_candidate(
+            Some(source_yaml),
+            None,
+            &settings,
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let sv: Value = parse_yaml_value_bounded(&semantic, &ParseLimits::default()).unwrap();
+        let map = sv.as_mapping().unwrap();
+        for key in [
+            "script",
+            "tunnels",
+            "tuic-server",
+            "geox-url",
+            "geo-update-interval",
+            "external-controller-cors",
+            "external-controller-tls",
+        ] {
+            assert!(map.get(key).is_none(), "semantic candidate kept {key}");
+        }
+        assert_eq!(
+            sv.get("geo-auto-update").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            sv.get("rules").and_then(Value::as_sequence).map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            sv.get("tun")
+                .and_then(|t| t.get("stack"))
+                .and_then(Value::as_str),
+            Some("system")
+        );
+    }
+
+    #[test]
+    fn shared_rehost_final_yaml_rehosts_ports_and_strips_controller_leftovers() {
+        let stored = b"mixed-port: 1111\nexternal-controller: 127.0.0.1:1\nexternal-controller-tls: 0.0.0.0:9443\nexternal-controller-unix: /tmp/x.sock\nexternal-controller-pipe: '\\\\.\\pipe\\old'\nsecret: old-secret\nrules:\n  - MATCH,DIRECT\n";
+        let out = rehost_final_yaml(stored, 39091, 37891, "fresh-secret").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("old-secret"));
+        assert!(!text.contains("9443"));
+        assert!(!text.contains("pipe"));
+        let value: Value = serde_norway::from_str(&text).unwrap();
+        assert_eq!(value.get("mixed-port").and_then(Value::as_u64), Some(37891));
+        assert_eq!(
+            value.get("external-controller").and_then(Value::as_str),
+            Some("127.0.0.1:39091")
+        );
+        assert_eq!(
+            value.get("secret").and_then(Value::as_str),
+            Some("fresh-secret")
+        );
+        assert_eq!(
+            value
+                .get("rules")
+                .and_then(Value::as_sequence)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert!(rehost_final_yaml(stored, 80, 37891, "s").is_err());
+        assert!(rehost_final_yaml(stored, 39091, 80, "s").is_err());
     }
 }

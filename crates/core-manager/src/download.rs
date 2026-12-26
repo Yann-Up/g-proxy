@@ -196,6 +196,9 @@ impl SubscriptionDownloader {
                         | DownloadError::UnsupportedScheme { .. }
                         | DownloadError::BlockedAddress
                         | DownloadError::InvalidUrl
+                        | DownloadError::Redirect { .. }
+                        | DownloadError::TooManyRedirects { .. }
+                        | DownloadError::BodyTooLarge { .. }
                 ) || cancel.is_some_and(CancellationToken::is_cancelled)
                 {
                     return Err(first_err);
@@ -299,24 +302,32 @@ impl SubscriptionDownloader {
                 });
             }
 
-            let has_content_encoding = response
+            let content_encoding = response
                 .headers()
                 .get(CONTENT_ENCODING)
                 .and_then(|v| v.to_str().ok())
-                .map(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("identity"))
-                .unwrap_or(false);
-            if !has_content_encoding
-                && let Some(len) = response
-                    .headers()
-                    .get(CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                && len > self.options.max_body_bytes
+                .unwrap_or("");
+            let has_content_encoding = !content_encoding.trim().is_empty()
+                && !content_encoding.trim().eq_ignore_ascii_case("identity");
+            if let Some(len) = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
             {
-                return Err(DownloadError::BodyTooLarge {
-                    limit: self.options.max_body_bytes,
-                    actual: len,
-                });
+                if !has_content_encoding && len > self.options.max_body_bytes {
+                    return Err(DownloadError::BodyTooLarge {
+                        limit: self.options.max_body_bytes,
+                        actual: len,
+                    });
+                }
+                let encoded_cap = self.options.max_body_bytes.saturating_mul(2);
+                if has_content_encoding && len > encoded_cap {
+                    return Err(DownloadError::BodyTooLarge {
+                        limit: encoded_cap,
+                        actual: len,
+                    });
+                }
             }
 
             let mut body = Vec::new();
@@ -370,12 +381,7 @@ impl SubscriptionDownloader {
     ) -> Result<Option<(String, Vec<SocketAddr>)>, DownloadError> {
         validate_url_syntax(url, is_initial)?;
         if from_https && url.scheme() == "http" {
-            if is_initial {
-                return Err(DownloadError::BlockedAddress);
-            }
-            return Err(DownloadError::Redirect {
-                reason: "refusing HTTPS to HTTP downgrade redirect".to_string(),
-            });
+            return Err(DownloadError::BlockedAddress);
         }
         if !self.options.allow_private_addresses && blocked_literal_reason(url).is_some() {
             return Err(DownloadError::BlockedAddress);
@@ -384,15 +390,8 @@ impl SubscriptionDownloader {
             return Ok(None);
         };
         let key = normalize_domain(domain);
-        if !self.options.allow_private_addresses
-            && (key == "localhost" || key.ends_with(".localhost") || key.ends_with(".local"))
-        {
-            if is_initial {
-                return Err(DownloadError::BlockedAddress);
-            }
-            return Err(DownloadError::Redirect {
-                reason: "redirect target hostname is not allowed".to_string(),
-            });
+        if !self.options.allow_private_addresses && is_blocked_domain_name(domain) {
+            return Err(DownloadError::BlockedAddress);
         }
         let port = url.port_or_known_default().unwrap_or(80);
         let lookup = tokio::time::timeout(
@@ -418,13 +417,7 @@ impl SubscriptionDownloader {
         let mut socket_addrs = Vec::with_capacity(raw_addrs.len());
         for mut addr in raw_addrs {
             if !self.options.allow_private_addresses && is_blocked_ip(addr.ip()) {
-                if is_initial {
-                    return Err(DownloadError::BlockedAddress);
-                }
-                return Err(DownloadError::Redirect {
-                    reason: "redirect target resolves to a blocked private or loopback address"
-                        .to_string(),
-                });
+                return Err(DownloadError::BlockedAddress);
             }
             addr.set_port(port);
             socket_addrs.push(addr);
@@ -449,7 +442,15 @@ fn blocked_literal_reason(url: &Url) -> Option<&'static str> {
     }
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+pub fn is_blocked_domain_name(domain: &str) -> bool {
+    let key = normalize_domain(domain);
+    key == "localhost"
+        || key.ends_with(".localhost")
+        || key.ends_with(".local")
+        || key == "metadata.google.internal"
+}
+
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => is_blocked_ipv6(v6),
@@ -470,7 +471,7 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
         || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
 }
 
-fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+pub fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
@@ -478,7 +479,19 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         return is_blocked_ipv4(v4);
     }
     let seg = ip.segments();
-    (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80
+    (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x0064
+            && seg[1] == 0xff9b
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0)
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        || seg[0] == 0x2002
+        || (seg[0] == 0x2001 && seg[1] == 0x0000)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
 }
 
 fn validate_url_syntax(url: &Url, initial: bool) -> Result<(), DownloadError> {
@@ -571,7 +584,7 @@ mod tests {
             .validate_target(&pub_http, false, true)
             .await
             .unwrap_err();
-        assert!(matches!(err, DownloadError::Redirect { .. }), "got {err:?}");
+        assert!(matches!(err, DownloadError::BlockedAddress), "got {err:?}");
         let msg = err.to_string();
         assert!(!msg.contains("93.184.216.34"));
     }
@@ -793,6 +806,38 @@ mod tests {
                 !is_blocked_ipv6(ip),
                 "public address must not be blocked: {s}"
             );
+        }
+    }
+
+    #[test]
+    fn nat64_6to4_teredo_sitelocal_and_discard_ipv6_ranges_blocked() {
+        for s in [
+            "64:ff9b::1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::1",
+            "2002:7f00:1::1",
+            "2002:808:808::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001::1",
+            "fec0::1",
+            "febf::1234:5678",
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
+        ] {
+            let ip: Ipv6Addr = s.parse().unwrap();
+            assert!(is_blocked_ipv6(ip), "expected blocked IPv6 for {s}");
+        }
+        for s in [
+            "64:ff9b:2::1",
+            "2003::1",
+            "2001:1::1",
+            "2001:4860:4860::8888",
+            "100:0:0:1::1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: Ipv6Addr = s.parse().unwrap();
+            assert!(!is_blocked_ipv6(ip), "expected public/non-listed {s}");
         }
     }
 
