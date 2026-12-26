@@ -1970,7 +1970,7 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
     let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
 
     // 1. Typed set_mode with failing winner: both calls must return Err, never fake Ok or ActorClosed.
-    env.core.shared.lock().unwrap().restart_delay_ms = 250;
+    env.core.shared.lock().unwrap().restart_delay_ms = 600;
     let blocker = handle.submit(AppCommand::RestartCore).await;
     assert!(wait_until(|| env.core.shared.lock().unwrap().in_flight == 1, 2000).await);
     env.core
@@ -2001,7 +2001,7 @@ async fn typed_set_mode_and_select_node_follow_winner_outcome_without_fake_succe
         "rule"
     );
     assert!(blocker.await.result.is_ok());
-    env.core.shared.lock().unwrap().restart_delay_ms = 200;
+    env.core.shared.lock().unwrap().restart_delay_ms = 600;
 
     // 2. Typed set_mode with succeeding winner: both resolve Ok once winner commits Direct.
     let blocker2 = handle.submit(AppCommand::RestartCore).await;
@@ -3039,14 +3039,24 @@ async fn manual_subscription_download_cancels_promptly_on_force_shutdown_and_red
     let env = make_env(original_proxy_snapshot(), true);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (req_tx, req_rx) = tokio::sync::oneshot::channel::<()>();
     let accept_task = tokio::spawn(async move {
+        let mut req_tx = Some(req_tx);
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
+            let tx_once = req_tx.take();
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
-                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                if n > 0
+                    && let Some(tx) = tx_once
+                {
+                    let _ = tx.send(());
+                }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             });
         }
@@ -3058,23 +3068,24 @@ async fn manual_subscription_download_cancels_promptly_on_force_shutdown_and_red
     let url = format!("http://{addr}/subscribe?{secret_query}");
     let h_sub = handle.clone();
     let sub_task = tokio::spawn(async move { h_sub.add_subscription(&url, None, false).await });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(3), req_rx)
+        .await
+        .expect("server received HTTP request before shutdown")
+        .unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), handle.force_shutdown())
         .await
         .expect("ForceShutdown preempts manual subscription download")
         .unwrap();
 
-    let sub_res = tokio::time::timeout(Duration::from_secs(2), sub_task)
+    let sub_err = tokio::time::timeout(Duration::from_secs(2), sub_task)
         .await
         .expect("download completion delivered")
-        .unwrap();
-    if let Err(err) = sub_res {
-        assert!(!err.message.contains("superSecretQueryValue"));
-        assert!(!err.message.contains("token="));
-    } else {
-        panic!("stalled download must not succeed after force shutdown");
-    }
+        .unwrap()
+        .expect_err("stalled download must not succeed after force shutdown");
+    assert_eq!(sub_err.kind, AppErrorKind::ShuttingDown);
+    assert!(!sub_err.message.contains("superSecretQueryValue"));
+    assert!(!sub_err.message.contains("token="));
     accept_task.abort();
 }
 
@@ -3129,4 +3140,68 @@ async fn typed_settings_commands_return_their_own_snapshot_without_shared_slot_r
     );
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_shutdown_and_mutations_blocked_when_ui_state_unreadable_or_corrupt() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    let state_path = env.paths.root().join("ui-state.json");
+    let bak_path = core_manager::atomic_write::backup_path(&state_path);
+    std::fs::write(&state_path, b"{ corrupt ui state without closing brace").unwrap();
+    std::fs::write(&bak_path, b"also corrupt backup bytes").unwrap();
+
+    let shutdown_res = tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .expect("shutdown attempt finishes promptly without clean exit");
+    match shutdown_res {
+        Err(err) => assert_eq!(
+            err.kind,
+            AppErrorKind::StorageFailed,
+            "propagated storage error"
+        ),
+        Ok(report) => {
+            assert!(
+                !report.clean_exit,
+                "ordinary shutdown must fail closed when ui-state cannot be read: {report:?}"
+            );
+            assert!(
+                !report.errors.is_empty(),
+                "reload/write errors reported: {report:?}"
+            );
+        }
+    }
+    assert_eq!(
+        handle.snapshot().phase,
+        ActorPhase::Ready,
+        "actor must remain alive in Ready after blocked ordinary shutdown"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        b"{ corrupt ui state without closing brace",
+        "corrupt ui-state file must be preserved, not overwritten with stale cache"
+    );
+
+    let add_err = handle
+        .add_subscription("http://127.0.0.1:9/should-not-download", None, false)
+        .await
+        .expect_err("mutations blocked under fail-closed corrupt ui-state");
+    assert!(
+        matches!(
+            add_err.kind,
+            AppErrorKind::StorageFailed | AppErrorKind::HostSwitchInProgress
+        ),
+        "unexpected error kind for blocked mutation: {add_err:?}"
+    );
+
+    std::fs::write(
+        &state_path,
+        serde_json::json!({"version": 1, "last_exit_clean": false})
+            .to_string()
+            .into_bytes(),
+    )
+    .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle.force_shutdown()).await;
 }

@@ -90,33 +90,10 @@ impl ProfileService {
         &self.store
     }
 
-    pub async fn refresh_remote(
-        &self,
-        request: &RemoteFetchRequest<'_>,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
-        tracing::debug!(
-            has_existing_profile = request.profile_id.is_some(),
-            "starting subscription refresh"
-        );
-        let downloaded = self
-            .downloader
-            .download_with_fallback(request.url, self.proxy_downloader.as_ref(), cancel)
-            .await
-            .inspect_err(|err| {
-                tracing::debug!(
-                    error_kind = download_error_kind(err),
-                    "subscription download failed"
-                );
-            })?;
-        self.persist_downloaded(request, downloaded)
-    }
-
-    pub async fn refresh_profile(
+    pub fn remote_request_parts(
         &self,
         profile_id: &str,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+    ) -> Result<(String, String), SubscriptionError> {
         crate::paths::validate_id(profile_id, "profile")?;
         let entry =
             self.store
@@ -129,10 +106,49 @@ impl ProfileService {
                 profile_id: profile_id.to_string(),
             }
         })?;
+        Ok((entry.name, url))
+    }
+
+    pub async fn download_remote(
+        &self,
+        request: &RemoteFetchRequest<'_>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DownloadedSubscription, SubscriptionError> {
+        tracing::debug!(
+            has_existing_profile = request.profile_id.is_some(),
+            "starting subscription download"
+        );
+        self.downloader
+            .download_with_fallback(request.url, self.proxy_downloader.as_ref(), cancel)
+            .await
+            .map_err(|err| {
+                tracing::debug!(
+                    error_kind = download_error_kind(&err),
+                    "subscription download failed"
+                );
+                SubscriptionError::Download(err)
+            })
+    }
+
+    pub async fn refresh_remote(
+        &self,
+        request: &RemoteFetchRequest<'_>,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        let downloaded = self.download_remote(request, cancel).await?;
+        self.persist_downloaded(request, downloaded)
+    }
+
+    pub async fn refresh_profile(
+        &self,
+        profile_id: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        let (name_hint, url) = self.remote_request_parts(profile_id)?;
         tracing::debug!(profile_id = %profile_id, "refreshing stored remote profile");
         let request = RemoteFetchRequest {
             profile_id: Some(profile_id),
-            name_hint: &entry.name,
+            name_hint: &name_hint,
             url: &url,
         };
         self.refresh_remote(&request, cancel).await
@@ -180,7 +196,7 @@ impl ProfileService {
             .commit_active_revision(profile_id, source_revision, make_active_profile)
     }
 
-    fn persist_downloaded(
+    pub fn persist_downloaded(
         &self,
         request: &RemoteFetchRequest<'_>,
         downloaded: DownloadedSubscription,
@@ -196,18 +212,24 @@ impl ProfileService {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let kind = ProfileKind::Remote;
 
-        if request.profile_id.is_some() && self.store.find_profile(&profile_id)?.is_none() {
-            return Err(StoreError::ProfileNotFound { profile_id }.into());
-        }
-
-        let stored = self.store.save_source_revision(
-            &profile_id,
-            request.name_hint,
-            kind,
-            Some(request.url),
-            &normalized,
-            &metadata,
-        )?;
+        let stored = match request.profile_id {
+            Some(_) => self.store.save_source_revision_if_present(
+                &profile_id,
+                request.name_hint,
+                kind,
+                Some(request.url),
+                &normalized,
+                &metadata,
+            )?,
+            None => self.store.save_source_revision(
+                &profile_id,
+                request.name_hint,
+                kind,
+                Some(request.url),
+                &normalized,
+                &metadata,
+            )?,
+        };
         let active_revision = self
             .store
             .find_profile(&profile_id)?

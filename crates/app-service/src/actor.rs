@@ -10,7 +10,7 @@ use core_api::{
     ApiError, ApiErrorKind, CancellationToken, LogLevel, ProxiesResponse, ServiceTransport,
     ServiceTransportOptions, StreamOptions,
 };
-use core_manager::download::{DownloadOptions, SubscriptionDownloader};
+use core_manager::download::{DownloadOptions, DownloadedSubscription, SubscriptionDownloader};
 use core_manager::merge::extract_group_names;
 use core_manager::profile::{ProfileKind, ProfileStore};
 use core_manager::service::{ProfileFetchOutcome, ProfileService, RemoteFetchRequest};
@@ -1508,11 +1508,14 @@ impl ActorState {
             ])
             .await?;
 
-        let settings_revision = runtime_store
-            .load_state()
-            .ok()
-            .and_then(|s| s.committed_metadata.map(|m| m.settings_revision))
-            .unwrap_or(0);
+        let runtime_store_for_load = runtime_store.clone();
+        let settings_revision =
+            tokio::task::spawn_blocking(move || runtime_store_for_load.load_state().ok())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.committed_metadata.map(|m| m.settings_revision))
+                .unwrap_or(0);
 
         let sysproxy_ops = Arc::new(std::sync::Mutex::new(SysproxyOps {
             mgr: sysproxy_mgr,
@@ -1671,7 +1674,7 @@ impl ActorState {
         if self.host_switch.is_none()
             && !self.host_ownership_unconfirmed
             && self.active_host == HostKind::Local
-            && let Err(err) = self.ensure_core_backend()
+            && let Err(err) = self.ensure_core_backend().await
         {
             self.snapshot.core.last_error = Some(err.message.clone());
             self.core_init_error = Some(err);
@@ -1690,7 +1693,7 @@ impl ActorState {
         Ok(())
     }
 
-    fn ensure_core_backend(&mut self) -> Result<Arc<dyn CoreBackend>, AppError> {
+    async fn ensure_core_backend(&mut self) -> Result<Arc<dyn CoreBackend>, AppError> {
         if self.active_host == HostKind::Service {
             if self.core.is_none() {
                 let st = self.service_status_cache.clone().unwrap_or_default();
@@ -1711,10 +1714,7 @@ impl ActorState {
         if let Some(existing) = self.core.clone() {
             return Ok(existing);
         }
-        let settings = self
-            .settings_store
-            .load()
-            .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
+        let settings = self.load_settings_from_disk().await?;
         let secret = settings.controller_secret.clone();
         let mut sup_options = match &self.options.supervisor_options {
             Some(template) => {
@@ -1732,12 +1732,24 @@ impl ActorState {
         };
         self.apply_local_metadata_policy(&mut sup_options);
 
-        let built: Result<Box<dyn CoreBackend>, AppError> = match &self.options.core_factory {
-            Some(factory) => factory(&self.paths, settings.clone(), &sup_options),
-            None => SupervisorCoreBackend::new(&self.paths, sup_options)
-                .map(|b| Box::new(b) as Box<dyn CoreBackend>)
-                .map_err(|e| AppError::from_supervisor(&e, &secret)),
-        };
+        let paths_for_task = self.paths.clone();
+        let factory = self.options.core_factory.clone();
+        let secret_for_task = secret.clone();
+        let settings_for_task = settings.clone();
+        let built: Result<Box<dyn CoreBackend>, AppError> =
+            tokio::task::spawn_blocking(move || match factory {
+                Some(factory) => factory(&paths_for_task, settings_for_task, &sup_options),
+                None => SupervisorCoreBackend::new(&paths_for_task, sup_options)
+                    .map(|b| Box::new(b) as Box<dyn CoreBackend>)
+                    .map_err(|e| AppError::from_supervisor(&e, &secret_for_task)),
+            })
+            .await
+            .map_err(|err| {
+                AppError::new(
+                    AppErrorKind::CoreLifecycle,
+                    format!("core backend construction task failed: {err}"),
+                )
+            })?;
         match built {
             Ok(backend) => {
                 self.core_events_rx = Some(backend.events());
@@ -1748,10 +1760,15 @@ impl ActorState {
                 self.settings = settings;
                 let status = shared.status();
                 self.snapshot.core = CoreStatusSnapshot::from_core_status(&status, &secret);
-                self.settings_revision = self
-                    .runtime_store
-                    .load_state()
-                    .ok()
+                let runtime_store = self.runtime_store.clone();
+                let loaded_state = run_blocking_io(move || {
+                    runtime_store
+                        .load_state()
+                        .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))
+                })
+                .await
+                .ok();
+                self.settings_revision = loaded_state
                     .and_then(|s| s.committed_metadata.map(|m| m.settings_revision))
                     .unwrap_or(self.settings_revision)
                     .max(self.settings_revision);
@@ -1763,6 +1780,24 @@ impl ActorState {
                 Err(err)
             }
         }
+    }
+
+    pub(super) async fn reconcile_profile_metadata(
+        &mut self,
+        profile_id: Option<&str>,
+        source_revision: Option<&str>,
+    ) -> Result<(), AppError> {
+        let store = self.profile_store.clone();
+        let secret = self.settings.controller_secret.clone();
+        let pid = profile_id.map(str::to_string);
+        let rev = source_revision.map(str::to_string);
+        run_blocking_io(move || {
+            store
+                .reconcile_active_profile(pid.as_deref(), rev.as_deref())
+                .map(|_| ())
+                .map_err(|e| AppError::from_store(&e, &secret))
+        })
+        .await
     }
 
     fn publish(&mut self) {
@@ -2651,10 +2686,10 @@ impl ActorState {
             self.save_settings_to_disk(self.settings.clone()).await?;
         }
 
-        if let Err(err) = self.ensure_core_backend() {
+        if let Err(err) = self.ensure_core_backend().await {
             tracing::warn!(error = %err, "core backend initialization during startup recovery failed");
         }
-        let reconcile_res = self.reconcile_metadata_for_current_host();
+        let reconcile_res = self.reconcile_metadata_for_current_host().await;
         if let Err(err) = reconcile_res {
             self.push_notification(
                 NotificationLevel::Error,
@@ -2666,12 +2701,14 @@ impl ActorState {
             );
         }
 
-        let state = self.runtime_store.load_state().map_err(|e| {
-            AppError::from_supervisor(
-                &SupervisorError::Runtime(e),
-                &self.settings.controller_secret,
-            )
-        })?;
+        let runtime_store_for_state = self.runtime_store.clone();
+        let secret_for_state = self.settings.controller_secret.clone();
+        let state = run_blocking_io(move || {
+            runtime_store_for_state.load_state().map_err(|e| {
+                AppError::from_supervisor(&SupervisorError::Runtime(e), &secret_for_state)
+            })
+        })
+        .await?;
         let mut core_recovery = if state.pending.is_some() {
             if let Some(core_arc) = self.core.clone() {
                 let events_rx = self.core_events_rx.clone();
@@ -2681,7 +2718,7 @@ impl ActorState {
                 }
                 match res {
                     Ok(st) => {
-                        if let Err(err) = self.reconcile_metadata_for_current_host() {
+                        if let Err(err) = self.reconcile_metadata_for_current_host().await {
                             tracing::warn!(error = %err, "metadata reconcile after core recovery failed");
                         }
                         self.reload_settings_best_effort().await;
@@ -2768,9 +2805,14 @@ impl ActorState {
     }
 
     async fn run_shutdown_cleanup(&mut self, finalize_core: bool) -> ShutdownReport {
-        let _ = self.ui_state.reload().await;
+        let reload_err = self.ui_state.reload().await.err();
         if self.host_switch.is_some() || self.persisted_host_switch_present() {
-            return self.run_unresolved_switch_shutdown_cleanup().await;
+            let mut report = self.run_unresolved_switch_shutdown_cleanup().await;
+            if let Some(err) = reload_err {
+                report.clean_exit = false;
+                report.errors.push(err);
+            }
+            return report;
         }
         if self.active_host == HostKind::Service {
             return self.run_service_shutdown_cleanup(finalize_core).await;
@@ -2885,19 +2927,20 @@ impl ActorState {
         }
     }
 
-    fn reconcile_metadata_for_current_host(&self) -> Result<bool, AppError> {
+    async fn reconcile_metadata_for_current_host(&mut self) -> Result<bool, AppError> {
         let host = if self.active_host == HostKind::Local {
             CommittedMetadataHost::Local
         } else {
             CommittedMetadataHost::Service
         };
-        reconcile_committed_metadata_for_host(&self.paths, host).map_err(|e| {
-            AppError::with_secrets(
-                AppErrorKind::StorageFailed,
-                e.to_string(),
-                &[&self.settings.controller_secret],
-            )
+        let paths = self.paths.clone();
+        let secret = self.settings.controller_secret.clone();
+        run_blocking_io(move || {
+            reconcile_committed_metadata_for_host(&paths, host).map_err(|e| {
+                AppError::with_secrets(AppErrorKind::StorageFailed, e.to_string(), &[&secret])
+            })
         })
+        .await
     }
 
     fn clear_terminated_local_core(&mut self, terminated: &Arc<dyn CoreBackend>) {
@@ -3297,7 +3340,7 @@ impl ActorState {
         op_seq: u64,
     ) -> Result<CoreStatusSnapshot, AppError> {
         self.ensure_local_start_allowed().await?;
-        self.ensure_core_backend()?;
+        self.ensure_core_backend().await?;
         if self
             .core
             .as_ref()
@@ -3385,7 +3428,7 @@ impl ActorState {
                 .map(CommandOutcome::CoreStatus),
             AppCommand::StopCore => self.stop_core_inner().await.map(CommandOutcome::CoreStatus),
             AppCommand::RestartCore => {
-                let core_ref = self.ensure_core_backend()?;
+                let core_ref = self.ensure_core_backend().await?;
                 let events_rx = self.core_events_rx.clone();
                 let (res, events) = run_with_core_events(events_rx, core_ref.restart()).await;
                 for ev in events {
@@ -3406,7 +3449,7 @@ impl ActorState {
                 }
             }
             AppCommand::RecoverCore => {
-                let core_ref = self.ensure_core_backend()?;
+                let core_ref = self.ensure_core_backend().await?;
                 let events_rx = self.core_events_rx.clone();
                 let (res, events) = run_with_core_events(events_rx, core_ref.recover()).await;
                 for ev in events {
@@ -3414,7 +3457,7 @@ impl ActorState {
                 }
                 match res {
                     Ok(_) => {
-                        if let Err(err) = self.reconcile_metadata_for_current_host() {
+                        if let Err(err) = self.reconcile_metadata_for_current_host().await {
                             tracing::warn!(error = %err, "metadata reconcile after core recover failed");
                         }
                         self.finish_lifecycle_success().await;
@@ -3498,6 +3541,17 @@ impl ActorState {
                 "stream start runs in background",
             )),
             AppCommand::StopStream { kind } => {
+                let stopped_kind = *kind;
+                if self.cancel_matching_stream_tasks(
+                    move |k, _| k == stopped_kind,
+                    move |cmd| matches!(cmd, AppCommand::StartStream { kind, .. } if *kind == stopped_kind),
+                    AppError::new(
+                        AppErrorKind::StreamFailed,
+                        "stream start cancelled by stop_stream",
+                    ),
+                ) {
+                    self.promote_bg_pending().await;
+                }
                 self.streams_rt.set_enabled_off(*kind);
                 *self.snapshot.streams.get_mut(*kind) = self.streams_rt.summary(*kind);
                 Ok(CommandOutcome::StreamStateChanged {
@@ -3670,7 +3724,7 @@ impl ActorState {
                 "service core ownership is unconfirmed; refusing local candidate apply/start",
             ));
         }
-        let core_ref = self.ensure_core_backend()?;
+        let core_ref = self.ensure_core_backend().await?;
         let events_rx = self.core_events_rx.clone();
         let (in_profile_id, in_source_rev, in_settings) = (
             input.profile_id.clone(),
@@ -3719,7 +3773,6 @@ impl ActorState {
         input_settings: &CoreSettingsSnapshot,
         status: &CoreStatus,
     ) -> Result<(), AppError> {
-        let secret = self.settings.controller_secret.clone();
         let mut settings = self.load_settings_from_disk().await?;
         let mut applied = input_settings.clone();
         if let Some(p) = status.mixed_port {
@@ -3730,15 +3783,19 @@ impl ActorState {
         }
         settings.apply_core_settings_snapshot(&applied);
         self.save_settings_to_disk(settings.clone()).await?;
-        self.profile_store
-            .reconcile_active_profile(profile_id, source_revision)
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        self.reconcile_profile_metadata(profile_id, source_revision)
+            .await?;
 
         self.settings = settings;
-        self.settings_revision = self
-            .runtime_store
-            .load_state()
-            .ok()
+        let runtime_store_for_rev = self.runtime_store.clone();
+        let runtime_state = run_blocking_io(move || {
+            runtime_store_for_rev
+                .load_state()
+                .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))
+        })
+        .await
+        .ok();
+        self.settings_revision = runtime_state
             .and_then(|s| s.committed_metadata.map(|m| m.settings_revision))
             .unwrap_or(self.settings_revision)
             .max(self.settings_revision);
@@ -3755,7 +3812,7 @@ impl ActorState {
     }
 
     async fn stop_core_inner(&mut self) -> Result<CoreStatusSnapshot, AppError> {
-        let core_ref = self.ensure_core_backend()?;
+        let core_ref = self.ensure_core_backend().await?;
         let events_rx = self.core_events_rx.clone();
         let (res, events) = { run_with_core_events(events_rx, core_ref.stop()).await };
         for ev in events {
@@ -3910,10 +3967,7 @@ impl ActorState {
         op_seq: u64,
     ) -> Result<bool, AppError> {
         let secret = self.settings.controller_secret.clone();
-        let profiles = self
-            .profile_store
-            .load_profiles()
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        let profiles = self.load_profiles_file().await?;
         let exists = profiles.profiles.iter().any(|p| p.id == profile_id);
         if !exists {
             return Err(AppError::from_store(
@@ -3938,35 +3992,52 @@ impl ActorState {
                 .await?;
             self.apply_candidate(input).await?;
         } else if was_active {
-            self.profile_store
-                .reconcile_active_profile(None, None)
-                .map_err(|e| AppError::from_store(&e, &secret))?;
+            self.reconcile_profile_metadata(None, None).await?;
             self.snapshot.proxies = Arc::new(ProxiesSnapshot::default());
         }
-        if was_active {
-            // Clear committed profile references before removing profile files so a later
-            // reconcile_committed_metadata on actor restart never tries to restore deleted files.
-            self.runtime_store
-                .update_state(|state| {
-                    if let Some(committed) = state.committed_metadata.as_mut() {
-                        committed.profile_id = None;
-                        committed.source_revision = None;
-                    }
-                    Ok(())
-                })
-                .map_err(|e| {
-                    AppError::with_secrets(AppErrorKind::StorageFailed, e.to_string(), &[&secret])
-                })?;
-        }
 
-        self.profile_store
-            .delete_profile(profile_id)
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        let store = self.profile_store.clone();
+        let runtime_store = self.runtime_store.clone();
+        let paths = self.paths.clone();
+        let pid_for_task = profile_id.to_string();
+        let secret_for_task = secret.clone();
+        let dir_clean_warning = run_blocking_io(move || {
+            if was_active {
+                // Clear committed profile references before removing profile files so a later
+                // reconcile_committed_metadata on actor restart never tries to restore deleted files.
+                runtime_store
+                    .update_state(|state| {
+                        if let Some(committed) = state.committed_metadata.as_mut() {
+                            committed.profile_id = None;
+                            committed.source_revision = None;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| {
+                        AppError::with_secrets(
+                            AppErrorKind::StorageFailed,
+                            e.to_string(),
+                            &[&secret_for_task],
+                        )
+                    })?;
+            }
 
-        if let Ok(dir) = self.paths.profile_dir(profile_id)
-            && dir.exists()
-            && let Err(err) = std::fs::remove_dir_all(&dir)
-        {
+            store
+                .delete_profile(&pid_for_task)
+                .map_err(|e| AppError::from_store(&e, &secret_for_task))?;
+
+            let warning = match paths.profile_dir(&pid_for_task) {
+                Ok(dir) if dir.exists() => match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => None,
+                    Err(err) => Some(format!("{err}")),
+                },
+                _ => None,
+            };
+            Ok(warning)
+        })
+        .await?;
+
+        if let Some(err) = dir_clean_warning {
             self.push_notification(
                 NotificationLevel::Warning,
                 format!("订阅元数据已删除，但清理本地目录失败：{err}"),
@@ -4004,6 +4075,14 @@ impl ActorState {
                     &self.settings.controller_secret,
                 )
             })?;
+        let paths_for_latest = self.paths.clone();
+        let pid_for_latest = profile_id.to_string();
+        let latest_fallback = tokio::task::spawn_blocking(move || {
+            latest_revision_on_disk(&paths_for_latest, &pid_for_latest)
+        })
+        .await
+        .ok()
+        .flatten();
         let (source_revision, imported_count, skipped, skipped_count) = match &fetch {
             Some(f) => (
                 f.source_revision.clone(),
@@ -4018,9 +4097,10 @@ impl ActorState {
                 f.skipped_count(),
             ),
             None => (
-                entry.active_revision.clone().unwrap_or_else(|| {
-                    latest_revision_on_disk(&self.paths, profile_id).unwrap_or_default()
-                }),
+                entry
+                    .active_revision
+                    .clone()
+                    .unwrap_or_else(|| latest_fallback.unwrap_or_default()),
                 0,
                 Vec::new(),
                 0,
@@ -4055,7 +4135,7 @@ impl ActorState {
                 ),
             ));
         }
-        let core_ref = self.ensure_core_backend()?;
+        let core_ref = self.ensure_core_backend().await?;
         if !matches!(core_ref.status().state, CoreState::Running { .. }) {
             return Err(AppError::new(
                 AppErrorKind::CoreNotRunning,
@@ -4294,11 +4374,17 @@ impl ActorState {
             .find(|p| p.id == active_id)
             .and_then(|p| p.active_revision.clone());
         let merge_path = self.paths.merge_yaml(&active_id).ok();
-        let merge_stamp = merge_path.as_ref().and_then(|p| {
-            std::fs::metadata(p)
-                .ok()
-                .map(|m| (m.len(), m.modified().ok()))
-        });
+        let stamp_path = merge_path.clone();
+        let merge_stamp = tokio::task::spawn_blocking(move || {
+            stamp_path.as_ref().and_then(|p| {
+                std::fs::metadata(p)
+                    .ok()
+                    .map(|m| (m.len(), m.modified().ok()))
+            })
+        })
+        .await
+        .ok()
+        .flatten();
         let core_snap = self.settings.core_settings_snapshot();
         if let Some(cached) = self.preferred_group_order_cache.as_ref()
             && cached.active_id == active_id
@@ -4823,7 +4909,7 @@ impl ActorState {
         &mut self,
         op_seq: u64,
     ) -> Result<ConnectionsSnapshot, AppError> {
-        let core = self.ensure_core_backend()?;
+        let core = self.ensure_core_backend().await?;
         let (gen_before, running_before) = {
             let status = core.status();
             (
@@ -4864,7 +4950,7 @@ impl ActorState {
     }
 
     async fn fetch_rules_inner(&mut self, op_seq: u64) -> Result<RulesSnapshot, AppError> {
-        let core = self.ensure_core_backend()?;
+        let core = self.ensure_core_backend().await?;
         let (gen_before, running_before) = {
             let status = core.status();
             (
@@ -4930,7 +5016,7 @@ impl ActorState {
                 AppError::from_api(AppErrorKind::ConnectionCloseFailed, &e, &secret)
             })?;
         }
-        let core = self.ensure_core_backend()?;
+        let core = self.ensure_core_backend().await?;
         let (gen_before, running_before) = {
             let status = core.status();
             (
@@ -5019,6 +5105,17 @@ impl ActorState {
             }
         });
         let current_gen_str = running.as_ref().map(|(_, s)| s.as_str());
+        let gen_for_cancel = current_gen_str.map(str::to_string);
+        if self.cancel_matching_stream_tasks(
+            move |_, open_gen| Some(open_gen) != gen_for_cancel.as_deref(),
+            |_| false,
+            AppError::new(
+                AppErrorKind::StreamFailed,
+                "stream open cancelled because core generation changed",
+            ),
+        ) {
+            self.promote_bg_pending().await;
+        }
         if self
             .snapshot
             .connections
@@ -5377,7 +5474,11 @@ impl ActorState {
                     ));
                 }
                 let abs = make_absolute(&raw);
-                if !abs.is_file() {
+                let abs_for_check = abs.clone();
+                let is_file = tokio::task::spawn_blocking(move || abs_for_check.is_file())
+                    .await
+                    .unwrap_or(false);
+                if !is_file {
                     return Err(AppError::with_secrets(
                         AppErrorKind::CoreNotFound,
                         format!("custom core executable does not exist: {}", abs.display()),
@@ -5431,7 +5532,7 @@ impl ActorState {
         if self.active_host == HostKind::Local {
             self.core = None;
             self.core_events_rx = None;
-            self.ensure_core_backend()?;
+            self.ensure_core_backend().await?;
         }
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
@@ -5446,9 +5547,15 @@ impl ActorState {
         auto_update: bool,
     ) -> Result<ProfileSummary, AppError> {
         let secret = self.settings.controller_secret.clone();
-        self.profile_store
-            .set_auto_update(profile_id, auto_update)
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        let store = self.profile_store.clone();
+        let pid_owned = profile_id.to_string();
+        let secret_for_save = secret.clone();
+        run_blocking_io(move || {
+            store
+                .set_auto_update(&pid_owned, auto_update)
+                .map_err(|e| AppError::from_store(&e, &secret_for_save))
+        })
+        .await?;
         if !auto_update {
             self.auto_refresh_backoff.remove(profile_id);
         }
@@ -5484,9 +5591,15 @@ impl ActorState {
                 "interval_hours must be between 1 and 8760",
             ));
         }
-        self.profile_store
-            .set_user_interval(profile_id, interval_hours)
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        let store = self.profile_store.clone();
+        let pid_owned = profile_id.to_string();
+        let secret_for_save = secret.clone();
+        run_blocking_io(move || {
+            store
+                .set_user_interval(&pid_owned, interval_hours)
+                .map_err(|e| AppError::from_store(&e, &secret_for_save))
+        })
+        .await?;
         self.auto_refresh_backoff.remove(profile_id);
         self.refresh_profiles_snapshot().await?;
         self.publish();
@@ -5534,6 +5647,10 @@ impl ActorState {
             self.finish_background_now(env, Err(AppError::shutting_down()));
             return;
         }
+        if let Err(err) = self.guard_command_host_mutex(&env.command).await {
+            self.finish_background_now(env, Err(err));
+            return;
+        }
         let slot_idx = bg_slot_index(&env.command);
         if self.bg_slots[slot_idx].is_some() {
             let cap = self.options.command_capacity.max(1);
@@ -5576,6 +5693,12 @@ impl ActorState {
             return;
         }
 
+        if let Err(err) = self.guard_command_host_mutex(&env.command).await {
+            self.finish_background_now(env, Err(err));
+            return;
+        }
+        let mut stream_info: Option<(StreamKind, String)> = None;
+
         let done_tx = self.bg_done_tx.clone();
         self.next_bg_task_id = self.next_bg_task_id.saturating_add(1);
         let task_id = self.next_bg_task_id;
@@ -5597,14 +5720,16 @@ impl ActorState {
                     let secret = self.settings.controller_secret.clone();
                     let url_err = url_owned.clone();
                     let task_c = task_cancel.clone();
+                    let url_for_done = url_owned.clone();
+                    let name_for_done = name_hint.clone();
                     let join = tokio::spawn(async move {
-                        let fetch = {
+                        let downloaded = {
                             let req = RemoteFetchRequest {
                                 profile_id: None,
                                 name_hint: &name_hint,
                                 url: &url_owned,
                             };
-                            let fut = service.refresh_remote(&req, Some(&task_c));
+                            let fut = service.download_remote(&req, Some(&task_c));
                             tokio::pin!(fut);
                             tokio::select! {
                                 biased;
@@ -5615,8 +5740,10 @@ impl ActorState {
                         let _ = done_tx
                             .send(BgTaskDone {
                                 task_id,
-                                outcome: BgOutcome::AddFetched {
-                                    fetch,
+                                outcome: BgOutcome::AddDownloaded {
+                                    downloaded,
+                                    url: url_for_done,
+                                    name_hint: name_for_done,
                                     activate: activate_flag,
                                 },
                             })
@@ -5648,14 +5775,16 @@ impl ActorState {
                             let secret = self.settings.controller_secret.clone();
                             let url_err = url_owned2.clone();
                             let task_c = task_cancel.clone();
+                            let url_for_done = url_owned2.clone();
+                            let name_for_done = name_hint.clone();
                             let join = tokio::spawn(async move {
-                                let fetch = {
+                                let downloaded = {
                                     let req = RemoteFetchRequest {
                                         profile_id: None,
                                         name_hint: &name_hint,
                                         url: &url_owned2,
                                     };
-                                    let fut = service.refresh_remote(&req, Some(&task_c));
+                                    let fut = service.download_remote(&req, Some(&task_c));
                                     tokio::pin!(fut);
                                     tokio::select! {
                                         biased;
@@ -5666,8 +5795,10 @@ impl ActorState {
                                 let _ = done_tx
                                     .send(BgTaskDone {
                                         task_id,
-                                        outcome: BgOutcome::AddFetched {
-                                            fetch,
+                                        outcome: BgOutcome::AddDownloaded {
+                                            downloaded,
+                                            url: url_for_done,
+                                            name_hint: name_for_done,
                                             activate: activate_flag2,
                                         },
                                     })
@@ -5686,12 +5817,19 @@ impl ActorState {
             }
             AppCommand::RefreshSubscription { profile_id } => {
                 match self.prepare_manual_refresh(profile_id).await {
-                    Ok((service, pid_owned)) => {
+                    Ok((service, pid_owned, name_hint, url_owned)) => {
                         let secret = self.settings.controller_secret.clone();
                         let task_c = task_cancel.clone();
+                        let name_for_done = name_hint.clone();
+                        let url_for_done = url_owned.clone();
                         let join = tokio::spawn(async move {
-                            let fetch = {
-                                let fut = service.refresh_profile(&pid_owned, Some(&task_c));
+                            let downloaded = {
+                                let req = RemoteFetchRequest {
+                                    profile_id: Some(&pid_owned),
+                                    name_hint: &name_hint,
+                                    url: &url_owned,
+                                };
+                                let fut = service.download_remote(&req, Some(&task_c));
                                 tokio::pin!(fut);
                                 tokio::select! {
                                     biased;
@@ -5702,9 +5840,11 @@ impl ActorState {
                             let _ = done_tx
                                 .send(BgTaskDone {
                                     task_id,
-                                    outcome: BgOutcome::RefreshFetched {
+                                    outcome: BgOutcome::RefreshDownloaded {
                                         profile_id: pid_owned,
-                                        fetch,
+                                        name_hint: name_for_done,
+                                        url: url_for_done,
+                                        downloaded,
                                     },
                                 })
                                 .await;
@@ -5798,7 +5938,7 @@ impl ActorState {
             }
             AppCommand::StartStream { kind, log_level } => {
                 let kind = *kind;
-                match self.ensure_core_backend() {
+                match self.ensure_core_backend().await {
                     Ok(core) if matches!(core.status().state, CoreState::Running { .. }) => {
                         match core.realtime_source().and_then(|transport| {
                             self.streams_rt.begin_manual_open(
@@ -5809,6 +5949,7 @@ impl ActorState {
                             )
                         }) {
                             Ok(request) => {
+                                stream_info = Some((kind, request.gen_str.clone()));
                                 let request = Arc::new(request);
                                 *self.snapshot.streams.get_mut(kind) =
                                     self.streams_rt.summary(kind);
@@ -5868,6 +6009,7 @@ impl ActorState {
                     env,
                     cancel,
                     join,
+                    stream_info,
                 });
             }
         }
@@ -5902,10 +6044,38 @@ impl ActorState {
         Ok((service, trimmed.to_string(), name_hint, activate))
     }
 
+    async fn persist_download_off_actor(
+        &mut self,
+        profile_id: Option<String>,
+        name_hint: String,
+        url: String,
+        downloaded: DownloadedSubscription,
+    ) -> Result<ProfileFetchOutcome, AppError> {
+        let service = self.profile_service()?;
+        let secret = self.settings.controller_secret.clone();
+        tokio::task::spawn_blocking(move || {
+            let req = RemoteFetchRequest {
+                profile_id: profile_id.as_deref(),
+                name_hint: &name_hint,
+                url: &url,
+            };
+            service
+                .persist_downloaded(&req, downloaded)
+                .map_err(|e| AppError::from_subscription(&e, &[&secret, &url]))
+        })
+        .await
+        .map_err(|err| {
+            AppError::new(
+                AppErrorKind::StorageFailed,
+                format!("persist downloaded subscription task failed: {err}"),
+            )
+        })?
+    }
+
     async fn prepare_manual_refresh(
         &mut self,
         profile_id: &str,
-    ) -> Result<(ProfileService, String), AppError> {
+    ) -> Result<(ProfileService, String, String, String), AppError> {
         if self.host_switch.is_some()
             || self.persisted_host_switch_present()
             || self.host_ownership_unconfirmed
@@ -5916,30 +6086,24 @@ impl ActorState {
             ));
         }
         let secret = self.settings.controller_secret.clone();
-        let store = self.profile_store.clone();
-        let pid = profile_id.to_string();
-        let pid_check = pid.clone();
-        tokio::task::spawn_blocking(move || store.find_profile(&pid_check))
-            .await
-            .map_err(|err| {
-                AppError::new(
-                    AppErrorKind::StorageFailed,
-                    format!("profile lookup task failed: {err}"),
-                )
-            })?
-            .map_err(|e| AppError::from_store(&e, &secret))?
-            .ok_or_else(|| {
-                AppError::from_store(
-                    &StoreError::ProfileNotFound {
-                        profile_id: pid.clone(),
-                    },
-                    &secret,
-                )
-            })?;
         let service = self.profile_service()?;
+        let pid = profile_id.to_string();
+        let pid_for_lookup = pid.clone();
+        let (service, name_hint, url) = tokio::task::spawn_blocking(move || {
+            let parts = service.remote_request_parts(&pid_for_lookup);
+            parts.map(|(name, url)| (service, name, url))
+        })
+        .await
+        .map_err(|err| {
+            AppError::new(
+                AppErrorKind::StorageFailed,
+                format!("profile lookup task failed: {err}"),
+            )
+        })?
+        .map_err(|e| AppError::from_subscription(&e, &[&secret]))?;
         self.snapshot.busy.refreshing_profiles.insert(pid.clone());
         self.publish();
-        Ok((service, pid))
+        Ok((service, pid, name_hint, url))
     }
 
     async fn prepare_delay_probe(
@@ -5947,7 +6111,7 @@ impl ActorState {
         test_url: Option<String>,
         timeout_ms: Option<u32>,
     ) -> Result<(Arc<dyn CoreBackend>, String, u32, Option<String>), AppError> {
-        let core_ref = self.ensure_core_backend()?;
+        let core_ref = self.ensure_core_backend().await?;
         let status = core_ref.status();
         if !matches!(status.state, CoreState::Running { .. }) {
             return Err(AppError::new(
@@ -6000,91 +6164,131 @@ impl ActorState {
         }
 
         let result: Result<CommandOutcome, AppError> = match done.outcome {
-            BgOutcome::AddFetched { fetch, activate } => match fetch {
+            BgOutcome::AddDownloaded {
+                downloaded,
+                url,
+                name_hint,
+                activate,
+            } => match downloaded {
                 Err(err) => Err(err),
-                Ok(fetch) => {
-                    let pid = fetch.profile_id.clone();
-                    if activate {
+                Ok(downloaded) => {
+                    if self.host_switch.is_some()
+                        || self.persisted_host_switch_present()
+                        || (activate && self.host_ownership_unconfirmed)
+                    {
+                        Err(AppError::new(
+                            AppErrorKind::HostSwitchInProgress,
+                            "host switch is pending; refusing to persist or activate downloaded subscription",
+                        ))
+                    } else {
+                        let persisted = self
+                            .persist_download_off_actor(None, name_hint, url, downloaded)
+                            .await;
+                        match persisted {
+                            Err(err) => Err(err),
+                            Ok(fetch) => {
+                                let pid = fetch.profile_id.clone();
+                                if activate {
+                                    self.snapshot.busy.refreshing_profiles.insert(pid.clone());
+                                    self.publish();
+                                    let applied = self
+                                        .apply_profile_revision_inner(
+                                            &pid,
+                                            &fetch.source_revision,
+                                            op_seq,
+                                        )
+                                        .await;
+                                    self.snapshot.busy.refreshing_profiles.remove(&pid);
+                                    match applied {
+                                        Ok(()) => self
+                                            .build_subscription_result(&pid, Some(fetch), true)
+                                            .await
+                                            .map(CommandOutcome::SubscriptionAdded),
+                                        Err(err) => {
+                                            self.refresh_profiles_snapshot().await.ok();
+                                            Err(err)
+                                        }
+                                    }
+                                } else {
+                                    self.build_subscription_result(&pid, Some(fetch), false)
+                                        .await
+                                        .map(CommandOutcome::SubscriptionAdded)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            BgOutcome::RefreshDownloaded {
+                profile_id,
+                name_hint,
+                url,
+                downloaded,
+            } => {
+                self.snapshot.busy.refreshing_profiles.remove(&profile_id);
+                match downloaded {
+                    Err(err) => Err(err),
+                    Ok(downloaded) => {
                         if self.host_switch.is_some()
                             || self.persisted_host_switch_present()
                             || self.host_ownership_unconfirmed
                         {
                             Err(AppError::new(
                                 AppErrorKind::HostSwitchInProgress,
-                                "host switch started while subscription download was in progress; profile not activated",
+                                "host switch started while subscription download was in progress; refresh not persisted",
                             ))
                         } else {
-                            self.snapshot.busy.refreshing_profiles.insert(pid.clone());
-                            self.publish();
-                            let applied = self
-                                .apply_profile_revision_inner(&pid, &fetch.source_revision, op_seq)
-                                .await;
-                            self.snapshot.busy.refreshing_profiles.remove(&pid);
-                            match applied {
-                                Ok(()) => self
-                                    .build_subscription_result(&pid, Some(fetch), true)
-                                    .await
-                                    .map(CommandOutcome::SubscriptionAdded),
-                                Err(err) => {
-                                    self.refresh_profiles_snapshot().await.ok();
-                                    Err(err)
+                            match self
+                                .persist_download_off_actor(
+                                    Some(profile_id.clone()),
+                                    name_hint,
+                                    url,
+                                    downloaded,
+                                )
+                                .await
+                            {
+                                Err(err) => Err(err),
+                                Ok(fetch) => {
+                                    let is_active = self
+                                        .load_profiles_file()
+                                        .await
+                                        .map(|f| {
+                                            f.active_profile_id.as_deref()
+                                                == Some(profile_id.as_str())
+                                        })
+                                        .unwrap_or(false);
+                                    let apply_res = if is_active {
+                                        self.apply_profile_revision_inner(
+                                            &profile_id,
+                                            &fetch.source_revision,
+                                            op_seq,
+                                        )
+                                        .await
+                                    } else {
+                                        Ok(())
+                                    };
+                                    match apply_res {
+                                        Ok(()) => {
+                                            self.auto_refresh_backoff.remove(&profile_id);
+                                            self.build_subscription_result(
+                                                &profile_id,
+                                                Some(fetch),
+                                                is_active,
+                                            )
+                                            .await
+                                            .map(CommandOutcome::SubscriptionRefreshed)
+                                        }
+                                        Err(err) => {
+                                            self.refresh_profiles_snapshot().await.ok();
+                                            Err(err)
+                                        }
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        self.build_subscription_result(&pid, Some(fetch), false)
-                            .await
-                            .map(CommandOutcome::SubscriptionAdded)
                     }
                 }
-            },
-            BgOutcome::RefreshFetched { profile_id, fetch } => match fetch {
-                Err(err) => {
-                    self.snapshot.busy.refreshing_profiles.remove(&profile_id);
-                    Err(err)
-                }
-                Ok(fetch) => {
-                    if self.host_switch.is_some()
-                        || self.persisted_host_switch_present()
-                        || self.host_ownership_unconfirmed
-                    {
-                        self.snapshot.busy.refreshing_profiles.remove(&profile_id);
-                        Err(AppError::new(
-                            AppErrorKind::HostSwitchInProgress,
-                            "host switch started while subscription download was in progress; refresh not applied",
-                        ))
-                    } else {
-                        let is_active = self
-                            .load_profiles_file()
-                            .await
-                            .map(|f| f.active_profile_id.as_deref() == Some(profile_id.as_str()))
-                            .unwrap_or(false);
-                        let apply_res = if is_active {
-                            self.apply_profile_revision_inner(
-                                &profile_id,
-                                &fetch.source_revision,
-                                op_seq,
-                            )
-                            .await
-                        } else {
-                            Ok(())
-                        };
-                        self.snapshot.busy.refreshing_profiles.remove(&profile_id);
-                        match apply_res {
-                            Ok(()) => {
-                                self.auto_refresh_backoff.remove(&profile_id);
-                                self.build_subscription_result(&profile_id, Some(fetch), is_active)
-                                    .await
-                                    .map(CommandOutcome::SubscriptionRefreshed)
-                            }
-                            Err(err) => {
-                                self.refresh_profiles_snapshot().await.ok();
-                                Err(err)
-                            }
-                        }
-                    }
-                }
-            },
+            }
             BgOutcome::NodeDelay {
                 name,
                 timeout_ms,
@@ -6154,6 +6358,51 @@ impl ActorState {
         self.publish();
     }
 
+    fn cancel_matching_stream_tasks<F, G>(
+        &mut self,
+        mut match_open: F,
+        mut match_queued: G,
+        err: AppError,
+    ) -> bool
+    where
+        F: FnMut(StreamKind, &str) -> bool,
+        G: FnMut(&AppCommand) -> bool,
+    {
+        let mut cancelled = Vec::new();
+        for slot in &mut self.bg_slots {
+            if let Some(task) = slot.as_ref()
+                && let Some((kind, open_gen)) = &task.stream_info
+                && match_open(*kind, open_gen)
+                && let Some(task) = slot.take()
+            {
+                cancelled.push(task);
+            }
+        }
+        let mut changed = !cancelled.is_empty();
+        for task in cancelled {
+            task.cancel.cancel();
+            task.join.abort();
+            self.clear_busy_for(&task.env.command, task.env.selection_seq);
+            let op_seq = task.env.op_seq.unwrap_or(0);
+            send_envelope_completion(task.env, op_seq, Err(err.clone()));
+        }
+        let mut kept = VecDeque::new();
+        for env in std::mem::take(&mut self.bg_pending) {
+            if match_queued(&env.command) {
+                let op_seq = env.op_seq.unwrap_or(0);
+                send_envelope_completion(env, op_seq, Err(err.clone()));
+                changed = true;
+            } else {
+                kept.push_back(env);
+            }
+        }
+        self.bg_pending = kept;
+        if changed {
+            self.publish();
+        }
+        changed
+    }
+
     pub(super) fn cancel_background_downloads(&mut self, err: AppError) {
         self.cancel_background_tasks_where(
             |env| {
@@ -6192,7 +6441,9 @@ impl ActorState {
             .auto_refresh_tick_interval
             .clamp(Duration::from_millis(30), Duration::from_secs(3600));
         self.next_auto_refresh_at = Some(TokioInstant::now() + tick);
-        let _ = self.ui_state.reload().await;
+        if self.ui_state.reload().await.is_err() {
+            return;
+        }
 
         if self.snapshot.phase != ActorPhase::Ready
             || self.active_auto_refresh.is_some()
@@ -6209,7 +6460,7 @@ impl ActorState {
             return;
         }
 
-        let Ok(file) = self.profile_store.load_profiles() else {
+        let Ok(file) = self.load_profiles_file().await else {
             return;
         };
         self.auto_refresh_backoff
@@ -6277,13 +6528,46 @@ impl ActorState {
             }
         };
 
+        let pid_for_lookup = profile_id.clone();
+        let (service, name_hint, url) = match tokio::task::spawn_blocking(move || {
+            let parts = service.remote_request_parts(&pid_for_lookup);
+            parts.map(|(n, u)| (service, n, u))
+        })
+        .await
+        .map_err(|err| {
+            AppError::new(
+                AppErrorKind::StorageFailed,
+                format!("auto refresh lookup task failed: {err}"),
+            )
+        }) {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(e)) => {
+                let err = AppError::from_subscription(&e, &[&self.settings.controller_secret]);
+                self.record_auto_refresh_failure(&profile_id, tick, &err);
+                self.publish();
+                return;
+            }
+            Err(err) => {
+                self.record_auto_refresh_failure(&profile_id, tick, &err);
+                self.publish();
+                return;
+            }
+        };
+
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let secret = self.settings.controller_secret.clone();
         let task_pid = profile_id.clone();
+        let task_name = name_hint.clone();
+        let task_url = url.clone();
         let (tx, result_rx) = oneshot::channel();
         let join = tokio::spawn(async move {
-            let fetch = service.refresh_profile(&task_pid, Some(&task_cancel));
+            let req = RemoteFetchRequest {
+                profile_id: Some(&task_pid),
+                name_hint: &task_name,
+                url: &task_url,
+            };
+            let fetch = service.download_remote(&req, Some(&task_cancel));
             tokio::pin!(fetch);
             let res = tokio::select! {
                 biased;
@@ -6295,6 +6579,8 @@ impl ActorState {
 
         self.active_auto_refresh = Some(ActiveAutoRefresh {
             profile_id: profile_id.clone(),
+            name_hint,
+            url,
             cancel,
             join,
             result_rx,
@@ -6332,12 +6618,17 @@ impl ActorState {
 
     async fn complete_active_auto_refresh(
         &mut self,
-        outcome: Option<Result<ProfileFetchOutcome, AppError>>,
+        outcome: Option<Result<DownloadedSubscription, AppError>>,
     ) {
         let Some(active) = self.active_auto_refresh.take() else {
             return;
         };
-        let profile_id = active.profile_id;
+        let ActiveAutoRefresh {
+            profile_id,
+            name_hint,
+            url,
+            ..
+        } = active;
         let tick = self
             .options
             .auto_refresh_tick_interval
@@ -6347,9 +6638,7 @@ impl ActorState {
             self.snapshot.auto_update.running_profile_id = None;
         }
         self.rearm_auto_refresh_timer();
-        let _ = self.ui_state.reload().await;
-
-        if !self.auto_refresh_can_apply() {
+        if self.ui_state.reload().await.is_err() || !self.auto_refresh_can_apply() {
             self.publish();
             return;
         }
@@ -6357,8 +6646,8 @@ impl ActorState {
             self.publish();
             return;
         };
-        let fetch = match fetch_res {
-            Ok(fetch) => fetch,
+        let downloaded = match fetch_res {
+            Ok(downloaded) => downloaded,
             Err(err) => {
                 if err.kind != AppErrorKind::ShuttingDown {
                     self.record_auto_refresh_failure(&profile_id, tick, &err);
@@ -6368,9 +6657,25 @@ impl ActorState {
             }
         };
 
+        let fetch = match self
+            .persist_download_off_actor(Some(profile_id.clone()), name_hint, url, downloaded)
+            .await
+        {
+            Ok(fetch) => fetch,
+            Err(err) => {
+                if err.kind == AppErrorKind::ProfileNotFound {
+                    self.refresh_profiles_snapshot().await.ok();
+                } else if err.kind != AppErrorKind::ShuttingDown {
+                    self.record_auto_refresh_failure(&profile_id, tick, &err);
+                }
+                self.publish();
+                return;
+            }
+        };
+
         let is_active = self
-            .profile_store
-            .load_profiles()
+            .load_profiles_file()
+            .await
             .map(|f| f.active_profile_id.as_deref() == Some(profile_id.as_str()))
             .unwrap_or(false);
 
@@ -6437,6 +6742,7 @@ struct ActiveBackgroundCommand {
     env: Envelope,
     cancel: CancellationToken,
     join: JoinHandle<()>,
+    stream_info: Option<(StreamKind, String)>,
 }
 
 struct BgTaskDone {
@@ -6445,13 +6751,17 @@ struct BgTaskDone {
 }
 
 enum BgOutcome {
-    AddFetched {
-        fetch: Result<ProfileFetchOutcome, AppError>,
+    AddDownloaded {
+        downloaded: Result<DownloadedSubscription, AppError>,
+        url: String,
+        name_hint: String,
         activate: bool,
     },
-    RefreshFetched {
+    RefreshDownloaded {
         profile_id: String,
-        fetch: Result<ProfileFetchOutcome, AppError>,
+        name_hint: String,
+        url: String,
+        downloaded: Result<DownloadedSubscription, AppError>,
     },
     NodeDelay {
         name: String,
@@ -6507,14 +6817,16 @@ fn prioritize_force_shutdown(pending: &mut VecDeque<Envelope>) {
 
 struct ActiveAutoRefresh {
     profile_id: String,
+    name_hint: String,
+    url: String,
     cancel: CancellationToken,
     join: JoinHandle<()>,
-    result_rx: oneshot::Receiver<Result<ProfileFetchOutcome, AppError>>,
+    result_rx: oneshot::Receiver<Result<DownloadedSubscription, AppError>>,
 }
 
 async fn next_auto_refresh_output(
     slot: &mut Option<ActiveAutoRefresh>,
-) -> Option<Result<ProfileFetchOutcome, AppError>> {
+) -> Option<Result<DownloadedSubscription, AppError>> {
     let active = slot.as_mut()?;
     (&mut active.result_rx).await.ok()
 }
@@ -6680,6 +6992,19 @@ struct CoalescedCompletion {
     op_seq: u64,
     superseded_by_operation_id: String,
     reply: oneshot::Sender<CommandCompletion>,
+}
+
+pub(crate) async fn run_blocking_io<F, T>(op: F) -> Result<T, AppError>
+where
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(op).await.map_err(|err| {
+        AppError::new(
+            AppErrorKind::StorageFailed,
+            format!("blocking I/O task failed: {err}"),
+        )
+    })?
 }
 
 fn drain_bounded(
@@ -7548,5 +7873,69 @@ mod wp09_perf_tests {
             state.persisted_host_switch_present(),
             "explicit async reload refreshes cache from disk via spawn_blocking"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_ui_state_reload_poisons_host_guard_until_valid_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("home"));
+        SettingsStore::from_paths(paths.clone())
+            .save(&AppSettings::default())
+            .unwrap();
+        let options = AppActorOptions {
+            paths: Some(paths.clone()),
+            ..AppActorOptions::default()
+        }
+        .with_sysproxy_backend(NoopProxy)
+        .with_service_installed(false);
+
+        let (event_tx, _event_rx) = async_channel::bounded(64);
+        let (snapshot_tx, _snapshot_rx) = watch::channel(initial_placeholder_snapshot());
+        let (streams_rt, stream_bus) = StreamsRuntime::new(Duration::from_millis(100));
+        let mut state = ActorState::init(
+            options,
+            event_tx,
+            snapshot_tx,
+            streams_rt,
+            stream_bus.notices,
+        )
+        .await
+        .unwrap();
+        assert!(!state.persisted_host_switch_present());
+
+        let state_path = paths.root().join("ui-state.json");
+        let bak_path = core_manager::atomic_write::backup_path(&state_path);
+        std::fs::write(&state_path, b"{ unreadable corrupt").unwrap();
+        std::fs::write(&bak_path, b"{ unreadable corrupt bak").unwrap();
+
+        assert!(state.ui_state.reload().await.is_err());
+        assert!(
+            state.persisted_host_switch_present(),
+            "persisted_host_switch_present must fail closed after failed reload"
+        );
+        for command in [
+            AppCommand::StartCore,
+            AppCommand::AddSubscription {
+                url: "http://127.0.0.1:9/x".to_string(),
+                name: None,
+                activate: false,
+            },
+            AppCommand::TestNodeDelay {
+                name: "NodeA".to_string(),
+                test_url: None,
+                timeout_ms: Some(500),
+            },
+            AppCommand::StartStream {
+                kind: StreamKind::Traffic,
+                log_level: None,
+            },
+        ] {
+            let err = state.guard_command_host_mutex(&command).await.unwrap_err();
+            assert_eq!(err.kind, AppErrorKind::HostSwitchInProgress);
+        }
+
+        std::fs::write(&state_path, b"{\"version\":1,\"last_exit_clean\":false}\n").unwrap();
+        state.ui_state.reload().await.unwrap();
+        assert!(!state.persisted_host_switch_present());
     }
 }

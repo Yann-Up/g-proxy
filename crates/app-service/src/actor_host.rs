@@ -38,6 +38,9 @@ fn is_service_tun_running(st: &ServiceStatus) -> bool {
 
 impl ActorState {
     pub(super) fn persisted_host_switch_present(&self) -> bool {
+        if self.ui_state.is_poisoned() {
+            return true;
+        }
         match self.ui_state.host_switch() {
             Ok(Some(record)) => {
                 self.cleared_host_switch_operation_id.as_deref()
@@ -863,7 +866,7 @@ impl ActorState {
                 if let Some(local) = self.local_core.clone() {
                     self.install_local_backend_arc(local);
                 } else {
-                    self.ensure_core_backend()?;
+                    self.ensure_core_backend().await?;
                 }
             } else {
                 self.active_host = HostKind::Local;
@@ -872,7 +875,7 @@ impl ActorState {
                 if let Some(local) = self.local_core.clone() {
                     self.install_local_backend_arc(local);
                 } else {
-                    self.ensure_core_backend()?;
+                    self.ensure_core_backend().await?;
                 }
             }
             self.refresh_host_snapshots();
@@ -960,11 +963,12 @@ impl ActorState {
             if is_service_tun_running(&st) || st.desired_running {
                 self.confirm_service_stopped(true).await?;
             }
-            let local = self.local_backend_handle()?;
+            let local = self.local_backend_handle().await?;
             let (res, _) = run_with_core_events(None, local.restart()).await;
             match res {
                 Ok(status) if matches!(status.state, CoreState::Running { .. }) => {
-                    self.coordinate_local_commit_settings(&status, None, false)?;
+                    self.coordinate_local_commit_settings(&status, None, false)
+                        .await?;
                     self.drain_core_receiver(&local.events());
                     self.install_local_backend_arc(local);
                     self.clear_host_switch().await?;
@@ -1013,12 +1017,11 @@ impl ActorState {
                 snap.controller_port = port;
             }
             settings.apply_core_settings_snapshot(&snap);
-            self.profile_store
-                .reconcile_active_profile(
-                    meta.profile_id.as_deref(),
-                    meta.source_revision.as_deref(),
-                )
-                .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
+            self.reconcile_profile_metadata(
+                meta.profile_id.as_deref(),
+                meta.source_revision.as_deref(),
+            )
+            .await?;
         }
         set_tun_enabled_setting(&mut settings, true);
         settings.system_proxy_enabled = false;
@@ -1055,7 +1058,7 @@ impl ActorState {
         }
     }
 
-    fn local_backend_handle(&self) -> Result<Arc<dyn CoreBackend>, AppError> {
+    async fn local_backend_handle(&mut self) -> Result<Arc<dyn CoreBackend>, AppError> {
         if let Some(local) = &self.local_core {
             return Ok(local.clone());
         }
@@ -1064,7 +1067,7 @@ impl ActorState {
         {
             return Ok(core.clone());
         }
-        self.build_local_backend()
+        self.build_local_backend().await
     }
 
     pub(super) fn apply_local_metadata_policy(&self, opts: &mut SupervisorOptions) {
@@ -1079,12 +1082,9 @@ impl ActorState {
         }
     }
 
-    fn build_local_backend(&self) -> Result<Arc<dyn CoreBackend>, AppError> {
+    async fn build_local_backend(&mut self) -> Result<Arc<dyn CoreBackend>, AppError> {
         let secret = self.settings.controller_secret.clone();
-        let settings = self
-            .settings_store
-            .load()
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        let settings = self.load_settings_from_disk().await?;
         let core_path =
             resolve_core_path(self.options.core_path.as_deref(), &settings, &self.paths);
         let mut sup_options = match &self.options.supervisor_options {
@@ -1097,13 +1097,21 @@ impl ActorState {
         };
         sup_options.settings = settings.clone();
         self.apply_local_metadata_policy(&mut sup_options);
-        let built: Result<Box<dyn CoreBackend>, AppError> = match &self.options.core_factory {
-            Some(factory) => factory(&self.paths, settings, &sup_options),
-            None => SupervisorCoreBackend::new(&self.paths, sup_options)
-                .map(|b| Box::new(b) as Box<dyn CoreBackend>)
-                .map_err(|e| AppError::from_supervisor(&e, &secret)),
-        };
-        built.map(Arc::from)
+        let paths_for_task = self.paths.clone();
+        let factory = self.options.core_factory.clone();
+        let secret_for_task = secret.clone();
+        let settings_for_task = settings;
+        let built = run_blocking_io(move || {
+            let res: Result<Box<dyn CoreBackend>, AppError> = match factory {
+                Some(factory) => factory(&paths_for_task, settings_for_task, &sup_options),
+                None => SupervisorCoreBackend::new(&paths_for_task, sup_options)
+                    .map(|b| Box::new(b) as Box<dyn CoreBackend>)
+                    .map_err(|e| AppError::from_supervisor(&e, &secret_for_task)),
+            };
+            res
+        })
+        .await?;
+        Ok(Arc::from(built))
     }
 }
 
@@ -1541,7 +1549,8 @@ impl ActorState {
                 )
                 .await?;
             let status = self.apply_candidate(input).await?;
-            self.coordinate_local_commit_settings(&status, None, target_tun)?;
+            self.coordinate_local_commit_settings(&status, None, target_tun)
+                .await?;
             if target_host == HostKind::Service {
                 let fetched = self.fetch_service_status_once().await?;
                 self.install_service_backend(fetched)?;
@@ -1685,12 +1694,11 @@ impl ActorState {
                     applied.controller_port = port;
                 }
                 settings.apply_core_settings_snapshot(&applied);
-                self.profile_store
-                    .reconcile_active_profile(
-                        input.profile_id.as_deref(),
-                        input.source_revision.as_deref(),
-                    )
-                    .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
+                self.reconcile_profile_metadata(
+                    input.profile_id.as_deref(),
+                    input.source_revision.as_deref(),
+                )
+                .await?;
             }
             set_tun_enabled_setting(&mut settings, true);
             settings.system_proxy_enabled = false;
@@ -1726,21 +1734,21 @@ impl ActorState {
             self.confirm_service_stopped(true).await?;
             self.set_switch_phase(HostSwitchPhase::OldStopped).await?;
 
-            let local = self.build_local_backend()?;
+            let local = self.build_local_backend().await?;
             forward.local_backend = Some(local.clone());
             let status = self
                 .start_local_target_for_switch(local.clone(), input.clone())
                 .await?;
             self.set_switch_phase(HostSwitchPhase::Committed).await?;
 
-            self.coordinate_local_commit_settings(&status, Some(&input.settings), false)?;
+            self.coordinate_local_commit_settings(&status, Some(&input.settings), false)
+                .await?;
             if let Some(input_meta) = &forward.input {
-                self.profile_store
-                    .reconcile_active_profile(
-                        input_meta.profile_id.as_deref(),
-                        input_meta.source_revision.as_deref(),
-                    )
-                    .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
+                self.reconcile_profile_metadata(
+                    input_meta.profile_id.as_deref(),
+                    input_meta.source_revision.as_deref(),
+                )
+                .await?;
             }
             if let Some(local) = &self.local_core {
                 self.drain_core_receiver(&local.events());
@@ -1965,24 +1973,29 @@ impl ActorState {
         Ok(status)
     }
 
-    fn coordinate_local_commit_settings(
+    async fn coordinate_local_commit_settings(
         &mut self,
         status: &CoreStatus,
         input_settings: Option<&LocalCoreSettingsSnapshot>,
         target_tun: bool,
     ) -> Result<(), AppError> {
-        let secret = self.settings.controller_secret.clone();
-        let mut settings = self
-            .settings_store
-            .load()
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        let mut settings = self.load_settings_from_disk().await?;
+        let runtime_state = if input_settings.is_none() {
+            let runtime_store = self.runtime_store.clone();
+            run_blocking_io(move || {
+                runtime_store
+                    .load_state()
+                    .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
         let mut applied = input_settings
             .cloned()
             .or_else(|| {
-                self.runtime_store
-                    .load_state()
-                    .ok()
-                    .and_then(|s| s.committed_metadata.map(|m| m.core_settings_snapshot))
+                runtime_state.and_then(|s| s.committed_metadata.map(|m| m.core_settings_snapshot))
             })
             .unwrap_or_else(|| settings.core_settings_snapshot());
         if let Some(port) = status.mixed_port {
@@ -1994,9 +2007,7 @@ impl ActorState {
         settings.apply_core_settings_snapshot(&applied);
         set_tun_enabled_setting(&mut settings, target_tun);
         settings.system_proxy_enabled = false;
-        self.settings_store
-            .save(&settings)
-            .map_err(|e| AppError::from_store(&e, &secret))?;
+        self.save_settings_to_disk(settings.clone()).await?;
         self.settings = settings;
         self.refresh_settings_snapshot();
         Ok(())
@@ -2007,12 +2018,16 @@ impl ActorState {
         local: &Arc<dyn CoreBackend>,
         bootstrap_when_missing: bool,
     ) -> Result<CoreStatus, AppError> {
-        let has_active = self
-            .runtime_store
-            .load_state()
-            .ok()
-            .and_then(|s| s.active_config_generation)
-            .is_some();
+        let runtime_store_for_active = self.runtime_store.clone();
+        let has_active = run_blocking_io(move || {
+            runtime_store_for_active
+                .load_state()
+                .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))
+        })
+        .await
+        .ok()
+        .and_then(|s| s.active_config_generation)
+        .is_some();
         if has_active {
             let (res, _) = run_with_core_events(None, local.restart()).await;
             return res
@@ -2060,7 +2075,7 @@ impl ActorState {
             }
             let local = match self.local_core.clone() {
                 Some(l) => l,
-                None => self.build_local_backend()?,
+                None => self.build_local_backend().await?,
             };
             match self
                 .restore_local_committed_or_bootstrap(&local, false)
@@ -2079,7 +2094,8 @@ impl ActorState {
                         self.record_recoverable_error(&err, Some(record.to_host));
                         return Err(err);
                     }
-                    self.coordinate_local_commit_settings(&st, None, false)?;
+                    self.coordinate_local_commit_settings(&st, None, false)
+                        .await?;
                     self.install_local_backend_arc(local);
 
                     let mut proxy_error = None;
@@ -2231,7 +2247,7 @@ impl ActorState {
         }
         let local = match local_temp {
             Some(temp) => temp,
-            None => self.local_backend_handle()?,
+            None => self.local_backend_handle().await?,
         };
         match self
             .restore_local_committed_or_bootstrap(&local, true)
@@ -2251,7 +2267,8 @@ impl ActorState {
                     self.record_recoverable_error(&err, Some(record.to_host));
                     return Err(err);
                 }
-                self.coordinate_local_commit_settings(&st, None, false)?;
+                self.coordinate_local_commit_settings(&st, None, false)
+                    .await?;
                 self.install_local_backend_arc(local);
                 self.clear_host_switch().await?;
                 self.host_ownership_unconfirmed = false;
@@ -2354,7 +2371,7 @@ impl ActorState {
                 }
             }
         }
-        if let Ok(local) = self.local_backend_handle() {
+        if let Ok(local) = self.local_backend_handle().await {
             self.install_local_backend_arc(local);
         } else {
             self.active_host = HostKind::Local;
@@ -2384,7 +2401,7 @@ impl ActorState {
         reason: &AppError,
         extra: Option<&str>,
     ) -> Result<(), AppError> {
-        let local = match self.local_backend_handle() {
+        let local = match self.local_backend_handle().await {
             Ok(local) => local,
             Err(err) => {
                 let err = AppError::new(
@@ -2788,13 +2805,13 @@ impl ActorState {
             &core_status_from_service(&st),
             Some(&input.settings),
             true,
-        )?;
-        self.profile_store
-            .reconcile_active_profile(
-                input.profile_id.as_deref(),
-                input.source_revision.as_deref(),
-            )
-            .map_err(|e| AppError::from_store(&e, &self.settings.controller_secret))?;
+        )
+        .await?;
+        self.reconcile_profile_metadata(
+            input.profile_id.as_deref(),
+            input.source_revision.as_deref(),
+        )
+        .await?;
         self.recoverable_error = None;
         self.refresh_settings_snapshot();
         self.refresh_profiles_snapshot().await?;

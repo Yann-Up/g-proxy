@@ -15,6 +15,7 @@ const RETRY_DELAY: Duration = Duration::from_millis(15);
 pub(crate) struct UiStateStore {
     path: PathBuf,
     map: Map<String, Value>,
+    poisoned: bool,
 }
 
 impl UiStateStore {
@@ -22,11 +23,19 @@ impl UiStateStore {
         let load_path = path.clone();
         let mut map = run_blocking(move || read_ui_state_map_sync(&load_path)).await?;
         enforce_bounds(&mut map);
-        Ok(Self { path, map })
+        Ok(Self {
+            path,
+            map,
+            poisoned: false,
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.map.get(key)
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     pub fn host_switch(&self) -> Result<Option<HostSwitchRecord>, AppError> {
@@ -35,10 +44,19 @@ impl UiStateStore {
 
     pub async fn reload(&mut self) -> Result<(), AppError> {
         let path = self.path.clone();
-        let mut map = run_blocking(move || read_ui_state_map_sync(&path)).await?;
-        enforce_bounds(&mut map);
-        self.map = map;
-        Ok(())
+        let loaded = run_blocking(move || read_ui_state_map_sync(&path)).await;
+        match loaded {
+            Ok(mut map) => {
+                enforce_bounds(&mut map);
+                self.map = map;
+                self.poisoned = false;
+                Ok(())
+            }
+            Err(err) => {
+                self.poisoned = true;
+                Err(err)
+            }
+        }
     }
 
     pub async fn write_fields(&mut self, updates: &[(&str, Value)]) -> Result<(), AppError> {
@@ -290,6 +308,34 @@ mod tests {
         assert!(!production.contains("std::thread::sleep"));
         assert!(!include_str!("actor.rs").contains("std::thread::sleep"));
         assert!(!include_str!("actor_host.rs").contains("std::thread::sleep"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_reload_poisons_store_until_valid_reload_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-state.json");
+        std::fs::write(&path, b"{\"version\":1,\"next_op_seq\":4}\n").unwrap();
+        let mut store = UiStateStore::load(path.clone()).await.unwrap();
+        assert!(!store.is_poisoned());
+
+        std::fs::write(&path, b"{ broken json").unwrap();
+        std::fs::write(backup_path(&path), b"also broken").unwrap();
+        let err = store.reload().await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::StorageFailed);
+        assert!(
+            store.is_poisoned(),
+            "failed reload must poison cached state"
+        );
+        assert_eq!(
+            store.get("next_op_seq"),
+            Some(&Value::from(4)),
+            "poisoned cache retains prior map for diagnostics only"
+        );
+
+        std::fs::write(&path, b"{\"version\":1,\"next_op_seq\":9}\n").unwrap();
+        store.reload().await.unwrap();
+        assert!(!store.is_poisoned());
+        assert_eq!(store.get("next_op_seq"), Some(&Value::from(9)));
     }
 
     #[test]
