@@ -784,61 +784,106 @@ fn auth_value_end(text: &str, start: usize) -> Option<usize> {
     Some(end.max(scheme_end))
 }
 
-type LocalUnit = (char, usize, usize);
+const MAX_STREAM_LEVEL: usize = 5;
 
-const MAX_LOCAL_RAW_BYTES: usize = 16 * 1024;
-const MAX_BEARER_NESTED_LAYERS: usize = 6;
+#[derive(Clone, Copy)]
+struct UItem {
+    ch: char,
+    start: usize,
+    end: usize,
+}
 
-fn build_initial_local_units(text: &str, start: usize, in_json: bool) -> Vec<LocalUnit> {
-    let mut units = Vec::new();
-    let mut pos = start;
-    while pos < text.len() && pos - start < MAX_LOCAL_RAW_BYTES {
-        if !in_json {
-            if let Some(ch) = text.get(pos..).and_then(|rest| rest.chars().next()) {
-                let end = pos + ch.len_utf8();
-                if ch == '\n' || ch == '\r' {
-                    break;
-                }
-                units.push((ch, pos, end));
-                pos = end;
-                continue;
+const ZERO_ITEM: UItem = UItem {
+    ch: '\0',
+    start: 0,
+    end: 0,
+};
+
+fn char_hex_val(ch: char) -> Option<u32> {
+    match ch {
+        '0'..='9' => Some(u32::from(ch as u8 - b'0')),
+        'a'..='f' => Some(u32::from(ch as u8 - b'a' + 10)),
+        'A'..='F' => Some(u32::from(ch as u8 - b'A' + 10)),
+        _ => None,
+    }
+}
+
+struct LayerReader<'a> {
+    text: &'a str,
+    base_pos: usize,
+    in_json: bool,
+    in_str: bool,
+    pb: [[UItem; 12]; 7],
+    pb_len: [usize; 7],
+}
+
+impl<'a> LayerReader<'a> {
+    fn new(text: &'a str, start: usize, in_json: bool) -> Self {
+        Self {
+            text,
+            base_pos: start,
+            in_json,
+            in_str: in_json && inside_json_string(text, start),
+            pb: [[ZERO_ITEM; 12]; 7],
+            pb_len: [0; 7],
+        }
+    }
+
+    fn base_item(&mut self) -> Option<UItem> {
+        if self.in_json {
+            let u = raw_unit(self.text, self.base_pos, true)?;
+            if is_outer_json_quote(self.in_str, u) {
+                return None;
             }
-            break;
+            if !u.escaped && u.ch == '"' {
+                self.in_str = !self.in_str;
+            }
+            self.base_pos = u.end;
+            Some(UItem {
+                ch: u.ch,
+                start: u.start,
+                end: u.end,
+            })
+        } else {
+            let ch = self.text.get(self.base_pos..)?.chars().next()?;
+            let end = self.base_pos + ch.len_utf8();
+            let it = UItem {
+                ch,
+                start: self.base_pos,
+                end,
+            };
+            self.base_pos = end;
+            Some(it)
         }
-        let Some(u) = raw_unit(text, pos, true) else {
-            break;
+    }
+
+    fn push_back(&mut self, level: usize, item: UItem) {
+        if level < 7 && self.pb_len[level] < 12 {
+            self.pb[level][self.pb_len[level]] = item;
+            self.pb_len[level] += 1;
+        }
+    }
+
+    fn pull(&mut self, level: usize) -> Option<UItem> {
+        if level >= 7 {
+            return None;
+        }
+        if self.pb_len[level] > 0 {
+            self.pb_len[level] -= 1;
+            return Some(self.pb[level][self.pb_len[level]]);
+        }
+        if level == 0 {
+            return self.base_item();
+        }
+
+        let first = self.pull(level - 1)?;
+        if first.ch != '\\' {
+            return Some(first);
+        }
+        let Some(second) = self.pull(level - 1) else {
+            return Some(first);
         };
-        if is_hard_boundary(true, u) {
-            break;
-        }
-        units.push((u.ch, u.start, u.end));
-        pos = u.end;
-    }
-    units
-}
-
-fn local_hex4(units: &[LocalUnit], at: usize) -> Option<u32> {
-    let mut val = 0u32;
-    for i in 0..4 {
-        let ch = units.get(at + i)?.0;
-        let d = ch.to_digit(16)?;
-        val = (val << 4) | d;
-    }
-    Some(val)
-}
-
-fn decode_local_layer(units: &[LocalUnit]) -> Vec<LocalUnit> {
-    let mut out = Vec::with_capacity(units.len());
-    let mut i = 0usize;
-    while i < units.len() {
-        let (ch, rs, re) = units[i];
-        if ch != '\\' || i + 1 >= units.len() {
-            out.push((ch, rs, re));
-            i += 1;
-            continue;
-        }
-        let next = units[i + 1].0;
-        let simple = match next {
+        let simple = match second.ch {
             't' => Some('\t'),
             'n' => Some('\n'),
             'r' => Some('\r'),
@@ -850,201 +895,350 @@ fn decode_local_layer(units: &[LocalUnit]) -> Vec<LocalUnit> {
             '/' => Some('/'),
             _ => None,
         };
-        if let Some(sc) = simple {
-            out.push((sc, rs, units[i + 1].2));
-            i += 2;
-            continue;
+        if let Some(ch) = simple {
+            return Some(UItem {
+                ch,
+                start: first.start,
+                end: second.end,
+            });
         }
-        if next == 'u'
-            && let Some(code) = local_hex4(units, i + 2)
-        {
-            if (0xD800..0xDC00).contains(&code)
-                && i + 12 <= units.len()
-                && units[i + 6].0 == '\\'
-                && units[i + 7].0 == 'u'
-                && let Some(low) = local_hex4(units, i + 8).filter(|l| (0xDC00..0xE000).contains(l))
-                && let Some(combined) =
-                    char::from_u32(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
-            {
-                out.push((combined, rs, units[i + 11].2));
-                i += 12;
+        if second.ch != 'u' {
+            self.push_back(level - 1, second);
+            return Some(first);
+        }
+
+        let mut items = [ZERO_ITEM; 12];
+        items[0] = first;
+        items[1] = second;
+        let mut count = 2usize;
+        while count < 6 {
+            match self.pull(level - 1) {
+                Some(it) => {
+                    items[count] = it;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        let mut hex = [0u32; 4];
+        let mut hex_ok = count == 6;
+        for i in 0..4 {
+            match char_hex_val(items[i + 2].ch) {
+                Some(v) => hex[i] = v,
+                None => hex_ok = false,
+            }
+        }
+        if hex_ok {
+            let code = (hex[0] << 12) | (hex[1] << 8) | (hex[2] << 4) | hex[3];
+            if (0xD800..0xDC00).contains(&code) {
+                while count < 12 {
+                    match self.pull(level - 1) {
+                        Some(it) => {
+                            items[count] = it;
+                            count += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if count == 12 && items[6].ch == '\\' && items[7].ch == 'u' {
+                    let mut low = [0u32; 4];
+                    let mut low_ok = true;
+                    for i in 0..4 {
+                        match char_hex_val(items[i + 8].ch) {
+                            Some(v) => low[i] = v,
+                            None => low_ok = false,
+                        }
+                    }
+                    let low_code = (low[0] << 12) | (low[1] << 8) | (low[2] << 4) | low[3];
+                    if low_ok && (0xDC00..0xE000).contains(&low_code) {
+                        let combined = 0x10000 + ((code - 0xD800) << 10) + (low_code - 0xDC00);
+                        if let Some(ch) = char::from_u32(combined) {
+                            return Some(UItem {
+                                ch,
+                                start: first.start,
+                                end: items[11].end,
+                            });
+                        }
+                    }
+                }
+            } else if let Some(ch) = char::from_u32(code) {
+                return Some(UItem {
+                    ch,
+                    start: first.start,
+                    end: items[5].end,
+                });
+            }
+        }
+
+        let used = count;
+        for i in (1..used).rev() {
+            self.push_back(level - 1, items[i]);
+        }
+        Some(first)
+    }
+}
+
+struct StreamScan<'a> {
+    r: LayerReader<'a>,
+    level: usize,
+    peeked: Option<UItem>,
+}
+
+impl<'a> StreamScan<'a> {
+    fn new(text: &'a str, start: usize, in_json: bool, level: usize) -> Self {
+        Self {
+            r: LayerReader::new(text, start, in_json),
+            level,
+            peeked: None,
+        }
+    }
+
+    fn peek(&mut self) -> Option<UItem> {
+        if self.peeked.is_none() {
+            self.peeked = self.r.pull(self.level);
+        }
+        self.peeked
+    }
+
+    fn next(&mut self) -> Option<UItem> {
+        if let Some(u) = self.peeked.take() {
+            Some(u)
+        } else {
+            self.r.pull(self.level)
+        }
+    }
+
+    fn pos(&mut self) -> usize {
+        match self.peek() {
+            Some(u) => u.start,
+            None => self.r.base_pos,
+        }
+    }
+
+    fn skip_hspace(&mut self) {
+        while let Some(u) = self.peek() {
+            if is_hspace_char(u.ch) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn is_structural_quote_tail(&mut self) -> bool {
+        self.skip_hspace();
+        let Some(u) = self.peek() else {
+            return true;
+        };
+        if is_line_break(u.ch) || matches!(u.ch, ',' | ':' | '}' | ']') {
+            return true;
+        }
+        if u.ch == '"' || u.ch == '\'' {
+            self.next();
+            self.skip_hspace();
+            return match self.peek() {
+                None => true,
+                Some(n2) => is_line_break(n2.ch) || matches!(n2.ch, ',' | ':' | '}' | ']'),
+            };
+        }
+        false
+    }
+
+    fn quoted_end(&mut self) -> (usize, bool) {
+        let Some(open) = self.next() else {
+            let p = self.pos();
+            return (p, false);
+        };
+        let quote = open.ch;
+        while let Some(u) = self.peek() {
+            if is_line_break(u.ch) {
+                return (u.start, false);
+            }
+            if u.ch == '\\' {
+                self.next();
+                if let Some(n) = self.peek()
+                    && !is_line_break(n.ch)
+                {
+                    self.next();
+                }
                 continue;
             }
-            if !(0xD800..0xE000).contains(&code)
-                && let Some(decoded) = char::from_u32(code)
-            {
-                out.push((decoded, rs, units[i + 5].2));
-                i += 6;
-                continue;
+            if u.ch == quote {
+                self.next();
+                return (u.end, true);
             }
+            self.next();
         }
-        out.push((ch, rs, re));
-        i += 1;
+        let p = self.pos();
+        (p, false)
     }
-    out
-}
 
-fn local_is_hard_unit(ch: char) -> bool {
-    is_line_break(ch)
-}
-
-fn local_skip_hspace(units: &[LocalUnit], mut idx: usize) -> usize {
-    while idx < units.len() && is_hspace_char(units[idx].0) {
-        idx += 1;
-    }
-    idx
-}
-
-fn local_quoted_end(units: &[LocalUnit], start_idx: usize) -> (usize, bool) {
-    let quote = units[start_idx].0;
-    let mut i = start_idx + 1;
-    while i < units.len() {
-        let ch = units[i].0;
-        if local_is_hard_unit(ch) {
-            return (i, false);
-        }
-        if ch == '\\' {
-            i += 1;
-            if i < units.len() && !local_is_hard_unit(units[i].0) {
-                i += 1;
+    fn fail_closed_hard(&mut self, from: usize) -> usize {
+        while let Some(u) = self.peek() {
+            if is_line_break(u.ch) {
+                return u.start.max(from);
             }
-            continue;
+            self.next();
         }
-        if ch == quote {
-            return (i + 1, true);
-        }
-        i += 1;
+        self.pos().max(from)
     }
-    (units.len(), false)
-}
 
-fn local_simple_value_end_idx(units: &[LocalUnit], payload_idx: usize) -> usize {
-    if payload_idx >= units.len() {
-        return units.len();
-    }
-    let ch0 = units[payload_idx].0;
-    if ch0 == '"' || ch0 == '\'' {
-        let (end_q, closed) = local_quoted_end(units, payload_idx);
+    fn quoted_token_end(&mut self, hard_from: usize) -> usize {
+        let (end_q, closed) = self.quoted_end();
         if !closed {
+            return end_q.max(hard_from);
+        }
+        self.skip_hspace();
+        let Some(ua) = self.peek() else {
+            return end_q;
+        };
+        if is_line_break(ua.ch) || is_outer_close_delim(self.r.in_json, ua.ch) {
             return end_q;
         }
-        let after_ws = local_skip_hspace(units, end_q);
-        if after_ws >= units.len() || local_is_hard_unit(units[after_ws].0) {
-            return end_q;
+        if ua.ch == ',' {
+            return if !self.r.in_json {
+                end_q
+            } else {
+                self.fail_closed_hard(hard_from)
+            };
         }
-        if units[after_ws].0 == ',' {
-            return units.len();
+        if self.pos() == end_q {
+            return self.fail_closed_hard(hard_from);
         }
-        if after_ws == end_q {
-            return units.len();
-        }
-        return end_q;
+        end_q
     }
 
-    let mut i = payload_idx;
-    let mut clean = true;
-    while i < units.len() {
-        let ch = units[i].0;
-        if local_is_hard_unit(ch) || is_hspace_char(ch) || matches!(ch, ',' | '&' | ';') {
-            break;
+    fn unquoted_clean(&mut self) -> (usize, bool) {
+        let mut end = self.pos();
+        let mut clean = true;
+        while let Some(u) = self.peek() {
+            if is_line_break(u.ch)
+                || is_hspace_char(u.ch)
+                || is_value_stop_char(self.r.in_json, u.ch)
+            {
+                break;
+            }
+            if matches!(u.ch, '"' | '\'') || u.ch == '\\' {
+                clean = false;
+            }
+            self.next();
+            end = u.end;
         }
-        if ch == '\\' || matches!(ch, '"' | '\'') {
-            clean = false;
-        }
-        i += 1;
+        (end, clean)
     }
-    if !clean {
-        return units.len();
-    }
-    let after_ws = local_skip_hspace(units, i);
-    if after_ws >= units.len() || local_is_hard_unit(units[after_ws].0) {
-        return i;
-    }
-    if units[after_ws].0 == ',' {
-        return units.len();
-    }
-    i
 }
 
-fn try_local_bearer_at(units: &[LocalUnit]) -> Option<usize> {
-    if units.len() < 7 {
-        return None;
+fn cheap_bearer_prefix(text: &str, pos: usize, in_json: bool) -> bool {
+    let bytes = text.as_bytes();
+    if !in_json {
+        return text
+            .get(pos..pos + 6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("bearer"));
     }
-    const B: [char; 6] = ['b', 'e', 'a', 'r', 'e', 'r'];
-    for i in 0..6 {
-        if !units[i].0.eq_ignore_ascii_case(&B[i]) {
-            return None;
+    let Some(&b1) = bytes.get(pos + 1) else {
+        return false;
+    };
+    if !(b1 == b'e' || b1 == b'E' || b1 == b'\\') {
+        return false;
+    }
+    for (offset, &expected) in b"arer".iter().enumerate() {
+        let Some(&b) = bytes.get(pos + 2 + offset) else {
+            return false;
+        };
+        if b == b'\\' {
+            return true;
+        }
+        if b.to_ascii_lowercase() != expected {
+            return false;
         }
     }
-    if !is_hspace_char(units[6].0) {
-        return None;
-    }
-    Some(local_skip_hspace(units, 6))
+    true
 }
 
 fn try_standalone_bearer_match(text: &str, pos: usize, in_json: bool) -> Option<(usize, usize)> {
-    let mut layer = build_initial_local_units(text, pos, in_json);
-    let max_layers = if in_json { MAX_BEARER_NESTED_LAYERS } else { 1 };
-    for depth in 1..=max_layers {
-        if let Some(token_idx) = try_local_bearer_at(&layer) {
-            if token_idx >= layer.len() {
-                return None;
+    if !cheap_bearer_prefix(text, pos, in_json) {
+        return None;
+    }
+    const NEEDLE: [char; 6] = ['b', 'e', 'a', 'r', 'e', 'r'];
+    let max_level = if in_json { MAX_STREAM_LEVEL } else { 0 };
+
+    for level in 0..=max_level {
+        let mut scan = StreamScan::new(text, pos, in_json, level);
+        let mut matched = true;
+        let mut last_end = pos;
+        for expected in NEEDLE {
+            let Some(u) = scan.next() else {
+                matched = false;
+                break;
+            };
+            if !u.ch.eq_ignore_ascii_case(&expected) {
+                matched = false;
+                break;
             }
-            let initial_token_start = layer[token_idx].1;
-            let mut tail_view: Vec<LocalUnit> = layer[token_idx..].to_vec();
-            let max_extra = max_layers.saturating_sub(depth);
-            for extra in 0..=max_extra {
-                let ti = local_skip_hspace(&tail_view, 0);
-                if ti >= tail_view.len() {
-                    return None;
-                }
-                let ch = tail_view[ti].0;
-                if ch == '\\' {
-                    if extra < max_extra {
-                        tail_view = decode_local_layer(&tail_view);
-                        continue;
-                    }
-                    let end = fail_closed_tail_end(text, in_json, initial_token_start)
-                        .max(initial_token_start);
-                    return Some((initial_token_start, end));
-                }
-                if matches!(ch, ',' | '&' | ';' | '}' | ']' | ')') {
-                    return None;
-                }
-                if ch == '"' || ch == '\'' {
-                    let after_open = local_skip_hspace(&tail_view, ti + 1);
-                    let struct_close = if after_open >= tail_view.len() {
-                        true
-                    } else {
-                        matches!(tail_view[after_open].0, ',' | ':' | '}' | ']')
-                    };
-                    if struct_close {
-                        return None;
-                    }
-                }
-                let end_idx = local_simple_value_end_idx(&tail_view, ti);
-                if end_idx <= ti {
-                    return None;
-                }
-                let token_start_raw = tail_view[ti].1;
-                let end_raw = if end_idx >= tail_view.len() {
-                    tail_view.last().map_or(token_start_raw, |u| u.2)
-                } else {
-                    tail_view[end_idx - 1].2
-                };
-                if end_raw <= token_start_raw {
-                    return None;
-                }
-                return Some((token_start_raw, end_raw));
+            last_end = u.end;
+        }
+        if !matched {
+            continue;
+        }
+        let ws_ok = scan.peek().is_some_and(|nu| is_hspace_char(nu.ch));
+        if !ws_ok {
+            if scan.peek().is_some_and(|nu| nu.ch == '\\') && level < max_level {
+                continue;
             }
             return None;
         }
-        if depth < max_layers {
-            layer = decode_local_layer(&layer);
-            if layer.is_empty() {
+        let _ = last_end;
+
+        for deeper in level..=max_level {
+            let mut token_scan = StreamScan::new(text, last_end, in_json, deeper);
+            token_scan.skip_hspace();
+            let u0 = token_scan.peek()?;
+            if is_line_break(u0.ch)
+                || matches!(u0.ch, ',' | '&' | ';')
+                || is_outer_close_delim(in_json, u0.ch)
+            {
                 return None;
             }
+            if u0.ch == '"' || u0.ch == '\'' {
+                let mut probe = StreamScan::new(text, u0.start, in_json, deeper);
+                probe.next();
+                if probe.is_structural_quote_tail() {
+                    return None;
+                }
+                return Some((u0.start, token_scan.quoted_token_end(u0.start)));
+            }
+            if u0.ch == '\\' {
+                if deeper < max_level {
+                    continue;
+                }
+                return Some((u0.start, token_scan.fail_closed_hard(u0.start)));
+            }
+            let token_start = u0.start;
+            let (end_t, clean) = token_scan.unquoted_clean();
+            if !clean {
+                if deeper < max_level {
+                    continue;
+                }
+                return Some((token_start, token_scan.fail_closed_hard(token_start)));
+            }
+            token_scan.skip_hspace();
+            let Some(ua) = token_scan.peek() else {
+                return Some((token_start, end_t));
+            };
+            if is_line_break(ua.ch) || is_outer_close_delim(in_json, ua.ch) {
+                return Some((token_start, end_t));
+            }
+            if ua.ch == ',' {
+                let end = if !in_json || comma_is_outer_boundary(text, in_json, token_scan.pos()) {
+                    end_t
+                } else {
+                    token_scan.fail_closed_hard(token_start)
+                };
+                return Some((token_start, end));
+            }
+            return Some((token_start, end_t));
         }
+        return None;
     }
     None
 }
@@ -1067,13 +1261,13 @@ fn redact_bearer_tokens(text: &str) -> String {
             in_json = false;
         }
 
-        let is_candidate = !u.escaped
-            && (u.ch == 'b' || u.ch == 'B')
+        let is_candidate = (u.ch == 'b' || u.ch == 'B')
             && prev_char.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
 
         if is_candidate
             && let Some((token_start_raw, end_raw)) =
                 try_standalone_bearer_match(text, u.start, in_json)
+            && end_raw > token_start_raw
         {
             out.push_str(&text[cursor..token_start_raw]);
             out.push_str(REDACTED_PLACEHOLDER);
@@ -2320,6 +2514,130 @@ mod tests {
                 "placeholder bypass leaked: {out}"
             );
             assert!(out.contains("<redacted>"), "{out}");
+        }
+    }
+
+    #[test]
+    fn round8_window_boundaries_long_tokens_and_long_whitespace_no_leak() {
+        let reviewer = format!("Bearer {}R7TailSecret", "A".repeat(16377));
+        let r_out = redact_text(&reviewer, &[], 32768);
+        assert!(!r_out.contains("R7TailSecret"), "{r_out}");
+        let r_log = redact_log_line(&reviewer, &[]);
+        assert!(
+            !r_log.contains("R7TailSecret"),
+            "redact_log_line leaked: {r_log}"
+        );
+        assert!(!r_log.contains("R7Tail"), "marker prefix leaked: {r_log}");
+
+        for pad in [16370usize, 16377, 16383, 16384, 16385, 20000, 40000] {
+            let tok = format!("{}MARKER_TAIL_SECRET_99", "B".repeat(pad));
+            let plain = format!("Bearer {tok} suffixAfterLong");
+            let p_out = redact_text(&plain, &[], 100_000);
+            assert!(
+                !p_out.contains("MARKER_TAIL_SECRET_99")
+                    && !p_out.contains("B".repeat(200).as_str()),
+                "{pad} plain leaked tail"
+            );
+            assert!(
+                p_out.contains("suffixAfterLong"),
+                "{pad} lost independent suffix"
+            );
+
+            let j_input = format!(
+                "{{\"ctx\":\"Bearer {}MARKER_TAIL_SECRET_99 suffixAfterLong\",\"keep\":42}}",
+                "B".repeat(pad)
+            );
+            let j_out = redact_text(&j_input, &[], 100_000);
+            assert!(
+                !j_out.contains("MARKER_TAIL_SECRET_99"),
+                "{pad} JSON leaked marker"
+            );
+            let v: serde_json::Value = serde_json::from_str(&j_out).unwrap();
+            assert_eq!(v["keep"], serde_json::json!(42));
+            assert!(v["ctx"].as_str().unwrap_or("").contains("suffixAfterLong"));
+
+            let header = format!("Bearer {}MARKER_TAIL_SECRET_99 suffixKeep", "B".repeat(pad));
+            let mut nested = serde_json::to_string(&header).unwrap();
+            for _depth in 2..=4usize {
+                nested = serde_json::json!({"ctx": nested, "keep": 42}).to_string();
+            }
+            let n_out = redact_text(&nested, &[], 100_000);
+            assert!(
+                !n_out.contains("MARKER_TAIL_SECRET_99"),
+                "nested depth 4 pad {pad} leaked"
+            );
+            assert!(n_out.contains("suffixKeep"), "nested suffix lost: {n_out}");
+            let nv: serde_json::Value = serde_json::from_str(&n_out).unwrap();
+            assert_eq!(nv["keep"], serde_json::json!(42));
+        }
+
+        for ws_pad in [16383usize, 16384, 16385, 20000] {
+            let ws_long = format!(
+                "{{\"ctx\":\"Bearer{}AfterLongWsSecret tailKeep\",\"keep\":42}}",
+                " ".repeat(ws_pad)
+            );
+            let ws_out = redact_text(&ws_long, &[], 100_000);
+            assert!(
+                !ws_out.contains("AfterLongWsSecret"),
+                "long ws leaked: {ws_out}"
+            );
+            assert!(ws_out.contains("tailKeep"));
+            assert!(serde_json::from_str::<serde_json::Value>(&ws_out).is_ok());
+
+            let long_tab = format!(
+                "{{\"ctx\":\"Bearer{}AfterLongTabSecret\",\"keep\":42}}",
+                r"\t".repeat(ws_pad / 2 + 1)
+            );
+            let tab_out = redact_text(&long_tab, &[], 100_000);
+            assert!(
+                !tab_out.contains("AfterLongTabSecret"),
+                "long escaped tab leaked"
+            );
+            assert!(serde_json::from_str::<serde_json::Value>(&tab_out).is_ok());
+        }
+    }
+
+    #[test]
+    fn round8_nested_tokenless_exact_quote_depth_2_to_6_unchanged() {
+        let reviewer = r#"{"ctx":"{\"ctx\":\"trailing Bearer \\\"\",\"keep\":42}","keep":42}"#;
+        assert_eq!(redact_text(reviewer, &[], 8192), reviewer);
+        assert!(serde_json::from_str::<serde_json::Value>(reviewer).is_ok());
+
+        for doc1 in [
+            r#"{"ctx":"trailing Bearer \"","keep":42}"#,
+            r#"{"ctx":"trailing Be\u0061rer \u00a0\"","keep":42}"#,
+            r#"{"ctx":"trailing Bearer \t\"","keep":42}"#,
+            r#"{"ctx":"trailing Bearer \u2003\"","keep":42}"#,
+        ] {
+            assert!(serde_json::from_str::<serde_json::Value>(doc1).is_ok());
+            let mut doc = doc1.to_string();
+            for depth in 1..=6usize {
+                if depth > 1 {
+                    doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                }
+                let out = redact_text(&doc, &[], 16384);
+                assert_eq!(out, doc, "tokenless escaped quote altered at depth {depth}");
+                assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+            }
+        }
+
+        for secret in ["OneWordSecret99", "\"QuotedWordsSecret99 extra\""] {
+            let doc1 = format!(
+                "{{\"ctx\":{},\"keep\":42}}",
+                serde_json::to_string(&format!("real Bearer {secret}")).unwrap()
+            );
+            let mut doc = doc1.to_string();
+            for depth in 1..=6usize {
+                if depth > 1 {
+                    doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                }
+                let out = redact_text(&doc, &[], 16384);
+                assert!(
+                    !out.contains("OneWordSecret99") && !out.contains("QuotedWordsSecret99"),
+                    "real credential not redacted at depth {depth}: {out}"
+                );
+                assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+            }
         }
     }
 }

@@ -705,4 +705,79 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn round8_long_window_and_tokenless_both_helpers_and_nonmatch_work() {
+        for pad in [16370usize, 16377, 16383, 16384, 16385, 32768] {
+            let tok = format!("{}CoreWinMarkerSec88", "C".repeat(pad));
+            for input in [
+                format!("Bearer {tok} endKeep"),
+                format!("{{\"ctx\":\"Bearer {tok} endKeep\",\"keep\":42}}"),
+            ] {
+                for out in [
+                    redact_text(&input, &[], 100_000),
+                    bounded_summary(input.as_bytes(), 100_000, &[]),
+                ] {
+                    assert!(
+                        !out.contains("CoreWinMarkerSec88"),
+                        "{pad} leaked marker in {out}"
+                    );
+                }
+            }
+            let j_out = redact_text(
+                &format!("{{\"ctx\":\"Bearer {tok} endKeep\",\"keep\":42}}"),
+                &[],
+                100_000,
+            );
+            assert!(serde_json::from_str::<serde_json::Value>(&j_out).is_ok());
+            let j_b = bounded_summary(
+                format!("{{\"ctx\":\"Bearer {tok} endKeep\",\"keep\":42}}").as_bytes(),
+                100_000,
+                &[],
+            );
+            assert!(serde_json::from_str::<serde_json::Value>(&j_b).is_ok());
+
+            let long_ws = format!(
+                "{{\"ctx\":\"Bearer{}LongWsTokSecret\",\"keep\":42}}",
+                " ".repeat(pad)
+            );
+            for out in [
+                redact_text(&long_ws, &[], 100_000),
+                bounded_summary(long_ws.as_bytes(), 100_000, &[]),
+            ] {
+                assert!(!out.contains("LongWsTokSecret"), "{pad} long ws leaked");
+                assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+            }
+        }
+
+        for doc1 in [
+            r#"{"ctx":"trailing Bearer \"","keep":42}"#,
+            r#"{"ctx":"trailing Be\u0061rer \u2003\"","keep":42}"#,
+        ] {
+            let mut doc = doc1.to_string();
+            for depth in 1..=6usize {
+                if depth > 1 {
+                    doc = serde_json::json!({"ctx": doc, "keep": 42}).to_string();
+                }
+                for out in [
+                    redact_text(&doc, &[], 16384),
+                    bounded_summary(doc.as_bytes(), 16384, &[]),
+                ] {
+                    assert_eq!(out, doc, "tokenless escaped quote altered depth {depth}");
+                    assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+                }
+            }
+        }
+
+        // Correctness (no timing threshold) on non-matching high-candidate-count inputs:
+        for unit in ["b ", "bebe", "bearX", "beaz"] {
+            let inner = unit.repeat(20_000);
+            let input = format!("{{\"ctx\":\"{inner}\",\"keep\":42}}");
+            assert_eq!(redact_text(&input, &[], input.len() + 64), input);
+            assert_eq!(
+                bounded_summary(input.as_bytes(), input.len() + 64, &[]),
+                input
+            );
+        }
+    }
 }

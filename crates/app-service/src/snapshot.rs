@@ -895,5 +895,15 @@ mod tests {
                 .as_deref(),
             Some(r#"{"ctx":"trailing Bearer ","keep":42}"#)
         );
+
+        let long_tok = service_ipc::ServiceStatus {
+            last_error: Some(format!("Bearer {}SnapTailSecret", "A".repeat(17000))),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&long_tok);
+        assert!(
+            snap.last_error
+                .is_some_and(|s| !s.contains("SnapTailSecret"))
+        );
     }
 }
