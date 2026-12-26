@@ -2551,6 +2551,8 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
             "auth failed Bearer\u{00A0}NbspCredentialSecret and Bearer\u{2003}EmspaceCredentialSecret",
             "Header failure Authorization: Digest username=\"digestUserSecret\", response=\"digestRespSecret\"",
             "SigV4 failure Proxy-Authorization: AWS4-HMAC-SHA256 Credential=awsCredSecret/2026, SignedHeaders=host;x-amz-date, Signature=awsSignatureSecret",
+            r#"{"ctx":"Authorization: Digest username=\"ali\\\"ce\", response=\"deadbeef\"", "keep":42}"#,
+            "Tail failure Authorization: Digest username=\"alice\", response=deadbeef, malformedCommaTailSecret",
         ] {
             let req = conn.read_req_or_panic(Duration::from_secs(3)).await;
             let raw_err = ServiceError {
@@ -2569,6 +2571,8 @@ async fn service_transport_error_paths_redact_wp03_credentials() {
         &["NbspCredentialSecret", "EmspaceCredentialSecret"][..],
         &["digestUserSecret", "digestRespSecret", "Digest"][..],
         &["awsCredSecret", "awsSignatureSecret", "Signature"][..],
+        &["ali", "deadbeef", "response="][..],
+        &["malformedCommaTailSecret", "deadbeef"][..],
     ] {
         let err = client.version().await.unwrap_err();
         for rendered in [err.to_string(), format!("{err:?}")] {

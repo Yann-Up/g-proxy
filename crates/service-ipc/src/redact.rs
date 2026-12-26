@@ -343,28 +343,63 @@ fn param_value_start(text: &str, param_start: usize) -> Option<usize> {
     Some(skip_horiz_ws(text, eq_pos + 1))
 }
 
-fn escaped_quoted_end(text: &str, mut i: usize, quote: u8) -> usize {
+fn extend_glued_value_tail(text: &str, end: usize) -> usize {
     let bytes = text.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if bytes.get(i + 1) == Some(&quote) {
-                return i + 2;
+    let mut p = end;
+    while let Some(ch) = text.get(p..).and_then(|rest| rest.chars().next()) {
+        if ch.is_whitespace() || matches!(ch, ',' | '&' | '}' | ']' | ')' | '"' | '\'') {
+            break;
+        }
+        p += ch.len_utf8();
+    }
+    if p == end {
+        return end;
+    }
+    if bytes.get(p) == Some(&b'"') || bytes.get(p) == Some(&b'\'') {
+        return p + 1;
+    }
+    if bytes.get(p) == Some(&b'\\')
+        && (bytes.get(p + 1) == Some(&b'"') || bytes.get(p + 1) == Some(&b'\''))
+    {
+        return p + 2;
+    }
+    p
+}
+
+fn escaped_quoted_end(text: &str, mut p: usize, quote: u8) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    while let Some(ch) = text.get(p..).and_then(|rest| rest.chars().next()) {
+        if ch == '\n' || ch == '\r' {
+            return (p, true);
+        }
+        if ch == '\\' {
+            let run_start = p;
+            while bytes.get(p) == Some(&b'\\') {
+                p += 1;
             }
-            i += 1;
-            if i < bytes.len() {
-                i += 1;
-                while i < bytes.len() && (bytes[i] & 0xc0) == 0x80 {
-                    i += 1;
+            let run_len = p - run_start;
+            if bytes.get(p) == Some(&quote) {
+                if run_len.is_multiple_of(2) {
+                    return (p, false);
                 }
+                let decoded_backslashes = (run_len - 1) / 2;
+                if decoded_backslashes.is_multiple_of(2) {
+                    return (p + 1, true);
+                }
+                p += 1;
+                continue;
+            }
+            if let Some(next) = text.get(p..).and_then(|rest| rest.chars().next()) {
+                if next == '\n' || next == '\r' {
+                    return (p, true);
+                }
+                p += next.len_utf8();
             }
             continue;
         }
-        if bytes[i] == b'\n' || bytes[i] == b'\r' {
-            return i;
-        }
-        i += 1;
+        p += ch.len_utf8();
     }
-    i
+    (p, true)
 }
 
 fn quoted_value_end(text: &str, start: usize) -> Option<usize> {
@@ -372,23 +407,22 @@ fn quoted_value_end(text: &str, start: usize) -> Option<usize> {
     if bytes.get(start) == Some(&b'"') || bytes.get(start) == Some(&b'\'') {
         let quote = bytes[start];
         let close = quoted_close(bytes, start + 1, quote);
-        let mut end = if close < bytes.len() {
+        let end = if close < bytes.len() {
             close + 1
         } else {
             close
         };
-        while let Some(ch) = text.get(end..).and_then(|rest| rest.chars().next()) {
-            if ch.is_whitespace() || matches!(ch, ',' | '&' | '}' | ']' | ')') {
-                break;
-            }
-            end += ch.len_utf8();
-        }
-        return Some(end);
+        return Some(extend_glued_value_tail(text, end));
     }
     if bytes.get(start) == Some(&b'\\')
         && let Some(&q) = bytes.get(start + 1).filter(|q| **q == b'"' || **q == b'\'')
     {
-        return Some(escaped_quoted_end(text, start + 2, q));
+        let (end, closed_inner) = escaped_quoted_end(text, start + 2, q);
+        return Some(if closed_inner {
+            extend_glued_value_tail(text, end)
+        } else {
+            end
+        });
     }
     None
 }
@@ -404,25 +438,32 @@ fn simple_credential_end(text: &str, start: usize) -> usize {
     end
 }
 
-fn unquoted_param_value_end(text: &str, start: usize, allow_semicolon: bool) -> usize {
+fn scan_unquoted_value_raw(text: &str, start: usize, allow_semicolon: bool) -> usize {
+    let bytes = text.as_bytes();
     let mut p = start;
     while let Some(ch) = text.get(p..).and_then(|rest| rest.chars().next()) {
+        if ch == '\n' || ch == '\r' {
+            return p;
+        }
         if ch == '\\' {
-            let next_pos = p + 1;
-            let Some(next) = text.get(next_pos..).and_then(|rest| rest.chars().next()) else {
-                return text.len();
-            };
-            if next == '\n' || next == '\r' {
-                return next_pos;
+            let run_start = p;
+            while bytes.get(p) == Some(&b'\\') {
+                p += 1;
             }
-            p = next_pos + next.len_utf8();
+            let run_len = p - run_start;
+            if bytes.get(p) == Some(&b'"') || bytes.get(p) == Some(&b'\'') {
+                if run_len.is_multiple_of(2) {
+                    return p;
+                }
+                p += 1;
+            }
             continue;
         }
         if ch.is_whitespace() || matches!(ch, ',' | '&' | '}' | ']' | ')' | '"' | '\'') {
-            break;
+            return p;
         }
         if ch == ';' && !allow_semicolon {
-            break;
+            return p;
         }
         p += ch.len_utf8();
     }
@@ -433,27 +474,122 @@ fn param_value_end(text: &str, value_start: usize, allow_semicolon: bool) -> usi
     if let Some(end) = quoted_value_end(text, value_start) {
         return end;
     }
-    unquoted_param_value_end(text, value_start, allow_semicolon)
+    scan_unquoted_value_raw(text, value_start, allow_semicolon)
+}
+
+fn is_key_colon_field(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.get(pos) == Some(&b'"') || bytes.get(pos) == Some(&b'\'') {
+        let quote = bytes[pos];
+        let close = quoted_close(bytes, pos + 1, quote);
+        if close >= text.len() {
+            return false;
+        }
+        let after = skip_horiz_ws(text, close + 1);
+        return bytes.get(after) == Some(&b':');
+    }
+    if bytes.get(pos) == Some(&b'\\')
+        && let Some(&q) = bytes.get(pos + 1).filter(|q| **q == b'"' || **q == b'\'')
+    {
+        let (end, _) = escaped_quoted_end(text, pos + 2, q);
+        let after = skip_horiz_ws(text, end);
+        return bytes.get(after) == Some(&b':');
+    }
+    let name_end = param_name_end(text, pos);
+    if name_end == pos {
+        return false;
+    }
+    let after = skip_horiz_ws(text, name_end);
+    bytes.get(after) == Some(&b':')
+}
+
+fn scan_malformed_segment_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut p = start;
+    while let Some(ch) = text.get(p..).and_then(|rest| rest.chars().next()) {
+        if ch == '\n' || ch == '\r' {
+            return p;
+        }
+        if ch == '\\' {
+            let run_start = p;
+            while bytes.get(p) == Some(&b'\\') {
+                p += 1;
+            }
+            let run_len = p - run_start;
+            if bytes.get(p) == Some(&b'"') || bytes.get(p) == Some(&b'\'') {
+                if run_len.is_multiple_of(2) {
+                    return p;
+                }
+                p += 1;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            let after_ws = skip_horiz_ws(text, p);
+            if after_ws >= text.len()
+                || matches!(
+                    bytes[after_ws],
+                    b',' | b'}' | b']' | b')' | b'"' | b'\n' | b'\r'
+                )
+                || param_value_start(text, after_ws).is_some()
+                || is_key_colon_field(text, after_ws)
+            {
+                return p;
+            }
+            p = after_ws;
+            continue;
+        }
+        if matches!(ch, ',' | '&' | '}' | ']' | ')' | '"' | '\'') {
+            return p;
+        }
+        p += ch.len_utf8();
+    }
+    p
+}
+
+fn next_char_boundary(text: &str, pos: usize) -> usize {
+    text.get(pos..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(text.len(), |ch| pos + ch.len_utf8())
 }
 
 fn structured_auth_end(text: &str, payload_start: usize) -> usize {
+    let bytes = text.as_bytes();
     let mut cur = payload_start;
+    let mut first_segment = true;
     loop {
-        let Some(vstart) = param_value_start(text, cur) else {
-            return simple_credential_end(text, cur);
+        let vend = if let Some(vstart) = param_value_start(text, cur) {
+            let name_end = param_name_end(text, cur);
+            let allow_semicolon = text[cur..name_end].eq_ignore_ascii_case("signedheaders");
+            param_value_end(text, vstart, allow_semicolon)
+        } else if first_segment {
+            simple_credential_end(text, cur)
+        } else {
+            quoted_value_end(text, cur).unwrap_or_else(|| scan_malformed_segment_end(text, cur))
         };
-        let name_end = param_name_end(text, cur);
-        let allow_semicolon = text[cur..name_end].eq_ignore_ascii_case("signedheaders");
-        let vend = param_value_end(text, vstart, allow_semicolon);
+        let vend = if vend > cur {
+            vend
+        } else {
+            next_char_boundary(text, cur)
+        };
         let after_ws = skip_horiz_ws(text, vend);
-        if text.as_bytes().get(after_ws) == Some(&b',') {
-            let next_param = skip_horiz_ws(text, after_ws + 1);
-            if param_value_start(text, next_param).is_some() {
-                cur = next_param;
-                continue;
-            }
+        if bytes.get(after_ws) != Some(&b',') {
+            return vend;
         }
-        return vend;
+        let next_seg = skip_horiz_ws(text, after_ws + 1);
+        if next_seg >= text.len() || matches!(bytes[next_seg], b'\n' | b'\r' | b'}' | b']' | b')') {
+            return vend;
+        }
+        if param_value_start(text, next_seg).is_some() {
+            cur = next_seg;
+            first_segment = false;
+            continue;
+        }
+        if is_key_colon_field(text, next_seg) {
+            return vend;
+        }
+        cur = next_seg;
+        first_segment = false;
     }
 }
 
@@ -1026,5 +1162,98 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["keep"], serde_json::json!(42));
         assert!(!out.contains("alice") && !out.contains("deadbeef"));
+    }
+
+    #[test]
+    fn reviewer_exact_probes_nested_backslash_matrix_and_malformed_tails() {
+        let probe1 = r#"{"ctx":"Authorization: Digest username=\"ali\\\"ce\", response=\"deadbeef\"", "keep":42}"#;
+        assert_eq!(
+            redact_text(probe1, &[], 8192),
+            r#"{"ctx":"Authorization: <redacted>", "keep":42}"#
+        );
+        let probe2 =
+            r#"Authorization: Digest username="alice", response=deadbeef, malformedSecret"#;
+        assert_eq!(redact_text(probe2, &[], 8192), "Authorization: <redacted>");
+
+        for backslashes in 0..=8usize {
+            let bs = "\\".repeat(backslashes);
+            for user_val in [
+                format!("userAlpha{bs}userBeta"),
+                format!("userAlpha{bs}\"userBeta"),
+                format!("{bs}leadingSlashSecret"),
+            ] {
+                for key in ["Authorization", "Proxy-Authorization"] {
+                    let header = format!(
+                        "{key}: Digest username=\"{user_val}\", response=\"respMatrixSecret\""
+                    );
+                    let raw_json = format!(
+                        "{{\"ctx\":{},\"keep\":42}}",
+                        serde_json::to_string(&header).unwrap()
+                    );
+                    let parsed_in: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+                    assert_eq!(parsed_in["ctx"].as_str(), Some(header.as_str()));
+
+                    let out = redact_text(&raw_json, &[], 8192);
+                    let parsed_out: serde_json::Value =
+                        serde_json::from_str(&out).unwrap_or_else(|e| {
+                            panic!("invalid output JSON for {raw_json}: {out} ({e})")
+                        });
+                    assert_eq!(parsed_out["keep"], serde_json::json!(42));
+                    let ctx = parsed_out["ctx"].as_str().unwrap_or("");
+                    for secret in [
+                        "userAlpha",
+                        "userBeta",
+                        "leadingSlashSecret",
+                        "respMatrixSecret",
+                    ] {
+                        assert!(
+                            !ctx.contains(secret),
+                            "{secret} leaked for n={backslashes}: {out}"
+                        );
+                    }
+                    if !user_val.contains('"') {
+                        assert_eq!(ctx, format!("{key}: <redacted>"), "{out}");
+                    }
+                }
+            }
+        }
+
+        for key in ["Authorization", "Proxy-Authorization"] {
+            for scheme in ["Digest", "AWS4-HMAC-SHA256"] {
+                for (tail, expected_tail) in [
+                    (", malformedSecret", ""),
+                    (", malformedSecret, anotherSecretTail", ""),
+                    (", malformed extra secret words", ""),
+                    (", \"quoted malformed secret\"", ""),
+                    (", malformedSecret status=200 tail", " status=200 tail"),
+                ] {
+                    let input = if scheme == "Digest" {
+                        format!("{key}: {scheme} username=\"uSecret\", response=\"rSecret\"{tail}")
+                    } else {
+                        format!("{key}: {scheme} Credential=cSecret/2026, Signature=sSecret{tail}")
+                    };
+                    let expected = format!("{key}: <redacted>{expected_tail}");
+                    assert_eq!(redact_text(&input, &[], 8192), expected, "{input}");
+                }
+
+                for newline in ["\n", "\r\n"] {
+                    let malformed = format!(
+                        "{key}: {scheme} username=\"lineUserSecret\", malformedLineSecret{newline}keepField=42"
+                    );
+                    let out = redact_text(&malformed, &[], 8192);
+                    assert!(out.contains(newline), "newline lost: {out:?}");
+                    assert!(out.contains("keepField=42"), "next line lost: {out}");
+                    for bad in ["lineUserSecret", "malformedLineSecret"] {
+                        assert!(!out.contains(bad), "{bad} leaked in {out}");
+                    }
+                }
+            }
+        }
+
+        let json_malformed_tail =
+            r#"{"ctx":"Authorization: Digest username=\"uSec\", badTailSecret\"", "keep": 42}"#;
+        let out = redact_text(json_malformed_tail, &[], 8192);
+        assert_eq!(out, r#"{"ctx":"Authorization: <redacted>", "keep": 42}"#);
+        assert!(!out.contains("badTailSecret") && !out.contains("uSec"));
     }
 }

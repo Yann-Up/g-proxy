@@ -845,5 +845,18 @@ mod tests {
             snap.last_error.as_deref(),
             Some("Authorization: <redacted> status=502")
         );
+
+        let nested = service_ipc::ServiceStatus {
+            last_error: Some(
+                r#"{"ctx":"Authorization: Digest username=\"ali\\\"ce\", response=\"deadbeef\"", "keep":42}"#
+                    .to_string(),
+            ),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&nested);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some(r#"{"ctx":"Authorization: <redacted>", "keep":42}"#)
+        );
     }
 }

@@ -255,4 +255,78 @@ mod tests {
         );
         assert_eq!(nbsp, "Proxy-Authorization: <redacted>");
     }
+
+    #[test]
+    fn nested_json_backslash_parity_and_malformed_tails_fail_closed_in_core_api() {
+        let exact_cases = [
+            (
+                r#"{"ctx":"Authorization: Digest username=\"ali\\\"ce\", response=\"deadbeef\"", "keep":42}"#,
+                r#"{"ctx":"Authorization: <redacted>", "keep":42}"#,
+            ),
+            (
+                r#"Authorization: Digest username="alice", response=deadbeef, malformedSecret"#,
+                "Authorization: <redacted>",
+            ),
+            (
+                r#"Proxy-Authorization: Digest username="alice", response=deadbeef, malformed tail words"#,
+                "Proxy-Authorization: <redacted>",
+            ),
+            (
+                "Proxy-Authorization: AWS4-HMAC-SHA256 Credential=akSecret/2026, Signature=sigSecret, malformedAwsTail",
+                "Proxy-Authorization: <redacted>",
+            ),
+            (
+                "Authorization: Digest username=\"uSecret\", response=\"rSecret\", malformedSecret status=200 tail",
+                "Authorization: <redacted> status=200 tail",
+            ),
+        ];
+        for (input, expected) in exact_cases {
+            for out in [
+                redact_text(input, &[], 8192),
+                bounded_summary(input.as_bytes(), 8192, &[]),
+            ] {
+                assert_eq!(out, expected, "input: {input}");
+            }
+        }
+
+        for backslashes in 0..=8usize {
+            let bs = "\\".repeat(backslashes);
+            for user_val in [
+                format!("coreUserAlpha{bs}coreUserBeta"),
+                format!("coreUserAlpha{bs}\"coreUserBeta"),
+            ] {
+                for key in ["Authorization", "Proxy-Authorization"] {
+                    let header = format!(
+                        "{key}: Digest username=\"{user_val}\", response=\"coreRespMatrixSecret\""
+                    );
+                    let raw_json = format!(
+                        "{{\"ctx\":{},\"keep\":42}}",
+                        serde_json::to_string(&header).unwrap()
+                    );
+                    for out in [
+                        redact_text(&raw_json, &[], 8192),
+                        bounded_summary(raw_json.as_bytes(), 8192, &[]),
+                    ] {
+                        let v: serde_json::Value = serde_json::from_str(&out)
+                            .unwrap_or_else(|e| panic!("bad JSON {out}: {e}"));
+                        assert_eq!(v["keep"], serde_json::json!(42));
+                        let ctx = v["ctx"].as_str().unwrap_or("");
+                        for bad in ["coreUserAlpha", "coreUserBeta", "coreRespMatrixSecret"] {
+                            assert!(!ctx.contains(bad), "{bad} leaked in {out}");
+                        }
+                    }
+                }
+            }
+        }
+
+        let crlf_input =
+            "Authorization: Digest username=\"crlfUserSecret\", crlfTailSecret\r\nkeepLine=99";
+        for out in [
+            redact_text(crlf_input, &[], 8192),
+            bounded_summary(crlf_input.as_bytes(), 8192, &[]),
+        ] {
+            assert!(!out.contains("crlfUserSecret") && !out.contains("crlfTailSecret"));
+            assert!(out.contains("keepLine=99"), "next field lost: {out}");
+        }
+    }
 }
