@@ -992,6 +992,44 @@ async fn load_runtime_state_off(
     run_supervisor_blocking(move || Ok(runtime_store.load_state()?)).await
 }
 
+async fn finish_without_commit_off(
+    runtime_store: RuntimeStore,
+    operation_id: String,
+    config_generation: Option<String>,
+    status: OperationStatus,
+    error: Option<String>,
+) -> Result<crate::transaction::RuntimeState, SupervisorError> {
+    run_supervisor_blocking(move || {
+        Ok(runtime_store.finish_without_commit(
+            &operation_id,
+            config_generation.as_deref(),
+            status,
+            error,
+        )?)
+    })
+    .await
+}
+
+async fn set_recovery_error_off(
+    runtime_store: RuntimeStore,
+    config_generation: String,
+    error: String,
+) {
+    let _ = run_supervisor_blocking(move || -> Result<(), SupervisorError> {
+        let _ = runtime_store.set_recovery_error(&config_generation, &error);
+        Ok(())
+    })
+    .await;
+}
+
+async fn ensure_pending_recovery_error_off(runtime_store: RuntimeStore, error: String) {
+    let _ = run_supervisor_blocking(move || -> Result<(), SupervisorError> {
+        let _ = runtime_store.ensure_pending_recovery_error(&error);
+        Ok(())
+    })
+    .await;
+}
+
 async fn run_actor(mut inner: SupervisorInner) {
     loop {
         let event = {
@@ -1038,7 +1076,7 @@ async fn run_actor(mut inner: SupervisorInner) {
                 inner.handle_backoff_elapsed().await;
             }
             LoopEvent::RestartCancelled => {
-                inner.handle_auto_restart_cancelled();
+                inner.handle_auto_restart_cancelled().await;
             }
         }
     }
@@ -1108,7 +1146,7 @@ impl SupervisorInner {
                     // Candidate apply replaces pending via begin_applying; never pre-clear LKG pending.
                     self.run_candidate(input, cancel).await
                 };
-                let result = self.settle_lifecycle_result(result);
+                let result = self.settle_lifecycle_result(result).await;
                 let _ = reply.send(result);
                 false
             }
@@ -1120,7 +1158,7 @@ impl SupervisorInner {
                 self.clear_restart_schedule();
                 self.desired_running = true;
                 let result = self.run_candidate(input, cancel).await;
-                let result = self.settle_lifecycle_result(result);
+                let result = self.settle_lifecycle_result(result).await;
                 let _ = reply.send(result);
                 false
             }
@@ -1132,7 +1170,7 @@ impl SupervisorInner {
                 self.clear_restart_schedule();
                 self.desired_running = true;
                 let result = self.run_candidate(input, cancel).await;
-                let result = self.settle_lifecycle_result(result);
+                let result = self.settle_lifecycle_result(result).await;
                 let _ = reply.send(result);
                 false
             }
@@ -1143,12 +1181,12 @@ impl SupervisorInner {
                     Ok(_) => {
                         // Verified LKG Running: clear stale failed-recovery pending only now.
                         // Preserve post-commit maintenance warnings on last_error and leave Err paths alone.
-                        self.finalize_successful_restart_pending();
+                        self.finalize_successful_restart_pending().await;
                         Ok(self.read_status())
                     }
                     Err(err) => Err(err),
                 };
-                let result = self.settle_lifecycle_result(result);
+                let result = self.settle_lifecycle_result(result).await;
                 let _ = reply.send(result);
                 false
             }
@@ -1157,8 +1195,8 @@ impl SupervisorInner {
                 self.desired_running = true;
                 // Preserve pending recovery_error throughout manual recovery until verified success.
                 let result = self.restart_or_bootstrap(cancel).await;
-                let result = self.finalize_manual_recovery(result);
-                let result = self.settle_lifecycle_result(result);
+                let result = self.finalize_manual_recovery(result).await;
+                let result = self.settle_lifecycle_result(result).await;
                 let _ = reply.send(result);
                 false
             }
@@ -1168,7 +1206,7 @@ impl SupervisorInner {
                 self.restart_times.clear();
                 let stop_res = self.stop_running_internal().await;
                 let result = match stop_res {
-                    Ok(()) => Ok(self.apply_explicit_stop_status()),
+                    Ok(()) => Ok(self.apply_explicit_stop_status().await),
                     Err(e) => Err(e),
                 };
                 let _ = reply.send(result);
@@ -1180,7 +1218,7 @@ impl SupervisorInner {
                 self.restart_times.clear();
                 let stop_res = self.stop_running_internal().await;
                 let status = if stop_res.is_ok() {
-                    self.apply_explicit_stop_status()
+                    self.apply_explicit_stop_status().await
                 } else {
                     self.update_status(|s| {
                         s.desired_running = false;
@@ -1217,7 +1255,7 @@ impl SupervisorInner {
         }
     }
 
-    fn settle_lifecycle_result(
+    async fn settle_lifecycle_result(
         &mut self,
         result: Result<CoreStatus, SupervisorError>,
     ) -> Result<CoreStatus, SupervisorError> {
@@ -1227,13 +1265,15 @@ impl SupervisorInner {
             CoreState::Starting { .. } | CoreState::Restarting { .. }
         );
         if result.is_err() && (in_progress || matches!(result, Err(SupervisorError::Cancelled))) {
-            self.restore_status_after_cancel();
+            self.restore_status_after_cancel().await;
         }
         result
     }
 
-    fn restore_status_after_cancel(&mut self) {
-        let state = self.runtime_store.load_state().ok();
+    async fn restore_status_after_cancel(&mut self) {
+        let state = load_runtime_state_off(self.runtime_store.clone())
+            .await
+            .ok();
         let pending_error = state
             .as_ref()
             .and_then(|s| s.pending.as_ref())
@@ -1360,8 +1400,13 @@ impl SupervisorInner {
         });
     }
 
-    fn finalize_successful_restart_pending(&self) {
-        if let Ok(state) = self.runtime_store.clear_pending_after_verified_recovery() {
+    async fn finalize_successful_restart_pending(&mut self) {
+        let runtime_store = self.runtime_store.clone();
+        let cleared = run_supervisor_blocking(move || -> Result<_, SupervisorError> {
+            Ok(runtime_store.clear_pending_after_verified_recovery()?)
+        })
+        .await;
+        if let Ok(state) = cleared {
             let active_gen = state.active_config_generation;
             self.update_status(|s| {
                 s.active_config_generation = active_gen;
@@ -1374,13 +1419,18 @@ impl SupervisorInner {
         }
     }
 
-    fn finalize_manual_recovery(
-        &self,
+    async fn finalize_manual_recovery(
+        &mut self,
         result: Result<CoreStatus, SupervisorError>,
     ) -> Result<CoreStatus, SupervisorError> {
         match result {
             Ok(_) => {
-                if let Ok(state) = self.runtime_store.clear_pending_after_verified_recovery() {
+                let runtime_store = self.runtime_store.clone();
+                let cleared = run_supervisor_blocking(move || -> Result<_, SupervisorError> {
+                    Ok(runtime_store.clear_pending_after_verified_recovery()?)
+                })
+                .await;
+                if let Ok(state) = cleared {
                     let active_gen = state.active_config_generation;
                     self.update_status(|s| {
                         s.active_config_generation = active_gen;
@@ -1401,7 +1451,11 @@ impl SupervisorInner {
                     if !running_restored {
                         // Genuine failed recovery: keep/recreate pending recovery_error and Crashed.
                         let clean = redact_for_error(&err.to_string(), &self.local_secret);
-                        let _ = self.runtime_store.ensure_pending_recovery_error(&clean);
+                        ensure_pending_recovery_error_off(
+                            self.runtime_store.clone(),
+                            clean.clone(),
+                        )
+                        .await;
                         let last_core = self.read_status().last_core_generation;
                         self.update_status(|s| {
                             s.state = CoreState::Crashed {
@@ -1506,10 +1560,9 @@ impl SupervisorInner {
         }
     }
 
-    fn apply_explicit_stop_status(&self) -> CoreStatus {
-        let pending_recovery_error = self
-            .runtime_store
-            .load_state()
+    async fn apply_explicit_stop_status(&self) -> CoreStatus {
+        let pending_recovery_error = load_runtime_state_off(self.runtime_store.clone())
+            .await
             .ok()
             .and_then(|st| st.pending)
             .and_then(|p| p.recovery_error)
@@ -1904,12 +1957,14 @@ impl SupervisorInner {
         };
 
         if unchanged_non2xx {
-            let state = self.runtime_store.finish_without_commit(
-                operation_id,
-                Some(config_gen),
+            let state = finish_without_commit_off(
+                self.runtime_store.clone(),
+                operation_id.to_string(),
+                Some(config_gen.to_string()),
                 OperationStatus::Rejected,
                 Some(clean_detail.clone()),
-            )?;
+            )
+            .await?;
             self.update_status(|s| {
                 s.active_config_generation = state.active_config_generation;
                 s.last_error = Some(clean_detail.clone());
@@ -1929,12 +1984,14 @@ impl SupervisorInner {
         let rb_cancel = CancellationToken::new();
         match self.rollback_previous_runtime(core_gen, &rb_cancel).await {
             Ok(current_core_gen) => {
-                let state = self.runtime_store.finish_without_commit(
-                    operation_id,
-                    Some(config_gen),
+                let state = finish_without_commit_off(
+                    self.runtime_store.clone(),
+                    operation_id.to_string(),
+                    Some(config_gen.to_string()),
                     OperationStatus::RolledBack,
                     Some(clean_detail.clone()),
-                )?;
+                )
+                .await?;
                 let running_fields = self.running.as_ref().map(|r| {
                     (
                         r.pid,
@@ -1976,7 +2033,12 @@ impl SupervisorInner {
             }
             Err(rb_err) => {
                 let msg = format!("{clean_detail}; rollback failed: {rb_err}");
-                let _ = self.runtime_store.set_recovery_error(config_gen, &msg);
+                set_recovery_error_off(
+                    self.runtime_store.clone(),
+                    config_gen.to_string(),
+                    msg.to_string(),
+                )
+                .await;
                 self.mark_crashed(core_gen, &msg);
                 Err(SupervisorError::Crashed { detail: msg })
             }
@@ -2093,13 +2155,15 @@ impl SupervisorInner {
 
         for attempt in 0..max_attempts {
             if cancel.is_cancelled() {
-                let _ = self.runtime_store.finish_without_commit(
-                    &operation_id,
+                let _ = finish_without_commit_off(
+                    self.runtime_store.clone(),
+                    operation_id.clone(),
                     None,
                     OperationStatus::Failed,
                     None,
-                );
-                self.restore_status_after_cancel();
+                )
+                .await;
+                self.restore_status_after_cancel().await;
                 return Err(SupervisorError::Cancelled);
             }
             let (mixed_port, ctrl_port) = match select_port_pair_async(
@@ -2115,9 +2179,12 @@ impl SupervisorInner {
                     if let Ok(st) = load_runtime_state_off(self.runtime_store.clone()).await
                         && let Some(p) = st.pending
                     {
-                        let _ = self
-                            .runtime_store
-                            .set_recovery_error(&p.config_generation, &msg);
+                        set_recovery_error_off(
+                            self.runtime_store.clone(),
+                            p.config_generation.to_string(),
+                            msg.to_string(),
+                        )
+                        .await;
                     }
                     self.desired_running = false;
                     self.mark_crashed(last_core_gen, &msg);
@@ -2175,7 +2242,12 @@ impl SupervisorInner {
 
             if let Err(e) = self.stop_running_internal().await {
                 let msg = e.to_string();
-                let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                set_recovery_error_off(
+                    self.runtime_store.clone(),
+                    config_gen.to_string(),
+                    msg.to_string(),
+                )
+                .await;
                 return Err(e);
             }
 
@@ -2210,19 +2282,26 @@ impl SupervisorInner {
                         let mut inst = inst;
                         if self.kill_and_wait_checked(&mut inst).await.is_ok() {
                             self.drop_waited_instance(inst);
-                            let _ = self.runtime_store.finish_without_commit(
-                                &operation_id,
-                                Some(&config_gen),
+                            let _ = finish_without_commit_off(
+                                self.runtime_store.clone(),
+                                operation_id.clone(),
+                                Some(config_gen.clone()),
                                 OperationStatus::Failed,
                                 Some("start cancelled after spawn".to_string()),
-                            );
-                            self.restore_status_after_cancel();
+                            )
+                            .await;
+                            self.restore_status_after_cancel().await;
                             return Err(SupervisorError::Cancelled);
                         }
                         self.failed_cleanup.push(inst);
                         let msg =
                             "start cancelled but candidate child wait was unconfirmed".to_string();
-                        let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                        set_recovery_error_off(
+                            self.runtime_store.clone(),
+                            config_gen.to_string(),
+                            msg.to_string(),
+                        )
+                        .await;
                         self.desired_running = false;
                         self.mark_crashed(core_gen, &msg);
                         return Err(SupervisorError::Crashed { detail: msg });
@@ -2263,19 +2342,26 @@ impl SupervisorInner {
                             "candidate cleanup incomplete; refusing replacement spawn and retaining pending: {}",
                             err.error
                         );
-                        let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                        set_recovery_error_off(
+                            self.runtime_store.clone(),
+                            config_gen.to_string(),
+                            msg.to_string(),
+                        )
+                        .await;
                         self.desired_running = false;
                         self.mark_crashed(core_gen, &msg);
                         return Err(SupervisorError::Crashed { detail: msg });
                     }
                     if err.cancelled || cancel.is_cancelled() {
-                        let _ = self.runtime_store.finish_without_commit(
-                            &operation_id,
-                            Some(&config_gen),
+                        let _ = finish_without_commit_off(
+                            self.runtime_store.clone(),
+                            operation_id.clone(),
+                            Some(config_gen.clone()),
                             OperationStatus::Failed,
                             None,
-                        );
-                        self.restore_status_after_cancel();
+                        )
+                        .await;
+                        self.restore_status_after_cancel().await;
                         return Err(SupervisorError::Cancelled);
                     }
                     if err.retryable_port && attempt + 1 < max_attempts {
@@ -2288,13 +2374,15 @@ impl SupervisorInner {
                         tokio::select! {
                             _ = sleep(d) => {}
                             _ = cancel.cancelled() => {
-                                let _ = self.runtime_store.finish_without_commit(
-                                    &operation_id,
-                                    Some(&config_gen),
+                                let _ = finish_without_commit_off(
+                                    self.runtime_store.clone(),
+                                    operation_id.clone(),
+                                    Some(config_gen.clone()),
                                     OperationStatus::Failed,
                                     None,
-                                );
-                                self.restore_status_after_cancel();
+                                )
+                                .await;
+                                self.restore_status_after_cancel().await;
                                 return Err(SupervisorError::Cancelled);
                             }
                         }
@@ -2305,12 +2393,14 @@ impl SupervisorInner {
                     if previous_active.is_some() {
                         match self.restart_committed_active(cancel.clone()).await {
                             Ok(_) => {
-                                self.runtime_store.finish_without_commit(
-                                    &operation_id,
-                                    Some(&config_gen),
+                                finish_without_commit_off(
+                                    self.runtime_store.clone(),
+                                    operation_id.clone(),
+                                    Some(config_gen.clone()),
                                     OperationStatus::RolledBack,
                                     last_error.clone(),
-                                )?;
+                                )
+                                .await?;
                                 return Err(SupervisorError::StartupFailed {
                                     attempts: attempt + 1,
                                     detail: format!(
@@ -2325,7 +2415,12 @@ impl SupervisorInner {
                                     last_error.clone().unwrap_or_default(),
                                     restore_err
                                 );
-                                let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                                set_recovery_error_off(
+                                    self.runtime_store.clone(),
+                                    config_gen.to_string(),
+                                    msg.to_string(),
+                                )
+                                .await;
                                 self.mark_crashed(core_gen, &msg);
                                 return Err(SupervisorError::Crashed { detail: msg });
                             }
@@ -2334,7 +2429,12 @@ impl SupervisorInner {
                         let msg = last_error
                             .clone()
                             .unwrap_or_else(|| "bootstrap failed".to_string());
-                        let _ = self.runtime_store.set_recovery_error(&config_gen, &msg);
+                        set_recovery_error_off(
+                            self.runtime_store.clone(),
+                            config_gen.to_string(),
+                            msg.to_string(),
+                        )
+                        .await;
                         self.mark_crashed(core_gen, &msg);
                         return Err(SupervisorError::Crashed { detail: msg });
                     }
@@ -2476,7 +2576,7 @@ impl SupervisorInner {
 
         for attempt in 0..max_attempts {
             if cancel.is_cancelled() {
-                return Err(self.cancel_restart_cleanup(&mut pending_op));
+                return Err(self.cancel_restart_cleanup(&mut pending_op).await);
             }
             let (mixed_port, ctrl_port) =
                 match select_port_pair_async(requested_mixed, requested_ctrl, failed_ports.clone())
@@ -2558,16 +2658,19 @@ impl SupervisorInner {
                 CoreRuntimeEventKind::StateChanged(self.read_status().state.clone()),
             );
 
-            if !self.failed_cleanup.is_empty() {
-                self.drain_failed_cleanup().await.map_err(|e| {
-                    let _ = self
-                        .runtime_store
-                        .set_recovery_error(&gen_for_spawn, &e.to_string());
-                    SupervisorError::StartupFailed {
-                        attempts: attempt + 1,
-                        detail: e.to_string(),
-                    }
-                })?;
+            if !self.failed_cleanup.is_empty()
+                && let Err(e) = self.drain_failed_cleanup().await
+            {
+                set_recovery_error_off(
+                    self.runtime_store.clone(),
+                    gen_for_spawn.clone(),
+                    e.to_string(),
+                )
+                .await;
+                return Err(SupervisorError::StartupFailed {
+                    attempts: attempt + 1,
+                    detail: e.to_string(),
+                });
             }
             match self
                 .spawn_and_ready(&SpawnSpec {
@@ -2587,12 +2690,17 @@ impl SupervisorInner {
                         if !clean || !self.failed_cleanup.is_empty() {
                             let msg =
                                 "cancelled restart candidate cleanup was unconfirmed".to_string();
-                            let _ = self.runtime_store.set_recovery_error(&gen_for_spawn, &msg);
+                            set_recovery_error_off(
+                                self.runtime_store.clone(),
+                                gen_for_spawn.to_string(),
+                                msg.to_string(),
+                            )
+                            .await;
                             self.desired_running = false;
                             self.mark_crashed(core_gen, &msg);
                             return Err(SupervisorError::Crashed { detail: msg });
                         }
-                        return Err(self.cancel_restart_cleanup(&mut pending_op));
+                        return Err(self.cancel_restart_cleanup(&mut pending_op).await);
                     }
                     inst.mixed_port = mixed_port;
                     inst.controller_port = ctrl_port;
@@ -2642,13 +2750,16 @@ impl SupervisorInner {
                             "failed candidate cleanup incomplete; refusing replacement spawn: {}",
                             err.error
                         );
-                        let _ = self
-                            .runtime_store
-                            .set_recovery_error(&gen_for_spawn, &last_detail);
+                        set_recovery_error_off(
+                            self.runtime_store.clone(),
+                            gen_for_spawn.to_string(),
+                            last_detail.to_string(),
+                        )
+                        .await;
                         break;
                     }
                     if err.cancelled || cancel.is_cancelled() {
-                        return Err(self.cancel_restart_cleanup(&mut pending_op));
+                        return Err(self.cancel_restart_cleanup(&mut pending_op).await);
                     }
                     if err.retryable_port && attempt + 1 < max_attempts {
                         failed_ports.insert(mixed_port);
@@ -2656,7 +2767,7 @@ impl SupervisorInner {
                         tokio::select! {
                             _ = sleep(self.options.readiness_interval.min(Duration::from_millis(500))) => {}
                             _ = cancel.cancelled() => {
-                                return Err(self.cancel_restart_cleanup(&mut pending_op));
+                                return Err(self.cancel_restart_cleanup(&mut pending_op).await);
                             }
                         }
                         continue;
@@ -2666,9 +2777,12 @@ impl SupervisorInner {
             }
         }
         if mark_failure {
-            let _ = self
-                .runtime_store
-                .set_recovery_error(&last_gen_for_recovery, &last_detail);
+            set_recovery_error_off(
+                self.runtime_store.clone(),
+                last_gen_for_recovery.to_string(),
+                last_detail.to_string(),
+            )
+            .await;
             self.mark_crashed(last_core_gen, &last_detail);
         }
         Err(SupervisorError::StartupFailed {
@@ -3040,17 +3154,29 @@ impl SupervisorInner {
             let msg = format!(
                 "pre-commit state write failed ({clean_detail}) and candidate cleanup was unconfirmed; retained Child+Job without starting replacement"
             );
-            let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+            set_recovery_error_off(
+                self.runtime_store.clone(),
+                candidate_gen.to_string(),
+                msg.to_string(),
+            )
+            .await;
             self.desired_running = false;
             self.mark_crashed(candidate_core_gen, &msg);
             return Err(SupervisorError::Crashed { detail: msg });
         }
 
         // Candidate confirmed waited and unprotected. Check committed active LKG on disk.
-        let prev_active = self.runtime_store.load_state()?.active_config_generation;
+        let prev_active = load_runtime_state_off(self.runtime_store.clone())
+            .await?
+            .active_config_generation;
         if prev_active.is_none() {
             let msg = format!("pre-commit state write failed: {clean_detail}");
-            let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+            set_recovery_error_off(
+                self.runtime_store.clone(),
+                candidate_gen.to_string(),
+                msg.to_string(),
+            )
+            .await;
             self.desired_running = false;
             self.mark_crashed(candidate_core_gen, &msg);
             return Err(SupervisorError::Crashed { detail: msg });
@@ -3058,23 +3184,28 @@ impl SupervisorInner {
 
         match Box::pin(self.restart_committed_active(CancellationToken::new())).await {
             Ok(_) => {
-                let candidate_op_id = self
-                    .runtime_store
-                    .load_state()
-                    .ok()
-                    .and_then(|st| st.pending)
-                    .filter(|p| p.config_generation == candidate_gen)
-                    .map(|p| p.operation_id)
-                    .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let note = format!(
                     "pre-commit state write failed ({clean_detail}); previous active restored"
                 );
-                let state_after = self.runtime_store.finish_without_commit(
-                    &candidate_op_id,
-                    Some(candidate_gen),
-                    OperationStatus::RolledBack,
-                    Some(note.clone()),
-                )?;
+                let runtime_store_for_finish = self.runtime_store.clone();
+                let cand_gen_for_finish = candidate_gen.to_string();
+                let note_for_finish = note.clone();
+                let state_after = run_supervisor_blocking(move || -> Result<_, SupervisorError> {
+                    let candidate_op_id = runtime_store_for_finish
+                        .load_state()
+                        .ok()
+                        .and_then(|st| st.pending)
+                        .filter(|p| p.config_generation == cand_gen_for_finish)
+                        .map(|p| p.operation_id)
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    Ok(runtime_store_for_finish.finish_without_commit(
+                        &candidate_op_id,
+                        Some(&cand_gen_for_finish),
+                        OperationStatus::RolledBack,
+                        Some(note_for_finish),
+                    )?)
+                })
+                .await?;
                 self.update_status(|s| {
                     s.active_config_generation = state_after.active_config_generation.clone();
                     s.last_error = Some(note.clone());
@@ -3085,7 +3216,12 @@ impl SupervisorInner {
                 let msg = format!(
                     "pre-commit state write failed ({clean_detail}) and previous-active restore failed: {restore_err}"
                 );
-                let _ = self.runtime_store.set_recovery_error(candidate_gen, &msg);
+                set_recovery_error_off(
+                    self.runtime_store.clone(),
+                    candidate_gen.to_string(),
+                    msg.to_string(),
+                )
+                .await;
                 self.desired_running = false;
                 self.mark_crashed(candidate_core_gen, &msg);
                 Err(SupervisorError::Crashed { detail: msg })
@@ -3093,19 +3229,21 @@ impl SupervisorInner {
         }
     }
 
-    fn cancel_restart_cleanup(
+    async fn cancel_restart_cleanup(
         &mut self,
         pending_op: &mut Option<(String, String)>,
     ) -> SupervisorError {
         if let Some((op_id, cfg_gen)) = pending_op.take() {
-            let _ = self.runtime_store.finish_without_commit(
-                &op_id,
-                Some(&cfg_gen),
+            let _ = finish_without_commit_off(
+                self.runtime_store.clone(),
+                op_id,
+                Some(cfg_gen),
                 OperationStatus::Failed,
                 Some("restart cancelled".to_string()),
-            );
+            )
+            .await;
         }
-        self.restore_status_after_cancel();
+        self.restore_status_after_cancel().await;
         SupervisorError::Cancelled
     }
 
@@ -3307,7 +3445,7 @@ impl SupervisorInner {
         self.restart_at = Some(Instant::now() + delay);
     }
 
-    fn handle_auto_restart_cancelled(&mut self) {
+    async fn handle_auto_restart_cancelled(&mut self) {
         if self.restart_at.is_none() {
             return;
         }
@@ -3315,7 +3453,7 @@ impl SupervisorInner {
         self.restart_attempt = 0;
         self.restart_cancel = None;
         self.desired_running = false;
-        self.restore_status_after_cancel();
+        self.restore_status_after_cancel().await;
     }
 
     async fn handle_backoff_elapsed(&mut self) {
@@ -3326,7 +3464,7 @@ impl SupervisorInner {
         if token.is_cancelled() || !self.desired_running {
             self.restart_attempt = 0;
             self.desired_running = false;
-            self.restore_status_after_cancel();
+            self.restore_status_after_cancel().await;
             return;
         }
 
@@ -3341,13 +3479,13 @@ impl SupervisorInner {
             Err(SupervisorError::Cancelled) => {
                 self.restart_attempt = 0;
                 self.desired_running = false;
-                self.restore_status_after_cancel();
+                self.restore_status_after_cancel().await;
             }
             Err(err) => {
                 if token.is_cancelled() || !self.desired_running {
                     self.restart_attempt = 0;
                     self.desired_running = false;
-                    self.restore_status_after_cancel();
+                    self.restore_status_after_cancel().await;
                     return;
                 }
                 if matches!(self.read_status().state, CoreState::Crashed { .. }) {
@@ -3361,9 +3499,8 @@ impl SupervisorInner {
                     let tail = err.to_string();
                     self.schedule_crash_backoff(origin_gen, &tail);
                 } else {
-                    let _ = self
-                        .runtime_store
-                        .ensure_pending_recovery_error(&err.to_string());
+                    ensure_pending_recovery_error_off(self.runtime_store.clone(), err.to_string())
+                        .await;
                     self.mark_crashed(origin_gen, &err.to_string());
                 }
             }
@@ -3846,16 +3983,27 @@ mod reliability_tests {
         });
 
         let spawn_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let spawn_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_delta = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let calls = spawn_calls.clone();
-            let out = spawn_ticks.clone();
+            let out = spawn_delta.clone();
             let t = ticks.clone();
             *probe.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
-                out.store(
-                    t.load(std::sync::atomic::Ordering::SeqCst),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                let baseline = t.load(std::sync::atomic::Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    let delta = t
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .saturating_sub(baseline);
+                    if delta >= 3 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let final_delta = t
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .saturating_sub(baseline);
+                out.store(final_delta, std::sync::atomic::Ordering::SeqCst);
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }));
         }
@@ -3872,10 +4020,10 @@ mod reliability_tests {
             1,
             "spawn candidate merge/prepare/begin_applying ran exactly once"
         );
-        let spawn_tick_count = spawn_ticks.load(std::sync::atomic::Ordering::SeqCst);
+        let spawn_tick_delta = spawn_delta.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
-            spawn_tick_count >= 5,
-            "ticker ran during local spawn YAML merge and candidate writes; ticks={spawn_tick_count}"
+            spawn_tick_delta >= 3,
+            "ticker must advance >=3 within local spawn candidate closure; delta={spawn_tick_delta}"
         );
 
         let active_gen_1 = RuntimeStore::from_paths(paths.clone())
@@ -3888,16 +4036,27 @@ mod reliability_tests {
         let puts_before = fake_puts(&paths);
 
         let hot_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hot_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hot_delta = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let calls = hot_calls.clone();
-            let out = hot_ticks.clone();
+            let out = hot_delta.clone();
             let t = ticks.clone();
             *probe.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
-                out.store(
-                    t.load(std::sync::atomic::Ordering::SeqCst),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                let baseline = t.load(std::sync::atomic::Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    let delta = t
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .saturating_sub(baseline);
+                    if delta >= 3 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let final_delta = t
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .saturating_sub(baseline);
+                out.store(final_delta, std::sync::atomic::Ordering::SeqCst);
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }));
         }
@@ -3918,10 +4077,10 @@ mod reliability_tests {
             1,
             "hot candidate merge/prepare/begin_applying ran exactly once"
         );
-        let hot_tick_count = hot_ticks.load(std::sync::atomic::Ordering::SeqCst);
+        let hot_tick_delta = hot_delta.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
-            hot_tick_count >= 5,
-            "ticker ran during local hot apply YAML merge and candidate writes; ticks={hot_tick_count}"
+            hot_tick_delta >= 3,
+            "ticker must advance >=3 within local hot apply candidate closure; delta={hot_tick_delta}"
         );
         assert_eq!(
             fake_puts(&paths),
