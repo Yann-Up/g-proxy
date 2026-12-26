@@ -18,7 +18,8 @@ const MAX_PATH_BUFFER_UNITS: usize = 32 * 1024;
 ///
 /// # Safety
 /// `handle` must be a valid open file/directory handle (non-NULL, non-INVALID_HANDLE_VALUE) that
-/// stays open for the duration of this call.
+/// stays open for the duration of this call. The handle is only borrowed: ownership is NOT taken
+/// and it is never closed by this function.
 pub unsafe fn final_path_for_handle(handle: HANDLE) -> io::Result<String> {
     if !is_valid_handle(handle) {
         return Err(io::Error::from_raw_os_error(6));

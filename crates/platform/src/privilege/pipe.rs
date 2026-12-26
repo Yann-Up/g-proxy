@@ -312,6 +312,9 @@ pub struct ServicePipeServer {
 }
 
 impl ServicePipeServer {
+    /// Borrows the server pipe handle (valid only while this `ServicePipeServer` is alive). Ownership
+    /// stays with the server; never close this handle or wrap it in an owning guard. Use
+    /// `into_raw_handle` (consuming `self`) to take ownership.
     pub fn handle(&self) -> HANDLE {
         self.handle.as_raw()
     }
@@ -440,7 +443,8 @@ fn create_pipe_with_sddl_inner(
             });
         }
         Ok(ServicePipeServer {
-            handle: HandleGuard::new(handle),
+            // SAFETY: CreateFileW/CreateNamedPipeW returned a valid non-null handle not owned elsewhere; wrapped immediately in HandleGuard.
+            handle: HandleGuard::from_raw_handle(handle),
             pipe_name: pipe_name.to_string(),
             sddl: sddl_owned,
         })
@@ -487,6 +491,8 @@ impl std::fmt::Debug for OverlappedPipeHandle {
     }
 }
 
+/// Borrows the underlying handle value only; ownership stays with `OverlappedPipeHandle` and it is
+/// closed when the wrapper drops. Use `IntoRawHandle` to transfer ownership.
 impl AsRawHandle for OverlappedPipeHandle {
     fn as_raw_handle(&self) -> std::os::windows::io::RawHandle {
         self.0.as_raw()
@@ -558,7 +564,8 @@ pub fn open_service_pipe_client_io(pipe_name: &str) -> io::Result<OverlappedPipe
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(io::Error::from_raw_os_error(GetLastError() as i32));
         }
-        Ok(OverlappedPipeHandle(HandleGuard::new(raw)))
+        // SAFETY: CreateFileW/CreateNamedPipeW returned a valid non-null handle not owned elsewhere; wrapped immediately in HandleGuard.
+        Ok(OverlappedPipeHandle(HandleGuard::from_raw_handle(raw)))
     }
 }
 

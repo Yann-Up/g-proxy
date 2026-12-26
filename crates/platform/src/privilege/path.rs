@@ -366,7 +366,8 @@ fn verify_final_handle_path(path: &Path) -> Result<(), PathBoundaryError> {
                 code: GetLastError(),
             });
         }
-        let guard = HandleGuard::new(handle);
+        // SAFETY: CreateFileW returned a valid open file handle not owned elsewhere; ownership transferred immediately to HandleGuard.
+        let guard = HandleGuard::from_raw_handle(handle);
         let resolved = final_path_for_handle(guard.as_raw())?;
         if !paths_lexically_equal(Path::new(&resolved), path) {
             return Err(PathBoundaryError::CanonicalPathMismatch {

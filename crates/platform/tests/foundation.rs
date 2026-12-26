@@ -80,7 +80,8 @@ unsafe fn handle_is_open(handle: HANDLE) -> bool {
 #[test]
 fn guards_close_owned_handles_exactly_once_and_into_raw_transfers() {
     let raw = create_test_event();
-    let guard = HandleGuard::new(raw);
+    // SAFETY: Test owns this handle/allocation exclusively and closes/frees nothing else for it while guard is alive.
+    let guard = unsafe { HandleGuard::from_raw_handle(raw) };
     assert!(guard.is_valid());
     assert_eq!(guard.as_raw(), raw);
     drop(guard);
@@ -88,7 +89,8 @@ fn guards_close_owned_handles_exactly_once_and_into_raw_transfers() {
     assert!(!unsafe { handle_is_open(raw) });
 
     let raw2 = create_test_event();
-    let guard2 = HandleGuard::new(raw2);
+    // SAFETY: Test owns this handle/allocation exclusively and closes/frees nothing else for it while guard is alive.
+    let guard2 = unsafe { HandleGuard::from_raw_handle(raw2) };
     let moved = guard2.into_raw();
     // SAFETY: into_raw transferred ownership to caller; raw2 is still open here.
     assert!(unsafe { handle_is_open(moved) });
@@ -99,22 +101,23 @@ fn guards_close_owned_handles_exactly_once_and_into_raw_transfers() {
     // SAFETY: raw2 is closed; handle_is_open only queries kernel handle table state.
     assert!(!unsafe { handle_is_open(raw2) });
 
-    // SAFETY: LocalAlloc returns a 64-byte owned block pointer; freed once via into_raw + LocalFree.
+    // SAFETY: LocalAlloc returns fresh 64/32-byte blocks exclusively owned by these LocalFreeGuards;
+    // mem is freed once via into_raw + explicit LocalFree, second block freed by guard Drop.
     unsafe {
         let mem = LocalAlloc(0, 64);
         assert!(!mem.is_null());
-        let lg = LocalFreeGuard::new(mem);
+        let lg = LocalFreeGuard::from_raw_handle(mem);
         let raw_mem = lg.into_raw();
         assert_eq!(raw_mem, mem);
         assert!(LocalFree(raw_mem).is_null());
-        // Drop on live allocation path also works (no panic, freed internally).
-        drop(LocalFreeGuard::new(LocalAlloc(0, 32)));
+        drop(LocalFreeGuard::from_raw_handle(LocalAlloc(0, 32)));
     }
 
     // SAFETY: OpenSCManagerW with SC_MANAGER_CONNECT is read-only connection (no service mutation).
     let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
     if !scm.is_null() {
-        let sg = ScHandleGuard::new(scm);
+        // SAFETY: scm is a fresh non-null SCM handle exclusively owned by this ScHandleGuard.
+        let sg = unsafe { ScHandleGuard::from_raw_handle(scm) };
         assert_eq!(sg.as_raw(), scm);
         let raw_scm = sg.into_raw();
         assert_eq!(raw_scm, scm);
@@ -122,7 +125,8 @@ fn guards_close_owned_handles_exactly_once_and_into_raw_transfers() {
         unsafe {
             windows_sys::Win32::System::Services::CloseServiceHandle(raw_scm);
         }
-        drop(ScHandleGuard::new(ptr::null_mut()));
+        // SAFETY: NULL ScHandleGuard is a documented no-op guard that never touches CloseServiceHandle.
+        drop(unsafe { ScHandleGuard::from_raw_handle(ptr::null_mut()) });
     }
 }
 
@@ -555,7 +559,7 @@ fn service_pipe_into_raw_handle_and_overlapped_client_primitives() {
     };
     assert_ne!(ok, 0);
     // SAFETY: server_raw is a valid open pipe handle owned by caller now; HandleGuard closes it once.
-    drop(HandleGuard::new(server_raw));
+    drop(unsafe { HandleGuard::from_raw_handle(server_raw) });
 
     // 2. Async connect + IntoRawHandle trait transfer (keeps external callers source-compatible).
     let (server_b, pipe_b, _) = make_multi_test_server("async");
@@ -580,7 +584,7 @@ fn service_pipe_into_raw_handle_and_overlapped_client_primitives() {
     };
     assert_ne!(ok2, 0);
     // SAFETY: caller owns client_raw after into_raw_handle; wrap in HandleGuard to close once.
-    drop(HandleGuard::new(client_raw));
+    drop(unsafe { HandleGuard::from_raw_handle(client_raw) });
     drop(server_b);
 
     // 3. Outside a runtime context, into_tokio_client returns Err (no panic) and closes handle.
@@ -627,4 +631,34 @@ fn service_pipe_into_raw_handle_and_overlapped_client_primitives() {
         invalid.unwrap_err().kind(),
         std::io::ErrorKind::InvalidInput
     );
+}
+
+#[test]
+fn guard_borrowed_view_and_into_raw_ownership_handoff() {
+    // Borrowed view via AsRawHandle does not change ownership: handle stays open while guard lives
+    // and closes once when guard drops.
+    let raw = create_test_event();
+    // SAFETY: create_test_event returned a fresh event handle exclusively owned by this guard.
+    let guard = unsafe { HandleGuard::from_raw_handle(raw) };
+    let borrowed = std::os::windows::io::AsRawHandle::as_raw_handle(&guard);
+    assert_eq!(borrowed, raw);
+    // SAFETY: borrowed is a valid open event handle borrowed from live `guard` (still alive).
+    assert!(unsafe { handle_is_open(borrowed) });
+    drop(guard);
+    // SAFETY: handle_is_open only queries kernel handle table state for closed handle value.
+    assert!(!unsafe { handle_is_open(borrowed) });
+
+    // Explicit ownership handoff chain: guard -> into_raw -> fresh from_raw_handle -> drop closes once.
+    let raw2 = create_test_event();
+    // SAFETY: raw2 is a fresh open event handle exclusively owned by first_owner.
+    let first_owner = unsafe { HandleGuard::from_raw_handle(raw2) };
+    let raw_moved = first_owner.into_raw();
+    // SAFETY: raw_moved is still open after into_raw transferred ownership out of first_owner.
+    assert!(unsafe { handle_is_open(raw_moved) });
+    // SAFETY: ownership of live raw_moved was transferred by into_raw and is exclusively passed here.
+    let second_owner = unsafe { HandleGuard::from_raw_handle(raw_moved) };
+    assert_eq!(second_owner.as_raw(), raw_moved);
+    drop(second_owner);
+    // SAFETY: handle_is_open only queries kernel handle table state for closed handle value.
+    assert!(!unsafe { handle_is_open(raw_moved) });
 }

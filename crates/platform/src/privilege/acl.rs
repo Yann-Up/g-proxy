@@ -444,7 +444,8 @@ impl LocalSecurityDescriptor {
                     code: windows_sys::Win32::Foundation::GetLastError(),
                 });
             }
-            Ok(Self(LocalFreeGuard::new(sd)))
+            // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
+            Ok(Self(LocalFreeGuard::from_raw_handle(sd)))
         }
     }
 
@@ -548,7 +549,8 @@ pub unsafe fn apply_file_handle_owner_and_dacl(
             });
         }
     }
-    let owner_guard = LocalFreeGuard::new(owner);
+    // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
+    let owner_guard = unsafe { LocalFreeGuard::from_raw_handle(owner) };
     let sd = LocalSecurityDescriptor::from_sddl(dacl_sddl)?;
     let dacl = sd.dacl_ptr()?;
     // SAFETY: handle is valid; DACL/owner pointers belong to live RAII guards that outlive the call.
@@ -656,7 +658,8 @@ unsafe fn read_security_info_for_handle(
                 code: rc,
             });
         }
-        let guard = LocalFreeGuard::new(sd);
+        // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
+        let guard = LocalFreeGuard::from_raw_handle(sd);
         snapshot_from_security_descriptor(guard.as_raw())
     }
 }
@@ -686,7 +689,8 @@ fn read_named_acl(
                 code: rc,
             });
         }
-        let guard = LocalFreeGuard::new(sd);
+        // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
+        let guard = LocalFreeGuard::from_raw_handle(sd);
         snapshot_from_security_descriptor(guard.as_raw())
     }
 }
@@ -824,7 +828,8 @@ pub unsafe fn sid_to_string(sid: PSID) -> Result<String, SecurityDescriptorError
                 code: windows_sys::Win32::Foundation::GetLastError(),
             });
         }
-        let guard = LocalFreeGuard::new(out.cast::<c_void>());
+        // SAFETY: Win32 security/SD API returned a fresh LocalAlloc-family allocation owned exclusively by this LocalFreeGuard.
+        let guard = LocalFreeGuard::from_raw_handle(out.cast::<c_void>());
         let slice_ptr = guard.as_ptr::<u16>();
         let mut len = 0usize;
         while len < 256 && *slice_ptr.add(len) != 0 {

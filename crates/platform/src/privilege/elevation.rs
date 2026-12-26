@@ -294,7 +294,8 @@ pub fn elevate_runas_and_wait(
             os_error: 0,
         });
     }
-    let process = HandleGuard::new(info.hProcess);
+    // SAFETY: ShellExecuteExW succeeded with SEE_MASK_NOCLOSEPROCESS and non-null hProcess; fresh process handle owned exclusively by guard.
+    let process = unsafe { HandleGuard::from_raw_handle(info.hProcess) };
 
     let started = Instant::now();
     loop {

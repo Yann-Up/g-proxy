@@ -318,7 +318,8 @@ fn create_manual_reset_event() -> Result<HandleGuard, IpcError> {
                 code: last_error(),
             });
         }
-        Ok(HandleGuard(handle))
+        // SAFETY: CreateEventW returned a fresh non-null kernel handle exclusively owned here.
+        Ok(HandleGuard::from_raw_handle(handle))
     }
 }
 
@@ -407,7 +408,7 @@ fn overlapped_read_exact(
     while !buf.is_empty() {
         let event = create_manual_reset_event()?;
         let mut ovl = OVERLAPPED {
-            hEvent: event.0,
+            hEvent: event.as_raw(),
             ..Default::default()
         };
         // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
@@ -441,8 +442,14 @@ fn overlapped_read_exact(
         } else {
             let code = last_error();
             if code == ERROR_IO_PENDING {
-                wait_for_overlapped(handle, &mut ovl, event.0, deadline, stop_event, "ReadFile")?
-                    as usize
+                wait_for_overlapped(
+                    handle,
+                    &mut ovl,
+                    event.as_raw(),
+                    deadline,
+                    stop_event,
+                    "ReadFile",
+                )? as usize
             } else if code == ERROR_BROKEN_PIPE
                 || code == ERROR_NO_DATA
                 || code == ERROR_PIPE_NOT_CONNECTED
@@ -470,7 +477,7 @@ fn overlapped_write_all(handle: HANDLE, mut buf: &[u8], timeout: Duration) -> Re
     while !buf.is_empty() {
         let event = create_manual_reset_event()?;
         let mut ovl = OVERLAPPED {
-            hEvent: event.0,
+            hEvent: event.as_raw(),
             ..Default::default()
         };
         // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
@@ -504,8 +511,14 @@ fn overlapped_write_all(handle: HANDLE, mut buf: &[u8], timeout: Duration) -> Re
         } else {
             let code = last_error();
             if code == ERROR_IO_PENDING {
-                wait_for_overlapped(handle, &mut ovl, event.0, deadline, None, "WriteFile")?
-                    as usize
+                wait_for_overlapped(
+                    handle,
+                    &mut ovl,
+                    event.as_raw(),
+                    deadline,
+                    None,
+                    "WriteFile",
+                )? as usize
             } else if code == ERROR_BROKEN_PIPE
                 || code == ERROR_NO_DATA
                 || code == ERROR_PIPE_NOT_CONNECTED
@@ -533,7 +546,7 @@ fn connect_pipe_overlapped(
 ) -> Result<(), IpcError> {
     let event = create_manual_reset_event()?;
     let mut ovl = OVERLAPPED {
-        hEvent: event.0,
+        hEvent: event.as_raw(),
         ..Default::default()
     };
     // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
@@ -558,7 +571,7 @@ fn connect_pipe_overlapped(
         wait_for_overlapped(
             handle,
             &mut ovl,
-            event.0,
+            event.as_raw(),
             deadline,
             stop_event,
             "ConnectNamedPipe",
@@ -629,8 +642,9 @@ fn handle_token_user_sid_bytes(handle: HANDLE) -> Result<Vec<u8>, IpcError> {
                 code: last_error(),
             });
         }
-        let token_guard = HandleGuard(token);
-        token_user_sid_bytes(token_guard.0)
+        // SAFETY: OpenProcessToken returned a fresh token handle exclusively owned here.
+        let token_guard = HandleGuard::from_raw_handle(token);
+        token_user_sid_bytes(token_guard.as_raw())
     }
 }
 
@@ -664,8 +678,9 @@ impl ClientVerifier for SameUserClientVerifier {
             if process.is_null() || process == INVALID_HANDLE_VALUE {
                 return Err(IpcError::AccessDenied);
             }
-            let process_guard = HandleGuard(process);
-            let client_sid = match handle_token_user_sid_bytes(process_guard.0) {
+            // SAFETY: OpenProcess returned a fresh process handle exclusively owned here (not a pseudo-handle).
+            let process_guard = HandleGuard::from_raw_handle(process);
+            let client_sid = match handle_token_user_sid_bytes(process_guard.as_raw()) {
                 Ok(sid) => sid,
                 Err(_) => return Err(IpcError::AccessDenied),
             };
@@ -718,7 +733,9 @@ fn create_pipe_instance(
                 code: last_error(),
             });
         }
-        Ok(PipeHandle(HandleGuard(handle)))
+        // SAFETY: CreateNamedPipeW returned a fresh non-null pipe handle exclusively owned here.
+        let guard = HandleGuard::from_raw_handle(handle);
+        Ok(PipeHandle(guard))
     }
 }
 
@@ -803,7 +820,7 @@ impl InstanceServer {
     }
 
     fn current_pipe(&self) -> HANDLE {
-        self.pipe.0.0
+        self.pipe.0.as_raw()
     }
 
     fn replace_pipe(&mut self) -> Result<(), IpcError> {
@@ -954,7 +971,8 @@ fn open_client_pipe(
                 ptr::null_mut(),
             );
             if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
-                return Ok(HandleGuard(raw));
+                // SAFETY: CreateFileW returned a fresh non-null pipe handle exclusively owned here.
+                return Ok(HandleGuard::from_raw_handle(raw));
             }
             let code = GetLastError();
             match code {
@@ -1022,7 +1040,7 @@ fn wait_for_pipe_close(handle: HANDLE, timeout: Duration) -> Result<(), IpcError
     let deadline = Instant::now() + timeout;
     let event = create_manual_reset_event()?;
     let mut ovl = OVERLAPPED {
-        hEvent: event.0,
+        hEvent: event.as_raw(),
         ..Default::default()
     };
     let mut byte = [0u8; 1];
@@ -1044,7 +1062,14 @@ fn wait_for_pipe_close(handle: HANDLE, timeout: Duration) -> Result<(), IpcError
                 code,
             });
         }
-        match wait_for_overlapped(handle, &mut ovl, event.0, deadline, None, "client ack") {
+        match wait_for_overlapped(
+            handle,
+            &mut ovl,
+            event.as_raw(),
+            deadline,
+            None,
+            "client ack",
+        ) {
             Ok(_) => Err(IpcError::MalformedFrame("unexpected response from server")),
             Err(IpcError::ClientDisconnected) => Ok(()),
             Err(other) => Err(other),
@@ -1061,8 +1086,8 @@ pub fn send_command(command: &InstanceCommand, options: &ClientOptions) -> Resul
         GENERIC_WRITE | GENERIC_READ,
         options.connect_timeout,
     )?;
-    overlapped_write_all(pipe.0, &frame, options.io_timeout)?;
-    wait_for_pipe_close(pipe.0, options.io_timeout)
+    overlapped_write_all(pipe.as_raw(), &frame, options.io_timeout)?;
+    wait_for_pipe_close(pipe.as_raw(), options.io_timeout)
 }
 
 pub fn forward_deep_link_to_primary(
@@ -1086,7 +1111,7 @@ impl CommandServerHandle {
     fn shutdown_and_join(&mut self) {
         // SAFETY: event handle is a valid open manual-reset event owned by the caller.
         unsafe {
-            let _ = SetEvent(self.stop_event.0);
+            let _ = SetEvent(self.stop_event.as_raw());
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -1107,7 +1132,7 @@ pub fn spawn_command_listener(
     let accept_timeout = options.io_timeout.max(Duration::from_millis(500));
     let mut server = InstanceServer::bind(options)?;
     let stop_event = create_manual_reset_event()?;
-    let stop_raw = stop_event.0 as usize;
+    let stop_raw = stop_event.as_raw() as usize;
     let join = thread::Builder::new()
         .name("gpui-proxy-ui-pipe".to_string())
         .spawn(move || {
@@ -1405,11 +1430,11 @@ mod tests {
                     .unwrap();
             let oversized_header = (MAX_FRAME_BYTES + 100) as u32;
             let _ = overlapped_write_all(
-                raw_client.0,
+                raw_client.as_raw(),
                 &oversized_header.to_le_bytes(),
                 Duration::from_secs(1),
             );
-            let _ = wait_for_pipe_close(raw_client.0, Duration::from_secs(2));
+            let _ = wait_for_pipe_close(raw_client.as_raw(), Duration::from_secs(2));
         }
 
         let opts = ClientOptions::named(&name)
@@ -1446,8 +1471,8 @@ mod tests {
             let client =
                 open_client_pipe(&name, GENERIC_WRITE | GENERIC_READ, Duration::from_secs(2))
                     .unwrap();
-            let _ = overlapped_write_all(client.0, frame, Duration::from_secs(1));
-            let _ = wait_for_pipe_close(client.0, Duration::from_secs(2));
+            let _ = overlapped_write_all(client.as_raw(), frame, Duration::from_secs(1));
+            let _ = wait_for_pipe_close(client.as_raw(), Duration::from_secs(2));
         };
         let raw_send = |payload: &[u8]| {
             let mut frame = Vec::with_capacity(4 + payload.len());
@@ -1471,8 +1496,8 @@ mod tests {
             let client =
                 open_client_pipe(&name, GENERIC_WRITE | GENERIC_READ, Duration::from_secs(2))
                     .unwrap();
-            let _ = overlapped_write_all(client.0, &[0x20, 0x00], Duration::from_secs(1));
-            let _ = wait_for_pipe_close(client.0, Duration::from_secs(2));
+            let _ = overlapped_write_all(client.as_raw(), &[0x20, 0x00], Duration::from_secs(1));
+            let _ = wait_for_pipe_close(client.as_raw(), Duration::from_secs(2));
         }
 
         let valid_cmd =

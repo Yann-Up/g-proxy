@@ -289,7 +289,8 @@ fn open_sc_manager(access: u32) -> Result<ScHandleGuard, u32> {
         if handle.is_null() {
             return Err(GetLastError());
         }
-        Ok(ScHandleGuard(handle))
+        // SAFETY: OpenSCManagerW/OpenServiceW returned a fresh non-null SCM handle exclusively owned here.
+        Ok(ScHandleGuard::from_raw_handle(handle))
     }
 }
 
@@ -301,11 +302,12 @@ fn open_service(
     let name_w = wide_null(service_name).map_err(|_| 87u32)?;
     // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe {
-        let handle = OpenServiceW(manager.0, name_w.as_ptr(), access);
+        let handle = OpenServiceW(manager.as_raw(), name_w.as_ptr(), access);
         if handle.is_null() {
             return Err(GetLastError());
         }
-        Ok(ScHandleGuard(handle))
+        // SAFETY: OpenSCManagerW/OpenServiceW returned a fresh non-null SCM handle exclusively owned here.
+        Ok(ScHandleGuard::from_raw_handle(handle))
     }
 }
 
@@ -318,7 +320,7 @@ impl ScmBackend for WindowsScmBackend {
         // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
         unsafe {
             let handle = CreateServiceW(
-                scm.0,
+                scm.as_raw(),
                 name_w.as_ptr(),
                 display_w.as_ptr(),
                 SERVICE_ALL_ACCESS,
@@ -335,7 +337,8 @@ impl ScmBackend for WindowsScmBackend {
             if handle.is_null() {
                 return Err(GetLastError());
             }
-            drop(ScHandleGuard(handle));
+            // SAFETY: CreateServiceW returned a fresh non-null SC_HANDLE exclusively owned by this guard.
+            drop(ScHandleGuard::from_raw_handle(handle));
             Ok(())
         }
     }
@@ -350,7 +353,7 @@ impl ScmBackend for WindowsScmBackend {
         // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
         unsafe {
             let mut needed = 0u32;
-            let first = QueryServiceConfigW(service.0, ptr::null_mut(), 0, &mut needed);
+            let first = QueryServiceConfigW(service.as_raw(), ptr::null_mut(), 0, &mut needed);
             if first == 0 {
                 let code = GetLastError();
                 if code != ERROR_INSUFFICIENT_BUFFER
@@ -369,7 +372,7 @@ impl ScmBackend for WindowsScmBackend {
                 let byte_capacity = buf.len() * word_size;
                 let mut required = 0u32;
                 let ok = QueryServiceConfigW(
-                    service.0,
+                    service.as_raw(),
                     buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
                     byte_capacity as u32,
                     &mut required,
@@ -415,7 +418,7 @@ impl ScmBackend for WindowsScmBackend {
         let service = open_service(&scm, service_name, SERVICE_START | SERVICE_QUERY_STATUS)?;
         // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
         unsafe {
-            if StartServiceW(service.0, 0, ptr::null()) == 0 {
+            if StartServiceW(service.as_raw(), 0, ptr::null()) == 0 {
                 return Err(GetLastError());
             }
         }
@@ -428,7 +431,7 @@ impl ScmBackend for WindowsScmBackend {
         // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
         unsafe {
             let mut status = std::mem::zeroed();
-            if ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) == 0 {
+            if ControlService(service.as_raw(), SERVICE_CONTROL_STOP, &mut status) == 0 {
                 return Err(GetLastError());
             }
         }
@@ -443,7 +446,7 @@ impl ScmBackend for WindowsScmBackend {
             let mut raw: SERVICE_STATUS_PROCESS = std::mem::zeroed();
             let mut needed = 0u32;
             if QueryServiceStatusEx(
-                service.0,
+                service.as_raw(),
                 SC_STATUS_PROCESS_INFO,
                 (&mut raw as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
                 size_of::<SERVICE_STATUS_PROCESS>() as u32,
@@ -470,7 +473,7 @@ impl ScmBackend for WindowsScmBackend {
         let service = open_service(&scm, service_name, DELETE)?;
         // SAFETY: service handle is valid and open with DELETE access; DeleteService borrows it.
         unsafe {
-            if DeleteService(service.0) == 0 {
+            if DeleteService(service.as_raw()) == 0 {
                 return Err(GetLastError());
             }
         }
@@ -486,11 +489,11 @@ impl ScmBackend for WindowsScmBackend {
         let name_w = wide_null(service_name).map_err(|_| ERROR_INVALID_PARAMETER_CODE)?;
         // SAFETY: scm handle is valid; name_w is NUL-terminated and alive for the OpenServiceW call.
         unsafe {
-            let handle = OpenServiceW(scm.0, name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
+            let handle = OpenServiceW(scm.as_raw(), name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
             if handle.is_null() {
                 return Err(GetLastError());
             }
-            let service = ScHandleGuard::new(handle);
+            let service = ScHandleGuard::from_raw_handle(handle);
             if ChangeServiceConfigW(
                 service.as_raw(),
                 SERVICE_NO_CHANGE,
