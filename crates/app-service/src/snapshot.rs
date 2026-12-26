@@ -114,7 +114,7 @@ impl CoreStatusSnapshot {
             mixed_port: status.actual_mixed_port,
             controller_port: status.actual_controller_port,
             version: status.version.clone(),
-            last_error: status.last_error.clone(),
+            last_error: status.last_error.as_deref().map(|e| redact_text(e, &[])),
         }
     }
 
@@ -810,4 +810,100 @@ pub struct AppSnapshot {
     pub auto_update: AutoUpdateSnapshot,
     pub auto_launch: AutoLaunchSnapshot,
     pub deep_link: DeepLinkSnapshot,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_status_last_error_is_redacted_before_snapshot() {
+        let raw = "core failed Authorization: Basic dXNlcjpwYXNz password=hunter2\nBearer\u{00A0}tokenSecret";
+        let status = service_ipc::ServiceStatus {
+            last_error: Some(raw.to_string()),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&status);
+        let last_error = snap.last_error.expect("last_error");
+        for leaked in ["dXNlcjpwYXNz", "Basic", "hunter2", "tokenSecret"] {
+            assert!(
+                !last_error.contains(leaked),
+                "{leaked} leaked in {last_error}"
+            );
+        }
+        assert!(!last_error.contains('\n'));
+
+        let structured = service_ipc::ServiceStatus {
+            last_error: Some(
+                "Authorization: Digest username=\"snapUserSecret\", response=\"snapRespSecret\" status=502"
+                    .to_string(),
+            ),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&structured);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some("Authorization: <redacted> status=502")
+        );
+
+        let nested = service_ipc::ServiceStatus {
+            last_error: Some(
+                r#"{"ctx":"Authorization: Digest username=\"ali\\\"ce\", response=\"deadbeef\"", "keep":42}"#
+                    .to_string(),
+            ),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&nested);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some(r#"{"ctx":"Authorization: <redacted>", "keep":42}"#)
+        );
+
+        let tab = service_ipc::ServiceStatus {
+            last_error: Some(
+                r#"{"ctx":"Authorization:\tBearer\t\"snapTabSecret words\"","keep":42}"#
+                    .to_string(),
+            ),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&tab);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some(r#"{"ctx":"Authorization:\t<redacted>","keep":42}"#)
+        );
+
+        let esc_scheme = service_ipc::ServiceStatus {
+            last_error: Some(
+                r#"{"ctx":"Proxy-Authorization: Be\u0061rer snapEscSchemeSecret","keep":42}"#
+                    .to_string(),
+            ),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&esc_scheme);
+        assert_eq!(
+            snap.last_error.as_deref(),
+            Some(r#"{"ctx":"Proxy-Authorization: <redacted>","keep":42}"#)
+        );
+
+        let no_tok = service_ipc::ServiceStatus {
+            last_error: Some(r#"{"ctx":"trailing Bearer ","keep":42}"#.to_string()),
+            ..service_ipc::ServiceStatus::default()
+        };
+        assert_eq!(
+            CoreStatusSnapshot::from_service_status(&no_tok)
+                .last_error
+                .as_deref(),
+            Some(r#"{"ctx":"trailing Bearer ","keep":42}"#)
+        );
+
+        let long_tok = service_ipc::ServiceStatus {
+            last_error: Some(format!("Bearer {}SnapTailSecret", "A".repeat(17000))),
+            ..service_ipc::ServiceStatus::default()
+        };
+        let snap = CoreStatusSnapshot::from_service_status(&long_tok);
+        assert!(
+            snap.last_error
+                .is_some_and(|s| !s.contains("SnapTailSecret"))
+        );
+    }
 }

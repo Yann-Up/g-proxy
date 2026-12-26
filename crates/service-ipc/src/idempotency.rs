@@ -5,11 +5,12 @@
 //! require `op_seq > highest_received_op_seq` and atomically raise the watermark; older or evicted
 //! sequence numbers return `StaleOperation`. Restart marks ordinary `InProgress` records as
 //! `Interrupted` while preserving config-pending operations for §5.4 recovery. Capacity pressure
-//! only evicts non-`InProgress` (completed/failed/interrupted) entries; when all 64 slots are held
+//! evicts terminal entries first and non-`InProgress` entries (such as `Interrupted`) second, so
+//! reconciliation records are kept longer than completed results; when all 64 slots are held
 //! by in-progress operations, new admissions are rejected with `AdmissionError::Overloaded` without
 //! mutating watermarks or entries, so every running operation can still finish and be queried.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -262,7 +263,14 @@ impl OperationJournal {
                 "operation journal snapshot exceeds 64 entries",
             ));
         }
+        let mut seen_ids = HashSet::with_capacity(snapshot.entries.len());
         for entry in &snapshot.entries {
+            if !seen_ids.insert(entry.operation_id) {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidRequest,
+                    "operation journal snapshot contains duplicate operation_id",
+                ));
+            }
             entry.validate()?;
         }
         let mut highest = snapshot.highest_received_op_seq;
@@ -347,11 +355,16 @@ impl OperationJournal {
         }
 
         if self.entries.len() >= MAX_TRACKED_OPERATIONS {
-            if let Some(idx) = self
+            let victim = self
                 .entries
                 .iter()
-                .position(|r| r.state != OperationState::InProgress)
-            {
+                .position(|r| r.state.is_terminal())
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .position(|r| r.state != OperationState::InProgress)
+                });
+            if let Some(idx) = victim {
                 self.entries.remove(idx);
             } else {
                 return Err(AdmissionError::Overloaded);
@@ -504,5 +517,119 @@ fn validate_request_hash(hash: &str) -> Result<(), AdmissionError> {
         Err(AdmissionError::InvalidRequestHash)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope::ResponseEnvelope;
+    use crate::framing::{MAX_RESPONSE_FRAME_BYTES, decode_response_frame, encode_response_frame};
+    use serde_json::json;
+
+    fn record(op_seq: u64, state: OperationState) -> OperationRecord {
+        OperationRecord {
+            operation_id: Uuid::new_v4(),
+            op_seq,
+            request_hash: format!("hash-{op_seq}"),
+            state,
+            result: if matches!(state, OperationState::Completed | OperationState::Committed) {
+                Some(json!({ "seq": op_seq }))
+            } else {
+                None
+            },
+            error: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_duplicate_operation_ids() {
+        let entry = record(1, OperationState::InProgress);
+        let mut dup = record(2, OperationState::InProgress);
+        dup.operation_id = entry.operation_id;
+        let snap = OperationJournalSnapshot {
+            entries: vec![entry, dup],
+            ..OperationJournalSnapshot::default()
+        };
+        let err = OperationJournal::from_snapshot(snap).unwrap_err();
+        assert_eq!(err.code, ServiceErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn admit_evicts_completed_before_interrupted_then_non_in_progress() {
+        let interrupted_id = Uuid::new_v4();
+        let completed_id = Uuid::new_v4();
+        let mut entries = Vec::new();
+        let mut first = record(1, OperationState::Interrupted);
+        first.operation_id = interrupted_id;
+        entries.push(first);
+        for seq in 2..MAX_TRACKED_OPERATIONS as u64 {
+            entries.push(record(seq, OperationState::InProgress));
+        }
+        let mut last = record(MAX_TRACKED_OPERATIONS as u64, OperationState::Completed);
+        last.operation_id = completed_id;
+        entries.push(last);
+
+        let mut journal = OperationJournal::from_snapshot(OperationJournalSnapshot {
+            entries,
+            ..OperationJournalSnapshot::default()
+        })
+        .unwrap();
+
+        let new_id = Uuid::new_v4();
+        journal.admit(new_id, 65, "hash-65").unwrap();
+        assert!(journal.get(completed_id).is_none());
+        assert!(journal.get(interrupted_id).is_some());
+        assert!(journal.get(new_id).is_some());
+
+        let after_terminal = journal.admit(Uuid::new_v4(), 66, "hash-66");
+        assert!(after_terminal.is_ok());
+        assert!(journal.get(interrupted_id).is_none());
+    }
+
+    #[test]
+    fn overload_only_when_all_in_progress() {
+        let mut snapshot = OperationJournalSnapshot::default();
+        for seq in 1..=MAX_TRACKED_OPERATIONS as u64 {
+            snapshot
+                .entries
+                .push(record(seq, OperationState::InProgress));
+        }
+        let mut journal = OperationJournal::from_snapshot(snapshot).unwrap();
+        let high = journal.highest_received_op_seq();
+        assert_eq!(
+            journal.admit(Uuid::new_v4(), high + 1, "hash-next"),
+            Err(AdmissionError::Overloaded)
+        );
+        assert_eq!(journal.highest_received_op_seq(), high);
+    }
+
+    #[test]
+    fn stored_512kib_result_replay_and_status_fit_response_frame() {
+        assert_eq!(MAX_STORED_RESULT_BYTES, 1024 * 1024);
+        let id = Uuid::new_v4();
+        let mut journal = OperationJournal::new();
+        journal.admit(id, 1, "hash-big").unwrap();
+        let big = json!({ "blob": "z".repeat(512 * 1024) });
+        journal.complete(id, Some(big.clone())).unwrap();
+
+        let decision = journal.admit(id, 1, "hash-big").unwrap();
+        let AdmissionDecision::Replay(replayed) = decision else {
+            panic!("expected replay");
+        };
+        assert_eq!(replayed.result.as_ref(), Some(&big));
+
+        let report = journal.operation_status(id);
+        assert_eq!(report.result.as_ref(), Some(&big));
+        let env = ResponseEnvelope::ok(
+            Some(Uuid::new_v4()),
+            Some(id),
+            None,
+            crate::types::ServiceResult::OperationStatus(report),
+        );
+        let frame = encode_response_frame(&env).unwrap();
+        assert!(frame.len() > 512 * 1024 && frame.len() < MAX_RESPONSE_FRAME_BYTES);
+        let decoded = decode_response_frame(&frame).unwrap();
+        assert_eq!(decoded, env);
     }
 }

@@ -592,7 +592,8 @@ impl ServiceHost {
     }
 
     fn reconcile_after_persist_failure(&self, op_id: Uuid, detail: &str) -> ServiceError {
-        let clean_detail = service_ipc::redact::redact_log_line(detail, &[]);
+        let secret = self.inner.core.log_secret_for_redaction();
+        let clean_detail = service_ipc::redact::redact_log_line(detail, &[secret.as_str()]);
         let msg = format!(
             "operation completion journal persistence failed; reconcile via operation_status/status ({clean_detail})"
         );
