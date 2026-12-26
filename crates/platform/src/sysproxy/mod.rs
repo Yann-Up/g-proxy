@@ -178,6 +178,20 @@ pub trait ProxyBackend {
     fn refresh(&mut self) -> Result<()>;
 }
 
+impl<T: ProxyBackend + ?Sized> ProxyBackend for Box<T> {
+    fn read_snapshot(&mut self) -> Result<ProxySnapshot> {
+        (**self).read_snapshot()
+    }
+
+    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()> {
+        (**self).write_value(key, value)
+    }
+
+    fn refresh(&mut self) -> Result<()> {
+        (**self).refresh()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteIntentKind {

@@ -13,6 +13,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use super::{ProxyBackend, ProxyKey, ProxySnapshot, RawRegistryValue, RegistryValue};
+use crate::windows::wide_null;
 
 const INTERNET_SETTINGS_SUBKEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
@@ -44,9 +45,10 @@ impl ProxyBackend for WindowsSystemProxy {
 
     fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()> {
         let handle = open_internet_settings(KEY_SET_VALUE)?;
-        let name = wide_null(key.value_name());
+        let name = wide_null(key.value_name())?;
         match value {
             None => {
+                // SAFETY: registry key handle is open with KEY_SET_VALUE access and name is NUL-terminated and alive.
                 let status = unsafe { RegDeleteValueW(handle.0, name.as_ptr()) };
                 if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
                     return Err(io::Error::from_raw_os_error(status as i32)).with_context(|| {
@@ -65,6 +67,7 @@ impl ProxyBackend for WindowsSystemProxy {
                     bytes.as_ptr()
                 };
                 let status =
+                    // SAFETY: registry key handle is open with KEY_SET_VALUE access and name/data buffers are alive for the call.
                     unsafe { RegSetValueExW(handle.0, name.as_ptr(), 0, reg_type, data_ptr, len) };
                 if status != ERROR_SUCCESS {
                     return Err(io::Error::from_raw_os_error(status as i32)).with_context(|| {
@@ -82,6 +85,7 @@ impl ProxyBackend for WindowsSystemProxy {
 }
 
 pub fn refresh_wininet() -> Result<()> {
+    // SAFETY: WinINet refresh call passes null/default context handles and no caller-owned buffer.
     let changed_ok = unsafe {
         InternetSetOptionW(
             ptr::null(),
@@ -93,6 +97,7 @@ pub fn refresh_wininet() -> Result<()> {
     let changed_error = (changed_ok == 0).then(io::Error::last_os_error);
 
     let refresh_ok =
+        // SAFETY: WinINet refresh call passes null/default context handles and no caller-owned buffer.
         unsafe { InternetSetOptionW(ptr::null(), INTERNET_OPTION_REFRESH, ptr::null(), 0) };
     let refresh_error = (refresh_ok == 0).then(io::Error::last_os_error);
 
@@ -113,6 +118,8 @@ struct RegKey(HKEY);
 impl Drop for RegKey {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: self.0 is a live open registry key handle (HKEY) opened by RegOpenKeyExW and owned exclusively by this RegKey guard;
+            // Drop closes it exactly once with RegCloseKey and never uses the handle afterwards.
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -121,8 +128,10 @@ impl Drop for RegKey {
 }
 
 fn open_internet_settings(access: REG_SAM_FLAGS) -> Result<RegKey> {
-    let subkey = wide_null(INTERNET_SETTINGS_SUBKEY);
+    let subkey = wide_null(INTERNET_SETTINGS_SUBKEY)?;
     let mut raw: HKEY = ptr::null_mut();
+    // SAFETY: subkey is NUL-terminated and alive for RegOpenKeyExW; HKEY_CURRENT_USER is a predefined root handle and &mut raw is
+    // a valid stack HKEY out-pointer; on success raw is non-null and wrapped in RegKey (closed once by RegCloseKey on drop).
     let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut raw) };
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status as i32))
@@ -135,10 +144,12 @@ fn open_internet_settings(access: REG_SAM_FLAGS) -> Result<RegKey> {
 }
 
 fn query_value(key: &RegKey, proxy_key: ProxyKey) -> Result<Option<RegistryValue>> {
-    let name = wide_null(proxy_key.value_name());
+    let name = wide_null(proxy_key.value_name())?;
     for _ in 0..8 {
         let mut reg_type: REG_VALUE_TYPE = 0;
         let mut size: u32 = 0;
+        // SAFETY: key.0 is a live HKEY borrowed from `key` guard (open with KEY_READ) and name is NUL-terminated and alive; &mut reg_type
+        // and &mut size are valid stack u32 slots and lpData is null on this size-only RegQueryValueExW query.
         let status = unsafe {
             RegQueryValueExW(
                 key.0,
@@ -174,6 +185,8 @@ fn query_value(key: &RegKey, proxy_key: ProxyKey) -> Result<Option<RegistryValue
         } else {
             buffer.as_mut_ptr()
         };
+        // SAFETY: key.0 is a live HKEY borrowed from `key` guard and name is NUL-terminated and alive; `buffer` is a live Vec<u8> of `size`
+        // bytes and `actual` is initialized to buffer capacity with data_ptr pointing into buffer (or null if size is 0) for RegQueryValueExW.
         let status = unsafe {
             RegQueryValueExW(
                 key.0,
@@ -267,8 +280,4 @@ fn utf16_le_bytes(text: &str) -> Vec<u8> {
         out.extend_from_slice(&unit.to_le_bytes());
     }
     out
-}
-
-fn wide_null(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }

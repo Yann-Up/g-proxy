@@ -9,19 +9,20 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatusEx, SC_HANDLE,
+    ChangeServiceConfigW, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+    OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatusEx,
     SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-    SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
-    SERVICE_START_PENDING, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING,
-    SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+    SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
+    SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
 };
 use windows_sys::Win32::System::Services::{
     SERVICE_CONTINUE_PENDING, SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_STOPPED,
 };
 
 use super::path::{PathBoundaryError, ServiceBinaryKind, ServicePaths, validate_service_binary};
+use crate::windows::{ScHandleGuard, wide_null};
 
 pub const SERVICE_NAME: &str = "gpui-proxy-service";
 pub const SERVICE_DISPLAY_NAME: &str = "gpui-proxy TUN Service";
@@ -271,29 +272,26 @@ pub trait ScmBackend {
     fn stop_service(&self, service_name: &str) -> Result<(), u32>;
     fn query_service_status(&self, service_name: &str) -> Result<ServiceStatusInfo, u32>;
     fn delete_service(&self, service_name: &str) -> Result<(), u32>;
+    /// Changes only the service start type via `ChangeServiceConfigW`. Default returns
+    /// `ERROR_CALL_NOT_IMPLEMENTED` (120) so existing test backends remain source compatible.
+    fn set_service_start_type(&self, service_name: &str, start_type: u32) -> Result<(), u32> {
+        let _ = (service_name, start_type);
+        Err(120)
+    }
 }
 
 pub struct WindowsScmBackend;
 
-struct ScHandleGuard(SC_HANDLE);
-
-impl Drop for ScHandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = CloseServiceHandle(self.0);
-            }
-        }
-    }
-}
-
 fn open_sc_manager(access: u32) -> Result<ScHandleGuard, u32> {
+    // SAFETY: OpenSCManagerW called with null computer/database names opens local SCM by value and returns a fresh SCM handle on
+    // success (non-null) whose exclusive ownership moves immediately into ScHandleGuard (closed once by CloseServiceHandle on drop);
+    // on null failure GetLastError reads thread-local last-error.
     unsafe {
         let handle = OpenSCManagerW(ptr::null(), ptr::null(), access);
         if handle.is_null() {
             return Err(GetLastError());
         }
-        Ok(ScHandleGuard(handle))
+        Ok(ScHandleGuard::from_raw_handle(handle))
     }
 }
 
@@ -302,25 +300,31 @@ fn open_service(
     service_name: &str,
     access: u32,
 ) -> Result<ScHandleGuard, u32> {
-    let name_w = super::acl::wide_null(service_name);
+    let name_w = wide_null(service_name).map_err(|_| 87u32)?;
+    // SAFETY: manager.as_raw() is a borrowed live SC_MANAGER handle owned by `manager` ScHandleGuard and kept open for the call;
+    // name_w is NUL-terminated and alive for OpenServiceW; returned non-null handle is a fresh owned SC_HANDLE transferred
+    // exclusively to ScHandleGuard (closed once on drop), with GetLastError read on thread on failure.
     unsafe {
-        let handle = OpenServiceW(manager.0, name_w.as_ptr(), access);
+        let handle = OpenServiceW(manager.as_raw(), name_w.as_ptr(), access);
         if handle.is_null() {
             return Err(GetLastError());
         }
-        Ok(ScHandleGuard(handle))
+        Ok(ScHandleGuard::from_raw_handle(handle))
     }
 }
 
 impl ScmBackend for WindowsScmBackend {
     fn create_service(&self, params: &CreateServiceParams) -> Result<(), u32> {
         let scm = open_sc_manager(SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT)?;
-        let name_w = super::acl::wide_null(&params.service_name);
-        let display_w = super::acl::wide_null(&params.display_name);
-        let bin_w = super::acl::wide_null(&params.binary_path_quoted);
+        let name_w = wide_null(&params.service_name).map_err(|_| 87u32)?;
+        let display_w = wide_null(&params.display_name).map_err(|_| 87u32)?;
+        let bin_w = wide_null(&params.binary_path_quoted).map_err(|_| 87u32)?;
+        // SAFETY: scm.as_raw() is a borrowed live SC_MANAGER handle owned by `scm` guard; name_w, display_w and bin_w are NUL-terminated
+        // and alive for CreateServiceW; null optional dependency/account/password out-pointers and null tag pointer follow CreateServiceW
+        // optional pointer contract; returned non-null SC_HANDLE is wrapped in ScHandleGuard and dropped once via CloseServiceHandle.
         unsafe {
             let handle = CreateServiceW(
-                scm.0,
+                scm.as_raw(),
                 name_w.as_ptr(),
                 display_w.as_ptr(),
                 SERVICE_ALL_ACCESS,
@@ -337,7 +341,7 @@ impl ScmBackend for WindowsScmBackend {
             if handle.is_null() {
                 return Err(GetLastError());
             }
-            drop(ScHandleGuard(handle));
+            drop(ScHandleGuard::from_raw_handle(handle));
             Ok(())
         }
     }
@@ -349,9 +353,12 @@ impl ScmBackend for WindowsScmBackend {
             assert!(std::mem::align_of::<QUERY_SERVICE_CONFIGW>() <= std::mem::align_of::<usize>());
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_QUERY_CONFIG)?;
+        // SAFETY: service.as_raw() is a borrowed live SC_HANDLE with SERVICE_QUERY_CONFIG owned by `service` guard for the block;
+        // QueryServiceConfigW size probe passes null buffer and valid &mut needed; subsequent reads pass a live usize-backed buffer
+        // aligned for QUERY_SERVICE_CONFIGW and capacity <= 16 MiB, and strings are read only within [buf_start, valid_bytes).
         unsafe {
             let mut needed = 0u32;
-            let first = QueryServiceConfigW(service.0, ptr::null_mut(), 0, &mut needed);
+            let first = QueryServiceConfigW(service.as_raw(), ptr::null_mut(), 0, &mut needed);
             if first == 0 {
                 let code = GetLastError();
                 if code != ERROR_INSUFFICIENT_BUFFER
@@ -370,7 +377,7 @@ impl ScmBackend for WindowsScmBackend {
                 let byte_capacity = buf.len() * word_size;
                 let mut required = 0u32;
                 let ok = QueryServiceConfigW(
-                    service.0,
+                    service.as_raw(),
                     buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
                     byte_capacity as u32,
                     &mut required,
@@ -414,8 +421,10 @@ impl ScmBackend for WindowsScmBackend {
     fn start_service(&self, service_name: &str) -> Result<(), u32> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_START | SERVICE_QUERY_STATUS)?;
+        // SAFETY: service.as_raw() is a borrowed live SC_HANDLE with SERVICE_START access owned by `service` guard; StartServiceW
+        // receives dwNumServiceArgs=0 and null lpServiceArgVectors (documented valid when argument count is zero) and only borrows handle.
         unsafe {
-            if StartServiceW(service.0, 0, ptr::null()) == 0 {
+            if StartServiceW(service.as_raw(), 0, ptr::null()) == 0 {
                 return Err(GetLastError());
             }
         }
@@ -425,9 +434,11 @@ impl ScmBackend for WindowsScmBackend {
     fn stop_service(&self, service_name: &str) -> Result<(), u32> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_STOP | SERVICE_QUERY_STATUS)?;
+        // SAFETY: service.as_raw() is a borrowed live SC_HANDLE with SERVICE_STOP access owned by `service` guard; ControlService
+        // receives SERVICE_CONTROL_STOP and &mut status pointing to a live stack SERVICE_STATUS zeroed for the call.
         unsafe {
             let mut status = std::mem::zeroed();
-            if ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) == 0 {
+            if ControlService(service.as_raw(), SERVICE_CONTROL_STOP, &mut status) == 0 {
                 return Err(GetLastError());
             }
         }
@@ -437,11 +448,13 @@ impl ScmBackend for WindowsScmBackend {
     fn query_service_status(&self, service_name: &str) -> Result<ServiceStatusInfo, u32> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, SERVICE_QUERY_STATUS)?;
+        // SAFETY: service.as_raw() is a borrowed live SC_HANDLE with SERVICE_QUERY_STATUS owned by `service` guard; QueryServiceStatusEx
+        // writes at most size_of::<SERVICE_STATUS_PROCESS>() bytes into live stack `raw` and writes byte count to &mut needed.
         unsafe {
             let mut raw: SERVICE_STATUS_PROCESS = std::mem::zeroed();
             let mut needed = 0u32;
             if QueryServiceStatusEx(
-                service.0,
+                service.as_raw(),
                 SC_STATUS_PROCESS_INFO,
                 (&mut raw as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
                 size_of::<SERVICE_STATUS_PROCESS>() as u32,
@@ -466,12 +479,140 @@ impl ScmBackend for WindowsScmBackend {
     fn delete_service(&self, service_name: &str) -> Result<(), u32> {
         let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
         let service = open_service(&scm, service_name, DELETE)?;
+        // SAFETY: service handle is valid and open with DELETE access; DeleteService borrows it.
         unsafe {
-            if DeleteService(service.0) == 0 {
+            if DeleteService(service.as_raw()) == 0 {
                 return Err(GetLastError());
             }
         }
         Ok(())
+    }
+
+    fn set_service_start_type(&self, service_name: &str, start_type: u32) -> Result<(), u32> {
+        const ERROR_INVALID_PARAMETER_CODE: u32 = 87;
+        if service_name.is_empty() || start_type == SERVICE_NO_CHANGE {
+            return Err(ERROR_INVALID_PARAMETER_CODE);
+        }
+        let scm = open_sc_manager(SC_MANAGER_CONNECT)?;
+        let name_w = wide_null(service_name).map_err(|_| ERROR_INVALID_PARAMETER_CODE)?;
+        // SAFETY: scm.as_raw() is a borrowed live SC_HANDLE (SC_MANAGER_CONNECT) owned by `scm` guard; name_w is NUL-terminated and alive
+        // for OpenServiceW. On success OpenServiceW returns a fresh, exclusively owned SC_HANDLE transferred immediately to
+        // ScHandleGuard::from_raw_handle (closed once on drop via CloseServiceHandle). The borrowed `service.as_raw()` handle passed to
+        // ChangeServiceConfigW is kept open and alive by that guard; SERVICE_NO_CHANGE and null optional string/dependency/tag arguments
+        // are documented by ChangeServiceConfigW for parameters not modified (only dwStartType changes).
+        unsafe {
+            let handle = OpenServiceW(scm.as_raw(), name_w.as_ptr(), SERVICE_CHANGE_CONFIG);
+            if handle.is_null() {
+                return Err(GetLastError());
+            }
+            let service = ScHandleGuard::from_raw_handle(handle);
+            if ChangeServiceConfigW(
+                service.as_raw(),
+                SERVICE_NO_CHANGE,
+                start_type,
+                SERVICE_NO_CHANGE,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            ) == 0
+            {
+                return Err(GetLastError());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// High-level, object-safe privileged service operations for `app-service` and the setup helper.
+/// All methods validate the service name and surface typed [`ServiceError`] values.
+pub trait PrivilegedServiceManager: Send + Sync {
+    fn query_status(&self, service_name: &str) -> Result<Option<ServiceStatusInfo>, ServiceError>;
+    fn query_config(&self, service_name: &str) -> Result<Option<ServiceConfigInfo>, ServiceError>;
+    fn start_service(&self, service_name: &str) -> Result<StartOutcome, ServiceError>;
+    fn stop_service(&self, service_name: &str) -> Result<StopOutcome, ServiceError>;
+    fn change_service_start_type(
+        &self,
+        service_name: &str,
+        start_type: ServiceStartType,
+    ) -> Result<(), ServiceError>;
+}
+
+impl<T: ScmBackend + Send + Sync> PrivilegedServiceManager for T {
+    fn query_status(&self, service_name: &str) -> Result<Option<ServiceStatusInfo>, ServiceError> {
+        validate_service_name(service_name)?;
+        match self.query_service_status(service_name) {
+            Ok(info) => Ok(Some(info)),
+            Err(code) if code == ERROR_SERVICE_DOES_NOT_EXIST => Ok(None),
+            Err(code) => Err(ServiceError::Os {
+                operation: "QueryServiceStatusEx",
+                code,
+            }),
+        }
+    }
+
+    fn query_config(&self, service_name: &str) -> Result<Option<ServiceConfigInfo>, ServiceError> {
+        validate_service_name(service_name)?;
+        match self.query_service_config(service_name) {
+            Ok(config) => Ok(Some(config)),
+            Err(code) if code == ERROR_SERVICE_DOES_NOT_EXIST => Ok(None),
+            Err(code) => Err(ServiceError::Os {
+                operation: "QueryServiceConfigW",
+                code,
+            }),
+        }
+    }
+
+    fn start_service(&self, service_name: &str) -> Result<StartOutcome, ServiceError> {
+        validate_service_name(service_name)?;
+        match self.start_service(service_name) {
+            Ok(()) => Ok(StartOutcome::Started),
+            Err(code) if code == ERROR_SERVICE_ALREADY_RUNNING => Ok(StartOutcome::AlreadyRunning),
+            Err(code) if code == ERROR_SERVICE_DOES_NOT_EXIST => Err(ServiceError::NotInstalled),
+            Err(code) => Err(ServiceError::Os {
+                operation: "StartServiceW",
+                code,
+            }),
+        }
+    }
+
+    fn stop_service(&self, service_name: &str) -> Result<StopOutcome, ServiceError> {
+        stop_service_with(self, service_name)
+    }
+
+    fn change_service_start_type(
+        &self,
+        service_name: &str,
+        start_type: ServiceStartType,
+    ) -> Result<(), ServiceError> {
+        change_service_start_type_with(self, service_name, start_type)
+    }
+}
+
+/// Changes a service's start type on the live Windows SCM backend.
+pub fn change_service_start_type(
+    service_name: &str,
+    start_type: ServiceStartType,
+) -> Result<(), ServiceError> {
+    change_service_start_type_with(&WindowsScmBackend, service_name, start_type)
+}
+
+pub fn change_service_start_type_with<B: ScmBackend + ?Sized>(
+    backend: &B,
+    service_name: &str,
+    start_type: ServiceStartType,
+) -> Result<(), ServiceError> {
+    validate_service_name(service_name)?;
+    match backend.set_service_start_type(service_name, start_type.as_win32()) {
+        Ok(()) => Ok(()),
+        Err(code) if code == ERROR_SERVICE_DOES_NOT_EXIST => Err(ServiceError::NotInstalled),
+        Err(code) => Err(ServiceError::Os {
+            operation: "ChangeServiceConfigW(start_type)",
+            code,
+        }),
     }
 }
 
@@ -487,6 +628,8 @@ fn bounded_wide_in_buffer(ptr: *const u16, buf_start: usize, buf_end: usize) -> 
     let max_units = ((buf_end - addr) / size_of::<u16>()).min(32768);
     let mut units = Vec::with_capacity(max_units.min(256));
     for i in 0..max_units {
+        // SAFETY: addr (ptr) was checked non-null, 2-byte aligned and in [buf_start, buf_end); max_units = min((buf_end-addr)/2, 32768)
+        // bounds every i in 0..max_units so ptr.add(i) is within the live buf allocation and u16-aligned for read().
         let unit = unsafe { ptr.add(i).read() };
         if unit == 0 {
             return String::from_utf16(&units).ok();

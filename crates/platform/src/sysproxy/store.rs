@@ -3,11 +3,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::windows::atomic_replace_file;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
-use windows_sys::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-};
 
 use super::SysproxyRecoveryState;
 
@@ -203,25 +201,6 @@ pub(crate) fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn replace_file(temp_path: &Path, target: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let from = wide(temp_path);
-    let to = wide(target);
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr().cast(),
-            to.as_ptr().cast(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error()).context("MoveFileExW failed replacing state file");
-    }
-    Ok(())
+    atomic_replace_file(temp_path, target)
+        .map_err(|err| anyhow::Error::new(err).context("MoveFileExW failed replacing state file"))
 }

@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
-    ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION,
@@ -265,25 +265,15 @@ pub fn decode_frame_payload(payload: &[u8]) -> Result<InstanceCommand, IpcError>
     Ok(command)
 }
 
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-unsafe impl Send for HandleGuard {}
+use crate::windows::HandleGuard;
 
 struct LocalSd(PSECURITY_DESCRIPTOR);
 
 impl Drop for LocalSd {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: self.0 is non-null and is a security descriptor allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW
+            // (a LocalAlloc-family allocation); this LocalSd guard owns it exclusively and releases it once with LocalFree.
             unsafe {
                 let _ = LocalFree(self.0.cast::<c_void>());
             }
@@ -291,16 +281,17 @@ impl Drop for LocalSd {
     }
 }
 
-fn wide_null(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn last_error() -> u32 {
+    // SAFETY: GetLastError has no preconditions and only reads thread-local last-error state.
     unsafe { GetLastError() }
 }
 
 fn build_security_descriptor(sddl: &str) -> Result<LocalSd, IpcError> {
-    let sddl_w = wide_null(sddl);
+    let sddl_w =
+        crate::windows::wide_null(sddl).map_err(|_| IpcError::Security("SDDL contains NUL"))?;
+    // SAFETY: sddl_w is NUL-terminated and alive for ConvertStringSecurityDescriptorToSecurityDescriptorW; &mut sd is a valid
+    // stack out-pointer receiving a fresh LocalAlloc-family security descriptor (PSECURITY_DESCRIPTOR, not a kernel HANDLE);
+    // on success ownership transfers into LocalSd whose Drop calls LocalFree once; null out-size argument is documented optional.
     unsafe {
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -321,6 +312,8 @@ fn build_security_descriptor(sddl: &str) -> Result<LocalSd, IpcError> {
 }
 
 fn create_manual_reset_event() -> Result<HandleGuard, IpcError> {
+    // SAFETY: CreateEventW with null security attributes and null name creates a fresh unnamed manual-reset kernel event; returned
+    // non-null handle is wrapped in HandleGuard inside this block (closed once with CloseHandle), and null/INVALID failure is rejected.
     unsafe {
         let handle = CreateEventW(ptr::null(), 1, 0, ptr::null());
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -329,7 +322,7 @@ fn create_manual_reset_event() -> Result<HandleGuard, IpcError> {
                 code: last_error(),
             });
         }
-        Ok(HandleGuard(handle))
+        Ok(HandleGuard::from_raw_handle(handle))
     }
 }
 
@@ -346,6 +339,8 @@ fn deadline_ms(deadline: Instant) -> u32 {
 }
 
 fn reap_cancelled_overlapped(handle: HANDLE, ovl: &mut OVERLAPPED) {
+    // SAFETY: handle is a valid overlapped pipe handle kept open by caller; ovl points to the caller live OVERLAPPED for this I/O;
+    // CancelIoEx cancels and GetOverlappedResult(handle, ovl, &mut transferred, 1) drains with a valid stack u32 and waits for completion.
     unsafe {
         let _ = CancelIoEx(handle, ovl);
         let mut transferred = 0u32;
@@ -364,6 +359,8 @@ fn wait_for_overlapped(
     let handles = [event, stop_event.unwrap_or(event)];
     let count = if stop_event.is_some() { 2 } else { 1 };
     let timeout_ms = deadline_ms(deadline);
+    // SAFETY: handles is a stack array of `count` (1 or 2) valid event kernel handles alive for WaitForMultipleObjects; ovl and
+    // &mut transferred are valid live pointers for GetOverlappedResult on `handle` (an open overlapped pipe handle owned by caller).
     unsafe {
         let rc = WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms);
         match rc {
@@ -416,9 +413,12 @@ fn overlapped_read_exact(
     while !buf.is_empty() {
         let event = create_manual_reset_event()?;
         let mut ovl = OVERLAPPED {
-            hEvent: event.0,
+            hEvent: event.as_raw(),
             ..Default::default()
         };
+        // SAFETY: handle is a valid open overlapped pipe handle borrowed from caller; buf.as_mut_ptr() has capacity >= requested read
+        // length and `buf` outlives I/O completion via reap/wait; &mut ovl is a live stack OVERLAPPED with hEvent from live event guard
+        // and lpNumberOfBytesRead is null as required for overlapped ReadFile.
         let ok = unsafe {
             ReadFile(
                 handle,
@@ -430,6 +430,8 @@ fn overlapped_read_exact(
         };
         let read = if ok != 0 {
             let mut transferred = 0u32;
+            // SAFETY: handle is a valid open overlapped pipe handle, &ovl is the live OVERLAPPED of the preceding overlapped I/O on this frame,
+            // and &mut transferred points to a valid stack u32; all outlive GetOverlappedResult.
             let got = unsafe { GetOverlappedResult(handle, &ovl, &mut transferred, 0) };
             if got == 0 {
                 let code = last_error();
@@ -448,8 +450,14 @@ fn overlapped_read_exact(
         } else {
             let code = last_error();
             if code == ERROR_IO_PENDING {
-                wait_for_overlapped(handle, &mut ovl, event.0, deadline, stop_event, "ReadFile")?
-                    as usize
+                wait_for_overlapped(
+                    handle,
+                    &mut ovl,
+                    event.as_raw(),
+                    deadline,
+                    stop_event,
+                    "ReadFile",
+                )? as usize
             } else if code == ERROR_BROKEN_PIPE
                 || code == ERROR_NO_DATA
                 || code == ERROR_PIPE_NOT_CONNECTED
@@ -477,9 +485,11 @@ fn overlapped_write_all(handle: HANDLE, mut buf: &[u8], timeout: Duration) -> Re
     while !buf.is_empty() {
         let event = create_manual_reset_event()?;
         let mut ovl = OVERLAPPED {
-            hEvent: event.0,
+            hEvent: event.as_raw(),
             ..Default::default()
         };
+        // SAFETY: handle is a valid open overlapped pipe handle borrowed from caller; buf.as_ptr() is readable for requested length and
+        // `buf` outlives completion via reap/wait; &mut ovl is a live stack OVERLAPPED with valid hEvent and null byte-written pointer.
         let ok = unsafe {
             WriteFile(
                 handle,
@@ -491,6 +501,7 @@ fn overlapped_write_all(handle: HANDLE, mut buf: &[u8], timeout: Duration) -> Re
         };
         let written = if ok != 0 {
             let mut transferred = 0u32;
+            // SAFETY: handle is a valid overlapped file/pipe handle; ovl and transferred point to live stack variables.
             let got = unsafe { GetOverlappedResult(handle, &ovl, &mut transferred, 0) };
             if got == 0 {
                 let code = last_error();
@@ -509,8 +520,14 @@ fn overlapped_write_all(handle: HANDLE, mut buf: &[u8], timeout: Duration) -> Re
         } else {
             let code = last_error();
             if code == ERROR_IO_PENDING {
-                wait_for_overlapped(handle, &mut ovl, event.0, deadline, None, "WriteFile")?
-                    as usize
+                wait_for_overlapped(
+                    handle,
+                    &mut ovl,
+                    event.as_raw(),
+                    deadline,
+                    None,
+                    "WriteFile",
+                )? as usize
             } else if code == ERROR_BROKEN_PIPE
                 || code == ERROR_NO_DATA
                 || code == ERROR_PIPE_NOT_CONNECTED
@@ -538,9 +555,12 @@ fn connect_pipe_overlapped(
 ) -> Result<(), IpcError> {
     let event = create_manual_reset_event()?;
     let mut ovl = OVERLAPPED {
-        hEvent: event.0,
+        hEvent: event.as_raw(),
         ..Default::default()
     };
+    // SAFETY: handle is a valid named-pipe server handle borrowed from caller; &mut ovl is a live stack OVERLAPPED with hEvent from
+    // live `event` HandleGuard (both outlive wait_for_overlapped inside this block); ConnectNamedPipe borrows both and GetLastError
+    // reads thread-local last-error on failure.
     unsafe {
         let ok = ConnectNamedPipe(handle, &mut ovl);
         if ok != 0 {
@@ -562,7 +582,7 @@ fn connect_pipe_overlapped(
         wait_for_overlapped(
             handle,
             &mut ovl,
-            event.0,
+            event.as_raw(),
             deadline,
             stop_event,
             "ConnectNamedPipe",
@@ -573,6 +593,7 @@ fn connect_pipe_overlapped(
 
 fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, IpcError> {
     const MAX_TOKEN_INFO_BYTES: usize = 1024 * 1024;
+    // SAFETY: token handle is valid and buffer pointer/capacity describe a live allocated buffer.
     unsafe {
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
@@ -623,6 +644,8 @@ fn token_user_sid_bytes(token: HANDLE) -> Result<Vec<u8>, IpcError> {
 }
 
 fn handle_token_user_sid_bytes(handle: HANDLE) -> Result<Vec<u8>, IpcError> {
+    // SAFETY: `handle` is a valid process handle borrowed from caller and kept open for OpenProcessToken; &mut token is a valid stack
+    // out-pointer receiving a fresh owned token handle wrapped immediately in HandleGuard (closed once with CloseHandle).
     unsafe {
         let mut token = ptr::null_mut();
         if OpenProcessToken(handle, TOKEN_QUERY, &mut token) == 0 || token.is_null() {
@@ -631,8 +654,8 @@ fn handle_token_user_sid_bytes(handle: HANDLE) -> Result<Vec<u8>, IpcError> {
                 code: last_error(),
             });
         }
-        let token_guard = HandleGuard(token);
-        token_user_sid_bytes(token_guard.0)
+        let token_guard = HandleGuard::from_raw_handle(token);
+        token_user_sid_bytes(token_guard.as_raw())
     }
 }
 
@@ -648,6 +671,7 @@ pub struct SameUserClientVerifier {
 
 impl SameUserClientVerifier {
     pub fn new() -> Result<Self, IpcError> {
+        // SAFETY: GetCurrentProcess returns a process pseudo-handle constant with no ownership or memory preconditions.
         let expected_sid_bytes = handle_token_user_sid_bytes(unsafe { GetCurrentProcess() })?;
         Ok(Self { expected_sid_bytes })
     }
@@ -655,6 +679,13 @@ impl SameUserClientVerifier {
 
 impl ClientVerifier for SameUserClientVerifier {
     unsafe fn verify_client(&self, pipe: HANDLE) -> Result<(), IpcError> {
+        // SAFETY: `pipe` is a valid connected pipe handle per this function's # Safety contract, borrowed from
+        // caller and kept open for GetNamedPipeClientProcessId, which writes only to live stack `client_pid`
+        // (&mut u32). OpenProcess uses that plain u32 PID and PROCESS_QUERY_LIMITED_INFORMATION and returns a
+        // fresh owned kernel process handle (not a pseudo-handle); `process_guard` (HandleGuard) takes exclusive
+        // ownership of `process`, keeps it open for the borrowed helper call handle_token_user_sid_bytes, and
+        // closes it once via CloseHandle on scope exit. The helper only borrows the process handle and manages
+        // its own token handle ownership and lifetime internally.
         unsafe {
             let mut client_pid = 0u32;
             if GetNamedPipeClientProcessId(pipe, &mut client_pid) == 0 || client_pid == 0 {
@@ -664,8 +695,8 @@ impl ClientVerifier for SameUserClientVerifier {
             if process.is_null() || process == INVALID_HANDLE_VALUE {
                 return Err(IpcError::AccessDenied);
             }
-            let process_guard = HandleGuard(process);
-            let client_sid = match handle_token_user_sid_bytes(process_guard.0) {
+            let process_guard = HandleGuard::from_raw_handle(process);
+            let client_sid = match handle_token_user_sid_bytes(process_guard.as_raw()) {
                 Ok(sid) => sid,
                 Err(_) => return Err(IpcError::AccessDenied),
             };
@@ -700,6 +731,9 @@ fn create_pipe_instance(
     if first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
+    // SAFETY: name_wide is NUL-terminated and alive for CreateNamedPipeW; &sa is a live stack SECURITY_ATTRIBUTES pointing to the
+    // security descriptor owned by live `sd` LocalSd guard (LocalFree on drop, not CloseHandle) with bInheritHandle=0; returned
+    // non-null pipe handle is a kernel handle owned immediately by HandleGuard inside PipeHandle.
     unsafe {
         let handle = CreateNamedPipeW(
             name_wide.as_ptr(),
@@ -717,7 +751,8 @@ fn create_pipe_instance(
                 code: last_error(),
             });
         }
-        Ok(PipeHandle(HandleGuard(handle)))
+        let guard = HandleGuard::from_raw_handle(handle);
+        Ok(PipeHandle(guard))
     }
 }
 
@@ -784,7 +819,8 @@ impl InstanceServer {
         let sid = crate::current_user_sid()
             .map_err(|_| IpcError::Security("failed to read current user SID"))?;
         let sddl = pipe_security_sddl(&sid)?;
-        let name_wide = wide_null(&options.pipe_name);
+        let name_wide = crate::windows::wide_null(&options.pipe_name)
+            .map_err(|_| IpcError::InvalidPipeName("pipe name contains NUL"))?;
         let pipe = create_pipe_instance(&name_wide, options.max_instances, &sddl, true)?;
         Ok(Self {
             pipe_name: options.pipe_name,
@@ -801,7 +837,7 @@ impl InstanceServer {
     }
 
     fn current_pipe(&self) -> HANDLE {
-        self.pipe.0.0
+        self.pipe.0.as_raw()
     }
 
     fn replace_pipe(&mut self) -> Result<(), IpcError> {
@@ -841,6 +877,8 @@ impl InstanceServer {
         deadline: Instant,
         stop_event: Option<HANDLE>,
     ) -> Result<InstanceCommand, IpcError> {
+        // SAFETY: handle is a valid connected pipe instance handle kept open by `self` for the call; ClientVerifier::verify_client
+        // safety contract requires exactly a valid connected pipe handle and implementations borrow it without closing.
         unsafe { self.verifier.verify_client(handle)? };
         let mut prefix = [0u8; 4];
         overlapped_read_exact(handle, &mut prefix, deadline, stop_event)?;
@@ -853,6 +891,10 @@ impl InstanceServer {
     pub fn check_security(&self) -> Result<PipeSecurityReport, IpcError> {
         let handle = self.current_pipe();
         let mut mode_flags = 0u32;
+        // SAFETY: handle is a valid open pipe handle owned by `self.pipe` HandleGuard and alive for the block; &mut mode_flags is a stack
+        // u32 for GetNamedPipeInfo; GetSecurityInfo writes &mut dacl/&mut sd_out stack slots returning a fresh LocalAlloc descriptor
+        // wrapped in `LocalSd` (LocalFree on drop, keeping dacl valid); GetAce/IsValidAcl/validated_sid_length read only bounds-checked ACE
+        // slices inside live SD, GetCurrentProcess returns a borrowed pseudo-handle used only for token query (never closed).
         unsafe {
             if GetNamedPipeInfo(
                 handle,
@@ -934,9 +976,13 @@ fn open_client_pipe(
     connect_timeout: Duration,
 ) -> Result<HandleGuard, IpcError> {
     validate_pipe_name(name)?;
-    let name_w = wide_null(name);
+    let name_w = crate::windows::wide_null(name)
+        .map_err(|_| IpcError::InvalidPipeName("pipe name contains NUL"))?;
     let deadline = Instant::now() + connect_timeout;
     loop {
+        // SAFETY: name_w is NUL-terminated and alive for CreateFileW on every retry; null security attributes/template handle are valid;
+        // a non-null/non-INVALID `raw` handle is a fresh pipe client handle exclusively transferred into HandleGuard (CloseHandle on drop),
+        // while failure codes use thread-local GetLastError before retry/timeout.
         unsafe {
             let raw = CreateFileW(
                 name_w.as_ptr(),
@@ -948,7 +994,7 @@ fn open_client_pipe(
                 ptr::null_mut(),
             );
             if !raw.is_null() && raw != INVALID_HANDLE_VALUE {
-                return Ok(HandleGuard(raw));
+                return Ok(HandleGuard::from_raw_handle(raw));
             }
             let code = GetLastError();
             match code {
@@ -1016,10 +1062,12 @@ fn wait_for_pipe_close(handle: HANDLE, timeout: Duration) -> Result<(), IpcError
     let deadline = Instant::now() + timeout;
     let event = create_manual_reset_event()?;
     let mut ovl = OVERLAPPED {
-        hEvent: event.0,
+        hEvent: event.as_raw(),
         ..Default::default()
     };
     let mut byte = [0u8; 1];
+    // SAFETY: handle is a valid open overlapped pipe handle borrowed from caller; `byte` is a live 1-byte stack buffer matching read
+    // size, &mut ovl is a live stack OVERLAPPED with hEvent from live `event` guard and null byte-read pointer per overlapped contract.
     unsafe {
         let ok = ReadFile(handle, byte.as_mut_ptr(), 1, ptr::null_mut(), &mut ovl);
         if ok != 0 {
@@ -1037,7 +1085,14 @@ fn wait_for_pipe_close(handle: HANDLE, timeout: Duration) -> Result<(), IpcError
                 code,
             });
         }
-        match wait_for_overlapped(handle, &mut ovl, event.0, deadline, None, "client ack") {
+        match wait_for_overlapped(
+            handle,
+            &mut ovl,
+            event.as_raw(),
+            deadline,
+            None,
+            "client ack",
+        ) {
             Ok(_) => Err(IpcError::MalformedFrame("unexpected response from server")),
             Err(IpcError::ClientDisconnected) => Ok(()),
             Err(other) => Err(other),
@@ -1054,8 +1109,8 @@ pub fn send_command(command: &InstanceCommand, options: &ClientOptions) -> Resul
         GENERIC_WRITE | GENERIC_READ,
         options.connect_timeout,
     )?;
-    overlapped_write_all(pipe.0, &frame, options.io_timeout)?;
-    wait_for_pipe_close(pipe.0, options.io_timeout)
+    overlapped_write_all(pipe.as_raw(), &frame, options.io_timeout)?;
+    wait_for_pipe_close(pipe.as_raw(), options.io_timeout)
 }
 
 pub fn forward_deep_link_to_primary(
@@ -1077,8 +1132,9 @@ impl CommandServerHandle {
     }
 
     fn shutdown_and_join(&mut self) {
+        // SAFETY: event handle is a valid open manual-reset event owned by the caller.
         unsafe {
-            let _ = SetEvent(self.stop_event.0);
+            let _ = SetEvent(self.stop_event.as_raw());
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -1099,12 +1155,13 @@ pub fn spawn_command_listener(
     let accept_timeout = options.io_timeout.max(Duration::from_millis(500));
     let mut server = InstanceServer::bind(options)?;
     let stop_event = create_manual_reset_event()?;
-    let stop_raw = stop_event.0 as usize;
+    let stop_raw = stop_event.as_raw() as usize;
     let join = thread::Builder::new()
         .name("gpui-proxy-ui-pipe".to_string())
         .spawn(move || {
             let stop_handle = stop_raw as HANDLE;
             loop {
+                // SAFETY: handle is a valid kernel object handle; wait only borrows it without taking ownership.
                 let signaled = unsafe { WaitForSingleObject(stop_handle, 0) };
                 if signaled == WAIT_OBJECT_0 {
                     break;
@@ -1396,11 +1453,11 @@ mod tests {
                     .unwrap();
             let oversized_header = (MAX_FRAME_BYTES + 100) as u32;
             let _ = overlapped_write_all(
-                raw_client.0,
+                raw_client.as_raw(),
                 &oversized_header.to_le_bytes(),
                 Duration::from_secs(1),
             );
-            let _ = wait_for_pipe_close(raw_client.0, Duration::from_secs(2));
+            let _ = wait_for_pipe_close(raw_client.as_raw(), Duration::from_secs(2));
         }
 
         let opts = ClientOptions::named(&name)
@@ -1437,8 +1494,8 @@ mod tests {
             let client =
                 open_client_pipe(&name, GENERIC_WRITE | GENERIC_READ, Duration::from_secs(2))
                     .unwrap();
-            let _ = overlapped_write_all(client.0, frame, Duration::from_secs(1));
-            let _ = wait_for_pipe_close(client.0, Duration::from_secs(2));
+            let _ = overlapped_write_all(client.as_raw(), frame, Duration::from_secs(1));
+            let _ = wait_for_pipe_close(client.as_raw(), Duration::from_secs(2));
         };
         let raw_send = |payload: &[u8]| {
             let mut frame = Vec::with_capacity(4 + payload.len());
@@ -1462,8 +1519,8 @@ mod tests {
             let client =
                 open_client_pipe(&name, GENERIC_WRITE | GENERIC_READ, Duration::from_secs(2))
                     .unwrap();
-            let _ = overlapped_write_all(client.0, &[0x20, 0x00], Duration::from_secs(1));
-            let _ = wait_for_pipe_close(client.0, Duration::from_secs(2));
+            let _ = overlapped_write_all(client.as_raw(), &[0x20, 0x00], Duration::from_secs(1));
+            let _ = wait_for_pipe_close(client.as_raw(), Duration::from_secs(2));
         }
 
         let valid_cmd =
