@@ -194,10 +194,6 @@ mod streams;
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_p2;
-#[cfg(test)]
-mod tests_p3;
 
 pub use actor::{AppActor, AppActorHandle, AppActorOptions};
 pub use backend::AutoLaunchRestoreBackend;

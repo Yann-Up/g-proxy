@@ -1,0 +1,275 @@
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemProxyOwnership {
+    Unowned,
+    Applied,
+    ExternalModification,
+    WriteInProgress,
+    RecoveryRequired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemProxySnapshot {
+    pub enabled: bool,
+    pub ownership: SystemProxyOwnership,
+    pub server: Option<String>,
+}
+
+impl SystemProxySnapshot {
+    pub fn from_platform(
+        status: &gpui_proxy_platform::sysproxy::SysproxyStatus,
+        desired_enabled: bool,
+    ) -> Self {
+        use gpui_proxy_platform::sysproxy::SysproxyOwnership;
+        let (ownership, server) = match status.ownership {
+            SysproxyOwnership::Unowned => (SystemProxyOwnership::Unowned, None),
+            SysproxyOwnership::Applied => {
+                let server = status
+                    .current
+                    .proxy_server
+                    .as_ref()
+                    .and_then(|v| v.as_str_value())
+                    .map(|s| redact_text(s, &[]));
+                (SystemProxyOwnership::Applied, server)
+            }
+            SysproxyOwnership::ExternalModification => {
+                (SystemProxyOwnership::ExternalModification, None)
+            }
+            SysproxyOwnership::WriteInProgress => (SystemProxyOwnership::WriteInProgress, None),
+            SysproxyOwnership::RecoveryRequired => (SystemProxyOwnership::RecoveryRequired, None),
+        };
+        Self {
+            enabled: desired_enabled,
+            ownership,
+            server,
+        }
+    }
+}
+
+pub const DEFAULT_AUTO_INTERVAL_HOURS: u64 = 24;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoUpdateSnapshot {
+    pub enabled: bool,
+    pub running_profile_id: Option<String>,
+    pub last_error: Option<String>,
+    pub completed_refreshes: u64,
+    pub failed_refreshes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoLaunchSnapshot {
+    pub enabled: bool,
+    pub entry_present: bool,
+    pub matches_current_exe: bool,
+    pub desired: bool,
+    pub expected_command: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeepLinkRegistrationStatus {
+    pub registered: bool,
+    pub matches_current_exe: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepLinkImportPrompt {
+    pub request_id: String,
+    pub url_display: String,
+    pub created_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeepLinkSnapshot {
+    pub pending_import: Option<DeepLinkImportPrompt>,
+    pub registered: bool,
+    pub matches_current_exe: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceInstallRequirement {
+    #[default]
+    NotRequired,
+    NotInstalled,
+    FilesIncomplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverableErrorSnapshot {
+    pub kind: AppErrorKind,
+    pub message: String,
+    pub recoverable: bool,
+    pub target_host: Option<HostKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSnapshot {
+    pub installed: bool,
+    pub install_required: bool,
+    pub install_requirement: ServiceInstallRequirement,
+    pub connection: ServiceConnectionState,
+    pub connected: bool,
+    pub reconnecting: bool,
+    pub state: CoreLifecycleState,
+    pub desired_running: bool,
+    pub tun_active: bool,
+    pub core_generation: Option<String>,
+    pub active_config_generation: Option<String>,
+    pub pid: Option<u32>,
+    pub mixed_port: Option<u16>,
+    pub controller_port: Option<u16>,
+    pub last_error: Option<String>,
+    pub last_operation_id: Option<String>,
+    pub last_operation_status: Option<String>,
+    pub recoverable_error: Option<RecoverableErrorSnapshot>,
+}
+
+impl Default for ServiceSnapshot {
+    fn default() -> Self {
+        Self {
+            installed: false,
+            install_required: true,
+            install_requirement: ServiceInstallRequirement::NotInstalled,
+            connection: ServiceConnectionState::Disconnected,
+            connected: false,
+            reconnecting: false,
+            state: CoreLifecycleState::Stopped,
+            desired_running: false,
+            tun_active: false,
+            core_generation: None,
+            active_config_generation: None,
+            pid: None,
+            mixed_port: None,
+            controller_port: None,
+            last_error: None,
+            last_operation_id: None,
+            last_operation_status: None,
+            recoverable_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunSnapshot {
+    pub enabled: bool,
+    pub active: bool,
+    pub switching: bool,
+    pub stack: String,
+    pub last_error: Option<String>,
+}
+
+impl Default for TunSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            active: false,
+            switching: false,
+            stack: "mixed".to_string(),
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSnapshot {
+    pub revision: u64,
+    pub phase: ActorPhase,
+    pub unclean_exit_detected: bool,
+    pub active_host: HostKind,
+    pub tun: TunSnapshot,
+    pub service: ServiceSnapshot,
+    pub host_switch: Option<HostSwitchRecord>,
+    pub recoverable_error: Option<RecoverableErrorSnapshot>,
+    pub core: CoreStatusSnapshot,
+    pub profiles: Arc<ProfilesSnapshot>,
+    pub proxies: Arc<ProxiesSnapshot>,
+    pub settings: SettingsSnapshot,
+    pub system_proxy: SystemProxySnapshot,
+    pub busy: BusySnapshot,
+    pub last_notification: Option<AppNotification>,
+    pub connections: Arc<ConnectionsSnapshot>,
+    pub rules: Arc<RulesSnapshot>,
+    pub visibility: VisibilitySnapshot,
+    pub streams: StreamsSnapshot,
+    pub auto_update: AutoUpdateSnapshot,
+    pub auto_launch: AutoLaunchSnapshot,
+    pub deep_link: DeepLinkSnapshot,
+}
+
+impl Default for SettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            mixed_port: 7890,
+            controller_port: 19090,
+            actual_mixed_port: None,
+            actual_controller_port: None,
+            allow_lan: false,
+            mode: ProxyMode::Rule,
+            log_level: "info".to_string(),
+            system_proxy_enabled: false,
+            system_proxy_bypass: "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local"
+                .to_string(),
+            disable_system_proxy_on_core_failure: true,
+            test_url: "http://www.gstatic.com/generate_204".to_string(),
+            test_timeout_ms: 5000,
+            auto_update_subscriptions: true,
+            close_to_tray: true,
+            auto_launch: false,
+            custom_core_path: None,
+            tun_enabled: false,
+            tun_stack: "mixed".to_string(),
+        }
+    }
+}
+
+impl Default for SystemProxySnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ownership: SystemProxyOwnership::Unowned,
+            server: None,
+        }
+    }
+}
+
+impl Default for AppSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            phase: ActorPhase::default(),
+            unclean_exit_detected: false,
+            active_host: HostKind::Local,
+            tun: TunSnapshot::default(),
+            service: ServiceSnapshot::default(),
+            host_switch: None,
+            recoverable_error: None,
+            core: CoreStatusSnapshot::default_stopped(),
+            profiles: Arc::new(ProfilesSnapshot::default()),
+            proxies: Arc::new(ProxiesSnapshot::default()),
+            settings: SettingsSnapshot::default(),
+            system_proxy: SystemProxySnapshot::default(),
+            busy: BusySnapshot::default(),
+            last_notification: None,
+            connections: Arc::new(ConnectionsSnapshot::default()),
+            rules: Arc::new(RulesSnapshot::default()),
+            visibility: VisibilitySnapshot::default(),
+            streams: StreamsSnapshot::default(),
+            auto_update: AutoUpdateSnapshot {
+                enabled: true,
+                ..AutoUpdateSnapshot::default()
+            },
+            auto_launch: AutoLaunchSnapshot::default(),
+            deep_link: DeepLinkSnapshot::default(),
+        }
+    }
+}

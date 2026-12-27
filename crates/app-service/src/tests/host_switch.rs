@@ -1,1064 +1,705 @@
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use core_api::{ApiError, ApiErrorKind, ConnectionsResponse, ProxiesResponse, RulesResponse};
-use core_manager::settings::{CoreSettingsSnapshot, SettingsStore};
+use super::harness::*;
+use crate::AppError;
+use crate::AppErrorKind;
+use crate::HostKind;
+use crate::HostSwitchPhase;
+use crate::HostSwitchRecord;
+use crate::SettingsPatch;
+use crate::backend::CoreBackend;
+use crate::backend::ServiceClient;
+use crate::backend::ServiceFut;
+use crate::backend::ServiceUnitFut;
+use crate::backend::*;
+use crate::host_switch::tun_enabled_setting;
+use crate::*;
+use core_api::ApiError;
+use core_api::ApiErrorKind;
+use core_manager::AppPaths;
+use core_manager::ConfigError;
+use core_manager::SupervisorError;
+use core_manager::settings::CoreSettingsSnapshot;
+use core_manager::settings::SettingsStore;
 use core_manager::subscription::ParseLimits;
-use core_manager::supervisor::{
-    CandidateInput, CoreRuntimeEvent, CoreState, CoreStatus, DelayOutcome, SelectionOutcome,
-};
-use core_manager::transaction::{CommittedMetadata as LocalCommitted, RuntimeStore};
-use core_manager::{AppPaths, SupervisorError};
-use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
-use serde_json::{Value, json};
-use service_ipc::{
-    ApplyConfigCommand, ApplyConfigResult, CommittedMetadata, OperationState,
-    OperationStatusReport, ServiceCoreState, ServiceError, ServiceErrorCode, ServiceResult,
-    ServiceStatus, StartCoreCommand, StartCoreResult,
-};
-use subscription::normalize::parse_subscription;
-use subscription::profile::{ProfileKind, ProfileStore};
+use core_manager::supervisor::CandidateInput;
+use core_manager::supervisor::CoreState;
+use core_manager::transaction::RuntimeStore;
+use gpui_proxy_platform::sysproxy::ProxySnapshot;
+use gpui_proxy_platform::sysproxy::RegistryValue;
+use serde_json::Value;
+use serde_json::json;
+use service_ipc::ApplyConfigCommand;
+use service_ipc::ApplyConfigResult;
+use service_ipc::OperationState;
+use service_ipc::OperationStatusReport;
+use service_ipc::ServiceCoreState;
+use service_ipc::ServiceError;
+use service_ipc::ServiceErrorCode;
+use service_ipc::ServiceResult;
+use service_ipc::ServiceStatus;
+use service_ipc::StartCoreCommand;
+use service_ipc::StartCoreResult;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use subscription::profile::ProfileStore;
 use uuid::Uuid;
 
-use crate::backend::{BoxFut, CoreBackend, ServiceClient, ServiceFut, ServiceUnitFut};
-use crate::host_switch::tun_enabled_setting;
-use crate::{
-    AppActor, AppActorHandle, AppActorOptions, AppError, AppErrorKind, HostKind, HostSwitchPhase,
-    HostSwitchRecord, SettingsPatch,
-};
+mod service_yaml_offload_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{oneshot, watch};
 
-struct World {
-    local_running: bool,
-    service_running: bool,
-    double_core: bool,
-    proxy: ProxySnapshot,
-    proxy_writes: usize,
-    fail_proxy_writes_remaining: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum StopFailureKind {
-    Crashed,
-    Stopping,
-    Restarting,
-    StalePidNotRunning,
-}
-
-struct LocalSim {
-    status: CoreStatus,
-    start_calls: usize,
-    stop_calls: usize,
-    restart_calls: usize,
-    apply_calls: usize,
-    fail_starts: usize,
-    fail_restarts: usize,
-    fail_stops: u64,
-    stop_failure_state: StopFailureKind,
-    proxy_fail_on_failed_start: Option<u64>,
-    start_delay_ms: u64,
-    last_inputs: Vec<CandidateInput>,
-}
-
-struct LocalMocks {
-    world: Arc<Mutex<World>>,
-    local: Arc<Mutex<LocalSim>>,
-    paths: AppPaths,
-    events_rx: async_channel::Receiver<CoreRuntimeEvent>,
-    _events_tx: async_channel::Sender<CoreRuntimeEvent>,
-    next_pid: Arc<Mutex<u32>>,
-}
-
-impl LocalMocks {
-    fn factory(&self) -> crate::actor::CoreFactory {
-        let me = Self {
-            world: self.world.clone(),
-            local: self.local.clone(),
-            paths: self.paths.clone(),
-            events_rx: self.events_rx.clone(),
-            _events_tx: self._events_tx.clone(),
-            next_pid: self.next_pid.clone(),
-        };
-        Arc::new(move |_, _, _| {
-            Ok(Box::new(MockLocalBackend {
-                shared: LocalMocks {
-                    world: me.world.clone(),
-                    local: me.local.clone(),
-                    paths: me.paths.clone(),
-                    events_rx: me.events_rx.clone(),
-                    _events_tx: me._events_tx.clone(),
-                    next_pid: me.next_pid.clone(),
-                },
-            }) as Box<dyn CoreBackend>)
-        })
-    }
-}
-
-struct MockLocalBackend {
-    shared: LocalMocks,
-}
-
-fn service_api_err(code: ServiceErrorCode, msg: &str) -> ApiError {
-    ApiError::new(ApiErrorKind::Service {
-        code,
-        message: msg.to_string(),
-    })
-}
-
-fn local_running_status(
-    pid: u32,
-    cfg_gen: Option<String>,
-    settings: &CoreSettingsSnapshot,
-) -> CoreStatus {
-    CoreStatus {
-        state: CoreState::Running {
-            core_generation: Uuid::new_v4().to_string(),
-        },
-        desired_running: true,
-        last_core_generation: None,
-        active_config_generation: cfg_gen,
-        pid: Some(pid),
-        mixed_port: Some(settings.mixed_port),
-        controller_port: Some(settings.controller_port),
-        version: Some("mock-mihomo".to_string()),
-        last_error: None,
-    }
-}
-
-fn simulate_local_stop_failure(l: &mut LocalSim, world: &Arc<Mutex<World>>) -> SupervisorError {
-    l.fail_stops = l.fail_stops.saturating_sub(1);
-    let core_gen_str = match &l.status.state {
-        CoreState::Running { core_generation }
-        | CoreState::Starting { core_generation }
-        | CoreState::Restarting {
-            core_generation, ..
-        }
-        | CoreState::Stopping { core_generation } => core_generation.clone(),
-        _ => l
-            .status
-            .last_core_generation
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-    };
-    let pid = l.status.pid.unwrap_or(66_000);
-    let err = match l.stop_failure_state {
-        StopFailureKind::Crashed => {
-            l.status.state = CoreState::Crashed {
-                last_core_generation: Some(core_gen_str),
-            };
-            SupervisorError::CleanupFailed {
-                detail: format!("injected local stop timeout with live pid {pid}"),
-            }
-        }
-        StopFailureKind::Stopping => {
-            l.status.state = CoreState::Stopping {
-                core_generation: core_gen_str,
-            };
-            SupervisorError::CleanupFailed {
-                detail: format!("injected local stop timeout with live pid {pid}"),
-            }
-        }
-        StopFailureKind::Restarting => {
-            l.status.state = CoreState::Restarting {
-                core_generation: core_gen_str,
-                attempt: 1,
-            };
-            SupervisorError::CleanupFailed {
-                detail: format!("injected local stop timeout with live pid {pid}"),
-            }
-        }
-        StopFailureKind::StalePidNotRunning => {
-            l.status.state = CoreState::Stopped;
-            SupervisorError::NotRunning
-        }
-    };
-    l.status.pid = Some(pid);
-    l.status.desired_running = false;
-    world.lock().unwrap().local_running = true;
-    err
-}
-
-fn write_mock_committed(
-    paths: &AppPaths,
-    input: &CandidateInput,
-    actual_mixed: u16,
-    actual_ctrl: u16,
-) -> String {
-    let store = RuntimeStore::from_paths(paths.clone());
-    let (cfg_gen, _, sha) = store
-        .prepare_generation_files("mock: true\n", b"proxies: []\n")
-        .unwrap();
-    store
-        .update_state(|state| {
-            state.active_config_generation = Some(cfg_gen.clone());
-            state.active_config_sha256 = Some(sha.clone());
-            state.committed_metadata = Some(LocalCommitted {
-                operation_id: Uuid::new_v4().to_string(),
-                op_seq: input.op_seq.max(1),
-                profile_id: input.profile_id.clone(),
-                source_revision: input.source_revision.clone(),
-                settings_revision: input.settings_revision,
-                core_settings_snapshot: input.settings.clone(),
-                actual_mixed_port: actual_mixed,
-                actual_controller_port: actual_ctrl,
-                merge_hash: None,
-            });
-            state.pending = None;
-            Ok(())
-        })
-        .unwrap();
-    cfg_gen
-}
-
-impl CoreBackend for MockLocalBackend {
-    fn status(&self) -> CoreStatus {
-        self.shared.local.lock().unwrap().status.clone()
+    struct GateServiceClient {
+        status: ServiceStatus,
+        status_calls: AtomicUsize,
+        start_calls: AtomicUsize,
+        apply_calls: AtomicUsize,
+        last_semantic_bytes: AtomicUsize,
+        ticks: Arc<AtomicUsize>,
+        ticks_at_first_status: Arc<AtomicUsize>,
+        first_status_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+        release_rx: watch::Receiver<bool>,
     }
 
-    fn events(&self) -> async_channel::Receiver<CoreRuntimeEvent> {
-        self.shared.events_rx.clone()
-    }
-
-    fn start<'a>(
-        &'a self,
-        input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        Box::pin(async move {
-            {
-                let mut l = self.shared.local.lock().unwrap();
-                l.start_calls += 1;
-                l.last_inputs.push(input.clone());
-            }
-            let delay_ms = {
-                let l = self.shared.local.lock().unwrap();
-                l.start_delay_ms
-            };
-            let pid = {
-                let mut next = self.shared.next_pid.lock().unwrap();
-                *next += 1;
-                *next
-            };
-            if delay_ms > 0 {
-                let (core_gen, mixed, ctrl) = {
-                    let mut l = self.shared.local.lock().unwrap();
-                    l.status.state = CoreState::Starting {
-                        core_generation: Uuid::new_v4().to_string(),
-                    };
-                    l.status.pid = Some(pid);
-                    (
-                        Uuid::new_v4(),
-                        input.settings.mixed_port,
-                        input.settings.controller_port,
-                    )
-                };
-                let _ = core_gen;
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                let _ = (mixed, ctrl);
-            }
-            {
-                let mut w = self.shared.world.lock().unwrap();
-                if w.service_running {
-                    w.double_core = true;
-                    return Err(SupervisorError::AlreadyRunning);
-                }
-                w.local_running = true;
-            }
-            let mut l = self.shared.local.lock().unwrap();
-            if l.fail_starts > 0 {
-                l.fail_starts -= 1;
-                if let Some(faults) = l.proxy_fail_on_failed_start.take() {
-                    self.shared
-                        .world
-                        .lock()
-                        .unwrap()
-                        .fail_proxy_writes_remaining = faults;
-                }
-                l.status.state = CoreState::Stopped;
-                l.status.pid = None;
-                l.status.desired_running = false;
-                self.shared.world.lock().unwrap().local_running = false;
-                return Err(SupervisorError::Config(
-                    core_manager::ConfigError::InvalidSettings("mock local start rejected"),
-                ));
-            }
-            let settings = input.settings.clone();
-            settings.validate().map_err(|_| {
-                SupervisorError::Config(core_manager::ConfigError::InvalidSettings("bad ports"))
-            })?;
-            let config_gen = Uuid::new_v4().to_string();
-            let mut st = local_running_status(pid, Some(config_gen.clone()), &settings);
-            st.controller_port = Some(settings.controller_port);
-            write_mock_committed(
-                &self.shared.paths,
-                &input,
-                settings.mixed_port,
-                settings.controller_port,
-            );
-            l.status = st.clone();
-            Ok(st)
-        })
-    }
-
-    fn apply<'a>(
-        &'a self,
-        input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        Box::pin(async move {
-            let pid = {
-                let mut l = self.shared.local.lock().unwrap();
-                l.apply_calls += 1;
-                l.last_inputs.push(input.clone());
-                l.status.pid.unwrap_or(7777)
-            };
-            {
-                let mut w = self.shared.world.lock().unwrap();
-                if !w.local_running {
-                    w.local_running = true;
+    impl ServiceClient for GateServiceClient {
+        fn status(&self) -> ServiceFut<'_, ServiceStatus> {
+            let idx = self.status_calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                self.ticks_at_first_status
+                    .store(self.ticks.load(Ordering::SeqCst), Ordering::SeqCst);
+                if let Some(tx) = self
+                    .first_status_tx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(());
                 }
             }
-            let config_gen = Uuid::new_v4().to_string();
-            let st = local_running_status(pid, Some(config_gen), &input.settings);
-            write_mock_committed(
-                &self.shared.paths,
-                &input,
-                input.settings.mixed_port,
-                input.settings.controller_port,
-            );
-            self.shared.local.lock().unwrap().status = st.clone();
-            Ok(st)
-        })
-    }
-
-    fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        Box::pin(async move {
-            let mut l = self.shared.local.lock().unwrap();
-            l.restart_calls += 1;
-            if l.fail_stops > 0 {
-                return Err(simulate_local_stop_failure(&mut l, &self.shared.world));
-            }
-            if l.fail_restarts > 0 {
-                l.fail_restarts -= 1;
-                l.status.state = CoreState::Stopped;
-                l.status.pid = None;
-                l.status.desired_running = false;
-                self.shared.world.lock().unwrap().local_running = false;
-                return Err(SupervisorError::StartupFailed {
-                    attempts: 1,
-                    detail: "injected local active restore failure".to_string(),
-                });
-            }
-            let state = RuntimeStore::from_paths(self.shared.paths.clone())
-                .load_state()
-                .map_err(SupervisorError::Runtime)?;
-            let Some(meta) = state.committed_metadata else {
-                return Err(SupervisorError::NotRunning);
-            };
-            {
-                let mut w = self.shared.world.lock().unwrap();
-                if w.service_running {
-                    w.double_core = true;
-                    return Err(SupervisorError::AlreadyRunning);
-                }
-                w.local_running = true;
-            }
-            let pid = l.status.pid.unwrap_or(8888);
-            let mut settings = meta.core_settings_snapshot.clone();
-            settings.mixed_port = meta.actual_mixed_port;
-            settings.controller_port = meta.actual_controller_port;
-            let mut st =
-                local_running_status(pid, state.active_config_generation.clone(), &settings);
-            st.mixed_port = Some(meta.actual_mixed_port);
-            st.controller_port = Some(meta.actual_controller_port);
-            l.status = st.clone();
-            Ok(st)
-        })
-    }
-
-    fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        self.restart()
-    }
-
-    fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        Box::pin(async move {
-            let mut l = self.shared.local.lock().unwrap();
-            l.stop_calls += 1;
-            if l.fail_stops > 0 {
-                return Err(simulate_local_stop_failure(&mut l, &self.shared.world));
-            }
-            l.status.state = CoreState::Stopped;
-            l.status.pid = None;
-            l.status.desired_running = false;
-            self.shared.world.lock().unwrap().local_running = false;
-            Ok(l.status.clone())
-        })
-    }
-
-    fn shutdown<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        self.stop()
-    }
-
-    fn switch_node<'a>(
-        &'a self,
-        _group: &'a str,
-        _node: &'a str,
-    ) -> BoxFut<'a, Result<SelectionOutcome, SupervisorError>> {
-        Box::pin(async { Err(SupervisorError::NotRunning) })
-    }
-
-    fn delay_test<'a>(
-        &'a self,
-        _name: &'a str,
-        _url: &'a str,
-        _timeout_ms: u32,
-    ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>> {
-        Box::pin(async { Err(SupervisorError::NotRunning) })
-    }
-
-    fn group_delay_test<'a>(
-        &'a self,
-        _group: &'a str,
-        _url: &'a str,
-        _timeout_ms: u32,
-    ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
-        Box::pin(async { Err(SupervisorError::NotRunning) })
-    }
-
-    fn proxies<'a>(&'a self) -> BoxFut<'a, Result<ProxiesResponse, AppError>> {
-        Box::pin(async { Err(AppError::new(AppErrorKind::CoreNotRunning, "mock proxies")) })
-    }
-
-    fn connections<'a>(&'a self) -> BoxFut<'a, Result<ConnectionsResponse, AppError>> {
-        Box::pin(async { Ok(ConnectionsResponse::default()) })
-    }
-
-    fn rules<'a>(&'a self) -> BoxFut<'a, Result<RulesResponse, AppError>> {
-        Box::pin(async { Ok(RulesResponse::default()) })
-    }
-}
-
-#[derive(Clone, Debug)]
-struct JournalSim {
-    op_seq: u64,
-    state: OperationState,
-    result: Option<Value>,
-    error: Option<ServiceError>,
-    auto_complete_polls: Option<u32>,
-    start_cmd: Option<StartCoreCommand>,
-}
-
-struct ServiceSim {
-    status: ServiceStatus,
-    journal: HashMap<Uuid, JournalSim>,
-    highest_seq: u64,
-    start_count: usize,
-    stop_count: usize,
-    restart_count: usize,
-    apply_count: usize,
-    close_count: usize,
-    start_commands: Vec<StartCoreCommand>,
-    fail_starts: usize,
-    leave_running_on_failed_start: bool,
-    fail_stops: usize,
-    status_failures: usize,
-    unreachable: bool,
-    disconnect_on_failed_start: bool,
-    start_delay_ms: u64,
-}
-
-#[derive(Clone)]
-struct MockServiceClient {
-    sim: Arc<Mutex<ServiceSim>>,
-    lifecycle: Arc<tokio::sync::Mutex<()>>,
-    world: Arc<Mutex<World>>,
-    next_pid: Arc<Mutex<u32>>,
-}
-
-impl MockServiceClient {
-    fn seed_running(&self, cmd: &StartCoreCommand) -> StartCoreResult {
-        let mut s = self.sim.lock().unwrap();
-        self.mark_service_running_locked(&mut s, cmd, false)
-    }
-
-    fn mark_service_running_locked(
-        &self,
-        s: &mut ServiceSim,
-        cmd: &StartCoreCommand,
-        already: bool,
-    ) -> StartCoreResult {
-        let pid = {
-            let mut next = self.next_pid.lock().unwrap();
-            *next += 1;
-            *next
-        };
-        let core_gen = Uuid::new_v4();
-        let cfg_gen = Uuid::new_v4();
-        s.status.state = ServiceCoreState::Running;
-        s.status.desired_running = true;
-        s.status.core_generation = Some(core_gen);
-        s.status.active_config_generation = Some(cfg_gen);
-        s.status.pid = Some(pid);
-        s.status.actual_mixed_port = Some(cmd.core_settings_snapshot.mixed_port);
-        s.status.actual_controller_port = Some(cmd.core_settings_snapshot.controller_port);
-        s.status.committed = Some(CommittedMetadata {
-            operation_id: cmd.operation_id,
-            op_seq: cmd.op_seq,
-            profile_id: cmd.profile_id.clone(),
-            source_revision: cmd.source_revision.clone(),
-            settings_revision: cmd.settings_revision,
-            core_settings_snapshot: cmd.core_settings_snapshot.clone(),
-            actual_mixed_port: cmd.core_settings_snapshot.mixed_port,
-            actual_controller_port: cmd.core_settings_snapshot.controller_port,
-            merge_hash: None,
-        });
-        self.world.lock().unwrap().service_running = true;
-        StartCoreResult {
-            core_generation: core_gen,
-            config_generation: cfg_gen,
-            already_running: already,
-        }
-    }
-
-    fn report_for(s: &ServiceSim, id: Uuid) -> OperationStatusReport {
-        match s.journal.get(&id) {
-            Some(entry) => OperationStatusReport {
-                operation_id: id,
-                op_seq: Some(entry.op_seq),
-                state: entry.state,
-                result: entry.result.clone(),
-                error: entry.error.clone(),
-                highest_received_op_seq: s.highest_seq,
-                last_completed_op_seq: s.highest_seq,
-            },
-            None => OperationStatusReport {
-                operation_id: id,
-                op_seq: None,
-                state: OperationState::NotFound,
-                result: None,
-                error: None,
-                highest_received_op_seq: s.highest_seq,
-                last_completed_op_seq: s.highest_seq,
-            },
-        }
-    }
-}
-
-impl ServiceClient for MockServiceClient {
-    fn status(&self) -> ServiceFut<'_, ServiceStatus> {
-        Box::pin(async move {
-            let mut s = self.sim.lock().unwrap();
-            if s.unreachable {
-                return Err(service_api_err(
-                    ServiceErrorCode::Timeout,
-                    "mock pipe disconnected",
-                ));
-            }
-            if s.status_failures > 0 {
-                s.status_failures -= 1;
-                return Err(service_api_err(
-                    ServiceErrorCode::Timeout,
-                    "transient status failure",
-                ));
-            }
-            Ok(s.status.clone())
-        })
-    }
-
-    fn operation_status(&self, id: Uuid) -> ServiceFut<'_, OperationStatusReport> {
-        Box::pin(async move {
-            let mut s = self.sim.lock().unwrap();
-            if s.unreachable {
-                return Err(service_api_err(
-                    ServiceErrorCode::Timeout,
-                    "mock pipe disconnected",
-                ));
-            }
-            let mut complete_cmd = None;
-            if let Some(entry) = s.journal.get_mut(&id)
-                && entry.state == OperationState::InProgress
-                && let Some(remaining) = entry.auto_complete_polls.as_mut()
-            {
-                if *remaining == 0 {
-                    complete_cmd = entry.start_cmd.clone();
-                } else {
-                    *remaining -= 1;
-                }
-            }
-            if let Some(cmd) = complete_cmd {
-                let res = self.mark_service_running_locked(&mut s, &cmd, false);
-                if let Some(entry) = s.journal.get_mut(&id) {
-                    entry.state = OperationState::Committed;
-                    entry.result = serde_json::to_value(ServiceResult::StartCore(res)).ok();
-                    entry.error = None;
-                    entry.auto_complete_polls = None;
-                }
-            }
-            Ok(MockServiceClient::report_for(&s, id))
-        })
-    }
-
-    fn start_core(&self, cmd: StartCoreCommand) -> ServiceFut<'_, StartCoreResult> {
-        Box::pin(async move {
-            let _guard = self.lifecycle.lock().await;
-            {
-                let mut s = self.sim.lock().unwrap();
-                if s.unreachable {
-                    return Err(service_api_err(
-                        ServiceErrorCode::Timeout,
-                        "pipe unreachable",
-                    ));
-                }
-                if let Some(existing) = s.journal.get(&cmd.operation_id).cloned() {
-                    if let Some(prev) = &existing.start_cmd
-                        && (prev.semantic_yaml != cmd.semantic_yaml
-                            || prev.core_settings_snapshot != cmd.core_settings_snapshot)
-                    {
-                        return Err(service_api_err(
-                            ServiceErrorCode::IdempotencyConflict,
-                            "same operation id with different payload",
-                        ));
+            let mut release_rx = self.release_rx.clone();
+            let st = self.status.clone();
+            Box::pin(async move {
+                while !*release_rx.borrow_and_update() {
+                    if release_rx.changed().await.is_err() {
+                        break;
                     }
-                    return match existing.state {
-                        OperationState::Committed | OperationState::Completed => {
-                            serde_json::from_value::<ServiceResult>(
-                                existing.result.clone().unwrap_or(Value::Null),
-                            )
-                            .ok()
-                            .and_then(|r| match r {
-                                ServiceResult::StartCore(res) => Some(Ok(res)),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| {
-                                Err(service_api_err(ServiceErrorCode::Internal, "bad replay"))
-                            })
-                        }
-                        OperationState::Failed | OperationState::Rejected => Err(service_api_err(
-                            ServiceErrorCode::Internal,
-                            "previous failed",
-                        )),
-                        _ => Err(service_api_err(ServiceErrorCode::Internal, "in progress")),
-                    };
                 }
-                if cmd.op_seq != 0 && cmd.op_seq <= s.highest_seq {
-                    return Err(service_api_err(
-                        ServiceErrorCode::StaleOperation,
-                        "operation sequence below high-water",
-                    ));
-                }
-                s.highest_seq = s.highest_seq.max(cmd.op_seq);
-                s.journal.insert(
-                    cmd.operation_id,
-                    JournalSim {
-                        op_seq: cmd.op_seq,
-                        state: OperationState::InProgress,
-                        result: None,
-                        error: None,
-                        auto_complete_polls: None,
-                        start_cmd: Some(cmd.clone()),
-                    },
-                );
-                s.start_count += 1;
-                s.start_commands.push(cmd.clone());
-                s.status.state = ServiceCoreState::Starting;
-                s.status.desired_running = true;
-                s.status.pending = None;
-            }
-
-            if self.start_delay_ms_delay(&cmd).0 > 0 {
-                tokio::time::sleep(Duration::from_millis(self.start_delay_ms_delay(&cmd).0 / 2))
-                    .await;
-            }
-            {
-                let mut s = self.sim.lock().unwrap();
-                s.status.pid = Some({
-                    let mut next = self.next_pid.lock().unwrap();
-                    *next += 1;
-                    *next
-                });
-            }
-            tokio::time::sleep(Duration::from_millis(
-                self.start_delay_ms_delay(&cmd).0.max(1),
-            ))
-            .await;
-
-            let mut s = self.sim.lock().unwrap();
-            if s.fail_starts > 0 {
-                s.fail_starts -= 1;
-                let leave_running = s.leave_running_on_failed_start;
-                if leave_running {
-                    s.status.state = ServiceCoreState::Running;
-                    s.status.desired_running = true;
-                    s.status.core_generation = Some(Uuid::new_v4());
-                    s.status.actual_mixed_port = Some(cmd.core_settings_snapshot.mixed_port);
-                    s.status.actual_controller_port =
-                        Some(cmd.core_settings_snapshot.controller_port);
-                    self.world.lock().unwrap().service_running = true;
-                } else {
-                    s.status.state = ServiceCoreState::Crashed;
-                    s.status.desired_running = false;
-                    s.status.pid = None;
-                    s.status.core_generation = None;
-                    self.world.lock().unwrap().service_running = false;
-                }
-                let serr =
-                    ServiceError::new(ServiceErrorCode::Internal, "injected service start failure");
-                if let Some(entry) = s.journal.get_mut(&cmd.operation_id) {
-                    entry.state = OperationState::Failed;
-                    entry.error = Some(serr.clone());
-                }
-                s.status.last_error = Some("injected service start failure".to_string());
-                if s.disconnect_on_failed_start {
-                    s.unreachable = true;
-                }
-                return Err(service_api_err(ServiceErrorCode::Internal, &serr.message));
-            }
-            if self.world.lock().unwrap().local_running {
-                self.world.lock().unwrap().double_core = true;
-            }
-            let res = self.mark_service_running_locked(&mut s, &cmd, false);
-            if let Some(entry) = s.journal.get_mut(&cmd.operation_id) {
-                entry.state = OperationState::Committed;
-                entry.result = serde_json::to_value(ServiceResult::StartCore(res.clone())).ok();
-            }
-            Ok(res)
-        })
-    }
-
-    fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
-        Box::pin(async move {
-            let mut s = self.sim.lock().unwrap();
-            if s.status.core_generation != Some(cmd.expected_core_generation) {
-                return Err(service_api_err(
-                    ServiceErrorCode::CoreGenerationMismatch,
-                    "generation mismatch",
-                ));
-            }
-            let cfg = Uuid::new_v4();
-            s.apply_count += 1;
-            s.status.active_config_generation = Some(cfg);
-            s.status.actual_mixed_port = Some(cmd.core_settings_snapshot.mixed_port);
-            s.status.actual_controller_port = Some(cmd.core_settings_snapshot.controller_port);
-            let snap = cmd.core_settings_snapshot.clone();
-            s.status.committed = Some(CommittedMetadata {
-                operation_id: cmd.operation_id,
-                op_seq: cmd.op_seq,
-                profile_id: cmd.profile_id,
-                source_revision: cmd.source_revision,
-                settings_revision: cmd.settings_revision,
-                core_settings_snapshot: snap,
-                actual_mixed_port: cmd.core_settings_snapshot.mixed_port,
-                actual_controller_port: cmd.core_settings_snapshot.controller_port,
-                merge_hash: None,
-            });
-            Ok(ApplyConfigResult {
-                core_generation: cmd.expected_core_generation,
-                config_generation: cfg,
+                Ok(st)
             })
-        })
-    }
-
-    fn stop_core(&self) -> ServiceUnitFut<'_> {
-        Box::pin(async move {
-            let _guard = self.lifecycle.lock().await;
-            let mut s = self.sim.lock().unwrap();
-            s.stop_count += 1;
-            if s.fail_stops > 0 {
-                s.fail_stops -= 1;
-                return Err(service_api_err(
-                    ServiceErrorCode::Internal,
-                    "injected service stop failure",
-                ));
-            }
-            s.status.state = ServiceCoreState::Stopped;
-            s.status.desired_running = false;
-            s.status.pid = None;
-            s.status.core_generation = None;
-            s.status.pending = None;
-            self.world.lock().unwrap().service_running = false;
-            Ok(())
-        })
-    }
-
-    fn restart_core(&self) -> ServiceUnitFut<'_> {
-        Box::pin(async move {
-            let _guard = self.lifecycle.lock().await;
-            let mut s = self.sim.lock().unwrap();
-            s.restart_count += 1;
-            let Some(meta) = s.status.committed.clone() else {
-                return Err(service_api_err(
-                    ServiceErrorCode::CoreNotRunning,
-                    "no active config",
-                ));
-            };
-            let pid = {
-                let mut next = self.next_pid.lock().unwrap();
-                *next += 1;
-                *next
-            };
-            let core_gen = Uuid::new_v4();
-            s.status.state = ServiceCoreState::Running;
-            s.status.desired_running = true;
-            s.status.pid = Some(pid);
-            s.status.core_generation = Some(core_gen);
-            s.status.active_config_generation =
-                s.status.active_config_generation.or(Some(Uuid::new_v4()));
-            s.status.actual_mixed_port = Some(meta.actual_mixed_port);
-            s.status.actual_controller_port = Some(meta.actual_controller_port);
-            self.world.lock().unwrap().service_running = true;
-            Ok(())
-        })
-    }
-
-    fn close<'a>(&'a self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            self.sim.lock().unwrap().close_count += 1;
-        })
-    }
-
-    fn proxies(&self) -> ServiceFut<'_, ProxiesResponse> {
-        Box::pin(async { Ok(ProxiesResponse::default()) })
-    }
-}
-
-impl MockServiceClient {
-    fn start_delay_ms_delay(&self, _cmd: &StartCoreCommand) -> (u64,) {
-        (self.sim.lock().unwrap().start_delay_ms,)
-    }
-}
-
-struct InMemorySysproxy {
-    world: Arc<Mutex<World>>,
-}
-
-impl ProxyBackend for InMemorySysproxy {
-    fn read_snapshot(&mut self) -> anyhow::Result<ProxySnapshot> {
-        Ok(self.world.lock().unwrap().proxy.clone())
-    }
-
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
-        let mut w = self.world.lock().unwrap();
-        if w.fail_proxy_writes_remaining > 0 {
-            w.fail_proxy_writes_remaining -= 1;
-            return Err(anyhow::anyhow!("injected sysproxy registry write failure"));
         }
-        w.proxy.set(key, value.clone());
-        w.proxy_writes += 1;
-        Ok(())
+
+        fn operation_status(&self, _: Uuid) -> ServiceFut<'_, OperationStatusReport> {
+            Box::pin(async { Err(ApiError::new(ApiErrorKind::Timeout)) })
+        }
+
+        fn start_core(&self, cmd: StartCoreCommand) -> ServiceFut<'_, StartCoreResult> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_semantic_bytes
+                .store(cmd.semantic_yaml.len(), Ordering::SeqCst);
+            let gen_id = self.status.core_generation.unwrap_or_else(Uuid::new_v4);
+            Box::pin(async move {
+                Ok(StartCoreResult {
+                    core_generation: gen_id,
+                    config_generation: Uuid::new_v4(),
+                    already_running: false,
+                })
+            })
+        }
+
+        fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
+            self.apply_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_semantic_bytes
+                .store(cmd.semantic_yaml.len(), Ordering::SeqCst);
+            let gen_id = self.status.core_generation.unwrap_or_else(Uuid::new_v4);
+            Box::pin(async move {
+                Ok(ApplyConfigResult {
+                    core_generation: gen_id,
+                    config_generation: Uuid::new_v4(),
+                })
+            })
+        }
+
+        fn stop_core(&self) -> ServiceUnitFut<'_> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn restart_core(&self) -> ServiceUnitFut<'_> {
+            Box::pin(async { Ok(()) })
+        }
     }
 
-    fn refresh(&mut self) -> anyhow::Result<()> {
-        Ok(())
+    fn large_candidate_input() -> CandidateInput {
+        let mut source = String::with_capacity(700_000);
+        source.push_str("proxies:\n");
+        for i in 0..12_000 {
+            source.push_str(&format!("  - {{name: node-{i}, type: direct}}\n"));
+        }
+        source.push_str("proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n");
+        for i in 0..12_000 {
+            source.push_str(&format!("      - node-{i}\n"));
+        }
+        source.push_str("rules:\n");
+        for i in 0..4_000 {
+            source.push_str(&format!("  - DOMAIN-SUFFIX,example{i}.com,Proxy\n"));
+        }
+        source.push_str("  - MATCH,Proxy\n");
+
+        CandidateInput {
+            source_yaml: Some(source),
+            merge_yaml: Some("rules:\n  - MATCH,Proxy\n".to_string()),
+            settings: core_manager::settings::CoreSettingsSnapshot {
+                mixed_port: 7890,
+                controller_port: 19090,
+                allow_lan: false,
+                mode: "rule".to_string(),
+                log_level: "info".to_string(),
+            },
+            profile_id: Some(Uuid::new_v4().to_string()),
+            source_revision: Some(Uuid::new_v4().to_string()),
+            settings_revision: 1,
+            op_seq: 7,
+        }
+    }
+
+    fn initial_status(gen_id: Uuid) -> ServiceStatus {
+        ServiceStatus {
+            state: service_ipc::ServiceCoreState::Running,
+            desired_running: true,
+            core_generation: Some(gen_id),
+            pid: Some(4242),
+            ..ServiceStatus::default()
+        }
+    }
+
+    struct CaseEnv {
+        backend: Arc<ServiceCoreBackend>,
+        client: Arc<GateServiceClient>,
+        release_tx: watch::Sender<bool>,
+        first_status_rx: oneshot::Receiver<()>,
+        ticks: Arc<AtomicUsize>,
+        ticker: tokio::task::JoinHandle<()>,
+    }
+
+    fn setup_case() -> CaseEnv {
+        let (release_tx, release_rx) = watch::channel(false);
+        let (first_tx, first_status_rx) = oneshot::channel();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_for_ticker = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                ticks_for_ticker.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let gen_id = Uuid::new_v4();
+        let st = initial_status(gen_id);
+        let client = Arc::new(GateServiceClient {
+            status: st.clone(),
+            status_calls: AtomicUsize::new(0),
+            start_calls: AtomicUsize::new(0),
+            apply_calls: AtomicUsize::new(0),
+            last_semantic_bytes: AtomicUsize::new(0),
+            ticks: ticks.clone(),
+            ticks_at_first_status: Arc::new(AtomicUsize::new(0)),
+            first_status_tx: std::sync::Mutex::new(Some(first_tx)),
+            release_rx,
+        });
+        let backend = Arc::new(ServiceCoreBackend::new(
+            client.clone(),
+            st,
+            "mixed".to_string(),
+            true,
+        ));
+        CaseEnv {
+            backend,
+            client,
+            release_tx,
+            first_status_rx,
+            ticks,
+            ticker,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn service_backend_start_and_apply_generate_yaml_without_blocking_worker() {
+        // Start path on single Tokio worker: concurrent timer ticks during large YAML merge.
+        let env = setup_case();
+        let input = large_candidate_input();
+        let h = {
+            let b = env.backend.clone();
+            tokio::spawn(async move { b.start(input).await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), env.first_status_rx)
+            .await
+            .expect("start reached service status query after candidate generation")
+            .unwrap();
+        let ticks_at_gen_done = env.client.ticks_at_first_status.load(Ordering::SeqCst);
+        assert!(
+            ticks_at_gen_done >= 5,
+            "expected concurrent Tokio timer ticks during service start YAML merge; got {ticks_at_gen_done}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            env.ticks.load(Ordering::SeqCst) > ticks_at_gen_done,
+            "concurrent runtime tasks continue while service start awaits client"
+        );
+        env.release_tx.send(true).unwrap();
+        let start_res = tokio::time::timeout(Duration::from_secs(10), h)
+            .await
+            .expect("start completed after releasing gate")
+            .unwrap();
+        assert!(start_res.is_ok(), "service start succeeded: {start_res:?}");
+        assert_eq!(env.client.start_calls.load(Ordering::SeqCst), 1);
+        assert!(env.client.last_semantic_bytes.load(Ordering::SeqCst) > 0);
+        env.ticker.abort();
+
+        // Apply path on single Tokio worker.
+        let env = setup_case();
+        let input = large_candidate_input();
+        let h = {
+            let b = env.backend.clone();
+            tokio::spawn(async move { b.apply(input).await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), env.first_status_rx)
+            .await
+            .expect("apply reached service status query after candidate generation")
+            .unwrap();
+        let ticks_at_gen_done = env.client.ticks_at_first_status.load(Ordering::SeqCst);
+        assert!(
+            ticks_at_gen_done >= 5,
+            "expected concurrent Tokio timer ticks during service apply YAML merge; got {ticks_at_gen_done}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            env.ticks.load(Ordering::SeqCst) > ticks_at_gen_done,
+            "concurrent runtime tasks continue while service apply awaits client"
+        );
+        env.release_tx.send(true).unwrap();
+        let apply_res = tokio::time::timeout(Duration::from_secs(10), h)
+            .await
+            .expect("apply completed after releasing gate")
+            .unwrap();
+        assert!(apply_res.is_ok(), "service apply succeeded: {apply_res:?}");
+        assert_eq!(env.client.apply_calls.load(Ordering::SeqCst), 1);
+        assert!(env.client.last_semantic_bytes.load(Ordering::SeqCst) > 0);
+        env.ticker.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_backend_candidate_error_mapping_preserved_and_generated_once() {
+        let (_tx, rx) = watch::channel(false);
+        let (first_tx, _first_rx) = oneshot::channel();
+        let gen_id = Uuid::new_v4();
+        let client = Arc::new(GateServiceClient {
+            status: initial_status(gen_id),
+            status_calls: AtomicUsize::new(0),
+            start_calls: AtomicUsize::new(0),
+            apply_calls: AtomicUsize::new(0),
+            last_semantic_bytes: AtomicUsize::new(0),
+            ticks: Arc::new(AtomicUsize::new(0)),
+            ticks_at_first_status: Arc::new(AtomicUsize::new(0)),
+            first_status_tx: std::sync::Mutex::new(Some(first_tx)),
+            release_rx: rx,
+        });
+        drop(_tx);
+        let backend = ServiceCoreBackend::new(
+            client.clone(),
+            initial_status(gen_id),
+            "mixed".to_string(),
+            true,
+        );
+        let mut bad = large_candidate_input();
+        bad.source_yaml = Some("tun: [unclosed\n".to_string());
+
+        let err1 = backend.start(bad.clone()).await.unwrap_err();
+        assert!(
+            matches!(
+                err1,
+                SupervisorError::Config(ConfigError::InvalidSettings(
+                    "invalid service semantic candidate"
+                ))
+            ),
+            "start error mapping preserved: {err1:?}"
+        );
+        assert_eq!(
+            AppError::from_supervisor(&err1, "").kind,
+            AppErrorKind::CoreConfigRejected
+        );
+
+        let err2 = backend.apply(bad).await.unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                SupervisorError::Config(ConfigError::InvalidSettings(
+                    "invalid service semantic candidate"
+                ))
+            ),
+            "apply error mapping preserved: {err2:?}"
+        );
+        assert_eq!(
+            AppError::from_supervisor(&err2, "").kind,
+            AppErrorKind::CoreConfigRejected
+        );
+        assert_eq!(
+            client.status_calls.load(Ordering::SeqCst),
+            0,
+            "invalid candidate never triggers service status refresh"
+        );
+        assert_eq!(client.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(client.apply_calls.load(Ordering::SeqCst), 0);
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod host_switch_guard_tests {
+    use std::time::Duration;
 
-type FixtureTuple = (
-    tempfile::TempDir,
-    AppPaths,
-    Arc<Mutex<World>>,
-    LocalMocks,
-    MockServiceClient,
-    Arc<Mutex<ServiceSim>>,
-);
+    use core_manager::AppPaths;
+    use core_manager::settings::{AppSettings, SettingsStore};
+    use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+    use tokio::sync::watch;
 
-fn fixture_env() -> FixtureTuple {
-    let tmp = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(tmp.path().join("ui-home"));
-    std::fs::create_dir_all(paths.root()).unwrap();
-    let world = Arc::new(Mutex::new(World {
-        local_running: false,
-        service_running: false,
-        double_core: false,
-        proxy: ProxySnapshot::default(),
-        proxy_writes: 0,
-        fail_proxy_writes_remaining: 0,
-    }));
-    let (tx, rx) = async_channel::bounded(128);
-    let local_mocks = LocalMocks {
-        world: world.clone(),
-        local: Arc::new(Mutex::new(LocalSim {
-            status: CoreStatus::default(),
-            start_calls: 0,
-            stop_calls: 0,
-            restart_calls: 0,
-            apply_calls: 0,
-            fail_starts: 0,
-            fail_restarts: 0,
-            fail_stops: 0,
-            stop_failure_state: StopFailureKind::Crashed,
-            proxy_fail_on_failed_start: None,
-            start_delay_ms: 30,
-            last_inputs: Vec::new(),
-        })),
-        paths: paths.clone(),
-        events_rx: rx,
-        _events_tx: tx,
-        next_pid: Arc::new(Mutex::new(10_000)),
-    };
-    let sim = Arc::new(Mutex::new(ServiceSim {
-        status: ServiceStatus::default(),
-        journal: HashMap::new(),
-        highest_seq: 0,
-        start_count: 0,
-        stop_count: 0,
-        restart_count: 0,
-        apply_count: 0,
-        close_count: 0,
-        start_commands: Vec::new(),
-        fail_starts: 0,
-        leave_running_on_failed_start: false,
-        fail_stops: 0,
-        status_failures: 0,
-        unreachable: false,
-        disconnect_on_failed_start: false,
-        start_delay_ms: 60,
-    }));
-    let next_pid = local_mocks.next_pid.clone();
-    let service = MockServiceClient {
-        sim: sim.clone(),
-        lifecycle: Arc::new(tokio::sync::Mutex::new(())),
-        world: world.clone(),
-        next_pid,
-    };
-    (tmp, paths, world, local_mocks, service, sim)
-}
+    use crate::actor::{ActorState, initial_placeholder_snapshot};
+    use crate::host_switch::{HostKind, HostSwitchPhase, HostSwitchRecord};
+    use crate::streams::StreamsRuntime;
+    use crate::{AppActorOptions, AppError, AppErrorKind};
 
-fn seed_profile(paths: &AppPaths) -> (String, String) {
-    let store = ProfileStore::new(paths.root().to_path_buf());
-    let pid = "profile-p3-main".to_string();
-    store
-        .ensure_profile(Some(&pid), "P3 Main", ProfileKind::Local)
+    struct NoopProxy;
+
+    impl ProxyBackend for NoopProxy {
+        fn read_snapshot(&mut self) -> anyhow::Result<ProxySnapshot> {
+            Ok(ProxySnapshot::default())
+        }
+
+        fn write_value(
+            &mut self,
+            _key: ProxyKey,
+            _value: &Option<RegistryValue>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn refresh(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_persisted_operation_id_returns_storage_failed_without_logging_raw_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("home"));
+        SettingsStore::from_paths(paths.clone())
+            .save(&AppSettings::default())
+            .unwrap();
+        let options = AppActorOptions {
+            paths: Some(paths),
+            ..AppActorOptions::default()
+        }
+        .with_sysproxy_backend(NoopProxy)
+        .with_service_installed(false);
+
+        let (event_tx, _event_rx) = async_channel::bounded(64);
+        let (snapshot_tx, _snapshot_rx) = watch::channel(initial_placeholder_snapshot());
+        let (streams_rt, stream_bus) = StreamsRuntime::new(Duration::from_millis(100));
+        let mut state = ActorState::init(
+            options,
+            event_tx,
+            snapshot_tx,
+            streams_rt,
+            stream_bus.notices,
+        )
+        .await
         .unwrap();
-    let source_yaml = r#"proxies:
-  - name: NodeA
-    type: ss
-    server: 127.0.0.1
-    port: 8388
-    cipher: aes-256-gcm
-    password: unit-test-only
-proxy-groups:
-  - name: SourceSelect
-    type: select
-    proxies: [NodeA, DIRECT]
-rules:
-  - MATCH,SourceSelect
-"#;
-    let normalized = parse_subscription(source_yaml.as_bytes(), &ParseLimits::default()).unwrap();
-    let stored = store
-        .save_source_revision(
-            &pid,
-            "P3 Main",
-            ProfileKind::Local,
-            None,
-            &normalized,
-            &Default::default(),
+
+        let invalid_id = format!("not-a-uuid-{}", "0123456789abcdef".repeat(4));
+        for (from_host, to_host) in [
+            (HostKind::Service, HostKind::Local),
+            (HostKind::Local, HostKind::Service),
+        ] {
+            let record = HostSwitchRecord {
+                operation_id: invalid_id.clone(),
+                from_host,
+                to_host,
+                phase: HostSwitchPhase::Prepared,
+                prev_system_proxy_enabled: false,
+            };
+            let err = state
+                .reconcile_persisted_host_switch(record)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                AppError::new(
+                    AppErrorKind::StorageFailed,
+                    "host_switch operation_id is invalid",
+                )
+            );
+            assert!(!err.message.contains(&invalid_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_local_candidate_fails_before_proxy_close_or_service_stop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use uuid::Uuid;
+
+        use service_ipc::{
+            ApplyConfigCommand, ApplyConfigResult, OperationStatusReport, ServiceStatus,
+            StartCoreCommand, StartCoreResult,
+        };
+        use subscription::profile::{ProfileEntry, ProfilesFile};
+
+        use crate::backend::{ServiceClient, ServiceFut, ServiceUnitFut};
+
+        struct CountingProxy {
+            writes: Arc<AtomicUsize>,
+        }
+
+        impl ProxyBackend for CountingProxy {
+            fn read_snapshot(&mut self) -> anyhow::Result<ProxySnapshot> {
+                Ok(ProxySnapshot::default())
+            }
+
+            fn write_value(
+                &mut self,
+                _: ProxyKey,
+                _: &Option<RegistryValue>,
+            ) -> anyhow::Result<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn refresh(&mut self) -> anyhow::Result<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct CountingServiceClient {
+            stop_calls: Arc<AtomicUsize>,
+        }
+
+        impl ServiceClient for CountingServiceClient {
+            fn status(&self) -> ServiceFut<'_, ServiceStatus> {
+                Box::pin(async { Ok(ServiceStatus::default()) })
+            }
+
+            fn operation_status(&self, _: Uuid) -> ServiceFut<'_, OperationStatusReport> {
+                Box::pin(async { Err(core_api::ApiError::new(core_api::ApiErrorKind::Timeout)) })
+            }
+
+            fn start_core(&self, _: StartCoreCommand) -> ServiceFut<'_, StartCoreResult> {
+                Box::pin(async { Err(core_api::ApiError::new(core_api::ApiErrorKind::Timeout)) })
+            }
+
+            fn apply_config(&self, _: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
+                Box::pin(async { Err(core_api::ApiError::new(core_api::ApiErrorKind::Timeout)) })
+            }
+
+            fn stop_core(&self) -> ServiceUnitFut<'_> {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn restart_core(&self) -> ServiceUnitFut<'_> {
+                self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("home"));
+        let settings = AppSettings {
+            system_proxy_enabled: true,
+            tun_enabled: true,
+            ..AppSettings::default()
+        };
+        SettingsStore::from_paths(paths.clone())
+            .save(&settings)
+            .unwrap();
+
+        let entry = ProfileEntry {
+            id: "p1".to_string(),
+            name: "p1".to_string(),
+            active_revision: Some("rev-1".to_string()),
+            ..ProfileEntry::default()
+        };
+        let profiles = ProfilesFile {
+            active_profile_id: Some("p1".to_string()),
+            profiles: vec![entry],
+            ..ProfilesFile::default()
+        };
+        std::fs::write(
+            paths.profiles_json(),
+            serde_json::to_vec_pretty(&profiles).unwrap(),
         )
         .unwrap();
-    store
-        .commit_active_revision(&pid, &stored.source_revision, true)
+        let revision_path = paths.revision_yaml("p1", "rev-1").unwrap();
+        std::fs::create_dir_all(revision_path.parent().unwrap()).unwrap();
+        std::fs::write(&revision_path, b"tun: [unclosed\n").unwrap();
+
+        let proxy_writes = Arc::new(AtomicUsize::new(0));
+        let service_stops = Arc::new(AtomicUsize::new(0));
+        let options = AppActorOptions {
+            paths: Some(paths.clone()),
+            service_client: Some(Arc::new(CountingServiceClient {
+                stop_calls: service_stops.clone(),
+            })),
+            service_installed_override: Some(true),
+            sysproxy_backend: Some(Box::new(CountingProxy {
+                writes: proxy_writes.clone(),
+            })),
+            ..AppActorOptions::default()
+        };
+        let (event_tx, _event_rx) = async_channel::bounded(64);
+        let (snapshot_tx, _snapshot_rx) =
+            tokio::sync::watch::channel(initial_placeholder_snapshot());
+        let (streams_rt, stream_bus) = StreamsRuntime::new(Duration::from_millis(100));
+        let mut state = ActorState::init(
+            options,
+            event_tx,
+            snapshot_tx,
+            streams_rt,
+            stream_bus.notices,
+        )
+        .await
         .unwrap();
-    let merge_path = paths.merge_yaml(&pid).unwrap();
-    std::fs::create_dir_all(merge_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        merge_path,
-        "proxy-groups:\n  - name: MergeOnlyGroup\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,MergeOnlyGroup\n",
-    )
-    .unwrap();
-    (pid, stored.source_revision)
-}
+        state.host.active_host = HostKind::Service;
 
-fn base_options(
-    paths: &AppPaths,
-    local: &LocalMocks,
-    service: &MockServiceClient,
-    world: &Arc<Mutex<World>>,
-) -> AppActorOptions {
-    let (mixed, ctrl) = distinct_ports();
-    let settings = core_manager::settings::AppSettings {
-        mixed_port: mixed,
-        controller_port: ctrl,
-        ..Default::default()
-    };
-    SettingsStore::from_paths(paths.clone())
-        .save(&settings)
-        .unwrap();
+        let record = HostSwitchRecord {
+            operation_id: Uuid::new_v4().to_string(),
+            from_host: HostKind::Service,
+            to_host: HostKind::Local,
+            phase: HostSwitchPhase::Prepared,
+            prev_system_proxy_enabled: true,
+        };
+        let mut forward = crate::actor::ForwardContext::default();
+        let err = state
+            .run_forward_switch(&record, 1, &mut forward)
+            .await
+            .expect_err("malformed on-disk candidate must fail validation");
 
-    let mut opts = AppActorOptions::default()
-        .with_paths(paths.clone())
-        .with_core_path(fake_core_path())
-        .with_sysproxy_backend(InMemorySysproxy {
-            world: world.clone(),
-        });
-    opts.core_factory = Some(local.factory());
-    opts.service_client = Some(Arc::new(service.clone()));
-    opts.service_installed_override = Some(true);
-    opts.host_switch_timeout = Duration::from_secs(2);
-    opts.host_switch_reconcile_timeout = Duration::from_millis(500);
-    opts.host_switch_poll_interval = Duration::from_millis(10);
-    opts.service_status_timeout = Duration::from_millis(250);
-    opts.service_poll_interval = Duration::from_secs(30);
-    opts.auto_refresh_initial_delay = Duration::from_secs(60);
-    opts
-}
-
-fn distinct_ports() -> (u16, u16) {
-    let a = free_port();
-    let mut b = free_port();
-    while b == a {
-        b = free_port();
-    }
-    (a, b)
-}
-
-fn fake_core_path() -> PathBuf {
-    std::env::current_exe().unwrap()
-}
-
-fn ui_state_json(paths: &AppPaths) -> Value {
-    let bytes = std::fs::read(paths.root().join("ui-state.json")).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
-}
-
-fn set_tun_setting_file(paths: &AppPaths, key: &str, value: Value) {
-    let store = SettingsStore::from_paths(paths.clone());
-    let mut settings = store.load().unwrap();
-    match key {
-        "tun_enabled" => settings.tun_enabled = value.as_bool().unwrap(),
-        "service_keep_running_on_ui_exit" => {
-            settings.service_keep_running_on_ui_exit = value.as_bool().unwrap();
-        }
-        _ => {
-            settings.extra.insert(key.to_string(), value);
-        }
-    };
-    store.save(&settings).unwrap();
-}
-
-fn local_committed_snapshot(paths: &AppPaths) -> LocalCoreSnapshotWrap {
-    let state = RuntimeStore::from_paths(paths.clone())
-        .load_state()
-        .unwrap();
-    LocalCoreSnapshotWrap {
-        active_generation: state
-            .active_config_generation
-            .expect("seeded active generation"),
+        assert_eq!(err.kind, AppErrorKind::CoreConfigRejected);
+        assert_eq!(proxy_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(service_stops.load(Ordering::SeqCst), 0);
+        assert!(state.storage.settings.system_proxy_enabled);
+        assert!(
+            SettingsStore::from_paths(paths)
+                .load()
+                .unwrap()
+                .system_proxy_enabled
+        );
     }
 }
 
-struct LocalCoreSnapshotWrap {
-    active_generation: String,
-}
+#[test]
+fn background_all_variants_rejected_under_unresolved_switch_without_side_effects() {
+    run_rt(|rt| async move {
+        let sub_server = SubHttpServer::spawn().await;
+        let ws = WsTestServer::spawn(REALTIME_TEST_SECRET, false).await;
+        let env = RealtimeTestEnv::new(true);
+        env.core.shared.lock().unwrap().ws_port = Some(ws.port);
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.host_switch_timeout = Duration::from_millis(200);
+                opts.host_switch_reconcile_timeout = Duration::from_millis(200);
+                opts.service_status_timeout = Duration::from_millis(200);
+            })
+            .await;
 
-async fn spawn_opts(opts: AppActorOptions) -> AppActorHandle {
-    AppActor::spawn_with_tokio_handle(tokio::runtime::Handle::current(), opts)
-        .expect("spawn AppActor")
+        handle
+            .add_subscription(
+                sub_server.url("seed-token"),
+                Some("SeedProfile".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let files_before = env.profiles_file();
+        assert_eq!(files_before.profiles.len(), 1);
+        let existing_pid = files_before.profiles[0].id.clone();
+        let active_rev_before = files_before.profiles[0].active_revision.clone();
+        let prompt = handle
+            .request_import_url(&sub_server.url("confirm-token"))
+            .await
+            .unwrap();
+        assert!(handle.snapshot().deep_link.pending_import.is_some());
+        let base_hits = sub_server.hits();
+        let ws_before = ws.accepted_count();
+
+        inject_unresolved_switch_for_test(&env.paths, &handle).await;
+
+        let add_false_err = handle
+            .add_subscription(sub_server.url("add-false"), Some("A".to_string()), false)
+            .await
+            .expect_err("non-activating add rejected during unresolved switch");
+        assert_eq!(add_false_err.kind, AppErrorKind::HostSwitchInProgress);
+        let add_true_err = handle
+            .add_subscription(sub_server.url("add-true"), Some("B".to_string()), true)
+            .await
+            .expect_err("activating add rejected during unresolved switch");
+        assert_eq!(add_true_err.kind, AppErrorKind::HostSwitchInProgress);
+        let refresh_err = handle
+            .refresh_subscription(&existing_pid)
+            .await
+            .expect_err("refresh rejected during unresolved switch");
+        assert_eq!(refresh_err.kind, AppErrorKind::HostSwitchInProgress);
+        let confirm_err = handle
+            .confirm_deep_link_import(&prompt.request_id, None, false)
+            .await
+            .expect_err("confirm deep link rejected before consuming prompt");
+        assert_eq!(confirm_err.kind, AppErrorKind::HostSwitchInProgress);
+        assert!(
+            handle.snapshot().deep_link.pending_import.is_some(),
+            "pending deep-link prompt must not be consumed when guard rejects command"
+        );
+
+        let node_err = handle
+            .test_node_delay("NodeA", None, Some(500))
+            .await
+            .expect_err("node delay rejected under host switch guard");
+        assert_eq!(node_err.kind, AppErrorKind::HostSwitchInProgress);
+        let group_err = handle
+            .test_group_delay("Proxy", None, Some(500))
+            .await
+            .expect_err("group delay rejected under host switch guard");
+        assert_eq!(group_err.kind, AppErrorKind::HostSwitchInProgress);
+
+        let stream_err = handle
+            .start_stream(StreamKind::Traffic, None)
+            .await
+            .expect_err("start_stream rejected under host switch guard");
+        assert_eq!(stream_err.kind, AppErrorKind::HostSwitchInProgress);
+
+        assert_eq!(
+            sub_server.hits(),
+            base_hits,
+            "no subscription download may hit server while host switch unresolved"
+        );
+        assert_eq!(
+            env.core.shared.lock().unwrap().delay_calls,
+            0,
+            "no delay probe may run while host switch unresolved"
+        );
+        assert_eq!(
+            ws.accepted_count(),
+            ws_before,
+            "no websocket stream handshake may start while host switch unresolved"
+        );
+        assert_eq!(
+            handle.snapshot().streams.traffic.status,
+            StreamConnectionStatus::Disabled
+        );
+        assert!(handle.snapshot().busy.testing_nodes.is_empty());
+        assert!(handle.snapshot().busy.testing_groups.is_empty());
+        let files_after = env.profiles_file();
+        assert_eq!(files_after.profiles.len(), 1);
+        assert_eq!(files_after.profiles[0].id, existing_pid);
+        assert_eq!(files_after.profiles[0].active_revision, active_rev_before);
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle.force_shutdown()).await;
+    });
 }
 
 #[test]
@@ -1200,7 +841,7 @@ async fn ordinary_to_tun_and_back_persists_exact_phases_and_mutex() {
     handle.set_system_proxy(true).await.unwrap();
     assert!(handle.snapshot().settings.system_proxy_enabled);
     let requested_mixed = handle.snapshot().settings.mixed_port;
-    let merge_path = paths.merge_yaml("profile-p3-main").unwrap();
+    let merge_path = paths.merge_yaml("profile-host-main").unwrap();
     std::fs::write(
         &merge_path,
         "prepend-proxy-groups:\n  - name: FreshMergeGroup\n    type: select\n    proxies: [DIRECT]\n",
@@ -1234,7 +875,7 @@ async fn ordinary_to_tun_and_back_persists_exact_phases_and_mutex() {
         let s = sim.lock().unwrap();
         assert_eq!(s.start_count, 1);
         let cmd = &s.start_commands[0];
-        assert_eq!(cmd.profile_id.as_deref(), Some("profile-p3-main"));
+        assert_eq!(cmd.profile_id.as_deref(), Some("profile-host-main"));
         assert_eq!(cmd.source_revision, Some(_rev.clone()));
         let parsed = core_manager::merge::parse_yaml_mapping(
             &cmd.semantic_yaml,
@@ -1479,43 +1120,6 @@ async fn failed_compensation_keeps_host_switch_then_retry_recovers_forward() {
     let _ = handle.shutdown().await;
 }
 
-fn seed_crashed_local_active(paths: &AppPaths) -> (String, String) {
-    let (pid, rev) = seed_profile(paths);
-    let settings = SettingsStore::from_paths(paths.clone()).load().unwrap();
-    let snap = settings.core_settings_snapshot();
-    let store = ProfileStore::new(paths.root().to_path_buf());
-    let entry = store.find_profile(&pid).unwrap().unwrap();
-    let source = store
-        .read_source_revision(&pid, entry.active_revision.as_deref().unwrap())
-        .unwrap();
-    let merge = std::fs::read_to_string(paths.merge_yaml(&pid).unwrap()).unwrap();
-    let input = CandidateInput {
-        source_yaml: Some(source),
-        merge_yaml: Some(merge),
-        settings: snap.clone(),
-        profile_id: Some(pid.clone()),
-        source_revision: Some(rev.clone()),
-        settings_revision: 1,
-        op_seq: 1,
-    };
-    write_mock_committed(paths, &input, settings.mixed_port, settings.controller_port);
-    (pid, rev)
-}
-
-fn write_host_switch_file(paths: &AppPaths, record: &HostSwitchRecord) {
-    let value = json!({
-        "version": 1,
-        "last_exit_clean": false,
-        "next_op_seq": 50,
-        "host_switch": record,
-    });
-    std::fs::write(
-        paths.root().join("ui-state.json"),
-        serde_json::to_vec_pretty(&value).unwrap(),
-    )
-    .unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crash_at_prepared_oldstopped_and_uncommitted_targetstarted_roll_back_to_local() {
     for phase in [
@@ -1583,7 +1187,7 @@ async fn crash_in_progress_target_waits_for_commit_and_committed_phase_is_idempo
         operation_id: op_id,
         op_seq: 7,
         semantic_yaml: "proxies: []\nrules:\n  - MATCH,DIRECT\n".to_string(),
-        profile_id: Some("profile-p3-main".to_string()),
+        profile_id: Some("profile-host-main".to_string()),
         source_revision: None,
         settings_revision: 1,
         core_settings_snapshot: service_ipc::CoreSettingsSnapshot {
@@ -1644,7 +1248,7 @@ async fn crash_in_progress_target_waits_for_commit_and_committed_phase_is_idempo
         operation_id: cmd2_id,
         op_seq: 12,
         semantic_yaml: "proxies: []\n".to_string(),
-        profile_id: Some("profile-p3-main".to_string()),
+        profile_id: Some("profile-host-main".to_string()),
         source_revision: None,
         settings_revision: 1,
         core_settings_snapshot: service_ipc::CoreSettingsSnapshot {
@@ -1884,7 +1488,7 @@ async fn uninstalled_service_reports_install_requirement_and_never_starts_switch
     let tmp = tempfile::tempdir().unwrap();
     let paths = AppPaths::new(tmp.path().join("ui-home"));
     std::fs::create_dir_all(paths.root()).unwrap();
-    let (_tmp, _p2, world, local, service, _sim) = fixture_env();
+    let (_tmp, _aux_path, world, local, service, _sim) = fixture_env();
     let mut opts = base_options(&paths, &local, &service, &world);
     opts.service_installed_override = Some(false);
     opts.service_client = None;
@@ -2040,119 +1644,6 @@ async fn interrupted_target_operation_recovers_to_previous_local_without_reissui
     assert_eq!(sim.lock().unwrap().start_count, 0);
     assert!(!world.lock().unwrap().double_core);
     let _ = handle.shutdown().await;
-}
-
-fn service_start_cmd_fixture(paths: &AppPaths, op_id: Uuid, op_seq: u64) -> StartCoreCommand {
-    let s = SettingsStore::from_paths(paths.clone()).load().unwrap();
-    StartCoreCommand {
-        operation_id: op_id,
-        op_seq,
-        semantic_yaml: "proxies: []\nrules:\n  - MATCH,DIRECT\n".to_string(),
-        profile_id: None,
-        source_revision: None,
-        settings_revision: 1,
-        core_settings_snapshot: service_ipc::CoreSettingsSnapshot {
-            mixed_port: s.mixed_port,
-            controller_port: s.controller_port,
-            allow_lan: s.allow_lan,
-            mode: s.mode,
-            log_level: s.log_level,
-        },
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn poll_timer_local_stop_failure_with_live_pid_never_adopts_service_or_leaves_proxy_on() {
-    let (_tmp, paths, world, local, service, sim) = fixture_env();
-    let mut opts = base_options(&paths, &local, &service, &world);
-    opts.service_poll_interval = Duration::from_millis(30);
-    opts.host_switch_timeout = Duration::from_millis(120);
-    let handle = spawn_opts(opts).await;
-
-    let local_initial = handle.start_core().await.unwrap();
-    handle.set_system_proxy(true).await.unwrap();
-    assert_eq!(
-        handle.snapshot().system_proxy.ownership,
-        crate::SystemProxyOwnership::Applied
-    );
-    let local_pid = local_initial.pid.unwrap();
-
-    // Service core starts/recovers externally while local core is live; local stop cannot kill local.
-    let cmd = service_start_cmd_fixture(&paths, Uuid::new_v4(), 11);
-    service.seed_running(&cmd);
-    {
-        let mut l = local.local.lock().unwrap();
-        l.fail_stops = u64::MAX;
-        l.stop_failure_state = StopFailureKind::Crashed;
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let snap = loop {
-        let snap = handle.snapshot();
-        let ready = snap.active_host == HostKind::Local
-            && snap.core.state == crate::CoreLifecycleState::Crashed
-            && snap.core.pid == Some(local_pid)
-            && snap.service.state == crate::CoreLifecycleState::Running
-            && snap.service.connected
-            && !snap.tun.active
-            && snap
-                .recoverable_error
-                .as_ref()
-                .is_some_and(|e| e.recoverable && e.message.contains("unconfirmed"))
-            && snap.system_proxy.ownership == crate::SystemProxyOwnership::Unowned
-            && local.local.lock().unwrap().stop_calls > 1;
-        if ready || tokio::time::Instant::now() >= deadline {
-            break snap;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert_eq!(
-        snap.active_host,
-        HostKind::Local,
-        "must not claim service adoption"
-    );
-    assert_eq!(snap.core.state, crate::CoreLifecycleState::Crashed);
-    assert_eq!(
-        snap.core.pid,
-        Some(local_pid),
-        "live local PID must stay visible"
-    );
-    assert_eq!(snap.service.state, crate::CoreLifecycleState::Running);
-    assert!(
-        snap.service.connected,
-        "service status may be observed without adopting"
-    );
-    assert!(!snap.tun.active);
-    assert!(
-        snap.recoverable_error
-            .as_ref()
-            .is_some_and(|e| e.recoverable)
-    );
-    assert!(
-        snap.recoverable_error
-            .as_ref()
-            .unwrap()
-            .message
-            .contains("unconfirmed")
-    );
-    assert_eq!(
-        snap.system_proxy.ownership,
-        crate::SystemProxyOwnership::Unowned,
-        "owned proxy must be taken off when adoption is refused"
-    );
-    assert_ne!(
-        world.lock().unwrap().proxy.proxy_enable,
-        Some(RegistryValue::Dword(1))
-    );
-    assert!(local.local.lock().unwrap().stop_calls > 1);
-    assert_eq!(
-        sim.lock().unwrap().start_count,
-        0,
-        "UI must not start another service core"
-    );
-    assert!(handle.start_core().await.is_err());
-    assert!(handle.set_system_proxy(true).await.is_err());
-    assert!(!world.lock().unwrap().double_core || local.local.lock().unwrap().status.pid.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2416,59 +1907,6 @@ async fn internal_sysproxy_sync_live_checks_running_service_despite_stopped_cach
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn internal_sysproxy_sync_live_checks_desired_running_and_allows_stopped_service() {
-    let (_tmp, paths, world, local, service, sim) = fixture_env();
-    let handle = spawn_opts(base_options(&paths, &local, &service, &world)).await;
-    handle.start_core().await.unwrap();
-    handle.set_system_proxy(true).await.unwrap();
-
-    // Live service has desired_running=true pending recovery while cached status is Stopped.
-    {
-        let mut s = sim.lock().unwrap();
-        s.status.state = ServiceCoreState::Stopped;
-        s.status.pid = None;
-        s.status.desired_running = true;
-    }
-    handle.set_mode(crate::ProxyMode::Global).await.unwrap();
-    assert_eq!(
-        handle.snapshot().system_proxy.ownership,
-        crate::SystemProxyOwnership::Unowned
-    );
-    assert!(world.lock().unwrap().proxy.proxy_server.is_none());
-    assert!(
-        !SettingsStore::from_paths(paths.clone())
-            .load()
-            .unwrap()
-            .system_proxy_enabled
-    );
-    assert_eq!(
-        handle.snapshot().recoverable_error.as_ref().map(|e| e.kind),
-        Some(AppErrorKind::TunSystemProxyConflict)
-    );
-
-    // Positive control: live service confirmed Stopped/desired=false allows ordinary sync again.
-    {
-        let mut s = sim.lock().unwrap();
-        s.status.state = ServiceCoreState::Stopped;
-        s.status.desired_running = false;
-        s.status.pid = None;
-    }
-    handle.set_system_proxy(true).await.unwrap();
-    handle
-        .update_settings(SettingsPatch {
-            system_proxy_bypass: Some("127.0.0.1".to_string()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        handle.snapshot().system_proxy.ownership,
-        crate::SystemProxyOwnership::Applied
-    );
-    assert!(handle.snapshot().settings.system_proxy_enabled);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bootstrap_compensation_proxy_failure_does_not_persist_false_mode_flags() {
     use gpui_proxy_platform::sysproxy::SysproxyManager;
 
@@ -2517,108 +1955,6 @@ async fn bootstrap_compensation_proxy_failure_does_not_persist_false_mode_flags(
         crate::SystemProxyOwnership::Unowned
     );
     assert!(!handle.snapshot().tun.enabled);
-}
-
-fn attach_host_switch_preserving_ui_state(paths: &AppPaths, record: &HostSwitchRecord) {
-    let path = paths.root().join("ui-state.json");
-    let mut map: serde_json::Map<String, Value> =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    map.insert(
-        "host_switch".to_string(),
-        serde_json::to_value(record).unwrap(),
-    );
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&Value::Object(map)).unwrap(),
-    )
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unresolved_switch_shutdown_live_pid_and_notrunning_stale_pid_retain_flags_and_switch_until_retry()
- {
-    for kind in [
-        StopFailureKind::Crashed,
-        StopFailureKind::StalePidNotRunning,
-    ] {
-        let (_tmp, paths, world, local, service, _sim) = fixture_env();
-        let mut opts = base_options(&paths, &local, &service, &world);
-        opts.host_switch_timeout = Duration::from_millis(150);
-        opts.service_poll_interval = Duration::from_secs(30);
-        let handle = spawn_opts(opts).await;
-
-        let local_initial = handle.start_core().await.unwrap();
-        let local_pid = local_initial.pid.unwrap();
-        handle.set_system_proxy(true).await.unwrap();
-        set_tun_setting_file(&paths, "tun_enabled", json!(true));
-
-        {
-            let mut l = local.local.lock().unwrap();
-            l.fail_stops = u64::MAX;
-            l.stop_failure_state = kind;
-        }
-        let record = HostSwitchRecord {
-            operation_id: Uuid::new_v4().to_string(),
-            from_host: HostKind::Local,
-            to_host: HostKind::Service,
-            phase: HostSwitchPhase::Prepared,
-            prev_system_proxy_enabled: true,
-        };
-        attach_host_switch_preserving_ui_state(&paths, &record);
-
-        let report1 = handle.shutdown().await.unwrap();
-        assert!(!report1.clean_exit, "{kind:?}: {report1:?}");
-        assert!(!report1.core_stopped, "{kind:?}: {report1:?}");
-        assert!(!report1.sysproxy_restored, "{kind:?}: {report1:?}");
-        assert!(!report1.errors.is_empty());
-
-        let disk = SettingsStore::from_paths(paths.clone()).load().unwrap();
-        assert!(
-            disk.system_proxy_enabled,
-            "{kind:?}: must not persist system_proxy_enabled=false before confirmed local exit"
-        );
-        assert!(
-            tun_enabled_setting(&disk),
-            "{kind:?}: must not persist tun_enabled=false"
-        );
-        let ui1 = ui_state_json(&paths);
-        assert!(
-            ui1["host_switch"].is_object(),
-            "{kind:?}: host_switch retained"
-        );
-        assert_eq!(ui1["last_exit_clean"], json!(false));
-
-        let snap1 = handle.snapshot();
-        assert!(snap1.host_switch.is_some());
-        assert!(snap1.tun.enabled);
-        assert!(snap1.settings.system_proxy_enabled);
-        assert_eq!(snap1.core.pid, Some(local_pid));
-        assert!(snap1.recoverable_error.is_some());
-        assert!(local.local.lock().unwrap().status.pid.is_some());
-        assert_eq!(
-            world.lock().unwrap().proxy.proxy_enable,
-            Some(RegistryValue::Dword(1))
-        );
-
-        // A second shutdown attempt while the fault persists remains non-clean and idempotent.
-        let report_again = handle.shutdown().await.unwrap();
-        assert!(!report_again.clean_exit && !report_again.core_stopped);
-        assert!(tun_enabled_setting(
-            &SettingsStore::from_paths(paths.clone()).load().unwrap()
-        ));
-        assert!(ui_state_json(&paths)["host_switch"].is_object());
-
-        // Fault clears -> retry confirms exit, coordinates service/proxy, writes false flags and clears.
-        local.local.lock().unwrap().fail_stops = 0;
-        let report2 = handle.shutdown().await.unwrap();
-        assert!(report2.clean_exit, "{kind:?}: {report2:?}");
-        assert!(report2.core_stopped && report2.sysproxy_restored && report2.errors.is_empty());
-        assert_eq!(ui_state_json(&paths)["host_switch"], Value::Null);
-        assert_eq!(ui_state_json(&paths)["last_exit_clean"], json!(true));
-        let disk2 = SettingsStore::from_paths(paths.clone()).load().unwrap();
-        assert!(!disk2.system_proxy_enabled && !tun_enabled_setting(&disk2));
-        assert_eq!(world.lock().unwrap().proxy.proxy_enable, None);
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2870,79 +2206,6 @@ async fn service_core_backend_forwards_input_op_seq_and_fresh_generation() {
     assert_eq!(sim.lock().unwrap().apply_count, 1);
 }
 
-struct StubServiceClient {
-    status: ServiceStatus,
-    start_err: Option<ApiError>,
-    apply_err: Option<ApiError>,
-    apply_calls: Arc<Mutex<usize>>,
-}
-
-impl ServiceClient for StubServiceClient {
-    fn status(&self) -> ServiceFut<'_, ServiceStatus> {
-        Box::pin(async move { Ok(self.status.clone()) })
-    }
-
-    fn operation_status(&self, operation_id: Uuid) -> ServiceFut<'_, OperationStatusReport> {
-        Box::pin(async move {
-            Ok(OperationStatusReport {
-                operation_id,
-                op_seq: None,
-                state: OperationState::NotFound,
-                result: None,
-                error: None,
-                highest_received_op_seq: 0,
-                last_completed_op_seq: 0,
-            })
-        })
-    }
-
-    fn start_core(&self, _cmd: StartCoreCommand) -> ServiceFut<'_, StartCoreResult> {
-        Box::pin(async move {
-            match &self.start_err {
-                Some(err) => Err(err.clone()),
-                None => Err(service_api_err(
-                    ServiceErrorCode::Internal,
-                    "unexpected start",
-                )),
-            }
-        })
-    }
-
-    fn apply_config(&self, _cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
-        Box::pin(async move {
-            *self.apply_calls.lock().unwrap() += 1;
-            match &self.apply_err {
-                Some(err) => Err(err.clone()),
-                None => Err(service_api_err(
-                    ServiceErrorCode::Internal,
-                    "unexpected apply",
-                )),
-            }
-        })
-    }
-
-    fn stop_core(&self) -> ServiceUnitFut<'_> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn restart_core(&self) -> ServiceUnitFut<'_> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn select_proxy<'a>(&'a self, _group: &'a str, _node: &'a str) -> ServiceUnitFut<'a> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn node_delay<'a>(
-        &'a self,
-        _name: &'a str,
-        _test_url: &'a str,
-        _timeout_ms: u32,
-    ) -> ServiceFut<'a, u32> {
-        Box::pin(async move { Ok(20) })
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_core_backend_maps_semantic_failures_and_missing_gen_without_nil_or_random() {
     let (_tmp, paths, _world, _local, _service, _sim) = fixture_env();
@@ -3142,29 +2405,6 @@ async fn tun_disable_with_unconfirmed_ownership_requires_trusted_service_stop() 
     }
     assert_eq!(local.local.lock().unwrap().status.state, CoreState::Stopped);
     let _ = handle.shutdown().await;
-}
-
-async fn assert_condition_holds_for<F: Fn() -> bool>(desc: &str, window: Duration, pred: F) {
-    let deadline = tokio::time::Instant::now() + window;
-    while tokio::time::Instant::now() < deadline {
-        assert!(pred(), "condition violated during window: {desc}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(pred(), "condition violated at window end: {desc}");
-}
-
-fn make_remote_due_profile(paths: &AppPaths, pid: &str) {
-    let path = paths.profiles_json();
-    let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for p in value["profiles"].as_array_mut().unwrap() {
-        if p["id"] == json!(pid) {
-            p["kind"] = json!("remote");
-            p["url"] = json!("http://127.0.0.1:9/never-auto-refresh");
-            p["auto_update"] = json!(true);
-            p["last_updated_at"] = json!(1i64);
-        }
-    }
-    std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

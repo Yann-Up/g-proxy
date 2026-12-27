@@ -1,0 +1,610 @@
+use super::*;
+
+pub enum ProxyRestoreStep {
+    Restored,
+    ExternalModification,
+    RecoveryRequired,
+    StorageFailed(String),
+    RestoreFailed(String),
+}
+
+pub struct DisableProxyAttempt {
+    pub step: ProxyRestoreStep,
+    pub settings: Option<AppSettings>,
+    pub sysproxy_status: Option<gpui_proxy_platform::sysproxy::SysproxyStatus>,
+    pub recover_err: Option<String>,
+}
+
+pub struct SysproxyOps {
+    pub mgr: SysproxyManager,
+    pub backend: DynProxyBackend,
+}
+
+impl ActorState {
+    pub(crate) async fn ensure_core_backend(&mut self) -> Result<Arc<dyn CoreBackend>, AppError> {
+        if self.host.active_host == HostKind::Service {
+            if self.host.core.is_none() {
+                let st = self.host.service_status_cache.clone().unwrap_or_default();
+                self.install_service_backend(st)?;
+            }
+            return self.host.core.clone().ok_or_else(|| {
+                AppError::new(AppErrorKind::CoreNotRunning, "core backend is unavailable")
+            });
+        }
+        if let Some(local) = self.host.local_core.clone() {
+            if self
+                .host
+                .core
+                .as_ref()
+                .is_none_or(|c| !Arc::ptr_eq(c, &local))
+            {
+                self.host.core_events_rx = Some(local.events());
+                self.host.core = Some(local.clone());
+                self.refresh_core_snapshot();
+            }
+            return Ok(local);
+        }
+        if let Some(existing) = self.host.core.clone() {
+            return Ok(existing);
+        }
+        let settings = self.load_settings_from_disk().await?;
+        let secret = settings.controller_secret.clone();
+        let paths_for_task = self.storage.paths.clone();
+        let factory = self.options.core_factory.clone();
+        let settings_for_task = settings.clone();
+        let secret_for_task = secret.clone();
+        let explicit_core = self.options.core_path.clone();
+        let template_opts = self.options.supervisor_options.clone();
+        let (metadata_host, reconcile_local_metadata) = self.local_metadata_policy_values();
+        let built: Result<Box<dyn CoreBackend>, AppError> =
+            tokio::task::spawn_blocking(move || {
+                build_local_backend_from_config(LocalBackendBuildSpec {
+                    paths: paths_for_task,
+                    settings: settings_for_task,
+                    explicit_core,
+                    template_opts,
+                    factory,
+                    metadata_host,
+                    reconcile_local_metadata,
+                    secret: secret_for_task,
+                })
+            })
+            .await
+            .map_err(|err| {
+                AppError::new(
+                    AppErrorKind::CoreLifecycle,
+                    format!("core backend construction task failed: {err}"),
+                )
+            })?;
+        match built {
+            Ok(backend) => {
+                self.host.core_events_rx = Some(backend.events());
+                let shared: Arc<dyn CoreBackend> = Arc::from(backend);
+                self.host.local_core = Some(shared.clone());
+                self.host.core = Some(shared.clone());
+                self.host.core_init_error = None;
+                self.storage.settings = settings;
+                let status = shared.status();
+                self.snapshot.core = CoreStatusSnapshot::from_core_status(&status, &secret);
+                let runtime_store = self.storage.runtime_store.clone();
+                let loaded_state = run_blocking_io(move || {
+                    runtime_store
+                        .load_state()
+                        .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))
+                })
+                .await
+                .ok();
+                self.storage.settings_revision = loaded_state
+                    .and_then(|s| s.committed_metadata.map(|m| m.settings_revision))
+                    .unwrap_or(self.storage.settings_revision)
+                    .max(self.storage.settings_revision);
+                Ok(shared)
+            }
+            Err(err) => {
+                self.host.core_init_error = Some(err.clone());
+                self.snapshot.core.last_error = Some(err.message.clone());
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn refresh_settings_snapshot(&mut self) {
+        let status = self
+            .host
+            .core
+            .as_ref()
+            .map(|c| c.status())
+            .unwrap_or_default();
+        self.snapshot.settings = SettingsSnapshot::from_settings(&self.storage.settings, &status);
+        self.snapshot.system_proxy.enabled = self.storage.settings.system_proxy_enabled;
+        self.snapshot.tun.enabled = tun_enabled_setting(&self.storage.settings);
+        self.snapshot.tun.stack = tun_stack_setting(&self.storage.settings);
+        self.snapshot.tun.switching = self.host.host_switch.is_some();
+        self.snapshot.host_switch = self.host.host_switch.clone();
+        self.snapshot.active_host = self.host.active_host;
+    }
+
+    pub(crate) fn clear_busy_for(&mut self, command: &AppCommand, selection_seq: Option<u64>) {
+        if let Some(pid) = command.profile_id() {
+            self.snapshot.busy.refreshing_profiles.remove(&pid);
+        }
+        match command {
+            AppCommand::TestNodeDelay { name, .. } => {
+                self.snapshot.busy.testing_nodes.remove(name);
+            }
+            AppCommand::TestGroupDelay { group, .. } => {
+                self.snapshot.busy.testing_groups.remove(group);
+            }
+            AppCommand::SelectNode { group, .. } => {
+                let latest = self
+                    .selection
+                    .group_selection_seq
+                    .get(group)
+                    .copied()
+                    .unwrap_or(0);
+                if selection_seq.unwrap_or(latest) >= latest {
+                    self.snapshot.busy.selecting_groups.remove(group);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) async fn finish_lifecycle_success(&mut self) {
+        self.reload_settings_best_effort().await;
+        self.refresh_core_snapshot();
+        self.refresh_settings_snapshot();
+        if self.snapshot.core.is_running() {
+            if let Err(err) = self.refresh_proxies_from_core().await {
+                tracing::warn!(error = %err, "proxy snapshot refresh failed");
+            }
+        } else {
+            self.snapshot.proxies = Arc::new(ProxiesSnapshot::default());
+        }
+        self.reconcile_streams_and_polling().await;
+        self.sync_sysproxy_after_core_change().await;
+        self.refresh_profiles_snapshot().await.ok();
+    }
+
+    pub(crate) fn set_node_delay_in_snapshot(&mut self, name: &str, delay: Option<u32>) {
+        let proxies = Arc::make_mut(&mut self.snapshot.proxies);
+        proxies.delays.insert(name.to_string(), delay);
+        for group in &mut proxies.groups {
+            for node in &mut group.nodes {
+                if node.name == name {
+                    node.delay_ms = delay;
+                    node.tested = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn refresh_proxies_from_core(&mut self) -> Result<(), AppError> {
+        let Some(core) = &self.host.core else {
+            self.snapshot.proxies = Arc::new(ProxiesSnapshot::default());
+            return Ok(());
+        };
+        let status_before = core.status();
+        if !matches!(status_before.state, CoreState::Running { .. }) {
+            self.snapshot.proxies = Arc::new(ProxiesSnapshot::default());
+            return Ok(());
+        }
+        let gen_before = status_core_generation(&status_before);
+        let res = core.proxies().await;
+        let gen_after = self
+            .host
+            .core
+            .as_ref()
+            .and_then(|c| status_core_generation(&c.status()));
+        let response = res?;
+        if gen_before.is_some() && gen_before == gen_after {
+            let preferred = self.preferred_group_order().await;
+            let timeout_ms = self.storage.settings.test_timeout_ms;
+            self.snapshot.proxies = Arc::new(build_proxies_snapshot(
+                response,
+                gen_after.unwrap_or_default(),
+                &preferred,
+                &self.selection.group_last_applied_seq,
+                &self.selection.tested_nodes,
+                timeout_ms,
+            ));
+            self.publish();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn update_settings_inner(
+        &mut self,
+        patch: &SettingsPatch,
+        op_seq: u64,
+    ) -> Result<SettingsSnapshot, AppError> {
+        if let Some(timeout) = patch.test_timeout_ms
+            && timeout < 100
+        {
+            return Err(AppError::new(
+                AppErrorKind::SettingsInvalid,
+                "test_timeout_ms must be at least 100 ms",
+            ));
+        }
+        if let Some(url) = patch.test_url.as_deref() {
+            let valid = url::Url::parse(url).ok().is_some_and(|u| {
+                (u.scheme() == "http" || u.scheme() == "https") && u.host_str().is_some()
+            });
+            if !valid {
+                return Err(AppError::new(
+                    AppErrorKind::SettingsInvalid,
+                    "test_url must be a valid http or https URL",
+                ));
+            }
+        }
+
+        let mut settings = self.load_settings_from_disk().await?;
+
+        if patch.has_core_fields() {
+            let mut core_snap = settings.core_settings_snapshot();
+            if let Some(p) = patch.mixed_port {
+                core_snap.mixed_port = p;
+            }
+            if let Some(p) = patch.controller_port {
+                core_snap.controller_port = p;
+            }
+            if let Some(lan) = patch.allow_lan {
+                core_snap.allow_lan = lan;
+            }
+            if let Some(level) = &patch.log_level {
+                core_snap.log_level = level.clone();
+            }
+            core_snap
+                .validate()
+                .map_err(|msg| AppError::new(AppErrorKind::SettingsInvalid, msg))?;
+
+            apply_non_core_patch(&mut settings, patch);
+            self.save_settings_to_disk(settings.clone()).await?;
+
+            let running = self
+                .host
+                .core
+                .as_ref()
+                .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }));
+            if running {
+                let input = self
+                    .candidate_input(CandidateTarget::ActiveProfileOrBootstrap, core_snap, op_seq)
+                    .await?;
+                self.apply_candidate(input).await?;
+            } else {
+                settings.apply_core_settings_snapshot(&core_snap);
+                self.save_settings_to_disk(settings.clone()).await?;
+            }
+            self.reload_settings_best_effort().await;
+        } else {
+            apply_non_core_patch(&mut settings, patch);
+            self.save_settings_to_disk(settings.clone()).await?;
+            self.storage.settings = settings;
+        }
+
+        self.refresh_core_snapshot();
+        self.refresh_settings_snapshot();
+        if patch.system_proxy_bypass.is_some() {
+            self.sync_sysproxy_after_core_change().await;
+        }
+        self.publish();
+        Ok(self.snapshot.settings.clone())
+    }
+
+    pub(crate) async fn set_system_proxy_inner_with_permission(
+        &mut self,
+        enabled: bool,
+        allow_host_switch_local_restore: bool,
+    ) -> Result<(), AppError> {
+        let secret = self.storage.settings.controller_secret.clone();
+        if enabled {
+            self.ensure_system_proxy_mutex_allows(allow_host_switch_local_restore)
+                .await?;
+            self.storage.settings = self.load_settings_from_disk().await?;
+            let port = self
+                .host
+                .core
+                .as_ref()
+                .and_then(|c| {
+                    let st = c.status();
+                    if matches!(st.state, CoreState::Running { .. }) {
+                        st.mixed_port
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    AppError::new(
+                        AppErrorKind::CoreNotRunning,
+                        "start the mihomo core before enabling system proxy",
+                    )
+                })?;
+            let bypass = self.storage.settings.system_proxy_bypass.clone();
+            let target = ProxySnapshot::for_local_proxy(port, &bypass).map_err(|e| {
+                AppError::from_anyhow(AppErrorKind::SystemProxyFailed, &e, &[&secret])
+            })?;
+            for attempt in 0..2 {
+                let target_op = target.clone();
+                match self
+                    .with_sysproxy(move |mgr, backend| mgr.apply(backend, target_op))
+                    .await
+                {
+                    Ok(ApplyOutcome::Applied { .. }) => {
+                        self.storage.settings.system_proxy_enabled = true;
+                        self.save_settings_to_disk(self.storage.settings.clone())
+                            .await?;
+                        self.refresh_settings_snapshot();
+                        self.refresh_sysproxy_snapshot().await;
+                        return Ok(());
+                    }
+                    Ok(ApplyOutcome::ExternalModification { .. }) => {
+                        self.refresh_sysproxy_snapshot().await;
+                        return Err(AppError::new(
+                            AppErrorKind::SystemProxyExternalModified,
+                            "system proxy was modified by another program; apply was refused to protect external settings",
+                        ));
+                    }
+                    Ok(ApplyOutcome::RecoveryRequired(_)) if attempt == 0 => {
+                        if let Err(e) = self
+                            .with_sysproxy(|mgr, backend| mgr.recover_startup(backend))
+                            .await
+                        {
+                            tracing::warn!(error = %e, "system proxy startup recovery attempt failed");
+                        }
+                        continue;
+                    }
+                    Ok(ApplyOutcome::RecoveryRequired(_)) => {
+                        self.refresh_sysproxy_snapshot().await;
+                        return Err(AppError::new(
+                            AppErrorKind::SystemProxyRecoveryRequired,
+                            "system proxy has pending recovery state; run startup recovery first",
+                        ));
+                    }
+                    Err(err) => {
+                        self.refresh_sysproxy_snapshot().await;
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        } else {
+            const MAX_ATTEMPTS: u32 = 4;
+            let mut last_err: Option<AppError> = None;
+            for attempt in 0..MAX_ATTEMPTS {
+                let joined = self
+                    .run_sysproxy_with_settings(move |mgr, backend, store| {
+                        let settings_res = store.load();
+                        let out_res = mgr.restore(backend);
+                        let (step, saved_settings, rec_msg) = match (settings_res, out_res) {
+                            (
+                                Ok(mut settings),
+                                Ok(
+                                    RestoreOutcome::Restored { .. }
+                                    | RestoreOutcome::AlreadyRestored { .. },
+                                ),
+                            ) => {
+                                settings.system_proxy_enabled = false;
+                                match store.save(&settings) {
+                                    Ok(()) => (ProxyRestoreStep::Restored, Some(settings), None),
+                                    Err(e) => {
+                                        (ProxyRestoreStep::StorageFailed(e.to_string()), None, None)
+                                    }
+                                }
+                            }
+                            (Err(e), _) => {
+                                (ProxyRestoreStep::StorageFailed(e.to_string()), None, None)
+                            }
+                            (_, Ok(RestoreOutcome::ExternalModification { .. })) => {
+                                (ProxyRestoreStep::ExternalModification, None, None)
+                            }
+                            (_, Ok(RestoreOutcome::RecoveryRequired(_))) => {
+                                let rec = if attempt + 1 < MAX_ATTEMPTS {
+                                    mgr.recover_startup(backend).err().map(|e| format!("{e:#}"))
+                                } else {
+                                    None
+                                };
+                                (ProxyRestoreStep::RecoveryRequired, None, rec)
+                            }
+                            (_, Err(e)) => {
+                                (ProxyRestoreStep::RestoreFailed(e.to_string()), None, None)
+                            }
+                        };
+                        DisableProxyAttempt {
+                            step,
+                            settings: saved_settings,
+                            sysproxy_status: mgr.status(backend).ok(),
+                            recover_err: rec_msg,
+                        }
+                    })
+                    .await;
+
+                match joined {
+                    Ok(out) => {
+                        if let Some(st) = out.sysproxy_status {
+                            self.snapshot.system_proxy = SystemProxySnapshot::from_platform(
+                                &st,
+                                self.storage.settings.system_proxy_enabled,
+                            );
+                        }
+                        if let Some(msg) = out.recover_err {
+                            tracing::warn!(error = %msg, "system proxy startup recovery attempt failed");
+                        }
+                        match out.step {
+                            ProxyRestoreStep::Restored => {
+                                if let Some(settings) = out.settings {
+                                    self.storage.settings = settings;
+                                }
+                                self.refresh_settings_snapshot();
+                                return Ok(());
+                            }
+                            ProxyRestoreStep::ExternalModification => {
+                                return Err(AppError::new(
+                                    AppErrorKind::SystemProxyExternalModified,
+                                    "system proxy was modified by another program; external values were left untouched",
+                                ));
+                            }
+                            ProxyRestoreStep::RecoveryRequired => {
+                                last_err = Some(AppError::new(
+                                    AppErrorKind::SystemProxyRecoveryRequired,
+                                    "system proxy recovery is required before it can be restored",
+                                ));
+                            }
+                            ProxyRestoreStep::StorageFailed(msg) => {
+                                last_err = Some(AppError::with_secrets(
+                                    AppErrorKind::StorageFailed,
+                                    msg,
+                                    &[&secret],
+                                ));
+                            }
+                            ProxyRestoreStep::RestoreFailed(msg) => {
+                                last_err = Some(AppError::with_secrets(
+                                    AppErrorKind::SystemProxyFailed,
+                                    msg,
+                                    &[&secret],
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+                if attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                AppError::new(
+                    AppErrorKind::SystemProxyFailed,
+                    "failed to restore system proxy to pre-application settings",
+                )
+            }))
+        }
+    }
+
+    pub(crate) async fn handle_actor_query(&mut self, query: ActorQuery) {
+        match query {
+            ActorQuery::RefreshAutoLaunch(reply) => {
+                let res = self.refresh_auto_launch_status_now().await;
+                let _ = reply.send(res);
+            }
+            ActorQuery::InspectCoreResources(reply) => {
+                let explicit = self.options.core_path.clone();
+                let settings = self.storage.settings.clone();
+                let paths = self.storage.paths.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    inspect_core_resources_sync(explicit.as_deref(), &settings, &paths)
+                })
+                .await
+                .map_err(|err| {
+                    AppError::new(
+                        AppErrorKind::StorageFailed,
+                        format!("core resource inspection task failed: {err}"),
+                    )
+                });
+                let _ = reply.send(res);
+            }
+        }
+    }
+
+    pub(crate) async fn set_deep_link_registration_inner(
+        &mut self,
+        enabled: bool,
+    ) -> Result<DeepLinkRegistrationStatus, AppError> {
+        let secret = self.storage.settings.controller_secret.clone();
+        let mut reg = self.deep_link_registrar()?;
+        let status_res = tokio::task::spawn_blocking(move || {
+            if enabled {
+                reg.register()
+            } else {
+                reg.unregister()
+            }?;
+            reg.status()
+        })
+        .await;
+        let status = match status_res {
+            Ok(Ok(status)) => status,
+            Ok(Err(err)) => {
+                self.refresh_deep_link_registration_snapshot().await;
+                self.publish();
+                return Err(AppError::from_anyhow(
+                    AppErrorKind::DeepLinkRegistrationFailed,
+                    &err,
+                    &[&secret],
+                ));
+            }
+            Err(err) => {
+                self.refresh_deep_link_registration_snapshot().await;
+                self.publish();
+                return Err(AppError::new(
+                    AppErrorKind::DeepLinkRegistrationFailed,
+                    format!("deep link task failed: {err}"),
+                ));
+            }
+        };
+        self.snapshot.deep_link.registered = status.registered;
+        self.snapshot.deep_link.matches_current_exe = status.matches_current_exe;
+        let out = DeepLinkRegistrationStatus {
+            registered: status.registered,
+            matches_current_exe: status.matches_current_exe,
+        };
+        self.publish();
+        Ok(out)
+    }
+
+    pub(crate) async fn ensure_system_proxy_mutex_allows(
+        &mut self,
+        allow_switch_local_restore: bool,
+    ) -> Result<(), AppError> {
+        if !allow_switch_local_restore
+            && (self.host.host_switch.is_some() || self.persisted_host_switch_present())
+        {
+            return Err(AppError::new(
+                AppErrorKind::HostSwitchInProgress,
+                "system proxy cannot be enabled while host_switch is unfinished",
+            ));
+        }
+        if self.host.active_host == HostKind::Service {
+            return Err(AppError::new(
+                AppErrorKind::TunSystemProxyConflict,
+                "system proxy is mutually exclusive with service TUN mode",
+            ));
+        }
+        if self.host.service_installed
+            || self.host.service_client.is_some()
+            || self.host.service_status_cache.is_some()
+        {
+            match self.fetch_service_status_once().await {
+                Ok(st) => {
+                    if st.desired_running
+                        || st.pid.is_some()
+                        || matches!(
+                            st.state,
+                            ServiceCoreState::Running
+                                | ServiceCoreState::Starting
+                                | ServiceCoreState::Restarting
+                                | ServiceCoreState::Stopping
+                        )
+                    {
+                        return Err(AppError::new(
+                            AppErrorKind::TunSystemProxyConflict,
+                            "service TUN core is active or desired_running=true; refusing system proxy",
+                        ));
+                    }
+                    self.host.host_ownership_unconfirmed = false;
+                }
+                Err(err) => {
+                    if allow_switch_local_restore && self.scm_service_stopped_hint().await {
+                        return Ok(());
+                    }
+                    return Err(AppError::new(
+                        AppErrorKind::TunSystemProxyConflict,
+                        format!(
+                            "cannot verify service TUN state before enabling system proxy: {}",
+                            err.message
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}

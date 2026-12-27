@@ -123,9 +123,9 @@ async fn wait_pid_exited(pid: u32) {
 
 fn seed_profile(paths: &AppPaths) -> String {
     let store = ProfileStore::new(paths.root().to_path_buf());
-    let pid = "real-p3-profile".to_string();
+    let pid = "real-host-profile".to_string();
     store
-        .ensure_profile(Some(&pid), "Real P3", ProfileKind::Local)
+        .ensure_profile(Some(&pid), "Real Host", ProfileKind::Local)
         .unwrap();
     let yaml = r#"proxies: []
 proxy-groups:
@@ -139,7 +139,7 @@ rules:
     let stored = store
         .save_source_revision(
             &pid,
-            "Real P3",
+            "Real Host",
             ProfileKind::Local,
             None,
             &normalized,

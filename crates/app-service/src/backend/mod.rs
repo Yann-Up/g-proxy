@@ -1,0 +1,280 @@
+use crate::error::{AppError, AppErrorKind};
+use core_api::{
+    ApiError, ApiErrorKind, ConnectionsResponse, LocalTransport, LogEntry, LogLevel, MemorySample,
+    ProxiesResponse, RealtimeStream, RulesResponse, ServiceTransport, StreamOptions, TrafficSample,
+};
+use core_manager::SupervisorError;
+use core_manager::supervisor::{
+    CandidateInput, CoreRuntimeEvent, CoreState, CoreSupervisor, DelayOutcome, SelectionOutcome,
+    SupervisorOptions,
+};
+use core_manager::{ConfigError, CoreStatus};
+use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry};
+use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
+use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+use service_ipc::{
+    ApplyConfigCommand, ApplyConfigResult, OperationStatusReport, ServiceStatus, StartCoreCommand,
+    StartCoreResult,
+};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
+use uuid::Uuid;
+
+mod local;
+mod platform_bridge;
+mod service;
+
+pub use local::SupervisorCoreBackend;
+pub use platform_bridge::{
+    AutoLaunchRestoreBackend, DynProxyBackend, PlainAutoLaunchRestore, SharedAutoLaunchBackend,
+    SharedDeepLinkBackend,
+};
+pub use service::{
+    ServiceCoreBackend, core_status_from_service, service_client_from_transport,
+    unavailable_transport_error,
+};
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait CoreBackend: Send + Sync {
+    fn status(&self) -> CoreStatus;
+    fn events(&self) -> async_channel::Receiver<CoreRuntimeEvent>;
+    fn start<'a>(
+        &'a self,
+        input: CandidateInput,
+    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+    fn apply<'a>(
+        &'a self,
+        input: CandidateInput,
+    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+    fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+    fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+    fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+    fn shutdown<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+    fn switch_node<'a>(
+        &'a self,
+        group: &'a str,
+        node: &'a str,
+    ) -> BoxFut<'a, Result<SelectionOutcome, SupervisorError>>;
+    fn delay_test<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>>;
+    fn group_delay_test<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>>;
+    fn proxies<'a>(&'a self) -> BoxFut<'a, Result<ProxiesResponse, AppError>>;
+    fn connections<'a>(&'a self) -> BoxFut<'a, Result<ConnectionsResponse, AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "connections query is unavailable for this core backend",
+            ))
+        })
+    }
+    fn rules<'a>(&'a self) -> BoxFut<'a, Result<RulesResponse, AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "rules query is unavailable for this core backend",
+            ))
+        })
+    }
+    fn close_connection<'a>(&'a self, _id: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::ConnectionCloseFailed,
+                "close connection is unavailable for this core backend",
+            ))
+        })
+    }
+    fn close_all_connections<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::ConnectionCloseFailed,
+                "close all connections is unavailable for this core backend",
+            ))
+        })
+    }
+    fn realtime_transport(&self) -> Result<LocalTransport, AppError> {
+        Err(AppError::new(
+            AppErrorKind::CoreNotRunning,
+            "realtime streams are unavailable for this core backend",
+        ))
+    }
+
+    fn realtime_source(&self) -> Result<RealtimeTransport, AppError> {
+        self.realtime_transport().map(RealtimeTransport::Local)
+    }
+
+    fn update_service_status(&self, _status: &ServiceStatus) {}
+}
+
+#[derive(Clone)]
+pub enum RealtimeTransport {
+    Local(LocalTransport),
+    Service(ServiceTransport),
+}
+
+impl From<LocalTransport> for RealtimeTransport {
+    fn from(value: LocalTransport) -> Self {
+        Self::Local(value)
+    }
+}
+
+impl From<ServiceTransport> for RealtimeTransport {
+    fn from(value: ServiceTransport) -> Self {
+        Self::Service(value)
+    }
+}
+
+impl RealtimeTransport {
+    pub fn core_generation(&self) -> Option<Uuid> {
+        match self {
+            Self::Local(t) => Some(t.core_generation()),
+            Self::Service(t) => t.core_generation(),
+        }
+    }
+
+    pub async fn traffic_stream_with_options(
+        &self,
+        opts: StreamOptions,
+    ) -> Result<RealtimeStream<TrafficSample>, ApiError> {
+        match self {
+            Self::Local(t) => t.traffic_stream_with_options(opts).await,
+            Self::Service(t) => t.traffic_stream_with_options(opts).await,
+        }
+    }
+
+    pub async fn memory_stream_with_options(
+        &self,
+        opts: StreamOptions,
+    ) -> Result<RealtimeStream<MemorySample>, ApiError> {
+        match self {
+            Self::Local(t) => t.memory_stream_with_options(opts).await,
+            Self::Service(t) => t.memory_stream_with_options(opts).await,
+        }
+    }
+
+    pub async fn logs_stream_with_options(
+        &self,
+        level: Option<LogLevel>,
+        opts: StreamOptions,
+    ) -> Result<RealtimeStream<LogEntry>, ApiError> {
+        match self {
+            Self::Local(t) => t.logs_stream_with_options(level, opts).await,
+            Self::Service(t) => t.logs_stream_with_options(level, opts).await,
+        }
+    }
+}
+
+pub type ServiceFut<'a, T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + Send + 'a>>;
+
+pub type ServiceUnitFut<'a> = Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>>;
+
+/// Injectable service control/data seam. Production wraps `ServiceTransport`; tests can inject an
+/// in-memory or fault-driven implementation without installing a Windows service.
+pub trait ServiceClient: Send + Sync {
+    fn status(&self) -> ServiceFut<'_, ServiceStatus>;
+    fn operation_status(&self, operation_id: Uuid) -> ServiceFut<'_, OperationStatusReport>;
+    fn start_core(&self, cmd: StartCoreCommand) -> ServiceFut<'_, StartCoreResult>;
+    fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult>;
+    fn stop_core(&self) -> ServiceUnitFut<'_>;
+    fn restart_core(&self) -> ServiceUnitFut<'_>;
+
+    fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn transport(&self) -> Option<ServiceTransport> {
+        None
+    }
+
+    fn proxies(&self) -> ServiceFut<'_, ProxiesResponse> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.proxies().await
+        })
+    }
+
+    fn connections(&self) -> ServiceFut<'_, ConnectionsResponse> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.connections().await
+        })
+    }
+
+    fn rules(&self) -> ServiceFut<'_, RulesResponse> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.rules().await
+        })
+    }
+
+    fn close_connection<'a>(&'a self, id: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.close_connection(id).await
+        })
+    }
+
+    fn close_all_connections(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.close_all_connections().await
+        })
+    }
+
+    fn select_proxy<'a>(&'a self, group: &'a str, node: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.select_proxy(group, node).await
+        })
+    }
+
+    fn node_delay<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> ServiceFut<'a, u32> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.node_delay(name, test_url, timeout_ms).await
+        })
+    }
+
+    fn group_delay<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+    ) -> ServiceFut<'a, BTreeMap<String, u32>> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.group_delay(group, test_url, timeout_ms).await
+        })
+    }
+}
+
+pub fn status_core_generation(status: &CoreStatus) -> Option<String> {
+    match &status.state {
+        CoreState::Running { core_generation }
+        | CoreState::Starting { core_generation }
+        | CoreState::Stopping { core_generation } => Some(core_generation.clone()),
+        CoreState::Restarting {
+            core_generation, ..
+        } => Some(core_generation.clone()),
+        CoreState::Crashed {
+            last_core_generation,
+        } => last_core_generation.clone(),
+        CoreState::Stopped => status.last_core_generation.clone(),
+    }
+}

@@ -306,8 +306,16 @@ mod tests {
             .next()
             .unwrap();
         assert!(!production.contains("std::thread::sleep"));
-        assert!(!include_str!("actor.rs").contains("std::thread::sleep"));
-        assert!(!include_str!("actor_host.rs").contains("std::thread::sleep"));
+        for actor_source in [
+            include_str!("mod.rs"),
+            include_str!("core_ops.rs"),
+            include_str!("lifecycle.rs"),
+            include_str!("settings.rs"),
+            include_str!("host/mod.rs"),
+            include_str!("host/switch.rs"),
+        ] {
+            assert!(!actor_source.contains("std::thread::sleep"));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
