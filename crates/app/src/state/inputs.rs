@@ -14,6 +14,7 @@ impl AppView {
         let test_url_input = self.settings.test_url_input.clone();
         let bypass_input = self.settings.bypass_input.clone();
         let conn_search_input = self.connections.conn_search_input.clone();
+        let conn_process_input = self.connections.conn_process_input.clone();
         let rule_search_input = self.rules.rule_search_input.clone();
         let log_search_input = self.logs.log_search_input.clone();
         let links_input = self.profiles.links_input.clone();
@@ -57,6 +58,20 @@ impl AppView {
             |this, entity, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.connections.conn_query = entity.read(cx).value().to_string();
+                    this.rebuild_connection_cache();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &conn_process_input,
+            |this, entity, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let raw = entity.read(cx).value();
+                    this.connections.conn_process_query = raw
+                        .chars()
+                        .take(crate::pages::connections::model::MAX_PROCESS_FILTER_CHARS)
+                        .collect();
                     this.rebuild_connection_cache();
                     cx.notify();
                 }

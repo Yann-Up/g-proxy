@@ -360,8 +360,18 @@ pub struct ConnectionInfo {
     pub extra: Map<String, Value>,
 }
 
+fn is_process_path_rule(rule: &str) -> bool {
+    let lower = rule.trim().to_ascii_lowercase();
+    lower == "process-path" || lower.starts_with("process-path-")
+}
+
 impl fmt::Debug for ConnectionInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rule_payload = if is_process_path_rule(&self.rule) {
+            "<redacted-path>".to_string()
+        } else {
+            redact_text(&self.rule_payload, &[], 256)
+        };
         f.debug_struct("ConnectionInfo")
             .field("id", &self.id)
             .field("metadata", &self.metadata)
@@ -371,7 +381,7 @@ impl fmt::Debug for ConnectionInfo {
             .field("chains", &self.chains)
             .field("provider_chains", &self.provider_chains)
             .field("rule", &self.rule)
-            .field("rule_payload", &self.rule_payload)
+            .field("rule_payload", &rule_payload)
             .finish()
     }
 }
@@ -421,6 +431,11 @@ pub struct ConnectionMetadata {
 
 impl fmt::Debug for ConnectionMetadata {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let process_path = if self.process_path.is_empty() {
+            ""
+        } else {
+            "<redacted-path>"
+        };
         f.debug_struct("ConnectionMetadata")
             .field("network", &self.network)
             .field("connection_type", &self.connection_type)
@@ -430,7 +445,7 @@ impl fmt::Debug for ConnectionMetadata {
             .field("destination_port", &self.destination_port)
             .field("host", &redact_text(&self.host, &[], 128))
             .field("process", &self.process)
-            .field("process_path", &self.process_path)
+            .field("process_path", &process_path)
             .finish()
     }
 }
@@ -685,6 +700,34 @@ mod tests {
     }
 
     #[test]
+    fn connection_process_path_and_rule_url_never_appear_in_debug() {
+        let conn: ConnectionInfo = serde_json::from_value(serde_json::json!({
+            "id": "c-1",
+            "metadata": {
+                "process": "chrome.exe",
+                "processPath": r"C:\Users\RealPerson\secret-folder\chrome.exe"
+            },
+            "rule": "RULE-SET",
+            "rulePayload": "https://user:RuleUrlPass@example.com/a.yaml?token=RuleQuerySecret"
+        }))
+        .unwrap();
+        let rendered = format!("{conn:?}");
+        assert_absent(
+            &rendered,
+            &[
+                "RealPerson",
+                "secret-folder",
+                "RuleUrlPass",
+                "RuleQuerySecret",
+            ],
+        );
+        assert_eq!(
+            conn.metadata.process_path,
+            r"C:\Users\RealPerson\secret-folder\chrome.exe"
+        );
+    }
+
+    #[test]
     fn rule_and_rule_stats_extra_fields_never_appear_in_debug() {
         let rules: RulesResponse = serde_json::from_value(serde_json::json!({
             "rules": [{
@@ -757,5 +800,38 @@ mod tests {
                 "provider-extra-secret",
             ],
         );
+    }
+}
+
+#[cfg(test)]
+mod process_path_debug_tests {
+    use super::ConnectionInfo;
+
+    #[test]
+    fn process_path_rule_debug_masks_payload_and_process_path() {
+        for rule in ["PROCESS-PATH", "process-path", "PROCESS-PATH-WILDCARD"] {
+            let conn: ConnectionInfo = serde_json::from_value(serde_json::json!({
+                "id": "c-path",
+                "metadata": {
+                    "process": "tool.exe",
+                    "processPath": r"C:\Users\DebugVictim\PrivateDir\tool.exe"
+                },
+                "rule": rule,
+                "rulePayload": r"C:\Users\DebugVictim\PrivateDir\tool.exe"
+            }))
+            .unwrap();
+            let rendered = format!("{conn:?}");
+            for bad in ["DebugVictim", "PrivateDir", "tool.exe"] {
+                if bad != "tool.exe" {
+                    assert!(!rendered.contains(bad), "{rule} leaked {bad}: {rendered}");
+                }
+            }
+            assert!(!rendered.contains(r"C:\Users\DebugVictim"), "{rendered}");
+            assert!(rendered.contains("<redacted-path>"));
+            assert_eq!(
+                conn.rule_payload,
+                r"C:\Users\DebugVictim\PrivateDir\tool.exe"
+            );
+        }
     }
 }

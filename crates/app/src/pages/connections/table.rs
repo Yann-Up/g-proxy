@@ -24,7 +24,7 @@ use crate::state::AppView;
 use crate::state::PendingClose;
 use crate::state::formatting::format_bytes;
 
-pub(crate) const CONN_COL_WIDTHS: [f32; 8] = [265., 76., 135., 155., 155., 100., 100., 110.];
+pub(crate) const CONN_COL_WIDTHS: [f32; 8] = [265., 76., 135., 155., 155., 100., 100., 164.];
 
 pub(crate) const CONN_TABLE_WIDTH: f32 = sum_col_widths(&CONN_COL_WIDTHS) + 24.0;
 
@@ -266,21 +266,54 @@ impl AppView {
                             .child(cell_text(download, CONN_COL_WIDTHS[6]))
                             .child(
                                 div().w(px(CONN_COL_WIDTHS[7])).flex_shrink_0().child(
-                                    Button::new(format!("close-conn-btn-{id}"))
-                                        .ghost()
-                                        .small()
-                                        .h_8()
-                                        .label(if is_closing { "关闭中…" } else { "关闭" })
-                                        .loading(is_closing)
-                                        .accessibility_label(format!("关闭连接 {target}"))
-                                        .on_click(move |_, _, app| {
-                                            let _ = close_weak.update(app, |this, cx| {
-                                                this.connections.confirm_close_target = Some(
-                                                    PendingClose::Connection(id_for_close.clone()),
-                                                );
-                                                cx.notify();
-                                            });
-                                        }),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(format!("conn-detail-btn-{id}"))
+                                                .ghost()
+                                                .small()
+                                                .h_8()
+                                                .label("详情")
+                                                .accessibility_label(format!(
+                                                    "查看连接 {target} 的详情"
+                                                ))
+                                                .on_click({
+                                                    let detail_weak = weak.clone();
+                                                    let detail_id = id.clone();
+                                                    move |_, _, app| {
+                                                        let _ =
+                                                            detail_weak.update(app, |this, cx| {
+                                                                this.open_connection_detail(
+                                                                    detail_id.clone(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new(format!("close-conn-btn-{id}"))
+                                                .ghost()
+                                                .small()
+                                                .h_8()
+                                                .label(if is_closing {
+                                                    "关闭中…"
+                                                } else {
+                                                    "关闭"
+                                                })
+                                                .loading(is_closing)
+                                                .accessibility_label(format!("关闭连接 {target}"))
+                                                .on_click(move |_, _, app| {
+                                                    let _ = close_weak.update(app, |this, cx| {
+                                                        this.connections.confirm_close_target =
+                                                            Some(PendingClose::Connection(
+                                                                id_for_close.clone(),
+                                                            ));
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
                                 ),
                             ),
                     );
@@ -297,7 +330,7 @@ impl AppView {
                 .id("connections-table-accessible")
                 .role(Role::Table)
                 .aria_label(format!(
-                    "实时连接表格，共 {total} 条连接，当前显示 {} 条；方向键或滚动条滚动，回车选择",
+                    "实时连接表格，共 {total} 条连接，当前显示 {} 条；点击行或详情按钮打开连接详情抽屉",
                     self.connections.conn_filtered_cache.len()
                 ))
                 .w_full()

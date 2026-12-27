@@ -1,3 +1,4 @@
+pub(crate) mod diagnostics;
 pub(crate) mod model;
 pub(crate) mod ui_events;
 
@@ -90,6 +91,7 @@ impl AppView {
                     }),
             );
         root = root.child(mode_switch);
+        root = root.child(self.render_diagnostic_export_card(cx));
 
         if self.logs.logs_view_mode == LogsViewMode::UiEvents {
             return root

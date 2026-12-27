@@ -39,7 +39,7 @@ pub fn bounded_field(value: &str, max_chars: usize) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionEntry {
     pub id: String,
     pub network: String,
@@ -58,6 +58,40 @@ pub struct ConnectionEntry {
     pub upload: u64,
     pub download: u64,
     pub start: String,
+}
+
+impl std::fmt::Debug for ConnectionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let process_path = if self.process_path.is_empty() {
+            ""
+        } else {
+            "<redacted-path>"
+        };
+        let rule_payload = if core_manager::logs::is_process_path_rule(&self.rule) {
+            "<redacted-path>".to_string()
+        } else {
+            crate::redact::redact_text(&self.rule_payload, &[])
+        };
+        f.debug_struct("ConnectionEntry")
+            .field("id", &self.id)
+            .field("network", &self.network)
+            .field("connection_type", &self.connection_type)
+            .field("host", &self.host)
+            .field("destination_ip", &self.destination_ip)
+            .field("destination_port", &self.destination_port)
+            .field("source_ip", &self.source_ip)
+            .field("source_port", &self.source_port)
+            .field("process", &self.process)
+            .field("process_path", &process_path)
+            .field("rule", &self.rule)
+            .field("rule_payload", &rule_payload)
+            .field("chains", &self.chains)
+            .field("provider_chains", &self.provider_chains)
+            .field("upload", &self.upload)
+            .field("download", &self.download)
+            .field("start", &self.start)
+            .finish()
+    }
 }
 
 impl ConnectionEntry {

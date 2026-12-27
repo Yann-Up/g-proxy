@@ -845,6 +845,7 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
         last_indices = filter_sort_connections(
             &rows,
             "",
+            "",
             ConnectionNetworkFilter::All,
             ConnectionSort::Download,
             false,
@@ -860,6 +861,7 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
     let filtered = filter_sort_connections(
         &rows,
         "special-2100",
+        "",
         ConnectionNetworkFilter::All,
         ConnectionSort::Target,
         true,
@@ -870,6 +872,7 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
     let tcp_chrome = filter_sort_connections(
         &rows,
         "chrome",
+        "",
         ConnectionNetworkFilter::Tcp,
         ConnectionSort::Upload,
         true,
@@ -890,6 +893,7 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
     let filtered_indices = filter_sort_connections(
         &reordered,
         "conn-id-1500",
+        "",
         ConnectionNetworkFilter::All,
         ConnectionSort::Target,
         true,

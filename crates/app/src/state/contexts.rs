@@ -76,7 +76,9 @@ pub(crate) struct ProxiesState {
 
 pub(crate) struct ConnectionsState {
     pub(crate) conn_search_input: Entity<InputState>,
+    pub(crate) conn_process_input: Entity<InputState>,
     pub(crate) conn_query: String,
+    pub(crate) conn_process_query: String,
     pub(crate) conn_network_filter: ConnectionNetworkFilter,
     pub(crate) conn_sort: ConnectionSort,
     pub(crate) conn_sort_asc: bool,
@@ -139,6 +141,8 @@ pub(crate) struct LogsState {
     pub(crate) log_entries_cache: Arc<Vec<LogLine>>,
     pub(crate) log_filtered_cache: Arc<Vec<usize>>,
     pub(crate) ui_logs: VecDeque<LogEntry>,
+    pub(crate) diagnostic_export: crate::pages::logs::diagnostics::DiagnosticExportUiState,
+    pub(crate) diagnostic_picker: Arc<dyn crate::pages::logs::diagnostics::DiagnosticSavePicker>,
 }
 
 pub(crate) struct SettingsState {
@@ -275,12 +279,16 @@ impl ConnectionsState {
         let conn_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("按域名、IP、进程、规则或出站链过滤")
         });
+        let conn_process_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("按进程名过滤（如 chrome.exe）"));
         let initial_conn_rows = initial.connections.connections.clone();
         let initial_traffic_stats = traffic_stats(&initial_traffic.samples);
         let initial_traffic_samples = traffic_window_samples(&initial_traffic.samples);
         Self {
             conn_search_input,
+            conn_process_input,
             conn_query: String::new(),
+            conn_process_query: String::new(),
             conn_network_filter: ConnectionNetworkFilter::All,
             conn_sort: ConnectionSort::Download,
             conn_sort_asc: false,
@@ -382,6 +390,8 @@ impl LogsState {
             log_entries_cache: initial_log_entries,
             log_filtered_cache: Arc::new(initial_log_filtered),
             ui_logs: VecDeque::with_capacity(MAX_UI_LOGS),
+            diagnostic_export: Default::default(),
+            diagnostic_picker: crate::pages::logs::diagnostics::default_diagnostic_picker(),
         }
     }
 }

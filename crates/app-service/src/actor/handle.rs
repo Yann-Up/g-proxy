@@ -3,6 +3,8 @@ use super::*;
 pub enum ActorQuery {
     RefreshAutoLaunch(oneshot::Sender<Result<AutoLaunchSnapshot, AppError>>),
     InspectCoreResources(oneshot::Sender<Result<CoreResourceStatus, AppError>>),
+    #[cfg(test)]
+    TestSeedDiagnosticLogs(Vec<crate::snapshot::LogLine>, oneshot::Sender<()>),
     StartGeoUpdate {
         policy: subscription::profile::SubscriptionUpdatePolicy,
         events_tx: async_channel::Sender<GeoUpdateEvent>,
@@ -98,6 +100,17 @@ impl AppActorHandle {
         reply_rx
             .await
             .map_err(|_| AppError::new(AppErrorKind::ActorClosed, "actor dropped query response"))?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_seed_diagnostic_logs(&self, lines: Vec<crate::snapshot::LogLine>) {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .query_tx
+            .send(ActorQuery::TestSeedDiagnosticLogs(lines, tx))
+            .await
+            .expect("actor query channel open for test log seed");
+        let _ = rx.await;
     }
 
     #[cfg(test)]
@@ -410,6 +423,25 @@ impl AppActorHandle {
             },
             |out| match out {
                 CommandOutcome::GroupDelayTested(result) => Some(result),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    /// Exports a bounded redacted JSON diagnostic bundle through the serialized actor to a
+    /// user-selected `.json` path using atomic create-if-absent semantics. Never overwrites an
+    /// existing file and never emits network/core mutations. The returned path is for local UI display.
+    pub async fn export_diagnostics(
+        &self,
+        destination: impl Into<PathBuf>,
+    ) -> Result<crate::DiagnosticExportResult, AppError> {
+        self.execute_typed(
+            AppCommand::ExportDiagnostics {
+                destination: destination.into(),
+            },
+            |out| match out {
+                CommandOutcome::DiagnosticsExported(result) => Some(result),
                 _ => None,
             },
         )

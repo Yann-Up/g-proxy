@@ -563,6 +563,7 @@ impl ActorState {
                 | AppCommand::ClearLogs
                 | AppCommand::ReadMerge { .. }
                 | AppCommand::ValidateMerge { .. }
+                | AppCommand::ExportDiagnostics { .. }
                 | AppCommand::Shutdown
                 | AppCommand::ForceShutdown
         );

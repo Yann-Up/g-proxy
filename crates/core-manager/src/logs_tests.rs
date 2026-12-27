@@ -322,3 +322,252 @@ fn failed_rotation_preserves_size_retries_next_write_and_bounds_disk() {
     );
     assert_eq!(fs::metadata(&base).unwrap().len(), next_line.len() as u64);
 }
+
+#[test]
+fn diagnostic_redaction_masks_home_uuid_jwt_hex_urls_and_punctuation() {
+    let home = Path::new(r"C:\Users\Victim.User");
+    let jwt =
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let hex_tok = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    let raw = format!(
+        r#"proc=C:\Users\Victim.User\AppData\Local\chrome.exe alt=c:/users/victim.user/bin.exe sibling=C:\Users\Victim.User2\keep.exe uuid=550e8400-e29b-41d4-a716-446655440000 bare 6ba7b810-9dad-11d1-80b4-00c04fd430c8 jwt={jwt} hex={hex_tok} url=https://user:UrlPass@sub.example.com/priv/path?token=QueryTok),"#
+    ) + " password=PwdPunct! end Authorization: Bearer BearTok123";
+    let out = redact_diagnostic_log_line(&raw, &["ExplicitSecret123"], Some(home), 4096);
+    for bad in [
+        r"Victim.User\AppData",
+        "Victim.User/bin",
+        "c:/users/victim.user",
+        "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        jwt,
+        hex_tok,
+        "UrlPass",
+        "QueryTok",
+        "PwdPunct",
+        "BearTok123",
+    ] {
+        assert!(!out.contains(bad), "leaked {bad} in {out}");
+    }
+    assert!(
+        out.contains("<home>\\AppData\\Local\\chrome.exe") || out.contains("<home>/AppData"),
+        "{out}"
+    );
+    assert!(
+        out.contains(r"sibling=C:\Users\Victim.User2\keep.exe"),
+        "{out}"
+    );
+
+    let unclean_home = redact_user_home_prefix(r"C:\Users\Victim.User2\a.txt", home);
+    assert_eq!(unclean_home, r"C:\Users\Victim.User2\a.txt");
+}
+
+#[test]
+fn diagnostic_redaction_covers_hyphen_prefixed_urls_and_custom_schemes() {
+    for input in [
+        "trailing-https://u:p@example.com/a/b?q=qsSecret done",
+        "ctx:(wss://user:wsPass@example.com:8443/ws/path?auth=wssQuery).",
+        "custom-vpn://user:customPass@node.example.com:443/cfg?key=customKey;",
+    ] {
+        let out = redact_diagnostic_log_line(input, &[], None, 1024);
+        for bad in [
+            "qsSecret",
+            "wsPass",
+            "wssQuery",
+            "customPass",
+            "customKey",
+            "/a/b",
+            "/ws/path",
+        ] {
+            assert!(!out.contains(bad), "leaked {bad} from {input} in {out}");
+        }
+    }
+}
+
+#[test]
+fn diagnostic_redaction_enforces_char_bound_and_flattens_log_newlines() {
+    let raw = "prefix\nline2 password=SecretPw123 ".to_string() + &"中文测试".repeat(200);
+    let out = redact_diagnostic_log_line(&raw, &[], None, 80);
+    assert!(!out.contains('\n'));
+    assert!(!out.contains("SecretPw123"));
+    assert!(out.chars().count() <= 81, "{}", out.chars().count());
+}
+
+#[test]
+fn ordinary_redact_line_masks_process_path_rule_payloads_and_home_prefix() {
+    let home = current_user_home_dir().unwrap_or_else(|| PathBuf::from(r"C:\Users\EnvHomeUser"));
+    let fake_user_path = r"C:\Users\FakeProcVictim\SecretDir\Browser.exe";
+    let other_path = r"D:\OtherRoot\HiddenTools\worker.exe";
+    let rule_path = r"E:\RulePayloadDir\payload-name.exe";
+    let raw = format!(
+        "json={{\"processPath\":\"{fake_user_path}\"}}\nkv processPath={other_path}\nsnake process_path: {rule_path}\n\
+         rule=PROCESS-PATH,{rule_path},Proxy\nlower=process-path,{other_path},DIRECT\nhome={}",
+        home.join("AppData/Local/PrivateDir/under-home.exe")
+            .display()
+    );
+    let out = redact_line(&raw, &[]);
+    for bad in [
+        "FakeProcVictim",
+        "SecretDir",
+        "Browser.exe",
+        "HiddenTools",
+        "worker.exe",
+        "RulePayloadDir",
+        "payload-name.exe",
+        &format!(
+            "{}\\AppData",
+            home.to_string_lossy().trim_end_matches(['\\', '/'])
+        ),
+    ] {
+        assert!(
+            !out.contains(bad),
+            "ordinary redact_line leaked {bad}: {out}"
+        );
+    }
+    if let Some(user) = home.file_name().and_then(|s| s.to_str())
+        && user.len() >= 3
+    {
+        assert!(!out.contains(user), "home username {user} leaked in {out}");
+    }
+    assert!(out.contains("PROCESS-PATH,<redacted>"), "{out}");
+    assert!(!out.contains(",Proxy") && !out.contains("DIRECT"), "{out}");
+    assert!(out.contains("<home>"), "{out}");
+
+    let json_escaped = r#"{"processPath":"C:\\Users\\EscVictim\\Dir With No Spaces\\app.exe"}"#;
+    let clean_json = redact_line(json_escaped, &[]);
+    assert!(
+        !clean_json.contains("EscVictim") && !clean_json.contains("app.exe"),
+        "{clean_json}"
+    );
+    assert!(clean_json.contains("<redacted>"));
+
+    let diag = redact_diagnostic_log_line(&raw, &[], home.parent(), 4096);
+    assert!(
+        !diag.contains("FakeProcVictim") && !diag.contains("RulePayloadDir"),
+        "{diag}"
+    );
+}
+
+#[test]
+fn space_containing_process_paths_never_leave_fragments_in_logs_or_diagnostics() {
+    let cases = [
+        r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe,Proxy",
+        r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe",
+        r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\A,B.exe",
+        r#"msg="rule PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe,Proxy""#,
+        r#"msg="rule PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe""#,
+        r"processPath=C:\Program Files\PrivateApp\payload.exe",
+        r"process_path=C:\Program Files\PrivateApp\payload.exe",
+        r#"msg="processPath=C:\Program Files\PrivateApp\payload.exe""#,
+        r#"msg='process_path=C:\Program Files\PrivateApp\payload.exe'"#,
+        r"processPath=C:\Program Files\PrivateApp\payload.exe ambiguousTailWords",
+        r"PROCESS-PATH,C:\Program Files\PrivateApp,Secret",
+        r"PROCESS-PATH,C:\Program Files\PrivateApp,Release",
+        r"PROCESS-PATH,C:\Program Files\PrivateApp\part,Secret",
+        r"PROCESS-PATH,C:\Program Files\PrivateApp\part,Release",
+        r#"msg="PROCESS-PATH,C:\Program Files\PrivateApp,Secret""#,
+        r#"msg="PROCESS-PATH,C:\Program Files\PrivateApp,Release""#,
+        r"PROCESS-PATH-WILDCARD,C:\Program Files\PrivateApp\*,Secret,Proxy",
+    ];
+    for input in cases {
+        let line = redact_line(input, &[]);
+        let diag_line = redact_diagnostic_log_line(input, &[], None, 4096);
+        let diag_text = redact_diagnostic_text(input, &[], None, 4096);
+        for out in [&line, &diag_line, &diag_text] {
+            for bad in [
+                "PrivateApp",
+                "payload.exe",
+                "Program Files",
+                "Files\\",
+                "ambiguousTailWords",
+                ",Secret",
+                ",Release",
+                ",Proxy",
+                "Secret,",
+            ] {
+                assert!(!out.contains(bad), "leaked {bad} from {input} in {out}");
+            }
+            assert!(out.contains("<redacted>"), "{out}");
+            if input.starts_with("PROCESS-PATH") {
+                assert!(
+                    out.starts_with("PROCESS-PATH") && out.ends_with("<redacted>"),
+                    "payload after rule-type prefix not fully redacted in {out}"
+                );
+            }
+            if input.starts_with(r#"msg=""#) {
+                assert!(out.ends_with('"'), "outer msg quote not preserved: {out}");
+            }
+            if input.starts_with(r#"msg='"#) {
+                assert!(
+                    out.ends_with('\''),
+                    "outer msg single quote not preserved: {out}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        redact_line(r"PROCESS-PATH,C:\Program Files\PrivateApp,Secret", &[]),
+        "PROCESS-PATH,<redacted>"
+    );
+    assert_eq!(
+        redact_line(
+            r#"msg="PROCESS-PATH,C:\Program Files\PrivateApp,Release""#,
+            &[]
+        ),
+        r#"msg="PROCESS-PATH,<redacted>""#
+    );
+    assert_eq!(
+        redact_line(
+            r"PROCESS-PATH,C:\Program Files\PrivateApp,Proxy,DIRECT",
+            &[]
+        ),
+        "PROCESS-PATH,<redacted>"
+    );
+    assert_eq!(
+        redact_line(r"PROCESS-NAME,C:\Program Files\KeepApp\name.exe,Proxy", &[]),
+        r"PROCESS-NAME,C:\Program Files\KeepApp\name.exe,Proxy"
+    );
+
+    let multi_line = "processPath=C:\\Program Files\\PrivateApp\\first.exe\nPROCESS-PATH,C:\\Program Files\\PrivateApp\\second.exe,Proxy\nnext-key=keep-sentinel";
+    let clean_line = redact_line(multi_line, &[]);
+    let clean_diag = redact_diagnostic_text(multi_line, &[], None, 4096);
+    for out in [&clean_line, &clean_diag] {
+        for bad in [
+            "PrivateApp",
+            "first.exe",
+            "second.exe",
+            "Program Files",
+            ",Proxy",
+        ] {
+            assert!(!out.contains(bad), "leaked {bad} in {out}");
+        }
+        assert!(
+            out.contains("next-key=keep-sentinel"),
+            "line boundary crossed: {out}"
+        );
+    }
+}
+
+#[test]
+fn diagnostic_text_redacts_unquoted_space_yaml_scalars_without_eating_next_key() {
+    let yaml = "rules:\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp\\payload.exe,Proxy\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp\\no-policy.exe\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp,Secret\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp,Release\nnote: processPath=C:\\Program Files\\PrivateApp\\yaml-value.exe\nnext-key: keep-me";
+    for out in [
+        redact_diagnostic_text(yaml, &[], None, 16_384),
+        redact_diagnostic_log_line(yaml, &[], None, 16_384),
+    ] {
+        for bad in [
+            "PrivateApp",
+            "payload.exe",
+            "no-policy",
+            "yaml-value",
+            "Program Files",
+            ",Proxy",
+            ",Secret",
+            ",Release",
+        ] {
+            assert!(!out.contains(bad), "leaked {bad} in {out}");
+        }
+    }
+    let pretty = redact_diagnostic_text(yaml, &[], None, 16_384);
+    assert!(pretty.contains("next-key: keep-me"), "{pretty}");
+    assert!(pretty.contains("PROCESS-PATH,<redacted>"), "{pretty}");
+}

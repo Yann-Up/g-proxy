@@ -1,3 +1,4 @@
+mod diagnostics;
 mod geo_update;
 pub(crate) mod harness;
 mod host_switch;

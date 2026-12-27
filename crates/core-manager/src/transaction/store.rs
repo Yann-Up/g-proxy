@@ -488,7 +488,9 @@ fn is_own_temp_name(name: &OsStr) -> bool {
 }
 
 /// Atomic create-if-absent in the target directory: write temp + sync_all + hard_link, then unlink temp.
-/// Existing targets are never replaced or deleted first (design §5.4, §11.10).
+/// Existing targets are never replaced or deleted first (design §5.4, §11.10). If the filesystem cannot
+/// provide atomic no-clobber linking (`Unsupported`/`CrossesDevices`), fails closed with `Unsupported`
+/// and removes the temp file without ever writing the target directly.
 pub fn write_new_immutable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
@@ -503,7 +505,7 @@ pub fn write_new_immutable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        match fs::hard_link(&tmp, path) {
+        match hard_link_immutable(&tmp, path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
             Err(e)
@@ -512,21 +514,45 @@ pub fn write_new_immutable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
                     std::io::ErrorKind::Unsupported | std::io::ErrorKind::CrossesDevices
                 ) =>
             {
-                let fallback = (|| -> std::io::Result<()> {
-                    let mut target = OpenOptions::new().write(true).create_new(true).open(path)?;
-                    target.write_all(bytes)?;
-                    target.sync_all()
-                })();
-                if let Err(fallback_err) = &fallback
-                    && fallback_err.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    let _ = fs::remove_file(path);
-                }
-                fallback
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "filesystem does not support atomic no-clobber create",
+                ))
             }
             Err(e) => Err(e),
         }
     })();
     let _ = fs::remove_file(&tmp);
     result
+}
+
+fn hard_link_immutable(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = HARD_LINK_FAILURE_INJECT.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(kind, "injected hard-link failure"));
+    }
+    fs::hard_link(tmp, target)
+}
+
+#[cfg(test)]
+thread_local! {
+    static HARD_LINK_FAILURE_INJECT: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct HardLinkFailureGuard;
+
+#[cfg(test)]
+impl HardLinkFailureGuard {
+    pub(crate) fn install(kind: std::io::ErrorKind) -> Self {
+        HARD_LINK_FAILURE_INJECT.with(|c| c.set(Some(kind)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for HardLinkFailureGuard {
+    fn drop(&mut self) {
+        HARD_LINK_FAILURE_INJECT.with(|c| c.set(None));
+    }
 }
