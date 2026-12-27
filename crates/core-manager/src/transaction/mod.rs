@@ -165,12 +165,8 @@ where
     let mut snapshot = committed.core_settings_snapshot.clone();
     snapshot.mixed_port = committed.actual_mixed_port;
     snapshot.controller_port = committed.actual_controller_port;
-    let desired_ports_differ = settings.mixed_port != snapshot.mixed_port
-        || settings.controller_port != snapshot.controller_port
-        || settings.allow_lan != snapshot.allow_lan
-        || settings.mode != snapshot.mode
-        || settings.log_level != snapshot.log_level;
-    if desired_ports_differ {
+    let core_settings_differ = settings.core_settings_snapshot() != snapshot;
+    if core_settings_differ {
         settings.apply_core_settings_snapshot(&snapshot);
         settings_store.save(&settings)?;
     }
@@ -179,7 +175,7 @@ where
         committed.profile_id.as_deref(),
         committed.source_revision.as_deref(),
     )?;
-    Ok(desired_ports_differ || profile_changed)
+    Ok(core_settings_differ || profile_changed)
 }
 
 #[cfg(test)]

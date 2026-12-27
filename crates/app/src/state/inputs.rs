@@ -118,6 +118,19 @@ impl AppView {
                 },
             ));
         }
+        for input in [
+            self.settings.fake_ip_filter_input.clone(),
+            self.settings.upstream_dns_input.clone(),
+        ] {
+            subscriptions.push(cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings.settings_dirty = true;
+                    this.settings.settings_edit_seq =
+                        this.settings.settings_edit_seq.wrapping_add(1);
+                    cx.notify();
+                }
+            }));
+        }
         self._subscriptions = subscriptions;
     }
 }

@@ -270,6 +270,10 @@ impl Transport for ServiceTransport {
         ServiceTransport::close_all_connections(self)
     }
 
+    fn flush_fake_ip_cache(&self) -> impl Future<Output = Result<(), ApiError>> + Send {
+        ServiceTransport::flush_fake_ip_cache(self)
+    }
+
     fn proxy_providers(
         &self,
     ) -> impl Future<Output = Result<ProxyProvidersResponse, ApiError>> + Send {
@@ -592,6 +596,13 @@ impl ServiceTransport {
     pub async fn update_rule_provider(&self, name: &str) -> Result<(), ApiError> {
         let path = rest::rule_provider_path(name).map_err(|e| self.tag(e, None))?;
         self.core_status_call(CoreMethod::Put, path, None).await
+    }
+
+    /// Flushes mihomo's Fake-IP cache through the service `core_request` route allowlist.
+    /// Requires exact `POST /cache/fakeip/flush` with no query or body and a running `core_generation`.
+    pub async fn flush_fake_ip_cache(&self) -> Result<(), ApiError> {
+        self.core_status_call(CoreMethod::Post, rest::fakeip_flush_path(), None)
+            .await
     }
 
     pub async fn select_proxy(&self, group: &str, node: &str) -> Result<(), ApiError> {

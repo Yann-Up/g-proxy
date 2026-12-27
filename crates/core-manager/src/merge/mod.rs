@@ -39,9 +39,22 @@ pub const DNS_DEFAULT_YAML: &str = r#"dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter:
-    - '*.lan'
-    - '*.local'
+    - '+.lan'
+    - '+.local'
+    - localhost
+    - time.windows.com
+    - pool.ntp.org
+    - '+.pool.ntp.org'
+    - dns.msftncsi.com
+    - www.msftncsi.com
+    - www.msftconnecttest.com
     - localhost.ptlogin2.qq.com
+    - stun.l.google.com
+    - stun.cloudflare.com
+    - stun.qq.com
+    - '+.stun.playstation.net'
+    - '+.srv.nintendo.net'
+    - '+.discord.media'
   nameserver:
     - 223.5.5.5
     - 119.29.29.29
@@ -306,6 +319,7 @@ fn apply_app_owned_fields(
     tun.insert(Value::String("enable".into()), Value::Bool(false));
     map.insert(Value::String("tun".into()), Value::Mapping(tun));
 
+    crate::tun_dns::apply_tun_dns_overrides(&mut map, settings)?;
     Ok(Value::Mapping(map))
 }
 
@@ -482,6 +496,7 @@ pub fn generate_forward_semantic_candidate(
 
     root.insert(tun_key, Value::Mapping(tun_map));
     root.insert(dns_key, Value::Mapping(dns_map));
+    crate::tun_dns::apply_tun_dns_overrides(&mut root, &input.settings)?;
     let value = Value::Mapping(root);
     validate_static_config(&value)?;
     let yaml = serde_norway::to_string(&value).map_err(|err| ParseError::InvalidYaml {

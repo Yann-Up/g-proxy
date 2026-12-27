@@ -79,6 +79,7 @@ use uuid::Uuid;
 
 mod connections;
 mod core_ops;
+mod fakeip;
 mod handle;
 mod host;
 mod lifecycle;

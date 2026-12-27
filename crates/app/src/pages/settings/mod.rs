@@ -1,6 +1,7 @@
 pub(crate) mod actions;
 pub(crate) mod core_resources;
 pub(crate) mod lan;
+pub(crate) mod tun_dns;
 
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
@@ -366,6 +367,11 @@ impl AppView {
                         false,
                     )),
             )
+            .child(section_heading(
+                "TUN 与 DNS",
+                "配置经候选事务校验提交；TUN 开关与系统代理互斥规则保持不变",
+            ))
+            .child(self.render_tun_dns_card(cx))
             .child(section_heading("内核控制", ""))
             .child(
                 card()

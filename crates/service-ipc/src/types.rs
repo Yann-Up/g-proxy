@@ -77,7 +77,7 @@ pub fn validate_semantic_yaml(yaml: &str) -> Result<(), ServiceError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CoreSettingsSnapshot {
     pub mixed_port: u16,
@@ -85,6 +85,19 @@ pub struct CoreSettingsSnapshot {
     pub allow_lan: bool,
     pub mode: String,
     pub log_level: String,
+    #[serde(default, skip_serializing_if = "crate::tun_dns::is_false")]
+    pub tun_strict_route: bool,
+    #[serde(default, skip_serializing_if = "crate::tun_dns::is_false")]
+    pub dns_ipv6: bool,
+    #[serde(
+        default = "crate::tun_dns::default_dns_enhanced_mode",
+        skip_serializing_if = "crate::tun_dns::is_default_enhanced_mode"
+    )]
+    pub dns_enhanced_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_fake_ip_filter: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_dns: Vec<String>,
 }
 
 impl Default for CoreSettingsSnapshot {
@@ -95,7 +108,32 @@ impl Default for CoreSettingsSnapshot {
             allow_lan: false,
             mode: "rule".to_string(),
             log_level: "info".to_string(),
+            tun_strict_route: false,
+            dns_ipv6: false,
+            dns_enhanced_mode: crate::tun_dns::default_dns_enhanced_mode(),
+            custom_fake_ip_filter: Vec::new(),
+            upstream_dns: Vec::new(),
         }
+    }
+}
+
+impl fmt::Debug for CoreSettingsSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreSettingsSnapshot")
+            .field("mixed_port", &self.mixed_port)
+            .field("controller_port", &self.controller_port)
+            .field("allow_lan", &self.allow_lan)
+            .field("mode", &self.mode)
+            .field("log_level", &self.log_level)
+            .field("tun_strict_route", &self.tun_strict_route)
+            .field("dns_ipv6", &self.dns_ipv6)
+            .field("dns_enhanced_mode", &self.dns_enhanced_mode)
+            .field(
+                "custom_fake_ip_filter_count",
+                &self.custom_fake_ip_filter.len(),
+            )
+            .field("upstream_dns_count", &self.upstream_dns.len())
+            .finish()
     }
 }
 
@@ -128,6 +166,12 @@ impl CoreSettingsSnapshot {
                 "log_level must be silent, error, warning, info or debug",
             ));
         }
+        crate::tun_dns::validate_tun_dns_fields(
+            &self.dns_enhanced_mode,
+            &self.custom_fake_ip_filter,
+            &self.upstream_dns,
+        )
+        .map_err(|msg| ServiceError::new(ServiceErrorCode::InvalidRequest, msg))?;
         Ok(())
     }
 }

@@ -206,7 +206,7 @@ pub fn compile_service_candidate(
         map.insert(section_key, Value::Mapping(rewritten));
     }
 
-    apply_tun_dns_defaults(&mut map, dns_existing, force_tun)?;
+    apply_tun_dns_defaults(&mut map, dns_existing, force_tun, snapshot)?;
 
     let value = Value::Mapping(map);
     validate_static_config(&value).map_err(map_config_err)?;

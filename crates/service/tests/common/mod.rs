@@ -91,6 +91,7 @@ pub fn core_snapshot(mixed_port: u16, controller_port: u16) -> CoreSettingsSnaps
         allow_lan: false,
         mode: "rule".to_string(),
         log_level: "info".to_string(),
+        ..Default::default()
     }
 }
 

@@ -49,7 +49,18 @@ impl AppView {
                             this.settings.settings_error = None;
                             this.sync_settings_inputs_from(&settings, cx);
                         }
-                        this.apply_status(resolution.status.to_owned(), resolution.level, cx);
+                        let status_text = if origin == SettingsPatchOrigin::Form
+                            && resolution.sync_inputs
+                        {
+                            if this.snapshot.core.is_running() {
+                                "设置已保存，候选事务已提交生效".to_owned()
+                            } else {
+                                "设置已保存，将在下次启动内核时生效（当前内核未运行）".to_owned()
+                            }
+                        } else {
+                            resolution.status.to_owned()
+                        };
+                        this.apply_status(status_text, resolution.level, cx);
                     }
                     Err(err) => {
                         let message = format!("保存设置失败：{}", err.message);
@@ -104,6 +115,18 @@ impl AppView {
             .value()
             .trim()
             .to_string();
+        let filter_raw = self
+            .settings
+            .fake_ip_filter_input
+            .read(cx)
+            .value()
+            .to_string();
+        let dns_raw = self
+            .settings
+            .upstream_dns_input
+            .read(cx)
+            .value()
+            .to_string();
 
         let mixed_port = match validate_port(&mixed_raw) {
             Ok(port) => port,
@@ -135,12 +158,37 @@ impl AppView {
             return;
         }
 
+        let custom_filter = match crate::pages::settings::tun_dns::parse_tun_dns_lines(
+            &filter_raw,
+            gpui_proxy_app_service::MAX_FAKE_IP_FILTER_APPEND,
+            crate::pages::settings::tun_dns::MAX_FILTER_ENTRY_BYTES,
+        ) {
+            Ok(list) => list,
+            Err(msg) => {
+                self.settings_form_error(format!("自定义 Fake-IP 过滤列表：{msg}"), cx);
+                return;
+            }
+        };
+        let upstream_dns = match crate::pages::settings::tun_dns::parse_tun_dns_lines(
+            &dns_raw,
+            gpui_proxy_app_service::MAX_UPSTREAM_DNS,
+            crate::pages::settings::tun_dns::MAX_DNS_ENTRY_BYTES,
+        ) {
+            Ok(list) => list,
+            Err(msg) => {
+                self.settings_form_error(format!("上游 DNS 列表：{msg}"), cx);
+                return;
+            }
+        };
+
         self.update_settings_patch(
             SettingsPatch {
                 mixed_port: Some(mixed_port),
                 controller_port: Some(controller_port),
                 test_url: Some(test_url),
                 system_proxy_bypass: Some(bypass),
+                custom_fake_ip_filter: Some(custom_filter),
+                upstream_dns: Some(upstream_dns),
                 ..Default::default()
             },
             SettingsPatchOrigin::Form,

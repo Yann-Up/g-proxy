@@ -97,7 +97,7 @@ pub(super) async fn ensure_pending_recovery_error_off(runtime_store: RuntimeStor
 }
 
 pub(super) enum LoopEvent {
-    Command(Option<ActorCommand>),
+    Command(Option<Box<ActorCommand>>),
     ChildExit(std::io::Result<std::process::ExitStatus>),
     BackoffElapsed,
     RestartCancelled,

@@ -72,6 +72,7 @@ pub enum CoreRoute {
     Connections,
     CloseAllConnections,
     CloseConnection { id: String },
+    FlushFakeIpCache,
     Rules,
     Traffic,
     Memory,
@@ -561,6 +562,18 @@ pub fn validate_core_request(
                 String::new(),
                 None,
             )
+        }
+        (["cache", "fakeip", "flush"], m) => {
+            if m != CoreMethod::Post {
+                return Err(method_denied("only POST is allowed on /cache/fakeip/flush"));
+            }
+            ensure_no_query(&params)?;
+            if cmd.body.is_some() {
+                return Err(invalid_body(
+                    "POST /cache/fakeip/flush does not accept a request body",
+                ));
+            }
+            (CoreRoute::FlushFakeIpCache, String::new(), None)
         }
         (["rules"], m) => {
             if m != CoreMethod::Get {

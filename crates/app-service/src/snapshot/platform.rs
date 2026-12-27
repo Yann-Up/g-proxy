@@ -180,6 +180,14 @@ impl Default for TunSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FakeIpFlushSnapshot {
+    pub in_flight: bool,
+    pub last_core_generation: Option<String>,
+    pub last_completed_at_unix: Option<i64>,
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSnapshot {
     pub revision: u64,
@@ -205,6 +213,7 @@ pub struct AppSnapshot {
     pub auto_update: AutoUpdateSnapshot,
     pub auto_launch: AutoLaunchSnapshot,
     pub deep_link: DeepLinkSnapshot,
+    pub fake_ip_flush: FakeIpFlushSnapshot,
 }
 
 impl Default for SettingsSnapshot {
@@ -230,6 +239,11 @@ impl Default for SettingsSnapshot {
             custom_core_path: None,
             tun_enabled: false,
             tun_stack: "mixed".to_string(),
+            tun_strict_route: false,
+            dns_ipv6: false,
+            dns_enhanced_mode: "fake-ip".to_string(),
+            custom_fake_ip_filter: Vec::new(),
+            upstream_dns: Vec::new(),
         }
     }
 }
@@ -273,6 +287,7 @@ impl Default for AppSnapshot {
             },
             auto_launch: AutoLaunchSnapshot::default(),
             deep_link: DeepLinkSnapshot::default(),
+            fake_ip_flush: FakeIpFlushSnapshot::default(),
         }
     }
 }

@@ -155,6 +155,7 @@ mod service_yaml_offload_tests {
                 allow_lan: false,
                 mode: "rule".to_string(),
                 log_level: "info".to_string(),
+                ..Default::default()
             },
             profile_id: Some(Uuid::new_v4().to_string()),
             source_revision: Some(Uuid::new_v4().to_string()),
@@ -736,6 +737,7 @@ rules:
             allow_lan: false,
             mode: "global".to_string(),
             log_level: "debug".to_string(),
+            ..Default::default()
         },
         profile_id: Some("p1".to_string()),
         source_revision: Some("r1".to_string()),
@@ -1200,6 +1202,7 @@ async fn crash_in_progress_target_waits_for_commit_and_committed_phase_is_idempo
             allow_lan: snapshot.allow_lan,
             mode: snapshot.mode,
             log_level: snapshot.log_level,
+            ..Default::default()
         },
     };
     {
@@ -1261,6 +1264,7 @@ async fn crash_in_progress_target_waits_for_commit_and_committed_phase_is_idempo
             allow_lan: snapshot2.allow_lan,
             mode: snapshot2.mode,
             log_level: snapshot2.log_level,
+            ..Default::default()
         },
     };
     let result2 = service2.seed_running(&cmd2);
@@ -1315,6 +1319,7 @@ async fn startup_with_installed_service_queries_status_even_when_tun_flag_false(
             allow_lan: false,
             mode: "rule".to_string(),
             log_level: "info".to_string(),
+            ..Default::default()
         },
     };
     service.seed_running(&cmd);
@@ -1555,6 +1560,7 @@ async fn tun_to_local_persisted_phases_reconcile_with_service_and_local_status()
             allow_lan: false,
             mode: "rule".to_string(),
             log_level: "info".to_string(),
+            ..Default::default()
         },
     };
     service.seed_running(&cmd);
@@ -2083,6 +2089,7 @@ async fn service_startup_does_not_build_local_replaying_supervisor_before_host_k
         allow_lan: false,
         mode: "global".to_string(),
         log_level: "info".to_string(),
+        ..Default::default()
     };
     let stale_input = CandidateInput {
         source_yaml: None,
@@ -2107,6 +2114,7 @@ async fn service_startup_does_not_build_local_replaying_supervisor_before_host_k
         allow_lan: false,
         mode: "rule".to_string(),
         log_level: "info".to_string(),
+        ..Default::default()
     };
     let mut service_cmd = service_start_cmd_fixture(&paths, Uuid::new_v4(), 7);
     service_cmd.core_settings_snapshot = service_snap;

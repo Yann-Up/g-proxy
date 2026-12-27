@@ -362,6 +362,10 @@ impl ActorState {
                 self.close_connection_inner(Some(id.as_str()), op_seq).await
             }
             AppCommand::CloseAllConnections => self.close_connection_inner(None, op_seq).await,
+            AppCommand::FlushFakeIpCache => self
+                .flush_fake_ip_cache_inner()
+                .await
+                .map(CommandOutcome::FakeIpCacheFlushed),
             AppCommand::SetConnectionsPageVisible { visible } => {
                 self.snapshot.visibility.connections_page_visible = *visible;
                 self.sync_connection_polling();

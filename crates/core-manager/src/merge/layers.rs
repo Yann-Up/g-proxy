@@ -199,6 +199,61 @@ pub fn validate_static_config(value: &Value) -> Result<(), ConfigError> {
         }
     }
 
+    if let Some(tun) = map.get(Value::String("tun".into()))
+        && !tun.is_null()
+    {
+        let tun_map = tun
+            .as_mapping()
+            .ok_or(ConfigError::InvalidFieldType { field: "tun" })?;
+        if let Some(v) = tun_map.get(Value::String("strict-route".into()))
+            && v.as_bool().is_none()
+        {
+            return Err(ConfigError::InvalidFieldType {
+                field: "tun.strict-route",
+            });
+        }
+    }
+    if let Some(dns) = map.get(Value::String("dns".into()))
+        && !dns.is_null()
+    {
+        let dns_map = dns
+            .as_mapping()
+            .ok_or(ConfigError::InvalidFieldType { field: "dns" })?;
+        if let Some(v) = dns_map.get(Value::String("ipv6".into()))
+            && v.as_bool().is_none()
+        {
+            return Err(ConfigError::InvalidFieldType { field: "dns.ipv6" });
+        }
+        if let Some(v) = dns_map.get(Value::String("enhanced-mode".into()))
+            && !matches!(v.as_str(), Some("fake-ip" | "redir-host"))
+        {
+            return Err(ConfigError::InvalidFieldType {
+                field: "dns.enhanced-mode",
+            });
+        }
+        if let Some(v) = dns_map.get(Value::String("fake-ip-filter".into()))
+            && !v.is_null()
+        {
+            let seq = v.as_sequence().ok_or(ConfigError::InvalidFieldType {
+                field: "dns.fake-ip-filter",
+            })?;
+            if seq.len() > service_ipc::tun_dns::MAX_COMPOSED_FAKE_IP_FILTER
+                || !seq.iter().all(|item| {
+                    item.as_str().is_some_and(|s| {
+                        !s.is_empty()
+                            && s.len() <= service_ipc::tun_dns::MAX_FAKE_IP_FILTER_ENTRY_BYTES
+                            && !s.chars().any(char::is_whitespace)
+                            && !s.chars().any(char::is_control)
+                    })
+                })
+            {
+                return Err(ConfigError::InvalidFieldType {
+                    field: "dns.fake-ip-filter",
+                });
+            }
+        }
+    }
+
     {
         let key = "rules";
         if let Some(v) = map.get(Value::String(key.to_string())) {

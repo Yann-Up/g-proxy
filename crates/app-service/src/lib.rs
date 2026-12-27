@@ -320,6 +320,10 @@ pub use command::{AppCommand, CommandKind, ProxyMode, SettingsPatch};
 pub use core_api::LogLevel;
 pub use core_manager::AppPaths;
 pub use core_manager::paths::GPUI_PROXY_HOME_ENV;
+pub use core_manager::tun_dns::{
+    MAX_FAKE_IP_FILTER_APPEND, MAX_UPSTREAM_DNS,
+    default_fake_ip_filter as default_fake_ip_filter_baseline,
+};
 pub use error::{AppError, AppErrorKind};
 pub use event::{
     AppEvent, AppNotification, CommandCompletion, CommandOutcome, ConnectionCloseResult,
@@ -338,15 +342,15 @@ pub use snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
     ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
     DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PROVIDERS, DEFAULT_MAX_RULES,
-    DeepLinkImportPrompt, DeepLinkRegistrationStatus, DeepLinkSnapshot, LogLine, LogSnapshot,
-    MAX_LOG_ENTRIES, MemorySnapshot, ProfileSummary, ProfilesSnapshot, ProviderActionItemResult,
-    ProviderActionReport, ProviderActionStatus, ProviderKind, ProviderOperation,
-    ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot, ProxyGroupSnapshot,
-    ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry, RuleProviderEntry,
-    RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot,
-    SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary, StreamsSnapshot,
-    SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot,
-    TunSnapshot, VisibilitySnapshot,
+    DeepLinkImportPrompt, DeepLinkRegistrationStatus, DeepLinkSnapshot, FakeIpFlushResult,
+    FakeIpFlushSnapshot, LogLine, LogSnapshot, MAX_LOG_ENTRIES, MemorySnapshot, ProfileSummary,
+    ProfilesSnapshot, ProviderActionItemResult, ProviderActionReport, ProviderActionStatus,
+    ProviderKind, ProviderOperation, ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot,
+    ProxyGroupSnapshot, ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry,
+    RuleProviderEntry, RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement,
+    ServiceSnapshot, SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary,
+    StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY,
+    TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
 };
 pub use subscription::metadata::UserInfo;
 pub use subscription::profile::{

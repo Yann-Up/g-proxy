@@ -8,3 +8,4 @@ mod proxies;
 mod shutdown;
 mod streams_and_polling;
 mod subscriptions;
+mod tun_dns;

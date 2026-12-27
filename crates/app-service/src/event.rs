@@ -10,8 +10,9 @@ use crate::error::{AppError, AppErrorKind};
 use crate::merge::{MergeApplyResult, MergeDocument, MergeOpenResult, MergeValidationReport};
 use crate::snapshot::{
     AutoLaunchSnapshot, ConnectionsSnapshot, CoreStatusSnapshot, DeepLinkImportPrompt,
-    DeepLinkRegistrationStatus, ProfileSummary, ProviderActionReport, ProvidersSnapshot,
-    RulesSnapshot, ServiceSnapshot, StreamKind, StreamStateSummary, VisibilitySnapshot,
+    DeepLinkRegistrationStatus, FakeIpFlushResult, ProfileSummary, ProviderActionReport,
+    ProvidersSnapshot, RulesSnapshot, ServiceSnapshot, StreamKind, StreamStateSummary,
+    VisibilitySnapshot,
 };
 use subscription::UserInfo;
 
@@ -158,6 +159,7 @@ pub enum CommandOutcome {
         mode: ProxyMode,
     },
     SettingsUpdated,
+    FakeIpCacheFlushed(FakeIpFlushResult),
     SystemProxyChanged {
         enabled: bool,
     },

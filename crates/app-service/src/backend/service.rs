@@ -69,6 +69,10 @@ impl ServiceClient for ServiceTransportClient {
         Box::pin(async move { self.transport.close_all_connections().await })
     }
 
+    fn flush_fake_ip_cache(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move { self.transport.flush_fake_ip_cache().await })
+    }
+
     fn select_proxy<'a>(&'a self, group: &'a str, node: &'a str) -> ServiceUnitFut<'a> {
         Box::pin(async move { self.transport.select_proxy(group, node).await })
     }
@@ -540,6 +544,15 @@ impl CoreBackend for ServiceCoreBackend {
                 .close_all_connections()
                 .await
                 .map_err(|e| AppError::from_service_api(AppErrorKind::ConnectionCloseFailed, &e))
+        })
+    }
+
+    fn flush_fake_ip_cache<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            self.client
+                .flush_fake_ip_cache()
+                .await
+                .map_err(map_service_fake_ip_flush_error)
         })
     }
 

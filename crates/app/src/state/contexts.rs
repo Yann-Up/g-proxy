@@ -154,6 +154,10 @@ pub(crate) struct SettingsState {
     pub(crate) controller_port_input: Entity<InputState>,
     pub(crate) test_url_input: Entity<InputState>,
     pub(crate) bypass_input: Entity<InputState>,
+    pub(crate) fake_ip_filter_input: Entity<TextareaState>,
+    pub(crate) upstream_dns_input: Entity<TextareaState>,
+    pub(crate) fake_ip_flush_pending: bool,
+    pub(crate) fake_ip_flush_message: Option<String>,
     pub(crate) lan: crate::pages::settings::lan::LanAddressState,
     pub(crate) lan_discovery: Arc<dyn gpui_proxy_platform::lan_ipv4::LanIpv4Discovery>,
 }
@@ -395,6 +399,18 @@ impl SettingsState {
         let bypass_input = cx.new(|cx| {
             InputState::new(window, cx).default_value(initial.settings.system_proxy_bypass.clone())
         });
+        let fake_ip_filter_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(initial.settings.custom_fake_ip_filter.join("\n"))
+                .placeholder("每行一项，例如 nas.lan 或 +.stun.example.net")
+        });
+        let upstream_dns_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(initial.settings.upstream_dns.join("\n"))
+                .placeholder(
+                    "每行一项，例如 223.5.5.5 或 https://doh.pub/dns-query（留空用默认上游）",
+                )
+        });
         let custom_core_input = cx.new(|cx| {
             let current = initial
                 .settings
@@ -427,6 +443,10 @@ impl SettingsState {
             controller_port_input,
             test_url_input,
             bypass_input,
+            fake_ip_filter_input,
+            upstream_dns_input,
+            fake_ip_flush_pending: false,
+            fake_ip_flush_message: None,
             lan: crate::pages::settings::lan::LanAddressState::default(),
             lan_discovery: gpui_proxy_platform::lan_ipv4::default_lan_ipv4_discovery(),
         }

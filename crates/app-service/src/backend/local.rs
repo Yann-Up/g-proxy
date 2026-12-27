@@ -270,6 +270,16 @@ impl CoreBackend for SupervisorCoreBackend {
         })
     }
 
+    fn flush_fake_ip_cache<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport
+                .flush_fake_ip_cache()
+                .await
+                .map_err(|e| map_local_fake_ip_flush_error(e, &self.controller_secret))
+        })
+    }
+
     fn realtime_transport(&self) -> Result<LocalTransport, AppError> {
         let status = self.supervisor.status();
         let CoreState::Running { core_generation } = &status.state else {

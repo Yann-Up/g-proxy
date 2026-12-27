@@ -240,49 +240,124 @@ impl ActorState {
         }
 
         let mut settings = self.load_settings_from_disk().await?;
-
-        if patch.has_core_fields() {
-            let mut core_snap = settings.core_settings_snapshot();
-            if let Some(p) = patch.mixed_port {
-                core_snap.mixed_port = p;
-            }
-            if let Some(p) = patch.controller_port {
-                core_snap.controller_port = p;
-            }
-            if let Some(lan) = patch.allow_lan {
-                core_snap.allow_lan = lan;
-            }
-            if let Some(level) = &patch.log_level {
-                core_snap.log_level = level.clone();
-            }
-            core_snap
-                .validate()
-                .map_err(|msg| AppError::new(AppErrorKind::SettingsInvalid, msg))?;
-
+        if !patch.has_core_fields() {
             apply_non_core_patch(&mut settings, patch);
             self.save_settings_to_disk(settings.clone()).await?;
-
-            let running = self
-                .host
-                .core
-                .as_ref()
-                .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }));
-            if running {
-                let input = self
-                    .candidate_input(CandidateTarget::ActiveProfileOrBootstrap, core_snap, op_seq)
-                    .await?;
-                self.apply_candidate(input).await?;
-            } else {
-                settings.apply_core_settings_snapshot(&core_snap);
-                self.save_settings_to_disk(settings.clone()).await?;
+            self.storage.settings = settings;
+            self.refresh_core_snapshot();
+            self.refresh_settings_snapshot();
+            if patch.system_proxy_bypass.is_some() {
+                self.sync_sysproxy_after_core_change().await;
             }
-            self.reload_settings_best_effort().await;
+            self.publish();
+            return Ok(self.snapshot.settings.clone());
+        }
+
+        let mut core_snap = settings.core_settings_snapshot();
+        if let Some(p) = patch.mixed_port {
+            core_snap.mixed_port = p;
+        }
+        if let Some(p) = patch.controller_port {
+            core_snap.controller_port = p;
+        }
+        if let Some(lan) = patch.allow_lan {
+            core_snap.allow_lan = lan;
+        }
+        if let Some(level) = &patch.log_level {
+            core_snap.log_level = level.clone();
+        }
+        if let Some(v) = patch.tun_strict_route {
+            core_snap.tun_strict_route = v;
+        }
+        if let Some(v) = patch.dns_ipv6 {
+            core_snap.dns_ipv6 = v;
+        }
+        if let Some(mode) = &patch.dns_enhanced_mode {
+            core_snap.dns_enhanced_mode = mode.clone();
+        }
+        if let Some(filter) = &patch.custom_fake_ip_filter {
+            core_snap.custom_fake_ip_filter = filter.clone();
+        }
+        if let Some(dns) = &patch.upstream_dns {
+            core_snap.upstream_dns = dns.clone();
+        }
+        core_snap
+            .validate()
+            .map_err(|msg| AppError::new(AppErrorKind::SettingsInvalid, msg))?;
+
+        let running = self
+            .host
+            .core
+            .as_ref()
+            .is_some_and(|c| matches!(c.status().state, CoreState::Running { .. }));
+        if running {
+            let input = self
+                .candidate_input(
+                    CandidateTarget::ActiveProfileOrBootstrap,
+                    core_snap.clone(),
+                    op_seq,
+                )
+                .await?;
+            let reconcile_input = input.clone();
+            match self.apply_candidate_tracked(input).await {
+                Ok(_) => {
+                    if patch.has_non_core_fields() {
+                        let mut latest = self.load_settings_from_disk().await?;
+                        apply_non_core_patch(&mut latest, patch);
+                        self.save_settings_to_disk(latest.clone()).await?;
+                        self.storage.settings = latest;
+                    } else {
+                        self.reload_settings_best_effort().await;
+                    }
+                }
+                Err(failure) => {
+                    if failure.commit == crate::backend::CandidateCommitState::Committed {
+                        let status_now = self
+                            .host
+                            .core
+                            .as_ref()
+                            .map(|c| c.status())
+                            .unwrap_or_default();
+                        if let Err(err) = self
+                            .post_commit_reconcile(
+                                reconcile_input.profile_id.as_deref(),
+                                reconcile_input.source_revision.as_deref(),
+                                &reconcile_input.settings,
+                                &status_now,
+                            )
+                            .await
+                        {
+                            tracing::warn!(error = %err, "retry of post-commit settings reconcile failed");
+                            if self.host.active_host == HostKind::Local {
+                                let paths = self.storage.paths.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    core_manager::transaction::reconcile_committed_metadata(
+                                        &paths,
+                                        |_, _| Ok(false),
+                                    )
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                    self.reload_settings_best_effort().await;
+                    self.refresh_core_snapshot();
+                    self.refresh_settings_snapshot();
+                    if let Err(err) = self.refresh_profiles_snapshot().await {
+                        tracing::warn!(error = %err, "profiles refresh after settings failure failed");
+                    }
+                    self.publish();
+                    return Err(failure.error);
+                }
+            }
         } else {
             apply_non_core_patch(&mut settings, patch);
+            settings.apply_core_settings_snapshot(&core_snap);
             self.save_settings_to_disk(settings.clone()).await?;
             self.storage.settings = settings;
         }
 
+        self.reload_settings_best_effort().await;
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
         if patch.system_proxy_bypass.is_some() {

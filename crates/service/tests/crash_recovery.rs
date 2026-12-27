@@ -149,6 +149,7 @@ async fn crash_mid_apply_and_non_pending_in_progress_recovered_from_persisted_fi
                 allow_lan: false,
                 mode: "rule".into(),
                 log_level: "info".into(),
+                ..Default::default()
             },
             actual_mixed_port: snap.mixed_port,
             actual_controller_port: snap.controller_port,

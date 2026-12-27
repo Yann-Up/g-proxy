@@ -19,6 +19,7 @@ pub mod redact;
 pub mod route;
 pub mod stream;
 mod strict_json;
+pub mod tun_dns;
 pub mod types;
 
 pub use config::{SERVICE_CONFIG_VERSION, ServiceConfigFile};
@@ -50,6 +51,11 @@ pub use idempotency::{
 };
 pub use route::{CoreRoute, ValidatedCoreRequest, validate_core_request};
 pub use stream::EventStreamBuffer;
+pub use tun_dns::{
+    DEFAULT_DNS_ENHANCED_MODE, DEFAULT_FAKE_IP_FILTER, MAX_COMPOSED_FAKE_IP_FILTER,
+    MAX_FAKE_IP_FILTER_APPEND, MAX_UPSTREAM_DNS, validate_fake_ip_filter_entry,
+    validate_tun_dns_fields, validate_upstream_dns_entry,
+};
 pub use types::{
     ApplyConfigCommand, ApplyConfigResult, CommittedMetadata, CoreMethod, CoreRequestCommand,
     CoreResponseResult, CoreSettingsSnapshot, EventStreamKind, EventStreamSpec, GetLogTailCommand,

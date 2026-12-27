@@ -56,7 +56,7 @@ impl FromStr for ProxyMode {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SettingsPatch {
     pub mixed_port: Option<u16>,
     pub controller_port: Option<u16>,
@@ -68,6 +68,40 @@ pub struct SettingsPatch {
     pub disable_system_proxy_on_core_failure: Option<bool>,
     pub auto_update_subscriptions: Option<bool>,
     pub close_to_tray: Option<bool>,
+    pub tun_strict_route: Option<bool>,
+    pub dns_ipv6: Option<bool>,
+    pub dns_enhanced_mode: Option<String>,
+    pub custom_fake_ip_filter: Option<Vec<String>>,
+    pub upstream_dns: Option<Vec<String>>,
+}
+
+impl fmt::Debug for SettingsPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsPatch")
+            .field("mixed_port", &self.mixed_port)
+            .field("controller_port", &self.controller_port)
+            .field("allow_lan", &self.allow_lan)
+            .field("log_level", &self.log_level)
+            .field("test_timeout_ms", &self.test_timeout_ms)
+            .field(
+                "disable_system_proxy_on_core_failure",
+                &self.disable_system_proxy_on_core_failure,
+            )
+            .field("auto_update_subscriptions", &self.auto_update_subscriptions)
+            .field("close_to_tray", &self.close_to_tray)
+            .field("tun_strict_route", &self.tun_strict_route)
+            .field("dns_ipv6", &self.dns_ipv6)
+            .field("dns_enhanced_mode", &self.dns_enhanced_mode)
+            .field(
+                "custom_fake_ip_filter_count",
+                &self.custom_fake_ip_filter.as_ref().map(Vec::len),
+            )
+            .field(
+                "upstream_dns_count",
+                &self.upstream_dns.as_ref().map(Vec::len),
+            )
+            .finish()
+    }
 }
 
 impl SettingsPatch {
@@ -76,6 +110,20 @@ impl SettingsPatch {
             || self.controller_port.is_some()
             || self.allow_lan.is_some()
             || self.log_level.is_some()
+            || self.tun_strict_route.is_some()
+            || self.dns_ipv6.is_some()
+            || self.dns_enhanced_mode.is_some()
+            || self.custom_fake_ip_filter.is_some()
+            || self.upstream_dns.is_some()
+    }
+
+    pub(crate) fn has_non_core_fields(&self) -> bool {
+        self.test_url.is_some()
+            || self.test_timeout_ms.is_some()
+            || self.system_proxy_bypass.is_some()
+            || self.disable_system_proxy_on_core_failure.is_some()
+            || self.auto_update_subscriptions.is_some()
+            || self.close_to_tray.is_some()
     }
 }
 
@@ -98,6 +146,7 @@ pub enum CommandKind {
     TestGroupDelay,
     SetMode,
     UpdateSettings,
+    FlushFakeIpCache,
     SetSystemProxy,
     ToggleSystemProxy,
     FetchConnections,
@@ -198,6 +247,7 @@ pub enum AppCommand {
     UpdateSettings {
         patch: SettingsPatch,
     },
+    FlushFakeIpCache,
     SetSystemProxy {
         enabled: bool,
     },
@@ -330,6 +380,7 @@ impl AppCommand {
             Self::TestGroupDelay { .. } => CommandKind::TestGroupDelay,
             Self::SetMode { .. } => CommandKind::SetMode,
             Self::UpdateSettings { .. } => CommandKind::UpdateSettings,
+            Self::FlushFakeIpCache => CommandKind::FlushFakeIpCache,
             Self::SetSystemProxy { .. } => CommandKind::SetSystemProxy,
             Self::ToggleSystemProxy => CommandKind::ToggleSystemProxy,
             Self::FetchConnections => CommandKind::FetchConnections,

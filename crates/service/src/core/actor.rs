@@ -8,14 +8,14 @@ pub(super) async fn run_actor(mut actor: CoreActor) {
             let cmd_rx = &mut actor.cmd_rx;
             let child = &mut inst.child;
             tokio::select! {
-                cmd = cmd_rx.recv() => LoopEvent::Cmd(cmd),
+                cmd = cmd_rx.recv() => LoopEvent::Cmd(cmd.map(Box::new)),
                 res = child.wait() => LoopEvent::ChildExit(res),
                 _ = sleep_until_opt(at) => LoopEvent::BackoffElapsed,
             }
         } else {
             let at = actor.restart_at;
             tokio::select! {
-                cmd = actor.cmd_rx.recv() => LoopEvent::Cmd(cmd),
+                cmd = actor.cmd_rx.recv() => LoopEvent::Cmd(cmd.map(Box::new)),
                 _ = sleep_until_opt(at) => LoopEvent::BackoffElapsed,
             }
         };
@@ -26,7 +26,7 @@ pub(super) async fn run_actor(mut actor: CoreActor) {
                 break;
             }
             LoopEvent::Cmd(Some(cmd)) => {
-                if actor.handle_cmd(cmd).await {
+                if actor.handle_cmd(*cmd).await {
                     break;
                 }
             }

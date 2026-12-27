@@ -132,6 +132,14 @@ pub trait CoreBackend: Send + Sync {
             ))
         })
     }
+    fn flush_fake_ip_cache<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async {
+            Err(AppError::new(
+                AppErrorKind::CoreQueryFailed,
+                "当前内核后端不支持清空 Fake-IP 缓存",
+            ))
+        })
+    }
     fn proxy_providers<'a>(&'a self) -> BoxFut<'a, Result<ProxyProvidersResponse, AppError>> {
         Box::pin(async { Err(provider_unavailable_error()) })
     }
@@ -318,6 +326,13 @@ pub trait ServiceClient: Send + Sync {
         })
     }
 
+    fn flush_fake_ip_cache(&self) -> ServiceUnitFut<'_> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.flush_fake_ip_cache().await
+        })
+    }
+
     fn select_proxy<'a>(&'a self, group: &'a str, node: &'a str) -> ServiceUnitFut<'a> {
         Box::pin(async move {
             let t = self.transport().ok_or_else(unavailable_transport_error)?;
@@ -398,4 +413,54 @@ pub fn status_core_generation(status: &CoreStatus) -> Option<String> {
         } => last_core_generation.clone(),
         CoreState::Stopped => status.last_core_generation.clone(),
     }
+}
+
+pub(crate) fn map_local_fake_ip_flush_error(err: ApiError, secret: &str) -> AppError {
+    if matches!(err.status(), Some(404 | 405 | 501)) {
+        return AppError::with_secrets(
+            AppErrorKind::CoreQueryFailed,
+            "当前内核不支持清空 Fake-IP 缓存（接口不可用）",
+            &[secret],
+        );
+    }
+    if matches!(err.status(), Some(401 | 403)) {
+        return AppError::with_secrets(
+            AppErrorKind::CoreQueryFailed,
+            "清空 Fake-IP 缓存时内核鉴权失败",
+            &[secret],
+        );
+    }
+    AppError::from_api(AppErrorKind::CoreQueryFailed, &err, secret)
+}
+
+pub(crate) fn map_service_fake_ip_flush_error(err: ApiError) -> AppError {
+    use service_ipc::ServiceErrorCode;
+    match err.service_code() {
+        Some(ServiceErrorCode::MethodDenied | ServiceErrorCode::RouteDenied) => {
+            return AppError::new(
+                AppErrorKind::CoreQueryFailed,
+                "当前服务接口策略不支持清空 Fake-IP 缓存",
+            );
+        }
+        Some(ServiceErrorCode::CoreNotRunning) => {
+            return AppError::new(
+                AppErrorKind::CoreNotRunning,
+                "内核未运行，无法清空 Fake-IP 缓存",
+            );
+        }
+        Some(ServiceErrorCode::CoreGenerationMismatch) => {
+            return AppError::new(
+                AppErrorKind::CoreLifecycle,
+                "清空 Fake-IP 缓存时内核代次已变更，操作未应用到当前实例",
+            );
+        }
+        _ => {}
+    }
+    if matches!(err.status(), Some(404 | 405 | 501)) {
+        return AppError::new(
+            AppErrorKind::CoreQueryFailed,
+            "当前内核不支持清空 Fake-IP 缓存（接口不可用）",
+        );
+    }
+    AppError::from_service_api(AppErrorKind::CoreQueryFailed, &err)
 }
