@@ -187,7 +187,7 @@ async fn central_candidate_input_bootstrap_offline_and_stale_refusal_direct_test
             .await
             .unwrap();
 
-    // Service unreachable throughout: BootstrapDirect must never make network calls or block.
+    // Service unreachable throughout: LocalEmergencyBootstrap must never make network calls or block.
     sim.lock().unwrap().unreachable = true;
     state.mark_unknown_settings_note();
     let stale_settings = CoreSettingsSnapshot {
@@ -202,7 +202,7 @@ async fn central_candidate_input_bootstrap_offline_and_stale_refusal_direct_test
     // With no local committed metadata, pure DIRECT bootstrap uses safe TUN/DNS defaults on caller ports.
     let boot1 = state
         .candidate_input(
-            crate::actor::CandidateTarget::BootstrapDirect,
+            crate::actor::CandidateTarget::LocalEmergencyBootstrap,
             stale_settings.clone(),
             1,
         )
@@ -244,7 +244,7 @@ async fn central_candidate_input_bootstrap_offline_and_stale_refusal_direct_test
 
     let boot2 = state
         .candidate_input(
-            crate::actor::CandidateTarget::BootstrapDirect,
+            crate::actor::CandidateTarget::LocalEmergencyBootstrap,
             stale_settings.clone(),
             2,
         )

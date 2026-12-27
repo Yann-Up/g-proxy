@@ -24,7 +24,7 @@ pub fn resolve_candidate_sources(
     target: &CandidateTarget,
 ) -> Result<CandidateSources, AppError> {
     let resolved_profile: Option<(String, String)> = match target {
-        CandidateTarget::BootstrapDirect => None,
+        CandidateTarget::BootstrapDirect | CandidateTarget::LocalEmergencyBootstrap => None,
         CandidateTarget::ActiveProfileOrBootstrap => {
             let active_id = store
                 .load_profiles()
@@ -49,7 +49,10 @@ pub fn resolve_candidate_sources(
         )?),
     };
 
-    if matches!(target, CandidateTarget::BootstrapDirect) {
+    if matches!(
+        target,
+        CandidateTarget::BootstrapDirect | CandidateTarget::LocalEmergencyBootstrap
+    ) {
         return Ok((None, None, None, None, None));
     }
 

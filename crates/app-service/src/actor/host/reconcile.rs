@@ -239,7 +239,7 @@ impl ActorState {
                 .core_settings_snapshot();
             let op_seq = self.allocate_persisted_op_seq().await?;
             let input = self
-                .candidate_input(CandidateTarget::BootstrapDirect, snap, op_seq)
+                .candidate_input(CandidateTarget::LocalEmergencyBootstrap, snap, op_seq)
                 .await?;
             return local.start(input).await.map_err(|e| {
                 AppError::from_supervisor(&e.source, &self.storage.settings.controller_secret)

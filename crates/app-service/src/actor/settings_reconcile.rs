@@ -345,14 +345,15 @@ impl ActorState {
             return Ok(settings_snap);
         }
 
-        let is_bootstrap_direct = matches!(target, CandidateTarget::BootstrapDirect);
-        if is_bootstrap_direct || self.host.host_switch.is_some() {
+        let is_local_emergency_bootstrap =
+            matches!(target, CandidateTarget::LocalEmergencyBootstrap);
+        if is_local_emergency_bootstrap || self.host.host_switch.is_some() {
             if let Some(verified) =
                 Self::verified_local_committed_from_store(self.storage.runtime_store.clone()).await
             {
                 return Ok(verified);
             }
-            if is_bootstrap_direct {
+            if is_local_emergency_bootstrap {
                 let mut safe = settings_snap;
                 safe.tun_strict_route = false;
                 safe.dns_ipv6 = false;
