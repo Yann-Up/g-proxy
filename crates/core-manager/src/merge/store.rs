@@ -260,11 +260,12 @@ pub fn write_merge_file_conditional(
 
 /// Conditional persistence guard. Hash-checked replacement re-reads the bounded current content and
 /// compares sha256 after the new temp file is flushed, immediately before the atomic rename inside a
-/// single synchronous blocking closure. Expected-absent creation uses `hard_link` no-clobber commit,
-/// so an external file created at any point before commit survives and yields `AlreadyExists`.
+/// single synchronous blocking closure. Expected-absent creation uses atomic no-clobber commit
+/// (rename without replacement on Windows), so an external file created at any point before commit
+/// survives and yields `AlreadyExists`.
 /// Non-cooperating external editors share no cross-process mutex, so a tiny syscall window remains
 /// between the final hash read and rename for hash-checked replace; expected-absent creation uses
-/// OS-atomic no-clobber hard_link, and all AppActor merge saves are serialized.
+/// an OS-atomic no-clobber commit, and all AppActor merge saves are serialized.
 pub fn write_merge_file_conditional_with_hook<F>(
     paths: &AppPaths,
     target: &MergeTarget,
