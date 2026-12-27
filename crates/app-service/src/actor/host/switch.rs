@@ -6,6 +6,11 @@ pub struct ForwardContext {
     pub local_backend: Option<Arc<dyn CoreBackend>>,
 }
 
+pub(crate) struct CandidateApplyFailure {
+    pub error: AppError,
+    pub commit: CandidateCommitState,
+}
+
 pub async fn forward_semantic_candidate_blocking(
     input: &CandidateInput,
     target: HostKind,
@@ -323,13 +328,31 @@ impl ActorState {
         &mut self,
         input: CandidateInput,
     ) -> Result<CoreStatus, AppError> {
+        self.apply_candidate_tracked(input)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) async fn apply_candidate_tracked(
+        &mut self,
+        input: CandidateInput,
+    ) -> Result<CoreStatus, CandidateApplyFailure> {
         if self.host.active_host == HostKind::Local && self.host.host_ownership_unconfirmed {
-            return Err(AppError::new(
-                AppErrorKind::HostSwitchInProgress,
-                "service core ownership is unconfirmed; refusing local candidate apply/start",
-            ));
+            return Err(CandidateApplyFailure {
+                error: AppError::new(
+                    AppErrorKind::HostSwitchInProgress,
+                    "service core ownership is unconfirmed; refusing local candidate apply/start",
+                ),
+                commit: CandidateCommitState::Rejected,
+            });
         }
-        let core_ref = self.ensure_core_backend().await?;
+        let core_ref = self
+            .ensure_core_backend()
+            .await
+            .map_err(|error| CandidateApplyFailure {
+                error,
+                commit: CandidateCommitState::Rejected,
+            })?;
         let events_rx = self.host.core_events_rx.clone();
         let (in_profile_id, in_source_rev, in_settings) = (
             input.profile_id.clone(),
@@ -348,25 +371,42 @@ impl ActorState {
         }
         match res {
             Ok(status) => {
-                self.post_commit_reconcile(
-                    in_profile_id.as_deref(),
-                    in_source_rev.as_deref(),
-                    &in_settings,
-                    &status,
-                )
-                .await?;
-                Ok(status)
+                match self
+                    .post_commit_reconcile(
+                        in_profile_id.as_deref(),
+                        in_source_rev.as_deref(),
+                        &in_settings,
+                        &status,
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(status),
+                    Err(error) => {
+                        self.refresh_core_snapshot();
+                        Err(CandidateApplyFailure {
+                            error,
+                            commit: CandidateCommitState::Committed,
+                        })
+                    }
+                }
             }
             Err(e) => {
+                if e.commit != CandidateCommitState::Rejected
+                    && self.host.active_host == HostKind::Service
+                {
+                    let _ = self.fetch_service_status_once().await;
+                }
                 self.refresh_core_snapshot();
                 self.refresh_settings_snapshot();
                 if let Err(err) = self.refresh_profiles_snapshot().await {
                     tracing::warn!(error = %err, "profiles snapshot refresh after candidate failure failed");
                 }
-                Err(AppError::from_supervisor(
-                    &e,
-                    &self.storage.settings.controller_secret,
-                ))
+                let error =
+                    AppError::from_supervisor(&e.source, &self.storage.settings.controller_secret);
+                Err(CandidateApplyFailure {
+                    error,
+                    commit: e.commit,
+                })
             }
         }
     }

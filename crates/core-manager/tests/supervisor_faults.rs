@@ -63,6 +63,7 @@ fn candidate(s: &AppSettings) -> CandidateInput {
     CandidateInput {
         source_yaml: Some(base_yaml()),
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: None,
         source_revision: None,
@@ -518,6 +519,7 @@ async fn port_only_recovery_preserves_subscription_identity_metadata() {
     let input = CandidateInput {
         source_yaml: Some(base_yaml()),
         merge_yaml: merge_yaml.clone(),
+        global_merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: Some(profile_id.clone()),
         source_revision: Some(source_revision.clone()),
@@ -601,6 +603,7 @@ async fn profile_to_direct_transition_clears_active_profile_on_commit_and_reconc
     let input = CandidateInput {
         source_yaml: Some(base_yaml()),
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: Some(profile_id.clone()),
         source_revision: Some(source_revision.clone()),
@@ -617,6 +620,7 @@ async fn profile_to_direct_transition_clears_active_profile_on_commit_and_reconc
     let direct = CandidateInput {
         source_yaml: None,
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: None,
         source_revision: None,
@@ -1976,4 +1980,86 @@ fn relative_core_binary_path_still_rejected() {
         err,
         core_manager::SupervisorError::CorePathNotAbsolute { .. }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn layered_global_and_profile_merge_hot_reload_and_reject_preserves_active() {
+    let bin = fake_binary();
+    let home = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(home.path());
+    let s = settings_free();
+    let sup = CoreSupervisor::new(paths.clone(), make_options(&bin, &s, 2000)).unwrap();
+
+    let mut initial = candidate(&s);
+    initial.global_merge_yaml =
+        Some("prepend-rules:\n  - DOMAIN-SUFFIX,global-one.example,DIRECT\n".into());
+    let st1 = sup.start(initial).await.unwrap();
+    let core_gen = st1.last_core_generation.clone().unwrap();
+    let gen1 = st1.active_config_generation.clone().unwrap();
+    let gen1_text = std::fs::read_to_string(prev_yaml_path(&paths, &gen1)).unwrap();
+    assert!(gen1_text.contains("global-one.example"));
+
+    let mut layered = candidate(&s);
+    layered.global_merge_yaml =
+        Some("prepend-rules:\n  - DOMAIN-SUFFIX,global-two.example,DIRECT\n".into());
+    layered.merge_yaml =
+        Some("append-rules:\n  - DOMAIN-SUFFIX,profile-tail.example,DIRECT\n".into());
+    let st2 = sup
+        .apply(layered)
+        .await
+        .expect("layered hot reload commits");
+    let gen2 = st2.active_config_generation.clone().unwrap();
+    assert_ne!(gen2, gen1);
+    assert_eq!(st2.last_core_generation.as_deref(), Some(core_gen.as_str()));
+    assert_eq!(st2.pid, st1.pid, "hot reload reuses core process");
+    let gen2_path = prev_yaml_path(&paths, &gen2);
+    let gen2_text = std::fs::read_to_string(&gen2_path).unwrap();
+    assert!(gen2_text.contains("global-two.example"));
+    assert!(gen2_text.contains("profile-tail.example"));
+    assert!(!gen2_text.contains("global-one.example"));
+
+    let store = RuntimeStore::from_paths(paths.clone());
+    let hash2 = store
+        .load_state()
+        .unwrap()
+        .committed_metadata
+        .unwrap()
+        .merge_hash
+        .unwrap();
+
+    write_behavior(
+        &paths,
+        &json!({ "id": "rej-layers", "mode": "reject_unchanged" }),
+    );
+    let mut rejected = candidate(&s);
+    rejected.global_merge_yaml =
+        Some("prepend-rules:\n  - DOMAIN-SUFFIX,global-rejected.example,DIRECT\n".into());
+    rejected.merge_yaml = Some("append-rules:\n  - DOMAIN-SUFFIX,other.example,DIRECT\n".into());
+    let err = sup.apply(rejected).await.unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    let state = store.load_state().unwrap();
+    assert_eq!(state.active_config_generation.as_deref(), Some(&gen2[..]));
+    assert_eq!(
+        state.committed_metadata.unwrap().merge_hash.as_deref(),
+        Some(hash2.as_str())
+    );
+    assert!(state.pending.is_none());
+    assert_eq!(
+        state.last_operation.unwrap().status,
+        OperationStatus::Rejected
+    );
+    assert_eq!(
+        std::fs::read_to_string(&gen2_path).unwrap(),
+        gen2_text,
+        "committed active generation bytes remain untouched"
+    );
+    assert_eq!(
+        sup.status().last_core_generation.as_deref(),
+        Some(&core_gen[..])
+    );
+    assert!(matches!(sup.status().state, CoreState::Running { .. }));
+
+    sup.stop().await.unwrap();
+    sup.shutdown().await.unwrap();
 }

@@ -1,9 +1,10 @@
 use self::ui_state::UiStateStore;
 use crate::RuntimeHandle;
 use crate::backend::{
-    AutoLaunchRestoreBackend, CoreBackend, DynProxyBackend, PlainAutoLaunchRestore, ServiceClient,
-    ServiceCoreBackend, SharedAutoLaunchBackend, SharedDeepLinkBackend, SupervisorCoreBackend,
-    core_status_from_service, service_client_from_transport, status_core_generation,
+    AutoLaunchRestoreBackend, CandidateCommitState, CoreBackend, DynProxyBackend,
+    PlainAutoLaunchRestore, ServiceClient, ServiceCoreBackend, SharedAutoLaunchBackend,
+    SharedDeepLinkBackend, SupervisorCoreBackend, core_status_from_service,
+    service_client_from_transport, status_core_generation,
 };
 use crate::command::{AppCommand, ProxyMode, SettingsPatch};
 use crate::error::{AppError, AppErrorKind};
@@ -78,6 +79,7 @@ mod core_ops;
 mod handle;
 mod host;
 mod lifecycle;
+mod merge;
 mod options;
 mod platform_ops;
 mod profiles;
@@ -221,6 +223,7 @@ pub(crate) struct PlatformRuntime {
     pub(crate) auto_launch_backend: Arc<Mutex<Box<dyn AutoLaunchRestoreBackend + Send>>>,
     pub(crate) deep_link_backend: Arc<Mutex<Box<dyn DeepLinkBackend + Send>>>,
     pub(crate) service_manager: Arc<dyn PrivilegedServiceManager>,
+    pub(crate) config_shell_backend: Arc<dyn crate::merge::ConfigShellBackend>,
     pub(crate) platform_exe_path: PathBuf,
     pub(crate) pending_deep_link: Option<(DeepLinkImportPrompt, String)>,
 }
@@ -401,6 +404,10 @@ impl ActorState {
         let initial_service_client = options.service_client.take();
         let initial_service_poll_interval =
             options.service_poll_interval.max(Duration::from_millis(50));
+        let config_shell_backend = options
+            .config_shell_backend
+            .take()
+            .unwrap_or_else(|| Arc::new(crate::merge::PlatformConfigShellBackend));
         let (bg_done_tx, bg_done_rx) = async_channel::bounded(32);
         let mut state = Self {
             options,
@@ -465,6 +472,7 @@ impl ActorState {
                 sysproxy_ops,
                 auto_launch_backend: Arc::new(Mutex::new(auto_launch_backend)),
                 deep_link_backend: Arc::new(Mutex::new(deep_link_backend)),
+                config_shell_backend,
                 service_manager,
                 platform_exe_path,
                 pending_deep_link: None,

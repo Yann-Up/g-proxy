@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 
 use crate::command::ProxyMode;
 use crate::error::{AppError, AppErrorKind};
+use crate::merge::{MergeApplyResult, MergeDocument, MergeOpenResult, MergeValidationReport};
 use crate::snapshot::{
     AutoLaunchSnapshot, ConnectionsSnapshot, CoreStatusSnapshot, DeepLinkImportPrompt,
     DeepLinkRegistrationStatus, ProfileSummary, RulesSnapshot, ServiceSnapshot, StreamKind,
@@ -184,6 +185,11 @@ pub enum CommandOutcome {
         active: bool,
     },
     RecoverableErrorCleared,
+    MergeRead(MergeDocument),
+    MergeValidated(MergeValidationReport),
+    MergeSaved(Box<MergeApplyResult>),
+    MergeReloaded(Box<MergeApplyResult>),
+    MergeLocationOpened(MergeOpenResult),
     Coalesced {
         superseded_by_operation_id: String,
     },

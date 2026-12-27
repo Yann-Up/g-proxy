@@ -49,28 +49,30 @@ pub fn resolve_candidate_sources(
         )?),
     };
 
+    if matches!(target, CandidateTarget::BootstrapDirect) {
+        return Ok((None, None, None, None, None));
+    }
+
+    let global_merge = super::merge::read_merge_text_mapped(
+        paths,
+        &core_manager::merge::MergeTarget::Global,
+        secret,
+    )?;
     match resolved_profile {
         Some((pid, rev)) => {
             let yaml = store
                 .read_source_revision(&pid, &rev)
                 .map_err(|e| AppError::from_store(&e, secret))?;
-            let merge_path = paths
-                .merge_yaml(&pid)
-                .map_err(|e| AppError::from_store(&e, secret))?;
-            let merge = match std::fs::read_to_string(&merge_path) {
-                Ok(text) => Some(text),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                Err(err) => {
-                    return Err(AppError::with_secrets(
-                        AppErrorKind::StorageFailed,
-                        err.to_string(),
-                        &[secret],
-                    ));
-                }
-            };
-            Ok((Some(yaml), merge, Some(pid), Some(rev)))
+            let merge = super::merge::read_merge_text_mapped(
+                paths,
+                &core_manager::merge::MergeTarget::Profile {
+                    profile_id: pid.clone(),
+                },
+                secret,
+            )?;
+            Ok((Some(yaml), global_merge, merge, Some(pid), Some(rev)))
         }
-        None => Ok((None, None, None, None)),
+        None => Ok((None, global_merge, None, None, None)),
     }
 }
 
@@ -355,6 +357,16 @@ impl ActorState {
                         "宿主切换状态已更新".to_string()
                     }),
                     CommandOutcome::RecoverableErrorCleared => None,
+                    CommandOutcome::MergeSaved(r) => Some(if r.applied_to_core {
+                        "覆写配置已保存并热重载".to_string()
+                    } else {
+                        "覆写配置已保存".to_string()
+                    }),
+                    CommandOutcome::MergeReloaded(r) => Some(if r.applied_to_core {
+                        "覆写配置已重新校验并应用".to_string()
+                    } else {
+                        "覆写配置校验通过".to_string()
+                    }),
                     _ => None,
                 };
                 if let Some(text) = text {

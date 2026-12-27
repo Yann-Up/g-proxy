@@ -38,17 +38,45 @@ pub use service::{
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateCommitState {
+    Rejected,
+    Committed,
+    Uncertain,
+}
+
+#[derive(Debug)]
+pub struct CandidateBackendError {
+    pub source: SupervisorError,
+    pub commit: CandidateCommitState,
+}
+
+impl CandidateBackendError {
+    pub fn rejected(source: SupervisorError) -> Self {
+        Self {
+            source,
+            commit: CandidateCommitState::Rejected,
+        }
+    }
+}
+
+impl From<SupervisorError> for CandidateBackendError {
+    fn from(source: SupervisorError) -> Self {
+        Self::rejected(source)
+    }
+}
+
 pub trait CoreBackend: Send + Sync {
     fn status(&self) -> CoreStatus;
     fn events(&self) -> async_channel::Receiver<CoreRuntimeEvent>;
     fn start<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>>;
     fn apply<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>>;
     fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
     fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
     fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;

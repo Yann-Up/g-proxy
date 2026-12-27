@@ -62,6 +62,7 @@ fn candidate(s: &AppSettings) -> CandidateInput {
     CandidateInput {
         source_yaml: Some(base_yaml()),
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: None,
         source_revision: None,
@@ -276,6 +277,7 @@ fn large_local_yaml_input(s: &AppSettings, op_seq: u64, tag: &str) -> CandidateI
     CandidateInput {
         source_yaml: Some(yaml),
         merge_yaml: Some(merge),
+        global_merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: None,
         source_revision: None,

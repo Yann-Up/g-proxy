@@ -9,7 +9,7 @@ pub(crate) fn absolute_path(path: &Path) -> io::Result<PathBuf> {
     std::path::absolute(path)
 }
 
-pub(crate) fn canonical_or_absolute(path: &Path) -> io::Result<PathBuf> {
+pub fn canonical_or_absolute(path: &Path) -> io::Result<PathBuf> {
     match std::fs::canonicalize(path) {
         Ok(canonical) => Ok(strip_verbatim_prefix(&canonical)),
         Err(_) => absolute_path(path),
@@ -97,6 +97,10 @@ impl AppPaths {
 
     pub fn merge_yaml(&self, profile_id: &str) -> Result<PathBuf, StoreError> {
         Ok(self.profile_dir(profile_id)?.join("merge.yaml"))
+    }
+
+    pub fn global_merge_yaml(&self) -> PathBuf {
+        self.root.join("global-merge.yaml")
     }
 
     pub fn runtime_dir(&self) -> PathBuf {

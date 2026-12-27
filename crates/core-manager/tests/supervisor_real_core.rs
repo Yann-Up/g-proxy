@@ -118,6 +118,7 @@ fn input_with(source: Option<String>, merge: Option<String>, s: &AppSettings) ->
     CandidateInput {
         source_yaml: source,
         merge_yaml: merge,
+        global_merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: None,
         source_revision: None,

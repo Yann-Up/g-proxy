@@ -206,6 +206,39 @@ pub async fn build_service_semantic_yaml(
     .map_err(|e| semantic_candidate_config_error(&e))
 }
 
+fn service_candidate_error_disposition(err: &ApiError) -> CandidateCommitState {
+    use service_ipc::ServiceErrorCode;
+    if let Some(code) = err.service_code() {
+        return match code {
+            ServiceErrorCode::InvalidRequest
+            | ServiceErrorCode::SemanticYamlTooLarge
+            | ServiceErrorCode::FrameTooLarge
+            | ServiceErrorCode::RouteDenied
+            | ServiceErrorCode::MethodDenied
+            | ServiceErrorCode::InvalidPath
+            | ServiceErrorCode::InvalidQuery
+            | ServiceErrorCode::InvalidBody
+            | ServiceErrorCode::StaleOperation
+            | ServiceErrorCode::IdempotencyConflict
+            | ServiceErrorCode::AlreadyRunning
+            | ServiceErrorCode::CoreGenerationMismatch
+            | ServiceErrorCode::CoreNotRunning
+            | ServiceErrorCode::InvalidStream
+            | ServiceErrorCode::StreamNotFound => CandidateCommitState::Rejected,
+            ServiceErrorCode::Timeout
+            | ServiceErrorCode::Overloaded
+            | ServiceErrorCode::ServiceStopping
+            | ServiceErrorCode::Internal => CandidateCommitState::Uncertain,
+        };
+    }
+    match &err.kind {
+        ApiErrorKind::HttpStatus { status, .. } if (400..500).contains(status) => {
+            CandidateCommitState::Rejected
+        }
+        _ => CandidateCommitState::Uncertain,
+    }
+}
+
 pub fn map_service_config_error(err: ApiError) -> SupervisorError {
     use service_ipc::ServiceErrorCode;
     if matches!(
@@ -236,14 +269,16 @@ impl CoreBackend for ServiceCoreBackend {
     fn start<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
         Box::pin(async move {
             let stack = self
                 .tun_stack
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let semantic_yaml = build_service_semantic_yaml(input.clone(), stack).await?;
+            let semantic_yaml = build_service_semantic_yaml(input.clone(), stack)
+                .await
+                .map_err(CandidateBackendError::rejected)?;
             if let Err(err) = self.refresh().await {
                 let err = AppError::from_service_api(AppErrorKind::ServiceUnavailable, &err);
                 tracing::warn!(error = %err, "service status refresh before start_core failed");
@@ -262,8 +297,14 @@ impl CoreBackend for ServiceCoreBackend {
             self.client
                 .start_core(cmd)
                 .await
-                .map_err(map_service_config_error)?;
-            let st = self.refresh().await?;
+                .map_err(|err| CandidateBackendError {
+                    commit: service_candidate_error_disposition(&err),
+                    source: map_service_config_error(err),
+                })?;
+            let st = self.refresh().await.map_err(|err| CandidateBackendError {
+                commit: CandidateCommitState::Committed,
+                source: SupervisorError::Api(err),
+            })?;
             Ok(core_status_from_service(&st))
         })
     }
@@ -271,14 +312,16 @@ impl CoreBackend for ServiceCoreBackend {
     fn apply<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
         Box::pin(async move {
             let stack = self
                 .tun_stack
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let semantic_yaml = build_service_semantic_yaml(input.clone(), stack).await?;
+            let semantic_yaml = build_service_semantic_yaml(input.clone(), stack)
+                .await
+                .map_err(CandidateBackendError::rejected)?;
             if let Err(err) = self.refresh().await {
                 let err = AppError::from_service_api(AppErrorKind::ServiceUnavailable, &err);
                 tracing::warn!(error = %err, "service status refresh before apply_config failed");
@@ -287,7 +330,7 @@ impl CoreBackend for ServiceCoreBackend {
                 .cached()
                 .core_generation
                 .or_else(|| self.client.transport().and_then(|t| t.core_generation()))
-                .ok_or(SupervisorError::NotRunning)?;
+                .ok_or_else(|| CandidateBackendError::rejected(SupervisorError::NotRunning))?;
             let cmd = ApplyConfigCommand {
                 operation_id: Uuid::new_v4(),
                 op_seq: input.op_seq,
@@ -303,8 +346,14 @@ impl CoreBackend for ServiceCoreBackend {
             self.client
                 .apply_config(cmd)
                 .await
-                .map_err(map_service_config_error)?;
-            let st = self.refresh().await?;
+                .map_err(|err| CandidateBackendError {
+                    commit: service_candidate_error_disposition(&err),
+                    source: map_service_config_error(err),
+                })?;
+            let st = self.refresh().await.map_err(|err| CandidateBackendError {
+                commit: CandidateCommitState::Committed,
+                source: SupervisorError::Api(err),
+            })?;
             Ok(core_status_from_service(&st))
         })
     }

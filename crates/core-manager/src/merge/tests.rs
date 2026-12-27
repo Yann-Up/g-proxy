@@ -354,6 +354,7 @@ fn forward_candidate_and_group_names_match_host_contract() {
                 .to_string(),
         ),
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: CoreSettingsSnapshot::default(),
         profile_id: None,
         source_revision: None,
@@ -391,5 +392,429 @@ fn forward_candidate_and_group_names_match_host_contract() {
             .and_then(|d| d.get("enable"))
             .and_then(Value::as_bool),
         Some(true)
+    );
+}
+
+#[test]
+fn layered_candidate_applies_global_then_profile_and_hashes_both_layers() {
+    let source = r#"
+proxies:
+  - {name: N1, type: ss, server: example.com, port: 8388, password: keep-secret}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [N1, DIRECT]}
+rules:
+  - MATCH,Proxy
+"#;
+    let global = "prepend-rules:\n  - DOMAIN-SUFFIX,global.example,DIRECT\ndns:\n  nameserver: [1.1.1.1]\nmixed-port: 5555\n";
+    let profile = "prepend-rules:\n  - DOMAIN-SUFFIX,profile.example,Proxy\nappend-rules:\n  - DOMAIN-SUFFIX,tail.example,DIRECT\n";
+    let settings = crate::settings::CoreSettingsSnapshot {
+        mixed_port: 7890,
+        ..Default::default()
+    };
+    let limits = ParseLimits::default();
+
+    let (yaml, notices, hash) = generate_semantic_candidate_with_layers(
+        Some(source),
+        Some(global),
+        Some(profile),
+        &settings,
+        &limits,
+    )
+    .unwrap();
+    let value = parse_yaml_value_bounded(&yaml, &limits).unwrap();
+    let rules: Vec<&str> = value
+        .get("rules")
+        .unwrap()
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        rules,
+        vec![
+            "DOMAIN-SUFFIX,profile.example,Proxy",
+            "DOMAIN-SUFFIX,global.example,DIRECT",
+            "DOMAIN-SUFFIX,tail.example,DIRECT",
+            "MATCH,Proxy"
+        ]
+    );
+    assert_eq!(
+        value.get("mixed-port").and_then(Value::as_u64),
+        Some(7890),
+        "app-owned mixed-port must override merge"
+    );
+    assert!(notices.iter().any(|n| matches!(
+        n,
+        ConfigNotice::IgnoredMergeOwnedField {
+            field: "mixed-port"
+        }
+    )));
+
+    let (_, _, profile_only_hash) = generate_semantic_candidate_with_layers(
+        Some(source),
+        None,
+        Some(profile),
+        &settings,
+        &limits,
+    )
+    .unwrap();
+    let (yaml2, _, hash2) = generate_semantic_candidate_with_layers(
+        Some(source),
+        Some(&global.replace("global.example", "global2.example")),
+        Some(profile),
+        &settings,
+        &limits,
+    )
+    .unwrap();
+    assert!(hash.is_some() && hash != profile_only_hash && hash != hash2);
+    assert_ne!(yaml, yaml2);
+}
+
+#[test]
+fn layered_candidate_static_validation_rejects_bad_merge_without_touching_source() {
+    let settings = crate::settings::CoreSettingsSnapshot::default();
+    let global =
+        "proxy-groups:\n  - {name: BrokenGlobal, type: select, proxies: [MissingTargetName]}\n";
+    let err = generate_semantic_candidate_with_layers(
+        None,
+        Some(global),
+        None,
+        &settings,
+        &ParseLimits::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConfigError::InvalidReference { .. }));
+    assert!(
+        validate_merge_syntax("prepend-rules: [MATCH,DIRECT]\n")
+            .unwrap()
+            .is_some()
+    );
+    assert!(validate_merge_syntax("prepend-rules: scalar\n").is_err());
+    assert!(validate_merge_syntax("   \n").unwrap().is_none());
+    assert!(
+        validate_merge_syntax(&format!(
+            "append-rules:\n  - '{}'\n",
+            "x".repeat(MAX_MERGE_YAML_BYTES)
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn merge_file_store_is_bounded_atomic_and_path_confined() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = crate::AppPaths::new(temp.path().join("home"));
+    assert_eq!(
+        paths.global_merge_yaml(),
+        paths.root().join("global-merge.yaml")
+    );
+    let target = MergeTarget::Profile {
+        profile_id: "profile-1".to_string(),
+    };
+    assert_eq!(read_merge_file(&paths, &target).unwrap(), None);
+    write_merge_file_atomic(&paths, &MergeTarget::Global, "prepend-rules: []\n").unwrap();
+    write_merge_file_atomic(&paths, &target, "append-rules: []\n").unwrap();
+    assert_eq!(
+        read_merge_file(&paths, &target).unwrap().as_deref(),
+        Some("append-rules: []\n")
+    );
+    assert_eq!(
+        read_merge_file(&paths, &MergeTarget::Global)
+            .unwrap()
+            .as_deref(),
+        Some("prepend-rules: []\n")
+    );
+
+    let prev = read_merge_file(&paths, &target).unwrap();
+    let oversize = "a".repeat(MAX_MERGE_YAML_BYTES + 1);
+    assert!(write_merge_file_atomic(&paths, &target, &oversize).is_err());
+    assert_eq!(read_merge_file(&paths, &target).unwrap(), prev);
+
+    let raw_path = target.merge_path(&paths).unwrap();
+    std::fs::write(&raw_path, vec![b'x'; MAX_MERGE_YAML_BYTES + 1]).unwrap();
+    assert!(read_merge_file(&paths, &target).is_err());
+    std::fs::write(&raw_path, [0xff, 0xfe, 0xfd]).unwrap();
+    assert!(read_merge_file(&paths, &target).is_err());
+
+    let bad_target = MergeTarget::Profile {
+        profile_id: "../escape".to_string(),
+    };
+    assert!(target.merge_path(&paths).is_ok());
+    assert!(bad_target.merge_path(&paths).is_err());
+    assert!(write_merge_file_atomic(&paths, &bad_target, "{}\n").is_err());
+    assert!(ensure_merge_directory(&paths, &bad_target).is_err());
+    assert!(!temp.path().join("escape").exists());
+
+    let leftovers: Vec<_> = std::fs::read_dir(target.directory(&paths).unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
+fn forward_service_candidate_includes_global_and_profile_layers() {
+    let input = crate::supervisor::CandidateInput {
+        source_yaml: None,
+        global_merge_yaml: Some("prepend-rules:\n  - DOMAIN-SUFFIX,global.example,DIRECT\n".into()),
+        merge_yaml: Some("append-rules:\n  - DOMAIN-SUFFIX,profile.example,DIRECT\n".into()),
+        settings: crate::settings::CoreSettingsSnapshot::default(),
+        profile_id: None,
+        source_revision: None,
+        settings_revision: 1,
+        op_seq: 1,
+    };
+    let yaml = generate_forward_semantic_candidate(
+        &input,
+        crate::transaction::CommittedMetadataHost::Service,
+        "mixed",
+    )
+    .unwrap();
+    assert!(yaml.contains("global.example") && yaml.contains("profile.example"));
+    let value = parse_yaml_value_bounded(&yaml, &ParseLimits::default()).unwrap();
+    assert_eq!(
+        value
+            .get("tun")
+            .and_then(|t| t.get("enable"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn effective_config_redaction_masks_secrets_uuids_and_url_credentials() {
+    let semantic = r#"
+mixed-port: 7890
+secret: host-secret-value
+proxies:
+  - name: KeepVisibleNode
+    type: ss
+    server: node.example.com
+    port: 8388
+    password: NodePasswordSecret99
+    uuid: 550e8400-e29b-41d4-a716-446655440000
+    ws-opts:
+      headers:
+        Authorization: BearerAuthToken123
+proxy-providers:
+  SubProvider:
+    type: http
+    url: https://sub.example.com/private/path?token=UrlQuerySecret
+    path: ./cache.dat
+custom-uri: trojan://trojanPassSecret@example.com:443?allowInsecure=1
+"#;
+    let redacted = redact_effective_config_yaml(semantic).unwrap();
+    for forbidden in [
+        "host-secret-value",
+        "NodePasswordSecret99",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "BearerAuthToken123",
+        "UrlQuerySecret",
+        "/private/path",
+        "trojanPassSecret",
+        "allowInsecure",
+    ] {
+        assert!(
+            !redacted.contains(forbidden),
+            "leaked {forbidden}: {redacted}"
+        );
+    }
+    assert!(redacted.contains("KeepVisibleNode") && redacted.contains("node.example.com"));
+    assert!(redacted.contains("<redacted>"));
+}
+
+#[test]
+fn effective_config_redacts_shared_credential_key_aliases_and_preserves_rule_text() {
+    let semantic = r#"
+proxies:
+  - name: CredVariants
+    type: ss
+    server: example.com
+    port: 8388
+    secret_key: SecretKeyUnder99
+    secret-key: SecretKeyDash88
+    shared_secret: SharedSecretUnder77
+    shared-secret: SharedSecretDash66
+    controller_secret: CtrlSecretUnder55
+    controller-secret: CtrlSecretDash44
+    apikey: ApiKeyPlain33
+    pwd: PwdValue22
+    api_key: ApiKeyUnder11
+rules:
+  - RULE-SET,https://provider.example/private/rules.yaml?token=RuleQuerySecret,Proxy
+  - RULE-SET,https://user:EmbedUserPass@provider.example/rules2.yaml,Proxy
+"#;
+    let redacted = redact_effective_config_yaml(semantic).unwrap();
+    for forbidden in [
+        "SecretKeyUnder99",
+        "SecretKeyDash88",
+        "SharedSecretUnder77",
+        "SharedSecretDash66",
+        "CtrlSecretUnder55",
+        "CtrlSecretDash44",
+        "ApiKeyPlain33",
+        "PwdValue22",
+        "ApiKeyUnder11",
+        "RuleQuerySecret",
+        "EmbedUserPass",
+        "/private/rules",
+        "rules2.yaml",
+        "<redacted-url>",
+    ] {
+        assert!(
+            !redacted.contains(forbidden),
+            "leaked {forbidden}: {redacted}"
+        );
+    }
+    assert!(redacted.contains("RULE-SET,https://provider.example/<redacted>,Proxy"));
+    assert!(redacted.contains("CredVariants"));
+}
+
+#[test]
+fn embedded_and_whole_url_redaction_preserve_non_url_parts() {
+    let yaml = "rule: RULE-SET,https://sub.example.com/a/b.yaml?x=secretquery,GroupPolicy
+whole: https://u:p@example.com/private/path?token=qs
+";
+    let redacted = redact_effective_config_yaml(yaml).unwrap();
+    assert!(
+        redacted.contains("RULE-SET,https://sub.example.com/<redacted>,GroupPolicy"),
+        "{redacted}"
+    );
+    assert!(
+        redacted.contains("https://example.com/<redacted>"),
+        "{redacted}"
+    );
+    for bad in ["secretquery", "a/b.yaml", "p@", "/private/path", "token=qs"] {
+        assert!(!redacted.contains(bad), "{bad} leaked in {redacted}");
+    }
+}
+
+fn rule_preview_scalar(rule: &str) -> String {
+    let mut map = Mapping::new();
+    map.insert(
+        Value::String("rules".into()),
+        Value::Sequence(vec![Value::String(rule.to_string())]),
+    );
+    let semantic = serde_norway::to_string(&Value::Mapping(map)).unwrap();
+    let redacted = redact_effective_config_yaml(&semantic).unwrap();
+    let value = parse_yaml_value_bounded(&redacted, &ParseLimits::default()).unwrap();
+    value.get("rules").unwrap().as_sequence().unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn adversarial_url_punctuation_never_leaks_suffixes_in_rule_previews() {
+    let cases = [
+        (
+            "RULE-SET,https://provider.example/private?token=one;two=SemicolonSecret,Proxy",
+            &["SemicolonSecret", "token=one", "/private"][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/a'b?token=ApostropheSecret'x,Proxy",
+            &["ApostropheSecret", "token=", "a'b"][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/a)b?token=ParenSecret,Proxy",
+            &["ParenSecret", ")b", "token="][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/{p}?token=BraceSecret},Proxy",
+            &["BraceSecret", "{p}", "token="][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/a}b)c?x=MixBraceParenSecret,Proxy",
+            &["MixBraceParenSecret", "a}b)c", "?x="][..],
+        ),
+        (
+            "RULE-SET,https://UserCommaPart,SecondUserPart:PassCommaSecret@provider.example:9443/p,Proxy",
+            &["UserCommaPart", "SecondUserPart", "PassCommaSecret"][..],
+        ),
+        (
+            "RULE-SET,https://UserSemiPart;two:SemiPass@provider.example/p?x=SemiQ,Proxy",
+            &["UserSemiPart", "SemiPass", "SemiQ"][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/p?q=QuerySecret#FragSecret,Proxy",
+            &["QuerySecret", "FragSecret", "#Frag"][..],
+        ),
+        (
+            "RULE-SET,https://[2001:db8::1]:8443/secret-path?q=Ipv6Secret#v6frag,Proxy",
+            &["Ipv6Secret", "secret-path", "v6frag"][..],
+        ),
+        (
+            "RULE-SET,http://192.0.2.55:8080/secret?x=Ipv4PortSecret,Proxy",
+            &["Ipv4PortSecret", "/secret?"][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/path,WithComma?token=CommaPathSecret,Proxy",
+            &["CommaPathSecret", "WithComma?"][..],
+        ),
+    ];
+    for (rule, forbidden) in cases {
+        let out = rule_preview_scalar(rule);
+        assert!(
+            out.starts_with("RULE-SET,")
+                && (out.ends_with(",Proxy") || out.ends_with(",Proxy,no-resolve")),
+            "RULE-SET prefix/policy lost: {rule} -> {out}"
+        );
+        for needle in forbidden {
+            assert!(
+                !out.contains(needle),
+                "{needle} leaked in {out} from {rule}"
+            );
+        }
+    }
+
+    assert_eq!(
+        rule_preview_scalar(
+            "RULE-SET,https://provider.example/private?token=one;two=SemicolonSecret,Proxy"
+        ),
+        "RULE-SET,https://provider.example/<redacted>,Proxy"
+    );
+    assert_eq!(
+        rule_preview_scalar(
+            "RULE-SET,https://provider.example:9443/secret?x=PortSecret,PolicyGroup,no-resolve"
+        ),
+        "RULE-SET,https://provider.example:9443/<redacted>,PolicyGroup,no-resolve"
+    );
+    assert_eq!(
+        rule_preview_scalar("RULE-SET,https://[2001:db8::1]:8443/secret?q=Ipv6Secret,Proxy"),
+        "RULE-SET,https://[2001:db8::1]:8443/<redacted>,Proxy"
+    );
+
+    for standalone in [
+        "https://example.test/a)b?token=ParenSecret",
+        "https://example.test/a'b?token=ApostropheSecret",
+        "https://example.test/a{b}?token=BraceSecret",
+        "https://u,name:p;w@example.test:8443/a,b;c?token=UrlAllPunct",
+        "https://[2001:db8::2]:9443/x?token=Ipv6WholeSecret#fragSecret",
+    ] {
+        let out = rule_preview_scalar(standalone);
+        assert_eq!(out, rule_preview_scalar(standalone));
+        assert!(!out.contains("Secret") && !out.contains("token="), "{out}");
+        assert!(
+            !out.contains("Paren") && !out.contains("Brace") && !out.contains("Ipv6Whole"),
+            "{out}"
+        );
+        assert!(!out.contains("u,name") && !out.contains("p;w"), "{out}");
+    }
+
+    assert_eq!(
+        rule_preview_scalar("prefix https://example.test/a,b?token=EmbedCommaSecret suffix"),
+        "<redacted>"
+    );
+    assert_eq!(
+        rule_preview_scalar("RULE-SET,https://provider.example/p?token=NoPolicyCommaSecret"),
+        "<redacted>"
+    );
+    assert_eq!(
+        rule_preview_scalar(
+            "RULE-SET,https://provider.example/p,https://other.example/q?token=SecondUrlSecret"
+        ),
+        "<redacted>"
     );
 }
