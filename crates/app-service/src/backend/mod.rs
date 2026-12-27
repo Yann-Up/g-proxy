@@ -20,7 +20,8 @@ use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
 use service_ipc::{
     ApplyConfigCommand, ApplyConfigResult, ApplyGeoUpdateCommand, ApplyGeoUpdateResult,
-    GeoStatusResult, OperationStatusReport, ServiceStatus, StartCoreCommand, StartCoreResult,
+    GeoStatusResult, ListUwpLoopbackResult, OperationStatusReport, ServiceStatus,
+    SetUwpLoopbackCommand, SetUwpLoopbackResult, StartCoreCommand, StartCoreResult,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -31,6 +32,7 @@ use uuid::Uuid;
 mod local;
 mod platform_bridge;
 mod service;
+pub(crate) mod uwp_ipc;
 
 pub use local::SupervisorCoreBackend;
 pub use platform_bridge::{
@@ -428,6 +430,17 @@ pub trait ServiceClient: Send + Sync {
             let t = self.transport().ok_or_else(unavailable_transport_error)?;
             t.proxy_provider_healthcheck(name).await
         })
+    }
+
+    fn list_uwp_loopback(&self) -> ServiceFut<'_, ListUwpLoopbackResult> {
+        uwp_ipc::uwp_unsupported_trait_default()
+    }
+
+    fn set_uwp_loopback_exemption(
+        &self,
+        _cmd: SetUwpLoopbackCommand,
+    ) -> ServiceFut<'_, SetUwpLoopbackResult> {
+        uwp_ipc::uwp_unsupported_trait_default()
     }
 }
 

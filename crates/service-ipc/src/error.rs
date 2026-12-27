@@ -26,6 +26,9 @@ pub enum ServiceErrorCode {
     Timeout,
     Overloaded,
     ServiceStopping,
+    AccessDenied,
+    ElevationRequired,
+    UwpContainerNotFound,
     Internal,
 }
 
@@ -50,6 +53,9 @@ impl ServiceErrorCode {
             Self::Timeout => "timeout",
             Self::Overloaded => "overloaded",
             Self::ServiceStopping => "service_stopping",
+            Self::AccessDenied => "access_denied",
+            Self::ElevationRequired => "elevation_required",
+            Self::UwpContainerNotFound => "uwp_container_not_found",
             Self::Internal => "internal",
         }
     }

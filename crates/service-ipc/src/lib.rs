@@ -22,6 +22,7 @@ pub mod stream;
 mod strict_json;
 pub mod tun_dns;
 pub mod types;
+pub mod uwp;
 
 pub use config::{SERVICE_CONFIG_VERSION, ServiceConfigFile};
 pub use envelope::{
@@ -68,6 +69,10 @@ pub use types::{
     PendingOperation, ServiceCoreState, ServiceEvent, ServiceResult, ServiceStatus,
     StartCoreCommand, StartCoreResult, StreamEndReason, StreamSpec, SubscribeEventsCommand,
     SubscribeEventsResult, SubscribedStream, UnsubscribeEventsCommand, UnsubscribeEventsResult,
+};
+pub use uwp::{
+    ListUwpLoopbackResult, MAX_UWP_CONFIGURED_SIDS, MAX_UWP_CONTAINERS, SetUwpLoopbackCommand,
+    SetUwpLoopbackResult, UwpLoopbackContainer, is_valid_uwp_app_container_sid,
 };
 
 pub const SERVICE_PIPE_NAME: &str = r"\\.\pipe\gpui-proxy-service";

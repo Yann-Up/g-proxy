@@ -48,6 +48,8 @@ struct HostInner {
     streams: StreamRegistry,
     stopping: AtomicBool,
     config_lock: AsyncMutex<()>,
+    uwp_lock: Arc<AsyncMutex<()>>,
+    uwp_backend: std::sync::RwLock<Arc<dyn gpui_proxy_platform::uwp_loopback::UwpLoopbackBackend>>,
     service_cancel: CancellationToken,
     core_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -149,6 +151,10 @@ impl ServiceHost {
                 streams: StreamRegistry::default(),
                 stopping: AtomicBool::new(false),
                 config_lock: AsyncMutex::new(()),
+                uwp_lock: Arc::new(AsyncMutex::new(())),
+                uwp_backend: std::sync::RwLock::new(Arc::new(
+                    gpui_proxy_platform::uwp_loopback::WindowsUwpLoopbackBackend,
+                )),
                 service_cancel: CancellationToken::new(),
                 core_task: Mutex::new(Some(core_task)),
             }),
@@ -182,6 +188,33 @@ impl ServiceHost {
 
     pub fn options(&self) -> &HostOptions {
         &self.inner.options
+    }
+
+    /// Replaces the UWP loopback platform backend (in-memory mocks in tests; production default is
+    /// `WindowsUwpLoopbackBackend`). Never changes core lifecycle state.
+    pub fn set_uwp_loopback_backend(
+        &self,
+        backend: Arc<dyn gpui_proxy_platform::uwp_loopback::UwpLoopbackBackend>,
+    ) {
+        *self
+            .inner
+            .uwp_backend
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = backend;
+    }
+
+    pub(crate) fn uwp_serialization_lock(&self) -> Arc<AsyncMutex<()>> {
+        self.inner.uwp_lock.clone()
+    }
+
+    pub(crate) fn uwp_loopback_backend_snapshot(
+        &self,
+    ) -> Arc<dyn gpui_proxy_platform::uwp_loopback::UwpLoopbackBackend> {
+        self.inner
+            .uwp_backend
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn paths(&self) -> &HostPaths {
@@ -350,6 +383,7 @@ impl ServiceHost {
                 | ServiceCommand::OperationStatus { .. }
                 | ServiceCommand::GetLogTail(_)
                 | ServiceCommand::GetGeoStatus {}
+                | ServiceCommand::ListUwpLoopback { .. }
         );
         if self.is_stopping() && !is_query {
             return request.error_response(
@@ -375,6 +409,12 @@ impl ServiceHost {
             ServiceCommand::GetGeoStatus {} => {
                 return match self.geo_status_now().await {
                     Ok(r) => request.ok_response(ServiceResult::GetGeoStatus(r)),
+                    Err(e) => request.error_response(e),
+                };
+            }
+            ServiceCommand::ListUwpLoopback { .. } => {
+                return match crate::uwp::execute_list_uwp_loopback(self).await {
+                    Ok(r) => request.ok_response(r),
                     Err(e) => request.error_response(e),
                 };
             }
@@ -491,6 +531,9 @@ impl ServiceHost {
                 .core_request(c)
                 .await
                 .map(|r| (OperationState::Completed, ServiceResult::CoreRequest(r))),
+            ServiceCommand::SetUwpLoopback(c) => crate::uwp::execute_set_uwp_loopback(self, c)
+                .await
+                .map(|r| (OperationState::Completed, r)),
             ServiceCommand::UnsubscribeEvents(u) => {
                 let removed = match conn {
                     Some(c) => self.inner.streams.unsubscribe(c.conn_id, u.stream_id),
@@ -511,7 +554,8 @@ impl ServiceHost {
             ServiceCommand::Status { .. }
             | ServiceCommand::OperationStatus { .. }
             | ServiceCommand::GetLogTail(_)
-            | ServiceCommand::GetGeoStatus {} => Err(ServiceError::new(
+            | ServiceCommand::GetGeoStatus {}
+            | ServiceCommand::ListUwpLoopback { .. } => Err(ServiceError::new(
                 ServiceErrorCode::Internal,
                 "query command routed through journal",
             )),
@@ -532,8 +576,10 @@ impl ServiceHost {
                 }
             }
             Err(err) => {
-                let journal_state = if matches!(request.command, ServiceCommand::ApplyConfig(_))
-                    && err.code == ServiceErrorCode::InvalidRequest
+                let journal_state = if matches!(
+                    request.command,
+                    ServiceCommand::ApplyConfig(_) | ServiceCommand::SetUwpLoopback(_)
+                ) && err.code == ServiceErrorCode::InvalidRequest
                 {
                     OperationState::Rejected
                 } else {

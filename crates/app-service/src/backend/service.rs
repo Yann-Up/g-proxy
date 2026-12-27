@@ -49,6 +49,19 @@ impl ServiceClient for ServiceTransportClient {
         Box::pin(async move { self.transport.apply_geo_update(cmd).await })
     }
 
+    fn list_uwp_loopback(&self) -> ServiceFut<'_, ListUwpLoopbackResult> {
+        Box::pin(async move { super::uwp_ipc::list_uwp_loopback_via_pipe(&self.transport).await })
+    }
+
+    fn set_uwp_loopback_exemption(
+        &self,
+        cmd: SetUwpLoopbackCommand,
+    ) -> ServiceFut<'_, SetUwpLoopbackResult> {
+        Box::pin(
+            async move { super::uwp_ipc::set_uwp_loopback_via_pipe(&self.transport, cmd).await },
+        )
+    }
+
     fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move { self.transport.close().await })
     }
@@ -237,6 +250,9 @@ fn service_candidate_error_disposition(err: &ApiError) -> CandidateCommitState {
             | ServiceErrorCode::CoreNotRunning
             | ServiceErrorCode::InvalidStream
             | ServiceErrorCode::StreamNotFound => CandidateCommitState::Rejected,
+            ServiceErrorCode::AccessDenied
+            | ServiceErrorCode::ElevationRequired
+            | ServiceErrorCode::UwpContainerNotFound => CandidateCommitState::Rejected,
             ServiceErrorCode::Timeout
             | ServiceErrorCode::Overloaded
             | ServiceErrorCode::ServiceStopping

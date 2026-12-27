@@ -81,6 +81,7 @@ impl ActorState {
         let open_done_rx = self.streams_rt.open_done_receiver();
         let bg_done_rx = self.polling.bg_done_rx.clone();
         let geo_done_rx = self.geo_update.done_rx.clone();
+        let uwp_done_rx = self.uwp_loopback.done_rx.clone();
 
         loop {
             self.sync_service_polling();
@@ -179,6 +180,12 @@ impl ActorState {
                         }
                         continue;
                     }
+                    done = uwp_done_rx.recv() => {
+                        if let Ok(done) = done {
+                            self.complete_uwp_loopback_from(done);
+                        }
+                        continue;
+                    }
                     notice = self.stream_notices_rx.recv(), if streams_running => {
                         if let Ok(notice) = notice
                             && self.apply_stream_notice(notice)
@@ -206,6 +213,12 @@ impl ActorState {
             }
             self.drain_finished_poll();
             self.drain_finished_service_poll().await;
+            for _ in 0..16 {
+                match uwp_done_rx.try_recv() {
+                    Ok(done) => self.complete_uwp_loopback_from(done),
+                    Err(_) => break,
+                }
+            }
             let mut bg_batch = Vec::new();
             for _ in 0..32 {
                 match bg_done_rx.try_recv() {

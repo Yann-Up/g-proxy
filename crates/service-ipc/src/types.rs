@@ -807,6 +807,8 @@ pub enum ServiceResult {
     SubscribeEvents(SubscribeEventsResult),
     UnsubscribeEvents(UnsubscribeEventsResult),
     GetLogTail(LogTailResult),
+    ListUwpLoopback(crate::uwp::ListUwpLoopbackResult),
+    SetUwpLoopback(crate::uwp::SetUwpLoopbackResult),
 }
 
 impl ServiceResult {
@@ -828,6 +830,8 @@ impl ServiceResult {
                 }
                 Ok(())
             }
+            Self::ListUwpLoopback(r) => r.validate(),
+            Self::SetUwpLoopback(r) => r.validate(),
             _ => Ok(()),
         }
     }
