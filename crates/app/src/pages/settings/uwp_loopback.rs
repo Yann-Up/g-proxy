@@ -39,6 +39,7 @@ fn feedback_colors(kind: UwpFeedbackKind) -> (u32, u32) {
         | UwpFeedbackKind::ElevationRequired
         | UwpFeedbackKind::Unavailable
         | UwpFeedbackKind::Busy
+        | UwpFeedbackKind::Stale
         | UwpFeedbackKind::DuplicateIgnored => {
             (theme::colors().warning_soft, theme::colors().warning)
         }

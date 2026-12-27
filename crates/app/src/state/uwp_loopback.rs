@@ -141,6 +141,7 @@ impl UwpBackendView {
 pub(crate) enum UwpFeedbackKind {
     QueryOk,
     Success,
+    Stale,
     Failure,
     ServiceRequired,
     ElevationRequired,
@@ -261,7 +262,7 @@ pub(crate) fn classify_uwp_error(
     }
     if err.message.contains("superseded") {
         return (
-            UwpFeedbackKind::DuplicateIgnored,
+            UwpFeedbackKind::Stale,
             "该回环请求已被更新的请求取代，未采用其结果".to_owned(),
         );
     }
@@ -364,6 +365,23 @@ impl UwpLoopbackUiState {
 
     pub(crate) fn observe_backend(&mut self, snapshot: &UwpLoopbackSnapshot) -> bool {
         self.observe_view(&UwpBackendView::from_snapshot(snapshot))
+    }
+
+    fn sync_newer_current(&mut self, current: &UwpBackendView) {
+        if current.revision > self.backend_revision {
+            self.apply_view(current);
+        }
+    }
+
+    fn is_stale_completion(&self, view: &UwpBackendView) -> bool {
+        if view.revision < self.backend_revision {
+            return true;
+        }
+        view.revision == self.backend_revision
+            && match (&view.last_request_id, &self.last_request_id) {
+                (Some(view_id), Some(current_id)) => view_id != current_id,
+                _ => false,
+            }
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -595,7 +613,22 @@ impl UwpLoopbackUiState {
             return false;
         }
         self.active_op = None;
+        self.sync_newer_current(current);
         match result {
+            Ok(view) if self.is_stale_completion(&view) => {
+                self.last_completed_revision = Some(self.backend_revision);
+                self.last_completed_request_id = self.last_request_id.clone();
+                self.last_feedback = Some(UwpFeedback {
+                    kind: UwpFeedbackKind::Stale,
+                    message: format!(
+                        "查询完成时已存在更新的系统读回状态（最新 revision {}，本次返回 revision {}），已忽略过期查询结果并保留最新状态；未将本次查询标记为已刷新",
+                        self.backend_revision, view.revision
+                    ),
+                    sid: None,
+                    revision: self.backend_revision,
+                    request_id: self.last_request_id.clone(),
+                });
+            }
             Ok(view) => {
                 self.apply_view(&view);
                 self.last_completed_revision = Some(view.revision);
@@ -667,8 +700,28 @@ impl UwpLoopbackUiState {
         let sid = sid.clone();
         let target_enabled = *target_enabled;
         self.active_op = None;
+        self.sync_newer_current(current);
 
         match result {
+            Ok(view) if self.is_stale_completion(&view) => {
+                self.last_completed_revision = Some(self.backend_revision);
+                self.last_completed_request_id = self.last_request_id.clone();
+                let label = self
+                    .containers
+                    .iter()
+                    .find(|r| r.sid == sid)
+                    .map_or_else(|| sid.clone(), |r| r.title().to_owned());
+                self.last_feedback = Some(UwpFeedback {
+                    kind: UwpFeedbackKind::Stale,
+                    message: format!(
+                        "「{label}」的回环豁免结果完成时已过期：存在更新的系统读回状态（最新 revision {}，本次完成 revision {}），已保留最新读回且未确认本次操作成功",
+                        self.backend_revision, view.revision
+                    ),
+                    sid: Some(sid),
+                    revision: self.backend_revision,
+                    request_id: self.last_request_id.clone(),
+                });
+            }
             Ok(view) => {
                 self.apply_view(&view);
                 self.last_completed_revision = Some(view.revision);

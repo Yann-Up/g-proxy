@@ -439,6 +439,182 @@ fn uwp_from_snapshot_bounds_and_sanitizes_backend_fields() {
     assert!(!err_text.contains("AppActor"));
 }
 
+#[test]
+fn uwp_toggle_rev5_pending_rev6_passive_rev5_completion_is_stale_non_success() {
+    let mut rows5 = default_rows();
+    rows5[0].exempt = false;
+    let mut state = available_state(rows5.clone(), 5);
+    assert_eq!(state.backend_revision, 5);
+    assert!(!state.containers[0].exempt);
+
+    let ToggleAdmission::Started(seq) = state.begin_toggle(APP_A, true) else {
+        panic!("toggle started");
+    };
+    assert_eq!(state.pending_sid(), Some(APP_A));
+
+    let mut rows6 = default_rows();
+    rows6[0].exempt = false;
+    rows6[1].exempt = false;
+    let rev6_view = view_with(UwpLoopbackCapability::Available, rows6, 6);
+    assert!(state.observe_view(&rev6_view));
+    assert_eq!(state.backend_revision, 6);
+
+    let mut rev5_completion_rows = rows5.clone();
+    rev5_completion_rows[0].exempt = true;
+    let rev5_completion = view_with(UwpLoopbackCapability::Available, rev5_completion_rows, 5);
+    assert!(state.complete_set(seq, Ok(rev5_completion), &rev6_view));
+
+    assert!(state.active_op.is_none());
+    assert_eq!(state.pending_sid(), None);
+    assert_eq!(state.backend_revision, 6);
+    assert!(!state.containers[0].exempt);
+    assert!(!state.containers[1].exempt);
+    assert_eq!(state.containers, rev6_view.containers);
+    assert_eq!(state.last_request_id, rev6_view.last_request_id);
+    assert_eq!(state.last_completed_revision, Some(6));
+    assert_eq!(
+        state.last_completed_request_id,
+        rev6_view.last_request_id.clone()
+    );
+    let fb = state.last_feedback.as_ref().expect("stale feedback");
+    assert_eq!(fb.kind, UwpFeedbackKind::Stale);
+    assert_ne!(fb.kind, UwpFeedbackKind::Success);
+    assert_eq!(fb.revision, 6);
+    assert!(!fb.message.contains("已通过服务实际读回确认"));
+
+    let ToggleAdmission::Started(seq_next) = state.begin_toggle(APP_A, true) else {
+        panic!("subsequent toggle must still be admitted");
+    };
+    assert_ne!(seq_next, seq);
+    let mut rows7 = default_rows();
+    rows7[0].exempt = true;
+    let rev7_view = view_with(UwpLoopbackCapability::Available, rows7, 7);
+    assert!(state.complete_set(seq_next, Ok(rev7_view.clone()), &rev7_view));
+    assert_eq!(state.backend_revision, 7);
+    assert!(state.containers[0].exempt);
+    assert_eq!(
+        state.last_feedback.as_ref().map(|f| f.kind),
+        Some(UwpFeedbackKind::Success)
+    );
+}
+
+#[test]
+fn uwp_query_rev5_pending_rev6_passive_rev5_completion_is_stale_non_success() {
+    let rows5 = default_rows();
+    let mut state = available_state(rows5.clone(), 5);
+    state.set_query("xbox");
+    assert_eq!(state.filtered.len(), 1);
+
+    let seq = state.begin_query(false).expect("query starts");
+    assert!(state.is_querying());
+
+    let mut rows6 = default_rows();
+    rows6[0].exempt = true;
+    rows6.pop();
+    let rev6_view = view_with(UwpLoopbackCapability::Available, rows6, 6);
+    assert!(state.observe_view(&rev6_view));
+    assert_eq!(state.backend_revision, 6);
+
+    let rev5_query = view_with(UwpLoopbackCapability::Available, rows5, 5);
+    assert!(state.complete_query(seq, Ok(rev5_query), &rev6_view));
+
+    assert!(state.active_op.is_none());
+    assert!(!state.is_querying());
+    assert_eq!(state.backend_revision, 6);
+    assert_eq!(state.containers, rev6_view.containers);
+    assert_eq!(state.containers.len(), 2);
+    assert!(state.containers[0].exempt);
+    assert_eq!(state.last_request_id, rev6_view.last_request_id);
+    assert_eq!(state.query, "xbox");
+    assert_eq!(state.filtered.len(), 1);
+    assert_eq!(state.filtered[0].title(), "Xbox 游戏");
+    assert_eq!(state.last_completed_revision, Some(6));
+    assert_eq!(
+        state.last_completed_request_id,
+        rev6_view.last_request_id.clone()
+    );
+    let fb = state.last_feedback.as_ref().expect("stale query feedback");
+    assert_eq!(fb.kind, UwpFeedbackKind::Stale);
+    assert_ne!(fb.kind, UwpFeedbackKind::QueryOk);
+    assert_ne!(fb.kind, UwpFeedbackKind::Success);
+    assert_eq!(fb.revision, 6);
+
+    let seq_next = state.begin_query(true).expect("subsequent query admitted");
+    assert_ne!(seq_next, seq);
+    let rev7_view = view_with(UwpLoopbackCapability::Available, default_rows(), 7);
+    assert!(state.complete_query(seq_next, Ok(rev7_view.clone()), &rev7_view));
+    assert_eq!(state.backend_revision, 7);
+    assert_eq!(state.containers.len(), 3);
+    assert_eq!(state.query, "xbox");
+    assert_eq!(
+        state.last_feedback.as_ref().map(|f| f.kind),
+        Some(UwpFeedbackKind::QueryOk)
+    );
+}
+
+#[test]
+fn uwp_completion_adopts_newer_current_revision_before_guard_and_checks_request_id() {
+    let mut rows5 = default_rows();
+    rows5[0].exempt = false;
+    let mut state = available_state(rows5.clone(), 5);
+    let ToggleAdmission::Started(seq) = state.begin_toggle(APP_A, true) else {
+        panic!("toggle started");
+    };
+
+    let mut rows6 = default_rows();
+    rows6[0].exempt = false;
+    let rev6_current = view_with(UwpLoopbackCapability::Available, rows6, 6);
+    let mut rows5_stale_ok = rows5.clone();
+    rows5_stale_ok[0].exempt = true;
+    let rev5_ok = view_with(UwpLoopbackCapability::Available, rows5_stale_ok, 5);
+    assert!(state.complete_set(seq, Ok(rev5_ok), &rev6_current));
+    assert_eq!(state.backend_revision, 6);
+    assert!(!state.containers[0].exempt);
+    assert_eq!(
+        state.last_feedback.as_ref().map(|f| f.kind),
+        Some(UwpFeedbackKind::Stale)
+    );
+
+    let mut same_rev_diff_req = state_to_view(&state);
+    same_rev_diff_req.last_request_id = Some("different-request-id".to_owned());
+    let ToggleAdmission::Started(seq2) = state.begin_toggle(APP_B, false) else {
+        panic!("second toggle started");
+    };
+    assert!(state.complete_set(seq2, Ok(same_rev_diff_req), &rev6_current));
+    assert_eq!(
+        state.last_feedback.as_ref().map(|f| f.kind),
+        Some(UwpFeedbackKind::Stale),
+        "same revision with mismatched request identity must not report success"
+    );
+
+    let mut same_rev_same_req = state_to_view(&state);
+    same_rev_same_req.containers[0].exempt = true;
+    let mut state2 = available_state(default_rows(), 5);
+    let ToggleAdmission::Started(seq3) = state2.begin_toggle(APP_A, true) else {
+        panic!("third toggle started");
+    };
+    assert!(state2.observe_view(&same_rev_same_req));
+    assert!(state2.complete_set(seq3, Ok(same_rev_same_req.clone()), &same_rev_same_req));
+    assert_eq!(
+        state2.last_feedback.as_ref().map(|f| f.kind),
+        Some(UwpFeedbackKind::Success),
+        "passive snapshot of the same committed request arriving first is idempotent, not stale"
+    );
+}
+
+fn state_to_view(state: &UwpLoopbackUiState) -> UwpBackendView {
+    UwpBackendView {
+        capability: state.capability,
+        containers: state.containers.clone(),
+        configured_exempt_sid_count: state.configured_exempt_sid_count,
+        in_flight: state.backend_in_flight,
+        last_request_id: state.last_request_id.clone(),
+        request_seq: state.backend_request_seq,
+        revision: state.backend_revision,
+        last_error: state.backend_last_error.clone(),
+    }
+}
+
 fn uwp_temp_home() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
