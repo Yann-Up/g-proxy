@@ -242,6 +242,94 @@ impl ActorState {
         }
     }
 
+    pub(crate) async fn set_silent_start_to_tray_inner(
+        &mut self,
+        enabled: bool,
+    ) -> Result<SettingsSnapshot, AppError> {
+        let secret = self.storage.settings.controller_secret.clone();
+        let mut settings = self.load_settings_from_disk().await?;
+        if settings.silent_start_to_tray == enabled {
+            self.storage.settings = settings;
+            self.refresh_settings_snapshot();
+            self.refresh_auto_launch_snapshot().await;
+            self.publish();
+            return Ok(self.snapshot.settings.clone());
+        }
+
+        let backend = self.platform.auto_launch_backend.clone();
+        let prior_entry = tokio::task::spawn_blocking(move || {
+            backend
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .read_entry(DEFAULT_AUTOLAUNCH_VALUE_NAME)
+        })
+        .await
+        .map_err(|err| {
+            AppError::new(
+                AppErrorKind::AutoLaunchFailed,
+                format!("auto-launch read task failed: {err}"),
+            )
+        })?
+        .map_err(|e| AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret]))?;
+
+        let mut updated_status = None;
+        if settings.auto_launch {
+            let mut mgr = self.auto_launch_mgr_with_silent(enabled)?;
+            let secret_for_task = secret.clone();
+            let apply_res = tokio::task::spawn_blocking(move || {
+                mgr.enable().map_err(|e| {
+                    AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret_for_task])
+                })?;
+                mgr.status().map_err(|e| {
+                    AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret_for_task])
+                })
+            })
+            .await
+            .map_err(|err| {
+                AppError::new(
+                    AppErrorKind::AutoLaunchFailed,
+                    format!("auto-launch apply task failed: {err}"),
+                )
+            })?;
+            match apply_res {
+                Ok(status) => updated_status = Some(status),
+                Err(err) => {
+                    self.refresh_auto_launch_snapshot().await;
+                    self.publish();
+                    return Err(err);
+                }
+            }
+        }
+
+        settings.silent_start_to_tray = enabled;
+        if let Err(err) = self.save_settings_to_disk(settings.clone()).await {
+            let rollback = self.restore_prior_auto_launch_entry(&prior_entry).await;
+            self.refresh_auto_launch_snapshot().await;
+            self.publish();
+            return match rollback {
+                Ok(()) => Err(err),
+                Err(rb_msg) => Err(AppError::with_secrets(
+                    AppErrorKind::AutoLaunchFailed,
+                    format!(
+                        "silent auto-launch save failed ({err}); registry rollback failed: {rb_msg}"
+                    ),
+                    &[&secret],
+                )),
+            };
+        }
+
+        self.storage.settings = settings;
+        self.refresh_settings_snapshot();
+        if let Some(status) = updated_status {
+            let desired = self.storage.settings.auto_launch;
+            self.snapshot.auto_launch = Self::auto_launch_snapshot_from(&status, desired);
+        } else {
+            self.refresh_auto_launch_snapshot().await;
+        }
+        self.publish();
+        Ok(self.snapshot.settings.clone())
+    }
+
     pub(crate) async fn launch_background_command(&mut self, env: Envelope, slot_idx: usize) {
         if self.polling.bg_slots[slot_idx].is_some() {
             self.polling.bg_pending.push_back(env);

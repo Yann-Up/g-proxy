@@ -55,7 +55,14 @@ impl AppView {
                 let Some(node) = group.nodes.get(node_index) else {
                     continue;
                 };
-                row_element = row_element.child(div().flex_1().min_w_0().child(self.node_card(
+                let mut cell = div().id(("proxy-node-cell", node_index)).flex_1().min_w_0();
+                if let Some((anchor_group, anchor_node, anchor)) = &self.proxies.locate_anchor
+                    && anchor_group == &group_name
+                    && anchor_node == &node.name
+                {
+                    cell = cell.anchor_scroll(Some(anchor.clone()));
+                }
+                row_element = row_element.child(cell.child(self.node_card(
                     node_index,
                     group_name.clone(),
                     node,

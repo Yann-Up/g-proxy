@@ -7,6 +7,7 @@ mod pages;
 mod platform_window;
 mod shell;
 mod state;
+mod terminal_proxy;
 mod theme;
 mod tray;
 mod tun;
@@ -25,6 +26,7 @@ mod tests_tun;
 pub(crate) struct LaunchArgs {
     pub(crate) exit: bool,
     pub(crate) show_window: bool,
+    pub(crate) silent_start_to_tray: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,7 @@ pub(crate) enum SecondaryAction {
     Exit,
     Import(String),
     ShowWindow,
+    IgnoreSilentDuplicate,
 }
 
 pub(crate) fn parse_launch_args<'a, I>(args: I) -> LaunchArgs
@@ -43,6 +46,9 @@ where
         match arg {
             "--exit" => parsed.exit = true,
             "--show-window" => parsed.show_window = true,
+            gpui_proxy_platform::autolaunch::SILENT_START_ARG => {
+                parsed.silent_start_to_tray = true;
+            }
             _ => {}
         }
     }
@@ -57,6 +63,8 @@ pub(crate) fn secondary_action(
         SecondaryAction::Exit
     } else if let Some(url) = initial_import_url {
         SecondaryAction::Import(url.to_owned())
+    } else if launch.silent_start_to_tray {
+        SecondaryAction::IgnoreSilentDuplicate
     } else {
         SecondaryAction::ShowWindow
     }

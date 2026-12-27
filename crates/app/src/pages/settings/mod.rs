@@ -1,5 +1,6 @@
 pub(crate) mod actions;
 pub(crate) mod core_resources;
+pub(crate) mod lan;
 
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
@@ -139,6 +140,10 @@ impl AppView {
                         .into_any_element(),
                         true,
                     ))
+                    .when(settings.allow_lan, |card| {
+                        card.child(self.render_lan_address_block(cx))
+                    })
+                    .child(self.render_terminal_command_row(cx))
                     .child(setting_row(
                         "延迟测试 URL",
                         "",
@@ -285,6 +290,22 @@ impl AppView {
                         .accessibility_label("切换开机自启")
                         .on_click(cx.listener(|this, checked, _, cx| {
                             this.set_auto_launch_preference(*checked, cx);
+                        }))
+                        .into_any_element(),
+                        true,
+                    ))
+                    .child(setting_row(
+                        "开机静默启动到托盘",
+                        crate::pages::settings::lan::silent_start_status_hint(settings),
+                        capsule_switch(
+                            "silent-start-to-tray",
+                            settings.silent_start_to_tray,
+                            theme::colors().primary,
+                        )
+                        .disabled(self.busy.ops.contains(&BusyOp::AutoLaunch))
+                        .accessibility_label("切换开机静默启动到托盘")
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            this.set_silent_start_to_tray_preference(*checked, cx);
                         }))
                         .into_any_element(),
                         true,

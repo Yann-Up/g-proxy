@@ -131,6 +131,7 @@ pub(crate) fn run() -> Result<()> {
     tracing::info!(
         exit_flag = launch.exit,
         show_window_flag = launch.show_window,
+        silent_start_to_tray_flag = launch.silent_start_to_tray,
         "gpui-proxy starting"
     );
 
@@ -160,6 +161,12 @@ pub(crate) fn run() -> Result<()> {
                     InstanceCommand::import_url(&url).map_err(|err| anyhow::anyhow!("{err}"))?
                 }
                 SecondaryAction::ShowWindow => InstanceCommand::ShowWindow,
+                SecondaryAction::IgnoreSilentDuplicate => {
+                    tracing::info!(
+                        "silent start requested while primary is running; primary window left unchanged"
+                    );
+                    return Ok(());
+                }
             };
             send_to_primary(&command, pipe_name_override.as_deref())?;
             tracing::info!("command forwarded to running primary instance; secondary exiting");
@@ -226,6 +233,8 @@ pub(crate) fn run() -> Result<()> {
                     cx,
                 )),
                 window_min_size: Some(size(px(1100.0), px(700.0))),
+                focus: !launch.silent_start_to_tray,
+                show: !launch.silent_start_to_tray,
                 ..TitleBar::window_options()
             };
 
@@ -350,6 +359,7 @@ pub(crate) fn run() -> Result<()> {
                 .detach();
 
                 let view_weak_tray = view.downgrade();
+                let window_handle_tray = window.window_handle();
                 cx.spawn(async move |cx| {
                     while let Ok(action) = tray_actions_rx.recv().await {
                         let result = match action {
@@ -361,6 +371,18 @@ pub(crate) fn run() -> Result<()> {
                             TrayAction::Tun => {
                                 view_weak_tray.update(cx, |view, cx| view.toggle_tun_from_tray(cx))
                             }
+                            TrayAction::OpenWindow => {
+                                window_handle_tray.update(cx, |_, window, app| {
+                                    platform_window::show_and_activate(window);
+                                    let _ = view_weak_tray.update(app, |view, cx| {
+                                        view.note_window_visibility_changed(true, cx);
+                                    });
+                                })
+                            }
+                            TrayAction::SetMode(mode) => view_weak_tray
+                                .update(cx, |view, cx| view.set_proxy_mode_from_tray(mode, cx)),
+                            TrayAction::CopyTerminal(shell) => view_weak_tray
+                                .update(cx, |view, cx| view.copy_terminal_proxy_command(shell, cx)),
                         };
                         if result.is_err() {
                             break;

@@ -20,12 +20,13 @@ pub const DEFAULT_SYSTEM_PROXY_BYPASS: &str =
     "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
 pub const DEFAULT_TUN_STACK: &str = "mixed";
 
-const PROMOTED_EXTRA_KEYS: [&str; 8] = [
+const PROMOTED_EXTRA_KEYS: [&str; 9] = [
     "system_proxy_bypass",
     "disable_system_proxy_on_core_failure",
     "auto_update_subscriptions",
     "close_to_tray",
     "auto_launch",
+    "silent_start_to_tray",
     "tun_enabled",
     "tun_stack",
     "service_keep_running_on_ui_exit",
@@ -114,6 +115,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub auto_launch: bool,
     #[serde(default)]
+    pub silent_start_to_tray: bool,
+    #[serde(default)]
     pub tun_enabled: bool,
     #[serde(default = "default_tun_stack")]
     pub tun_stack: String,
@@ -142,6 +145,7 @@ impl Default for AppSettings {
             auto_update_subscriptions: true,
             close_to_tray: true,
             auto_launch: false,
+            silent_start_to_tray: false,
             tun_enabled: false,
             tun_stack: default_tun_stack(),
             service_keep_running_on_ui_exit: true,
@@ -155,7 +159,7 @@ impl Serialize for AppSettings {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(20 + self.extra.len()))?;
+        let mut map = serializer.serialize_map(Some(21 + self.extra.len()))?;
         map.serialize_entry("version", &self.version)?;
         map.serialize_entry("mixed_port", &self.mixed_port)?;
         map.serialize_entry("controller_port", &self.controller_port)?;
@@ -175,6 +179,7 @@ impl Serialize for AppSettings {
         map.serialize_entry("auto_update_subscriptions", &self.auto_update_subscriptions)?;
         map.serialize_entry("close_to_tray", &self.close_to_tray)?;
         map.serialize_entry("auto_launch", &self.auto_launch)?;
+        map.serialize_entry("silent_start_to_tray", &self.silent_start_to_tray)?;
         map.serialize_entry("tun_enabled", &self.tun_enabled)?;
         map.serialize_entry("tun_stack", &self.tun_stack)?;
         map.serialize_entry(
@@ -205,6 +210,7 @@ impl fmt::Debug for AppSettings {
             .field("tun_enabled", &self.tun_enabled)
             .field("tun_stack", &self.tun_stack)
             .field("auto_launch", &self.auto_launch)
+            .field("silent_start_to_tray", &self.silent_start_to_tray)
             .finish()
     }
 }
@@ -480,7 +486,7 @@ mod tests {
         store.save(&loaded).unwrap();
         let raw = String::from_utf8(fs::read(&main).unwrap()).unwrap();
         let obj: serde_json::Map<String, Value> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(obj.len(), 20);
+        assert_eq!(obj.len(), 21);
         for key in PROMOTED_EXTRA_KEYS {
             assert!(obj.contains_key(key), "missing promoted key {key}");
         }
@@ -491,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_promoted_fields_typed_mutation_wins_on_save_without_duplicates() {
+    fn all_nine_promoted_fields_typed_mutation_wins_on_save_without_duplicates() {
         let dir = tempfile::tempdir().unwrap();
         let store = SettingsStore::new(dir.path());
         let seed = AppSettings::default();
@@ -504,6 +510,7 @@ mod tests {
         s.auto_update_subscriptions = false;
         s.close_to_tray = false;
         s.auto_launch = true;
+        s.silent_start_to_tray = true;
         s.tun_enabled = true;
         s.tun_stack = "gvisor".to_string();
         s.service_keep_running_on_ui_exit = false;
@@ -513,6 +520,8 @@ mod tests {
         );
         s.extra
             .insert("auto_launch".to_string(), Value::Bool(false));
+        s.extra
+            .insert("silent_start_to_tray".to_string(), Value::Bool(false));
         store.save(&s).unwrap();
 
         let raw = String::from_utf8(fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
@@ -530,6 +539,7 @@ mod tests {
         assert!(!r.auto_update_subscriptions);
         assert!(!r.close_to_tray);
         assert!(r.auto_launch);
+        assert!(r.silent_start_to_tray);
         assert!(r.tun_enabled);
         assert_eq!(r.tun_stack, "gvisor");
         assert!(!r.service_keep_running_on_ui_exit);
@@ -539,6 +549,28 @@ mod tests {
         );
         assert_eq!(r.extra.len(), 1);
         assert!(r.extra.get("auto_launch").is_none());
+        assert!(r.extra.get("silent_start_to_tray").is_none());
+    }
+
+    #[test]
+    fn silent_start_to_tray_defaults_false_and_persists_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let legacy_secret = generate_local_secret();
+        fs::write(
+            dir.path().join("settings.json"),
+            format!(r#"{{"version":2,"controller_secret":"{legacy_secret}"}}"#),
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert!(!loaded.silent_start_to_tray);
+        assert!(!loaded.auto_launch);
+
+        let mut next = loaded.clone();
+        next.silent_start_to_tray = true;
+        store.save(&next).unwrap();
+        assert!(store.load().unwrap().silent_start_to_tray);
+        assert_eq!(store.load().unwrap().controller_secret, legacy_secret);
     }
 
     #[test]

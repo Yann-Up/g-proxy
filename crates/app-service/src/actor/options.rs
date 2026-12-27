@@ -486,6 +486,14 @@ impl AppActorHandle {
         .await
     }
 
+    pub async fn set_silent_start_to_tray(
+        &self,
+        enabled: bool,
+    ) -> Result<SettingsSnapshot, AppError> {
+        self.execute_settings(AppCommand::SetSilentStartToTray { enabled })
+            .await
+    }
+
     pub async fn set_custom_core_path(
         &self,
         path: Option<PathBuf>,

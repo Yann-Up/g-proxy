@@ -1062,3 +1062,94 @@ fn custom_core_path_change_clears_cached_local_core_backend() {
         handle.shutdown().await.unwrap();
     });
 }
+
+#[test]
+fn silent_start_to_tray_updates_run_args_persists_and_rolls_back() {
+    use gpui_proxy_platform::autolaunch::SILENT_START_ARG;
+
+    run_rt(|rt| async move {
+        let env = RealtimeTestEnv::new(false);
+        let handle = env.spawn_with(&rt, |_| {}).await;
+        let key_name = "gpui-proxy".to_string();
+        let stored_silent = || {
+            SettingsStore::from_paths(env.paths.clone())
+                .load()
+                .unwrap()
+                .silent_start_to_tray
+        };
+
+        let initial = handle.set_silent_start_to_tray(false).await.unwrap();
+        assert!(!initial.silent_start_to_tray);
+        assert!(env.auto_launch.inner.lock().unwrap().entries.is_empty());
+
+        let enabled_no_al = handle.set_silent_start_to_tray(true).await.unwrap();
+        assert!(enabled_no_al.silent_start_to_tray);
+        assert!(stored_silent());
+        assert!(
+            env.auto_launch.inner.lock().unwrap().entries.is_empty(),
+            "toggling silent preference must not create a Run entry when auto-launch is off"
+        );
+
+        let al = handle.set_auto_launch(true).await.unwrap();
+        assert!(al.enabled && al.matches_current_exe);
+        let cmd = al.expected_command;
+        assert!(
+            cmd.contains(SILENT_START_ARG),
+            "expected silent arg in {cmd}"
+        );
+
+        let disabled_silent = handle.set_silent_start_to_tray(false).await.unwrap();
+        assert!(!disabled_silent.silent_start_to_tray && disabled_silent.auto_launch);
+        assert!(!stored_silent());
+        let entry_data = env.auto_launch.inner.lock().unwrap().entries[&key_name]
+            .data
+            .clone();
+        assert!(!entry_data.contains(SILENT_START_ARG));
+
+        handle.set_silent_start_to_tray(true).await.unwrap();
+        assert!(stored_silent());
+        assert!(
+            env.auto_launch.inner.lock().unwrap().entries[&key_name]
+                .data
+                .contains(SILENT_START_ARG)
+        );
+        assert!(handle.snapshot().auto_launch.matches_current_exe);
+
+        env.auto_launch.inner.lock().unwrap().fail_writes = true;
+        let err = handle.set_silent_start_to_tray(false).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::AutoLaunchFailed);
+        assert!(
+            stored_silent(),
+            "failed Run update must keep prior persisted silent preference"
+        );
+        assert!(
+            env.auto_launch.inner.lock().unwrap().entries[&key_name]
+                .data
+                .contains(SILENT_START_ARG)
+        );
+        env.auto_launch.inner.lock().unwrap().fail_writes = false;
+
+        env.fail_settings_save.store(true, Ordering::SeqCst);
+        let err = handle.set_silent_start_to_tray(false).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::StorageFailed);
+        assert!(
+            stored_silent(),
+            "failed settings save must roll back silent preference"
+        );
+        assert!(
+            env.auto_launch.inner.lock().unwrap().entries[&key_name]
+                .data
+                .contains(SILENT_START_ARG),
+            "failed settings save must restore prior Run command including silent arg"
+        );
+        assert!(handle.snapshot().settings.silent_start_to_tray);
+        assert!(handle.snapshot().auto_launch.matches_current_exe);
+
+        handle.set_auto_launch(false).await.unwrap();
+        handle.set_silent_start_to_tray(false).await.unwrap();
+        assert!(!stored_silent());
+        assert!(!handle.snapshot().auto_launch.entry_present);
+
+        handle.shutdown().await.unwrap();
+    });
+}

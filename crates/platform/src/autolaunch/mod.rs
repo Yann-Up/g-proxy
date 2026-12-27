@@ -15,6 +15,8 @@ pub const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub const DEFAULT_AUTOLAUNCH_VALUE_NAME: &str = "gpui-proxy";
 
+pub const SILENT_START_ARG: &str = "--silent-start-to-tray";
+
 pub const LIVE_AUTOLAUNCH_TEST_ENV: &str = "GPUI_PROXY_LIVE_AUTOLAUNCH_TEST";
 
 pub fn live_autolaunch_test_opted_in() -> bool {
@@ -29,13 +31,30 @@ pub fn quote_windows_arg(arg: &str) -> Result<String> {
 }
 
 pub fn format_autolaunch_command(exe_path: &Path) -> Result<String> {
+    format_autolaunch_command_with_args(exe_path, &[])
+}
+
+pub fn format_autolaunch_command_with_args(
+    exe_path: &Path,
+    extra_args: &[String],
+) -> Result<String> {
     if exe_path.as_os_str().is_empty() {
         bail!("executable path must not be empty");
     }
     let text = exe_path
         .to_str()
         .context("executable path is not valid UTF-8")?;
-    quote_windows_arg(text)
+    let mut command = quote_windows_arg(text)?;
+    for arg in extra_args {
+        if arg.is_empty() {
+            bail!("auto-launch argument must not be empty");
+        }
+        let quoted = crate::command_line::quote_windows_arg_inner(arg, false, true)
+            .map_err(|reason| anyhow::anyhow!(reason))?;
+        command.push(' ');
+        command.push_str(&quoted);
+    }
+    Ok(command)
 }
 
 pub fn commands_point_to_same_exe(command: &str, expected_command: &str) -> bool {
@@ -102,6 +121,7 @@ pub struct AutoLaunchManager<B: AutoLaunchBackend> {
     backend: B,
     value_name: String,
     exe_path: PathBuf,
+    extra_args: Vec<String>,
 }
 
 impl<B: AutoLaunchBackend> AutoLaunchManager<B> {
@@ -110,16 +130,26 @@ impl<B: AutoLaunchBackend> AutoLaunchManager<B> {
         exe_path: impl Into<PathBuf>,
         value_name: impl Into<String>,
     ) -> Result<Self> {
+        Self::with_extra_args(backend, exe_path, value_name, Vec::new())
+    }
+
+    pub fn with_extra_args(
+        backend: B,
+        exe_path: impl Into<PathBuf>,
+        value_name: impl Into<String>,
+        extra_args: Vec<String>,
+    ) -> Result<Self> {
         let value_name = value_name.into();
         if value_name.is_empty() || value_name.contains('\0') {
             bail!("auto-launch value name must be non-empty and contain no NUL");
         }
         let exe_path = exe_path.into();
-        format_autolaunch_command(&exe_path)?;
+        format_autolaunch_command_with_args(&exe_path, &extra_args)?;
         Ok(Self {
             backend,
             value_name,
             exe_path,
+            extra_args,
         })
     }
 
@@ -131,8 +161,12 @@ impl<B: AutoLaunchBackend> AutoLaunchManager<B> {
         &self.exe_path
     }
 
+    pub fn extra_args(&self) -> &[String] {
+        &self.extra_args
+    }
+
     pub fn expected_command(&self) -> Result<String> {
-        format_autolaunch_command(&self.exe_path)
+        format_autolaunch_command_with_args(&self.exe_path, &self.extra_args)
     }
 
     pub fn status(&mut self) -> Result<AutoLaunchStatus> {

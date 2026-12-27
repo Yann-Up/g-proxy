@@ -421,6 +421,11 @@ impl ActorState {
                 .set_auto_launch_inner(*enabled)
                 .await
                 .map(CommandOutcome::AutoLaunchChanged),
+            AppCommand::SetSilentStartToTray { enabled } => {
+                let settings = self.set_silent_start_to_tray_inner(*enabled).await?;
+                self.storage.last_command_settings = Some(settings);
+                Ok(CommandOutcome::SettingsUpdated)
+            }
             AppCommand::SetDeepLinkRegistration { enabled } => self
                 .set_deep_link_registration_inner(*enabled)
                 .await
@@ -610,11 +615,24 @@ impl ActorState {
     pub(crate) fn auto_launch_mgr(
         &self,
     ) -> Result<AutoLaunchManager<SharedAutoLaunchBackend>, AppError> {
+        self.auto_launch_mgr_with_silent(self.storage.settings.silent_start_to_tray)
+    }
+
+    pub(crate) fn auto_launch_mgr_with_silent(
+        &self,
+        silent_start_to_tray: bool,
+    ) -> Result<AutoLaunchManager<SharedAutoLaunchBackend>, AppError> {
         let secret = &self.storage.settings.controller_secret;
-        AutoLaunchManager::with_backend(
+        let extra_args = if silent_start_to_tray {
+            vec![SILENT_START_ARG.to_string()]
+        } else {
+            Vec::new()
+        };
+        AutoLaunchManager::with_extra_args(
             SharedAutoLaunchBackend(self.platform.auto_launch_backend.clone()),
             self.platform.platform_exe_path.clone(),
             DEFAULT_AUTOLAUNCH_VALUE_NAME,
+            extra_args,
         )
         .map_err(|e| AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[secret]))
     }

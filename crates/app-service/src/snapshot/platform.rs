@@ -225,6 +225,7 @@ impl Default for SettingsSnapshot {
             auto_update_subscriptions: true,
             close_to_tray: true,
             auto_launch: false,
+            silent_start_to_tray: false,
             custom_core_path: None,
             tun_enabled: false,
             tun_stack: "mixed".to_string(),

@@ -334,6 +334,11 @@ impl ActorState {
                     CommandOutcome::ModeChanged { mode } => {
                         Some(format!("已切换为 {} 模式", mode.as_str()))
                     }
+                    CommandOutcome::SettingsUpdated
+                        if matches!(command, AppCommand::SetSilentStartToTray { .. }) =>
+                    {
+                        None
+                    }
                     CommandOutcome::SettingsUpdated => Some("设置已保存".to_string()),
                     CommandOutcome::ProfileUpdated(_)
                         if matches!(command, AppCommand::EditSubscription { .. }) =>

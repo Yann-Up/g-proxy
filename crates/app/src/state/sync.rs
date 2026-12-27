@@ -135,7 +135,13 @@ impl AppView {
                 cx,
             );
         }
+        let allow_lan_changed = snapshot.settings.allow_lan != self.snapshot.settings.allow_lan;
         self.snapshot = snapshot;
+        if !self.snapshot.settings.allow_lan {
+            self.settings.lan.clear();
+        } else if allow_lan_changed {
+            self.refresh_lan_addresses(cx);
+        }
         if conns_changed {
             self.rebuild_connection_cache();
         }
@@ -187,6 +193,9 @@ impl AppView {
         self.rebuild_rule_cache();
         self.refresh_node_filter_cache_if_needed(cx);
         self.refresh_resource_status_async(cx);
+        if self.snapshot.settings.allow_lan {
+            self.refresh_lan_addresses(cx);
+        }
         self.push_log("INFO", "界面已启动，正在加载初始状态".to_owned());
         self.busy.ops.insert(BusyOp::RecoverStartup);
 
