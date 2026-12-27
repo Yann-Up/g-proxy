@@ -779,7 +779,7 @@ use gpui_proxy_app_service::{
 };
 use gpui_proxy_platform::autolaunch::AutoLaunchBackend;
 use gpui_proxy_platform::deeplink::DeepLinkBackend;
-use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
 
 use core_manager::preview_share_links;
 
@@ -1131,14 +1131,14 @@ fn p2_memory_registry_backends_and_resource_inspection() {
     let mut proxy = MemoryProxyBackend::default();
     assert!(proxy.read_snapshot().unwrap().proxy_enable.is_none());
     proxy
-        .write_value(ProxyKey::ProxyEnable, &Some(RegistryValue::Dword(1)))
+        .write_value(ProxyField::Enable, &Some(RegistryValue::Dword(1)))
         .unwrap();
     assert_eq!(
         proxy.read_snapshot().unwrap().proxy_enable,
         Some(RegistryValue::Dword(1))
     );
     let empty = ProxySnapshot::default();
-    proxy.write_value(ProxyKey::ProxyEnable, &None).unwrap();
+    proxy.write_value(ProxyField::Enable, &None).unwrap();
     assert_eq!(
         proxy.read_snapshot().unwrap().proxy_enable,
         empty.proxy_enable

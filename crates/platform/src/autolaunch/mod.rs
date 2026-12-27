@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 mod tests;
-mod windows;
+pub(crate) mod windows;
 
 use anyhow::{Context, Result, bail};
 use std::env;
@@ -42,9 +42,20 @@ pub fn commands_point_to_same_exe(command: &str, expected_command: &str) -> bool
     command.trim().eq_ignore_ascii_case(expected_command.trim())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegistryValueKind {
+    Sz,
+    ExpandSz,
+    Dword,
+    Qword,
+    Binary,
+    /// Opaque preservation code for an unknown or less common value type.
+    Other(u32),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunValueEntry {
-    pub reg_type: u32,
+    pub kind: RegistryValueKind,
     pub data: String,
 }
 
@@ -82,7 +93,7 @@ pub struct AutoLaunchStatus {
     pub entry_present: bool,
     pub enabled: bool,
     pub matches_current_exe: bool,
-    pub reg_type: Option<u32>,
+    pub value_kind: Option<RegistryValueKind>,
     pub command: Option<String>,
     pub expected_command: String,
 }
@@ -128,10 +139,10 @@ impl<B: AutoLaunchBackend> AutoLaunchManager<B> {
         let expected_command = self.expected_command()?;
         let entry = self.backend.read_entry(&self.value_name)?;
         let entry_present = entry.is_some();
-        let reg_type = entry.as_ref().map(|entry| entry.reg_type);
-        let is_reg_sz = reg_type.is_some_and(windows::is_reg_sz);
+        let value_kind = entry.as_ref().map(|entry| entry.kind);
+        let is_sz = value_kind == Some(RegistryValueKind::Sz);
         let command = entry.map(|entry| entry.data);
-        let enabled = is_reg_sz && command.as_ref().is_some_and(|cmd| !cmd.is_empty());
+        let enabled = is_sz && command.as_ref().is_some_and(|cmd| !cmd.is_empty());
         let matches_current_exe = enabled
             && command
                 .as_deref()
@@ -140,7 +151,7 @@ impl<B: AutoLaunchBackend> AutoLaunchManager<B> {
             entry_present,
             enabled,
             matches_current_exe,
-            reg_type,
+            value_kind,
             command,
             expected_command,
         })

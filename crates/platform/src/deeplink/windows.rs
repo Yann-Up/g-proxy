@@ -1,6 +1,6 @@
 use super::*;
 use crate::win_reg;
-use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ};
+use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 
 #[derive(Debug, Default)]
 pub struct WindowsDeepLinkBackend;
@@ -10,8 +10,14 @@ impl DeepLinkBackend for WindowsDeepLinkBackend {
         let Some(key) = win_reg::open_hkcu(subkey, KEY_QUERY_VALUE)? else {
             return Ok(None);
         };
-        Ok(win_reg::read_sz_value(key.as_raw(), value_name)?
-            .map(|(reg_type, data)| DeepLinkValue { reg_type, data }))
+        Ok(
+            win_reg::read_sz_value(key.as_raw(), value_name)?.map(|(reg_type, data)| {
+                DeepLinkValue {
+                    kind: crate::autolaunch::windows::kind_from_reg_type(reg_type),
+                    data,
+                }
+            }),
+        )
     }
 
     fn write_sz_value(&mut self, subkey: &str, value_name: &str, data: &str) -> Result<()> {
@@ -39,8 +45,4 @@ impl DeepLinkRegistrar<WindowsDeepLinkBackend> {
     pub fn clash_for_current_user_with_exe(exe_path: impl Into<PathBuf>) -> Result<Self> {
         Self::for_scheme(WindowsDeepLinkBackend, CLASH_SCHEME, exe_path)
     }
-}
-
-pub(super) fn is_reg_sz(reg_type: u32) -> bool {
-    reg_type == REG_SZ
 }

@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use windows_sys::Win32::System::Registry::REG_SZ;
 
 use super::*;
 
@@ -169,7 +168,7 @@ impl MemoryDeepLinkBackend {
         self.values.insert(
             (Self::norm_key(subkey), name.to_ascii_lowercase()),
             DeepLinkValue {
-                reg_type: REG_SZ,
+                kind: RegistryValueKind::Sz,
                 data: data.to_string(),
             },
         );

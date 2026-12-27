@@ -5,6 +5,7 @@
 mod tests;
 mod windows;
 
+pub use crate::autolaunch::RegistryValueKind;
 use crate::autolaunch::quote_windows_arg;
 use anyhow::{Context, Result, bail};
 use std::env;
@@ -202,7 +203,7 @@ pub fn format_protocol_command(exe_path: &Path) -> Result<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeepLinkValue {
-    pub reg_type: u32,
+    pub kind: RegistryValueKind,
     pub data: String,
 }
 
@@ -289,7 +290,7 @@ impl<B: DeepLinkBackend> DeepLinkRegistrar<B> {
         let command_entry = self.backend.read_value(&self.command_subkey, "")?;
         let url_protocol_entry = self.backend.read_value(&self.root_subkey, "URL Protocol")?;
         let command = command_entry.and_then(|entry| {
-            if windows::is_reg_sz(entry.reg_type) {
+            if entry.kind == RegistryValueKind::Sz {
                 Some(entry.data)
             } else {
                 None

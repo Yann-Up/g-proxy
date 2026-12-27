@@ -50,10 +50,10 @@ struct FakeBackend {
     fail_refresh: bool,
     fail_refreshes_remaining: usize,
     write_calls: usize,
-    write_order: Vec<ProxyKey>,
+    write_order: Vec<ProxyField>,
     fail_before_write: Option<usize>,
     fail_after_write: Option<usize>,
-    external_touch_on_write: Option<(ProxyKey, Option<RegistryValue>)>,
+    external_touch_on_write: Option<(ProxyField, Option<RegistryValue>)>,
     home_for_journal_check: Option<PathBuf>,
     states_seen_at_write: Vec<SysproxyRecoveryState>,
 }
@@ -71,7 +71,7 @@ impl FakeBackend {
         self
     }
 
-    fn set_external(&mut self, key: ProxyKey, value: Option<RegistryValue>) {
+    fn set_external(&mut self, key: ProxyField, value: Option<RegistryValue>) {
         self.current.set(key, value);
     }
 }
@@ -81,7 +81,7 @@ impl ProxyBackend for FakeBackend {
         Ok(self.current.clone())
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()> {
+    fn write_value(&mut self, key: ProxyField, value: &Option<RegistryValue>) -> Result<()> {
         self.write_calls += 1;
         self.write_order.push(key);
         let call = self.write_calls;

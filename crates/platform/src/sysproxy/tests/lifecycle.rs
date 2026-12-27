@@ -86,7 +86,7 @@ fn apply_preserves_external_modification() {
 
     manager.apply(&mut backend, t1.clone()).unwrap();
     let external = RegistryValue::RegSz("external-proxy.example:8080".to_string());
-    backend.set_external(ProxyKey::ProxyServer, Some(external.clone()));
+    backend.set_external(ProxyField::Server, Some(external.clone()));
     let writes_before = backend.write_calls;
     let refreshes_before = backend.refreshes;
 
@@ -129,7 +129,7 @@ fn restore_preserves_external_modification_and_keeps_snapshots() {
 
     manager.apply(&mut backend, target.clone()).unwrap();
     backend.set_external(
-        ProxyKey::ProxyOverride,
+        ProxyField::Bypass,
         Some(RegistryValue::RegSz("changed-by-other-tool".to_string())),
     );
     let writes_before = backend.write_calls;
@@ -162,7 +162,7 @@ fn crash_before_second_key_rolls_back_cleanly_on_restart() {
         .unwrap()
         .sysproxy_write_in_progress
         .unwrap();
-    assert_eq!(partial_intent.written_keys, vec![ProxyKey::ProxyServer]);
+    assert_eq!(partial_intent.written_keys, vec![ProxyField::Server]);
     assert_eq!(backend.current.proxy_server, target.proxy_server);
     assert_eq!(backend.current.proxy_enable, original.proxy_enable);
 
@@ -194,7 +194,7 @@ fn crash_before_second_key_rolls_back_cleanly_on_restart() {
 
 #[test]
 fn third_value_during_recovery_blocks_all_writes() {
-    for third_key in ProxyKey::ALL {
+    for third_key in ProxyField::ALL {
         let dir = TestDir::new("third-value");
         let original = original_snapshot();
         let target = ProxySnapshot::for_local_proxy(7890, "").unwrap();
@@ -254,7 +254,7 @@ fn startup_reconciles_clean_or_externally_modified_applied_state() {
     let mut backend2 = FakeBackend::new(original.clone());
     manager.apply(&mut backend2, target).unwrap();
     backend2.set_external(
-        ProxyKey::ProxyServer,
+        ProxyField::Server,
         Some(RegistryValue::RegSz("someone-else:1080".to_string())),
     );
     let mut restarted2 = FakeBackend::new(backend2.current.clone());

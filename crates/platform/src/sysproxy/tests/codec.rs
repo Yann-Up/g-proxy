@@ -22,7 +22,7 @@ fn typed_snapshot_json_matches_design_shape() {
     let intent = SysproxyWriteIntent {
         target: snapshot.clone(),
         before: None,
-        written_keys: vec![ProxyKey::ProxyEnable, ProxyKey::ProxyOverride],
+        written_keys: vec![ProxyField::Enable, ProxyField::Bypass],
         kind: WriteIntentKind::Apply,
     };
     let encoded = serde_json::to_value(&intent).unwrap();
@@ -80,31 +80,19 @@ fn proxy_write_order_places_enable_last_and_disable_first() {
     let enabled = ProxySnapshot::for_local_proxy(7890, "").unwrap();
     assert_eq!(
         proxy_write_order(&enabled),
-        [
-            ProxyKey::ProxyServer,
-            ProxyKey::ProxyOverride,
-            ProxyKey::ProxyEnable
-        ]
+        [ProxyField::Server, ProxyField::Bypass, ProxyField::Enable]
     );
     let disabled = original_snapshot();
     assert_eq!(
         proxy_write_order(&disabled),
-        [
-            ProxyKey::ProxyEnable,
-            ProxyKey::ProxyServer,
-            ProxyKey::ProxyOverride
-        ]
+        [ProxyField::Enable, ProxyField::Server, ProxyField::Bypass]
     );
     for nonzero in [2u32, 3, 0x8000_0000, u32::MAX] {
         let mut snap = original_snapshot();
         snap.proxy_enable = Some(RegistryValue::Dword(nonzero));
         assert_eq!(
             proxy_write_order(&snap),
-            [
-                ProxyKey::ProxyServer,
-                ProxyKey::ProxyOverride,
-                ProxyKey::ProxyEnable
-            ],
+            [ProxyField::Server, ProxyField::Bypass, ProxyField::Enable],
             "Dword({nonzero}) is enabled and must write ProxyEnable last"
         );
     }
@@ -112,8 +100,8 @@ fn proxy_write_order_places_enable_last_and_disable_first() {
     let before = original_snapshot();
     let rollback_plan =
         plan_intent_recovery(&before, &before, &enabled, IntentRecoveryMode::Complete).unwrap();
-    assert_eq!(rollback_plan[0].key, ProxyKey::ProxyServer);
-    assert_eq!(rollback_plan[2].key, ProxyKey::ProxyEnable);
+    assert_eq!(rollback_plan[0].key, ProxyField::Server);
+    assert_eq!(rollback_plan[2].key, ProxyField::Enable);
 }
 
 #[test]
@@ -137,7 +125,7 @@ fn registry_value_codecs_roundtrip_byte_exact() {
     assert_eq!(
         decode_value(REG_DWORD, &[1, 0]),
         RegistryValue::Raw(RawRegistryValue {
-            reg_type: REG_DWORD,
+            kind: RegistryValueKind::Dword,
             bytes: vec![1, 0]
         })
     );
@@ -152,6 +140,17 @@ fn registry_value_codecs_roundtrip_byte_exact() {
     assert_eq!(REG_QWORD, 11);
     assert_eq!(REG_BINARY, 3);
     assert_eq!(REG_DWORD, 4);
+
+    let _backend = crate::sysproxy::win_backend::WindowsSystemProxy::new();
+    let _refresh_fn: fn() -> anyhow::Result<()> = crate::sysproxy::win_backend::refresh_wininet;
+    let raw_sample = RegistryValue::Raw(RawRegistryValue {
+        kind: RegistryValueKind::Other(7),
+        bytes: vec![1, 2, 3],
+    });
+    let encoded = serde_json::to_string(&raw_sample).unwrap();
+    assert!(encoded.contains("\"reg_type\":7"), "{encoded}");
+    let decoded: RegistryValue = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, raw_sample);
 }
 
 #[test]
@@ -163,7 +162,14 @@ fn noncanonical_sz_values_roundtrip_byte_exact_as_raw() {
             let decoded = decode_value(ty, bytes);
             match decoded {
                 RegistryValue::Raw(ref raw) => {
-                    assert_eq!(raw.reg_type, ty);
+                    assert_eq!(
+                        raw.kind,
+                        if ty == REG_SZ {
+                            RegistryValueKind::Sz
+                        } else {
+                            RegistryValueKind::ExpandSz
+                        }
+                    );
                     assert_eq!(&raw.bytes, bytes);
                 }
                 ref other => panic!("expected Raw for {bytes:?}, got {other:?}"),
@@ -197,11 +203,11 @@ fn restore_recovers_noncanonical_sz_snapshot_bytes() {
     let original = ProxySnapshot {
         proxy_enable: Some(RegistryValue::Dword(0)),
         proxy_server: Some(RegistryValue::Raw(RawRegistryValue {
-            reg_type: REG_SZ,
+            kind: RegistryValueKind::Sz,
             bytes: vec![b'a', 0],
         })),
         proxy_override: Some(RegistryValue::Raw(RawRegistryValue {
-            reg_type: REG_EXPAND_SZ,
+            kind: RegistryValueKind::ExpandSz,
             bytes: Vec::new(),
         })),
     };
@@ -214,7 +220,7 @@ fn restore_recovers_noncanonical_sz_snapshot_bytes() {
     assert_eq!(backend.current, original);
 
     let mut simulated_disk = ProxySnapshot::default();
-    for key in ProxyKey::ALL {
+    for key in ProxyField::ALL {
         if let Some(val) = original.get(key).as_ref() {
             let (ty, bytes) = encode_value(val);
             simulated_disk.set(key, Some(decode_value(ty, &bytes)));
@@ -231,7 +237,7 @@ fn external_touch_during_recovery_still_detected_by_preflight_on_next_run() {
     let mut backend = FakeBackend::new(original.clone());
     backend.fail_after_write = Some(1);
     backend.external_touch_on_write = Some((
-        ProxyKey::ProxyServer,
+        ProxyField::Server,
         Some(RegistryValue::RegSz("external-during-write".to_string())),
     ));
     // Write #2 touches ProxyServer and an external process rewrites it immediately.
@@ -260,7 +266,7 @@ fn plan_intent_recovery_pure_logic() {
     let rollback =
         plan_intent_recovery(&partial, &before, &target, IntentRecoveryMode::Rollback).unwrap();
     assert_eq!(rollback.len(), 1);
-    assert_eq!(rollback[0].key, ProxyKey::ProxyEnable);
+    assert_eq!(rollback[0].key, ProxyField::Enable);
 
     let complete =
         plan_intent_recovery(&partial, &before, &target, IntentRecoveryMode::Complete).unwrap();
@@ -269,14 +275,14 @@ fn plan_intent_recovery_pure_logic() {
 
     let third = Some(RegistryValue::Dword(7));
     let mut current_with_third = partial.clone();
-    current_with_third.set(ProxyKey::ProxyServer, third);
+    current_with_third.set(ProxyField::Server, third);
     let result = plan_intent_recovery(
         &current_with_third,
         &before,
         &target,
         IntentRecoveryMode::Rollback,
     );
-    assert_eq!(result.unwrap_err(), vec![ProxyKey::ProxyServer]);
+    assert_eq!(result.unwrap_err(), vec![ProxyField::Server]);
 
     assert!(
         plan_intent_recovery(&before, &before, &before, IntentRecoveryMode::Rollback)

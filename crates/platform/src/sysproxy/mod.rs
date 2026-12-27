@@ -8,6 +8,7 @@ mod windows;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+pub use crate::autolaunch::RegistryValueKind;
 pub use live::{
     GPUI_PROXY_HOME_ENV, LIVE_SYSPROXY_TEST_ENV, LiveRoundtripReport, live_sysproxy_test_opted_in,
     run_live_roundtrip, run_live_roundtrip_from_env,
@@ -16,32 +17,54 @@ pub use manager::SysproxyManager;
 pub use store::SysproxyStateStore;
 pub use windows::WindowsSystemProxy;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ProxyKey {
-    #[serde(rename = "ProxyEnable")]
-    ProxyEnable,
-    #[serde(rename = "ProxyServer")]
-    ProxyServer,
-    #[serde(rename = "ProxyOverride")]
-    ProxyOverride,
+/// Compatibility exports for callers of the former `win_backend` module.
+pub mod win_backend {
+    pub use super::windows::{WindowsSystemProxy, refresh_wininet};
 }
 
-impl ProxyKey {
-    pub const ALL: [Self; 3] = [Self::ProxyEnable, Self::ProxyServer, Self::ProxyOverride];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProxyField {
+    #[serde(rename = "ProxyEnable")]
+    Enable,
+    #[serde(rename = "ProxyServer")]
+    Server,
+    #[serde(rename = "ProxyOverride")]
+    Bypass,
+}
 
-    pub const fn value_name(self) -> &'static str {
-        match self {
-            Self::ProxyEnable => "ProxyEnable",
-            Self::ProxyServer => "ProxyServer",
-            Self::ProxyOverride => "ProxyOverride",
-        }
-    }
+impl ProxyField {
+    pub const ALL: [Self; 3] = [Self::Enable, Self::Server, Self::Bypass];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawRegistryValue {
-    pub reg_type: u32,
+    #[serde(
+        rename = "reg_type",
+        serialize_with = "serialize_raw_value_kind",
+        deserialize_with = "deserialize_raw_value_kind"
+    )]
+    pub kind: RegistryValueKind,
     pub bytes: Vec<u8>,
+}
+
+fn serialize_raw_value_kind<S>(
+    kind: &RegistryValueKind,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_u32(crate::autolaunch::windows::reg_type_from_kind(*kind))
+}
+
+fn deserialize_raw_value_kind<'de, D>(
+    deserializer: D,
+) -> std::result::Result<RegistryValueKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let code = u32::deserialize(deserializer)?;
+    Ok(crate::autolaunch::windows::kind_from_reg_type(code))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,24 +122,24 @@ impl ProxySnapshot {
         })
     }
 
-    pub fn get(&self, key: ProxyKey) -> &Option<RegistryValue> {
+    pub fn get(&self, key: ProxyField) -> &Option<RegistryValue> {
         match key {
-            ProxyKey::ProxyEnable => &self.proxy_enable,
-            ProxyKey::ProxyServer => &self.proxy_server,
-            ProxyKey::ProxyOverride => &self.proxy_override,
+            ProxyField::Enable => &self.proxy_enable,
+            ProxyField::Server => &self.proxy_server,
+            ProxyField::Bypass => &self.proxy_override,
         }
     }
 
-    pub fn set(&mut self, key: ProxyKey, value: Option<RegistryValue>) {
+    pub fn set(&mut self, key: ProxyField, value: Option<RegistryValue>) {
         match key {
-            ProxyKey::ProxyEnable => self.proxy_enable = value,
-            ProxyKey::ProxyServer => self.proxy_server = value,
-            ProxyKey::ProxyOverride => self.proxy_override = value,
+            ProxyField::Enable => self.proxy_enable = value,
+            ProxyField::Server => self.proxy_server = value,
+            ProxyField::Bypass => self.proxy_override = value,
         }
     }
 
-    pub fn differing_keys(&self, other: &Self) -> Vec<ProxyKey> {
-        ProxyKey::ALL
+    pub fn differing_keys(&self, other: &Self) -> Vec<ProxyField> {
+        ProxyField::ALL
             .into_iter()
             .filter(|key| self.get(*key) != other.get(*key))
             .collect()
@@ -153,19 +176,11 @@ pub fn ensure_local_bypass(bypass: &str) -> String {
 /// Safe registry write order for three non-transactional keys: when the target enables the proxy,
 /// write `ProxyServer` and `ProxyOverride` before `ProxyEnable` so traffic never switches to a stale
 /// server/bypass; when the target disables the proxy, write `ProxyEnable` first to stop routing.
-pub fn proxy_write_order(target: &ProxySnapshot) -> [ProxyKey; 3] {
+pub fn proxy_write_order(target: &ProxySnapshot) -> [ProxyField; 3] {
     if matches!(target.proxy_enable, Some(RegistryValue::Dword(v)) if v != 0) {
-        [
-            ProxyKey::ProxyServer,
-            ProxyKey::ProxyOverride,
-            ProxyKey::ProxyEnable,
-        ]
+        [ProxyField::Server, ProxyField::Bypass, ProxyField::Enable]
     } else {
-        [
-            ProxyKey::ProxyEnable,
-            ProxyKey::ProxyServer,
-            ProxyKey::ProxyOverride,
-        ]
+        [ProxyField::Enable, ProxyField::Server, ProxyField::Bypass]
     }
 }
 
@@ -173,7 +188,7 @@ pub trait ProxyBackend {
     fn read_snapshot(&mut self) -> Result<ProxySnapshot>;
 
     /// Writes `value` to `key`, or deletes `key` when `value` is `None`.
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()>;
+    fn write_value(&mut self, key: ProxyField, value: &Option<RegistryValue>) -> Result<()>;
 
     fn refresh(&mut self) -> Result<()>;
 }
@@ -183,7 +198,7 @@ impl<T: ProxyBackend + ?Sized> ProxyBackend for Box<T> {
         (**self).read_snapshot()
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()> {
+    fn write_value(&mut self, key: ProxyField, value: &Option<RegistryValue>) -> Result<()> {
         (**self).write_value(key, value)
     }
 
@@ -206,7 +221,7 @@ pub struct SysproxyWriteIntent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<ProxySnapshot>,
     #[serde(default)]
-    pub written_keys: Vec<ProxyKey>,
+    pub written_keys: Vec<ProxyField>,
     #[serde(default)]
     pub kind: WriteIntentKind,
 }
@@ -233,7 +248,7 @@ pub enum IntentRecoveryMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedWrite {
-    pub key: ProxyKey,
+    pub key: ProxyField,
     pub value: Option<RegistryValue>,
 }
 
@@ -245,11 +260,11 @@ pub fn plan_intent_recovery(
     before: &ProxySnapshot,
     target: &ProxySnapshot,
     mode: IntentRecoveryMode,
-) -> std::result::Result<Vec<PlannedWrite>, Vec<ProxyKey>> {
+) -> std::result::Result<Vec<PlannedWrite>, Vec<ProxyField>> {
     let mut external_keys = Vec::new();
     let mut writes = Vec::new();
 
-    for key in ProxyKey::ALL {
+    for key in ProxyField::ALL {
         let current_value = current.get(key);
         let before_value = before.get(key);
         let target_value = target.get(key);

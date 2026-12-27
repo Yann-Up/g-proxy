@@ -11,7 +11,7 @@ fn reentrant_sysproxy_call_rejected_without_deadlock_or_interleave() {
         fn read_snapshot(&mut self) -> Result<ProxySnapshot> {
             Ok(self.inner.clone())
         }
-        fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()> {
+        fn write_value(&mut self, key: ProxyField, value: &Option<RegistryValue>) -> Result<()> {
             self.inner.set(key, value.clone());
             if !self.reentered {
                 self.reentered = true;
@@ -71,7 +71,7 @@ fn apply_persists_backup_and_journal_before_writes() {
             .as_ref()
             .unwrap()
             .written_keys,
-        Vec::<ProxyKey>::new()
+        Vec::<ProxyField>::new()
     );
     assert_eq!(
         backend.states_seen_at_write[1]
@@ -79,7 +79,7 @@ fn apply_persists_backup_and_journal_before_writes() {
             .as_ref()
             .unwrap()
             .written_keys,
-        vec![ProxyKey::ProxyServer]
+        vec![ProxyField::Server]
     );
 
     let state = manager.recovery_state().unwrap();
@@ -199,7 +199,7 @@ fn crash_after_write_before_journal_flush_still_rolls_back() {
         .unwrap()
         .sysproxy_write_in_progress
         .unwrap();
-    assert_eq!(intent.written_keys, vec![ProxyKey::ProxyServer]);
+    assert_eq!(intent.written_keys, vec![ProxyField::Server]);
     assert_eq!(backend.current.proxy_server, target.proxy_server);
     assert_eq!(backend.current.proxy_override, target.proxy_override);
 
@@ -404,11 +404,7 @@ fn restore_to_nonzero_dword_proxy_enable_writes_enable_last() {
     assert_eq!(backend.current, original);
     assert_eq!(
         backend.write_order,
-        vec![
-            ProxyKey::ProxyServer,
-            ProxyKey::ProxyOverride,
-            ProxyKey::ProxyEnable
-        ],
+        vec![ProxyField::Server, ProxyField::Bypass, ProxyField::Enable],
         "restoring Dword(2) ProxyEnable must enable after server and bypass"
     );
 }

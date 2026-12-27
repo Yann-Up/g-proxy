@@ -12,8 +12,45 @@ use windows_sys::Win32::System::Registry::{
     RegQueryValueExW, RegSetValueExW,
 };
 
-use super::{ProxyBackend, ProxyKey, ProxySnapshot, RawRegistryValue, RegistryValue};
+use super::{ProxyBackend, ProxyField, ProxySnapshot, RawRegistryValue, RegistryValue};
 use crate::windows::wide_null;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyKey {
+    Enable,
+    Server,
+    Override,
+}
+
+impl ProxyKey {
+    fn value_name(self) -> &'static str {
+        match self {
+            Self::Enable => "ProxyEnable",
+            Self::Server => "ProxyServer",
+            Self::Override => "ProxyOverride",
+        }
+    }
+}
+
+impl ProxyField {
+    pub(super) fn value_name(self) -> &'static str {
+        match self {
+            ProxyField::Enable => "ProxyEnable",
+            ProxyField::Server => "ProxyServer",
+            ProxyField::Bypass => "ProxyOverride",
+        }
+    }
+}
+
+impl From<ProxyField> for ProxyKey {
+    fn from(field: ProxyField) -> Self {
+        match field {
+            ProxyField::Enable => Self::Enable,
+            ProxyField::Server => Self::Server,
+            ProxyField::Bypass => Self::Override,
+        }
+    }
+}
 
 const INTERNET_SETTINGS_SUBKEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
@@ -37,13 +74,14 @@ impl ProxyBackend for WindowsSystemProxy {
     fn read_snapshot(&mut self) -> Result<ProxySnapshot> {
         let key = open_internet_settings(KEY_READ)?;
         Ok(ProxySnapshot {
-            proxy_enable: query_value(&key, ProxyKey::ProxyEnable)?,
-            proxy_server: query_value(&key, ProxyKey::ProxyServer)?,
-            proxy_override: query_value(&key, ProxyKey::ProxyOverride)?,
+            proxy_enable: query_value(&key, ProxyKey::Enable)?,
+            proxy_server: query_value(&key, ProxyKey::Server)?,
+            proxy_override: query_value(&key, ProxyKey::Override)?,
         })
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> Result<()> {
+    fn write_value(&mut self, key: ProxyField, value: &Option<RegistryValue>) -> Result<()> {
+        let key = ProxyKey::from(key);
         let handle = open_internet_settings(KEY_SET_VALUE)?;
         let name = wide_null(key.value_name())?;
         match value {
@@ -258,7 +296,7 @@ pub(super) fn decode_value(reg_type: REG_VALUE_TYPE, bytes: &[u8]) -> RegistryVa
 
 fn raw_value(reg_type: u32, bytes: &[u8]) -> RegistryValue {
     RegistryValue::Raw(RawRegistryValue {
-        reg_type,
+        kind: crate::autolaunch::windows::kind_from_reg_type(reg_type),
         bytes: bytes.to_vec(),
     })
 }
@@ -270,7 +308,10 @@ pub(super) fn encode_value(value: &RegistryValue) -> (REG_VALUE_TYPE, Vec<u8>) {
         RegistryValue::ExpandSz(text) => (REG_EXPAND_SZ, utf16_le_bytes(text)),
         RegistryValue::Qword(v) => (REG_QWORD, v.to_le_bytes().to_vec()),
         RegistryValue::Binary(bytes) => (REG_BINARY, bytes.clone()),
-        RegistryValue::Raw(raw) => (raw.reg_type, raw.bytes.clone()),
+        RegistryValue::Raw(raw) => (
+            crate::autolaunch::windows::reg_type_from_kind(raw.kind),
+            raw.bytes.clone(),
+        ),
     }
 }
 

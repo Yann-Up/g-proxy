@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use gpui_proxy_app_service::{
     AppActor, AppActorOptions, AppPaths, AppRuntime, ProxyMode, UiEvent, bounded_events,
 };
-use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
 
 #[derive(Clone)]
 struct ExternalMockSysproxy {
@@ -15,7 +15,11 @@ impl ProxyBackend for ExternalMockSysproxy {
         Ok(self.state.lock().unwrap().clone())
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
+    fn write_value(
+        &mut self,
+        key: ProxyField,
+        value: &Option<RegistryValue>,
+    ) -> anyhow::Result<()> {
         self.state.lock().unwrap().set(key, value.clone());
         Ok(())
     }

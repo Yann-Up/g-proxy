@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry};
+use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RegistryValueKind, RunValueEntry};
 use gpui_proxy_platform::privilege::*;
 use gpui_proxy_platform::sysproxy::ProxyBackend;
 use gpui_proxy_platform::windows::{
@@ -317,7 +317,7 @@ impl AutoLaunchBackend for RecordingAutoLaunch {
         self.values.insert(
             value_name.to_string(),
             RunValueEntry {
-                reg_type: 1,
+                kind: RegistryValueKind::Sz,
                 data: data.to_string(),
             },
         );
@@ -346,7 +346,7 @@ fn autolaunch_restore_entry_preserves_exact_registry_type() {
         }
         fn restore_entry(&mut self, value_name: &str, entry: &RunValueEntry) -> anyhow::Result<()> {
             assert_eq!(value_name, "gpui-proxy");
-            assert_eq!(entry.reg_type, 2); // REG_EXPAND_SZ
+            assert_eq!(entry.kind, RegistryValueKind::ExpandSz);
             assert_eq!(entry.data, r"%LOCALAPPDATA%\gpui-proxy.exe");
             Ok(())
         }
@@ -356,7 +356,7 @@ fn autolaunch_restore_entry_preserves_exact_registry_type() {
         .restore_entry(
             "gpui-proxy",
             &RunValueEntry {
-                reg_type: 2,
+                kind: RegistryValueKind::ExpandSz,
                 data: r"%LOCALAPPDATA%\gpui-proxy.exe".to_string(),
             },
         )
@@ -368,12 +368,15 @@ fn autolaunch_restore_entry_preserves_exact_registry_type() {
         .restore_entry(
             "k",
             &RunValueEntry {
-                reg_type: 1,
+                kind: RegistryValueKind::Sz,
                 data: "cmd".to_string(),
             },
         )
         .unwrap();
-    assert_eq!(plain.read_entry("k").unwrap().unwrap().reg_type, 1);
+    assert_eq!(
+        plain.read_entry("k").unwrap().unwrap().kind,
+        RegistryValueKind::Sz
+    );
 }
 
 #[test]

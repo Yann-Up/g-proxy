@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use windows_sys::Win32::System::Registry::REG_SZ;
 
 use super::*;
 
@@ -27,7 +26,7 @@ impl AutoLaunchBackend for MemoryBackend {
         self.values.insert(
             value_name.to_string(),
             RunValueEntry {
-                reg_type: REG_SZ,
+                kind: RegistryValueKind::Sz,
                 data: stored,
             },
         );
@@ -70,7 +69,7 @@ fn disabled_by_default_and_opt_in_enable_disable() {
     backend.values.insert(
         "OneDrive".to_string(),
         RunValueEntry {
-            reg_type: REG_SZ,
+            kind: RegistryValueKind::Sz,
             data: r#""C:\OneDrive\OneDrive.exe" /background"#.to_string(),
         },
     );
@@ -99,7 +98,7 @@ fn stale_or_foreign_command_reported_and_repaired() {
     backend.values.insert(
         "gpui-proxy".to_string(),
         RunValueEntry {
-            reg_type: REG_SZ,
+            kind: RegistryValueKind::Sz,
             data: r#""C:\Old\gpui-proxy.exe""#.to_string(),
         },
     );
@@ -117,7 +116,7 @@ fn non_reg_sz_entry_is_not_reported_enabled() {
     backend.values.insert(
         "gpui-proxy".to_string(),
         RunValueEntry {
-            reg_type: 2,
+            kind: RegistryValueKind::ExpandSz,
             data: r"C:\gpui-proxy.exe".to_string(),
         },
     );

@@ -12,7 +12,7 @@ use gpui_proxy_app_service::{
     AppActor, AppActorOptions, AppPaths, AppRuntime, CoreLifecycleState, ProxyMode,
     SystemProxyOwnership,
 };
-use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -29,7 +29,11 @@ impl ProxyBackend for InMemorySysproxy {
         Ok(self.current.lock().unwrap().clone())
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
+    fn write_value(
+        &mut self,
+        key: ProxyField,
+        value: &Option<RegistryValue>,
+    ) -> anyhow::Result<()> {
         self.current.lock().unwrap().set(key, value.clone());
         *self.writes.lock().unwrap() += 1;
         Ok(())
