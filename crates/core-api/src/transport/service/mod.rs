@@ -577,9 +577,8 @@ impl ServiceTransport {
         self.proxy_provider_healthcheck(name).await
     }
 
-    /// Lists rule providers via service `core_request`. If the installed service-ipc route
-    /// allowlist does not yet expose `/providers/rules`, this fails with `MethodDenied` instead of
-    /// returning a fabricated empty list.
+    /// Lists rule providers via service `core_request`, subject to the service route/method
+    /// allowlist and running `core_generation` checks.
     pub async fn rule_providers(&self) -> Result<RuleProvidersResponse, ApiError> {
         let response: RuleProvidersResponse = self
             .core_json(CoreMethod::Get, rest::rule_providers_path(), "", None, None)

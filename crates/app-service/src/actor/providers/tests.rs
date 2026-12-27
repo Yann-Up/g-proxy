@@ -733,7 +733,7 @@ async fn service_capability_denial_on_rule_providers_is_truthful_and_keeps_proxy
         let mut s = mock.state.lock().unwrap();
         s.fail_rule_list = Some(AppError::new(
             AppErrorKind::ProviderCapabilityUnsupported,
-            "当前服务模式接口尚未开放规则集合查询（不支持该能力）",
+            "规则集合查询被当前服务接口策略拒绝（不支持该能力）",
         ));
         s.fail_put_rule.insert(
             "any".to_string(),
@@ -751,7 +751,7 @@ async fn service_capability_denial_on_rule_providers_is_truthful_and_keeps_proxy
     assert!(
         snap.rule_last_error
             .as_deref()
-            .is_some_and(|m| m.contains("尚未开放"))
+            .is_some_and(|m| m.contains("不支持"))
     );
 
     let err = handle.refresh_rule_provider("any").await.unwrap_err();

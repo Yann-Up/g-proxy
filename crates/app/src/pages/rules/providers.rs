@@ -135,7 +135,7 @@ impl AppView {
                 div()
                     .text_xs()
                     .text_color(rgb(theme::colors().muted_text))
-                    .child("规则集合通过 mihomo 规则集合更新接口手动刷新；mihomo 不提供规则集合健康检查接口，因此规则集合不支持健康检查。若当前服务模式未开放规则接口，会明确提示不支持。"),
+                    .child("规则集合通过 mihomo 规则集合更新接口手动刷新（支持普通与服务模式）；mihomo 不提供规则集合健康检查接口，因此规则集合不支持健康检查。"),
             );
 
         if let Some(err) = providers.rule_last_error.clone() {

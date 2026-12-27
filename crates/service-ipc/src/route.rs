@@ -67,6 +67,8 @@ pub enum CoreRoute {
     ProxyProviders,
     UpdateProxyProvider { name: String },
     ProxyProviderHealthcheck { name: String },
+    RuleProviders,
+    UpdateRuleProvider { name: String },
     Connections,
     CloseAllConnections,
     CloseConnection { id: String },
@@ -503,6 +505,30 @@ pub fn validate_core_request(
             ensure_no_body(&cmd.body)?;
             (
                 CoreRoute::UpdateProxyProvider {
+                    name: (*name).to_string(),
+                },
+                String::new(),
+                None,
+            )
+        }
+        (["providers", "rules"], m) => {
+            if m != CoreMethod::Get {
+                return Err(method_denied("only GET is allowed on /providers/rules"));
+            }
+            ensure_no_query(&params)?;
+            ensure_no_body(&cmd.body)?;
+            (CoreRoute::RuleProviders, String::new(), None)
+        }
+        (["providers", "rules", name], m) if !name.is_empty() => {
+            if m != CoreMethod::Put {
+                return Err(method_denied(
+                    "only PUT is allowed on /providers/rules/{provider}",
+                ));
+            }
+            ensure_no_query(&params)?;
+            ensure_no_body(&cmd.body)?;
+            (
+                CoreRoute::UpdateRuleProvider {
                     name: (*name).to_string(),
                 },
                 String::new(),

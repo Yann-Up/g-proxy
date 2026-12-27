@@ -494,10 +494,7 @@ impl CoreBackend for ServiceCoreBackend {
     fn rule_providers<'a>(&'a self) -> BoxFut<'a, Result<RuleProvidersResponse, AppError>> {
         Box::pin(async move {
             self.client.rule_providers().await.map_err(|e| {
-                map_service_provider_error(
-                    e,
-                    "当前服务模式接口尚未开放规则集合查询（不支持该能力）",
-                )
+                map_service_provider_error(e, "规则集合查询被当前服务接口策略拒绝（不支持该能力）")
             })
         })
     }
@@ -514,10 +511,7 @@ impl CoreBackend for ServiceCoreBackend {
     fn update_rule_provider<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
         Box::pin(async move {
             self.client.update_rule_provider(name).await.map_err(|e| {
-                map_service_provider_error(
-                    e,
-                    "当前服务模式接口尚未开放规则集合刷新（不支持该能力）",
-                )
+                map_service_provider_error(e, "规则集合刷新被当前服务接口策略拒绝（不支持该能力）")
             })
         })
     }

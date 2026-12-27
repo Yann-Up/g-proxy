@@ -261,7 +261,7 @@
 //!   `updated_unix`. It never carries node objects, passwords, test URLs, or subscription URLs.
 //! - `fetch_providers()` (`AppCommand::FetchProviders`) only issues read-only GETs for both provider
 //!   lists; opening a page never triggers implicit PUT refreshes or health checks. Partial read
-//!   failures (for example rule providers denied by the service route allowlist while proxy
+//!   failures (for example rule providers denied by legacy service route policy while proxy
 //!   providers succeed) are reported per kind via `proxy_last_error` / `rule_last_error` without
 //!   hiding the successful list.
 //! - Single and batch commands run in one dedicated background slot off the actor/UI loop with a

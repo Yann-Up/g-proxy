@@ -3243,3 +3243,65 @@ async fn reconnect_stops_immediately_on_invalid_stream_from_subscribe() {
     .expect("InvalidStream reconnect stop test completes");
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_transport_rule_provider_list_and_refresh_over_ipc() {
+    let mut pipe = start_mock_pipe("rule-providers-ipc");
+    let core_gen = Uuid::new_v4();
+    let client = ServiceTransport::connect_with_options(test_options(&pipe.name))
+        .await
+        .unwrap()
+        .with_core_generation(core_gen);
+
+    let server_task = tokio::spawn(async move {
+        let mut conn = next_server(&mut pipe).await;
+        for _ in 0..3 {
+            let req = conn.read_req_or_panic(Duration::from_secs(3)).await;
+            let ServiceCommand::CoreRequest(c) = &req.command else {
+                panic!("expected CoreRequest");
+            };
+            assert_eq!(c.core_generation, core_gen);
+            assert!(c.query.is_empty() && c.body.is_none());
+            match (c.method, c.path.as_str()) {
+                (CoreMethod::Get, "/providers/rules") => {
+                    conn.send_resp(&core_result(
+                        &req,
+                        200,
+                        json!({"providers": {"rule set/a": {
+                            "name": "rule set/a", "type": "Rule", "behavior": "IPCIDR",
+                            "format": "Mrs", "vehicleType": "HTTP", "ruleCount": 99,
+                            "updatedAt": "2026-12-27T08:00:00Z"
+                        }}}),
+                    ))
+                    .await;
+                }
+                (CoreMethod::Put, "/providers/rules/fail-ipc") => {
+                    conn.send_resp(&core_result(
+                        &req,
+                        503,
+                        json!({"message": "rule update failed"}),
+                    ))
+                    .await;
+                }
+                (CoreMethod::Put, p) if p.starts_with("/providers/rules/") => {
+                    conn.send_resp(&core_result(&req, 204, Value::Null)).await;
+                }
+                other => panic!("unexpected core_request route: {other:?}"),
+            }
+        }
+    });
+
+    let listed = client.rule_providers().await.unwrap();
+    assert_eq!(listed.providers.len(), 1);
+    let info = &listed.providers["rule set/a"];
+    assert_eq!(info.rule_count, 99);
+    assert_eq!(info.behavior, "IPCIDR");
+    assert_eq!(info.format, "Mrs");
+
+    let special = "规则 / + % 名";
+    client.update_rule_provider(special).await.unwrap();
+
+    let err = client.update_rule_provider("fail-ipc").await.unwrap_err();
+    assert_eq!(err.status(), Some(503), "{err:?}");
+    server_task.await.unwrap();
+}
