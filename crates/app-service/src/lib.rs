@@ -366,6 +366,7 @@ pub use backend::{ServiceClient, ServiceFut, ServiceUnitFut};
 pub use command::{AppCommand, CommandKind, ProxyMode, SettingsPatch};
 pub use core_api::LogLevel;
 pub use core_manager::AppPaths;
+pub use core_manager::logs::is_process_path_rule;
 pub use core_manager::paths::GPUI_PROXY_HOME_ENV;
 pub use core_manager::tun_dns::{
     MAX_FAKE_IP_FILTER_APPEND, MAX_UPSTREAM_DNS,

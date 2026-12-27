@@ -360,9 +360,18 @@ pub struct ConnectionInfo {
     pub extra: Map<String, Value>,
 }
 
+fn is_process_path_rule(rule: &str) -> bool {
+    let lower = rule.trim().to_ascii_lowercase();
+    lower == "process-path" || lower.starts_with("process-path-")
+}
+
 impl fmt::Debug for ConnectionInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rule_payload = redact_text(&self.rule_payload, &[], 256);
+        let rule_payload = if is_process_path_rule(&self.rule) {
+            "<redacted-path>".to_string()
+        } else {
+            redact_text(&self.rule_payload, &[], 256)
+        };
         f.debug_struct("ConnectionInfo")
             .field("id", &self.id)
             .field("metadata", &self.metadata)
@@ -791,5 +800,38 @@ mod tests {
                 "provider-extra-secret",
             ],
         );
+    }
+}
+
+#[cfg(test)]
+mod process_path_debug_tests {
+    use super::ConnectionInfo;
+
+    #[test]
+    fn process_path_rule_debug_masks_payload_and_process_path() {
+        for rule in ["PROCESS-PATH", "process-path", "PROCESS-PATH-WILDCARD"] {
+            let conn: ConnectionInfo = serde_json::from_value(serde_json::json!({
+                "id": "c-path",
+                "metadata": {
+                    "process": "tool.exe",
+                    "processPath": r"C:\Users\DebugVictim\PrivateDir\tool.exe"
+                },
+                "rule": rule,
+                "rulePayload": r"C:\Users\DebugVictim\PrivateDir\tool.exe"
+            }))
+            .unwrap();
+            let rendered = format!("{conn:?}");
+            for bad in ["DebugVictim", "PrivateDir", "tool.exe"] {
+                if bad != "tool.exe" {
+                    assert!(!rendered.contains(bad), "{rule} leaked {bad}: {rendered}");
+                }
+            }
+            assert!(!rendered.contains(r"C:\Users\DebugVictim"), "{rendered}");
+            assert!(rendered.contains("<redacted-path>"));
+            assert_eq!(
+                conn.rule_payload,
+                r"C:\Users\DebugVictim\PrivateDir\tool.exe"
+            );
+        }
     }
 }

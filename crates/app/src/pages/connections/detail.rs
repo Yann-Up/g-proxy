@@ -392,3 +392,42 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod process_path_table_privacy_tests {
+    use super::connection_detail_fields;
+    use crate::pages::connections::model::connection_rule;
+    use gpui_proxy_app_service::ConnectionEntry;
+
+    #[test]
+    fn process_path_rule_table_label_hides_payload_while_drawer_keeps_it() {
+        for rule in ["PROCESS-PATH", "Process-Path", "PROCESS-PATH-WILDCARD"] {
+            let entry = ConnectionEntry {
+                id: "c-table-path".to_owned(),
+                network: "tcp".to_owned(),
+                connection_type: "HTTP".to_owned(),
+                host: "example.com".to_owned(),
+                destination_ip: "1.2.3.4".to_owned(),
+                destination_port: Some("443".to_owned()),
+                source_ip: "127.0.0.1".to_owned(),
+                source_port: Some("50000".to_owned()),
+                process: "app.exe".to_owned(),
+                process_path: r"C:\Users\TableVictim\PrivateFolder\app.exe".to_owned(),
+                rule: rule.to_owned(),
+                rule_payload: r"C:\Users\TableVictim\PrivateFolder\payload-name.exe".to_owned(),
+                chains: vec!["NodeA".to_owned()],
+                provider_chains: Vec::new(),
+                upload: 1,
+                download: 2,
+                start: String::new(),
+            };
+            let label = connection_rule(&entry);
+            assert_eq!(label, "PROCESS-PATH（进程路径见详情）");
+            assert!(!label.contains("TableVictim") && !label.contains("payload-name"));
+            let fields = connection_detail_fields(&entry);
+            assert_eq!(fields.rule_payload, entry.rule_payload);
+            assert_eq!(fields.process_path, entry.process_path);
+            assert_eq!(fields.rule_type, rule);
+        }
+    }
+}

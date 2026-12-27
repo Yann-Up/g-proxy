@@ -46,6 +46,9 @@ pub(crate) fn connection_process(entry: &ConnectionEntry) -> String {
 }
 
 pub(crate) fn connection_rule(entry: &ConnectionEntry) -> String {
+    if gpui_proxy_app_service::is_process_path_rule(&entry.rule) {
+        return "PROCESS-PATH（进程路径见详情）".to_owned();
+    }
     if entry.rule.is_empty() {
         "—".to_owned()
     } else if entry.rule_payload.is_empty() {

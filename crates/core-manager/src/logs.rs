@@ -17,10 +17,170 @@ pub const DEFAULT_CORE_LOG_BACKUPS: usize = 3;
 pub const MAX_MEMORY_LOG_LINES: usize = 200;
 const MAX_LINE_BYTES: usize = 8192;
 /// Redacts explicit secrets, bearer tokens, share/http(s) URLs (userinfo, path, query, fragment),
-/// and snake_case/kebab-case credential keys in `key=value`, JSON, and `Authorization:` forms.
-/// Delegates to the single shared redactor in `service_ipc::redact` (design §11.5).
+/// credential keys, full `processPath`/`process_path` values, `PROCESS-PATH` rule payloads and the
+/// current user's home/profile prefix (`<home>`).
 pub fn redact_line(raw: &str, secrets: &[&str]) -> String {
-    service_ipc::redact::redact_log_line(raw, secrets)
+    let path_masked = redact_process_path_payloads(raw);
+    let home = current_user_home_dir();
+    let home_masked = home
+        .as_deref()
+        .map(|h| redact_user_home_prefix(&path_masked, h))
+        .unwrap_or(path_masked);
+    service_ipc::redact::redact_log_line(&home_masked, secrets)
+}
+
+pub fn is_process_path_rule(rule: &str) -> bool {
+    let lower = rule.trim().to_ascii_lowercase();
+    lower == "process-path" || lower.starts_with("process-path-")
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut p: usize) -> usize {
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    p
+}
+
+fn key_prefix_boundary(text: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_' && ch != '-')
+}
+
+fn redact_process_path_payloads(text: &str) -> String {
+    let keyed = redact_process_key_values(text);
+    redact_process_rule_payloads(&keyed)
+}
+
+fn redact_process_key_values(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let rem = &bytes[i..];
+        let key_len = if rem.len() >= 11 && rem[..11].eq_ignore_ascii_case(b"processpath") {
+            Some(11)
+        } else if rem.len() >= 12 && rem[..12].eq_ignore_ascii_case(b"process_path") {
+            Some(12)
+        } else {
+            None
+        };
+        let Some(key_len) = key_len.filter(|_| key_prefix_boundary(text, i)) else {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+
+        let mut p = skip_ascii_ws(bytes, i + key_len);
+        if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
+            p = skip_ascii_ws(bytes, p + 1);
+        } else if bytes.get(p) == Some(&b'\\') && matches!(bytes.get(p + 1), Some(b'"' | b'\'')) {
+            p = skip_ascii_ws(bytes, p + 2);
+        }
+        if !matches!(bytes.get(p), Some(b':' | b'=')) {
+            i += key_len;
+            continue;
+        }
+        p = skip_ascii_ws(bytes, p + 1);
+
+        let (vstart, vend, next_i) = if let Some(&q @ (b'"' | b'\'')) = bytes.get(p) {
+            let vstart = p + 1;
+            let mut k = vstart;
+            let mut close = bytes.len();
+            while k < bytes.len() {
+                if bytes[k] == b'\\' {
+                    k = (k + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[k] == q {
+                    close = k;
+                    break;
+                }
+                k += 1;
+            }
+            let next_i = if close < bytes.len() {
+                close + 1
+            } else {
+                close
+            };
+            (vstart, close, next_i)
+        } else {
+            let vstart = p;
+            let mut vend = vstart;
+            for (offset, ch) in text[vstart..].char_indices() {
+                if ch.is_whitespace()
+                    || ch.is_control()
+                    || matches!(ch, ',' | ';' | '}' | ']' | '"' | '\'')
+                {
+                    break;
+                }
+                vend = vstart + offset + ch.len_utf8();
+            }
+            (vstart, vend, vend.max(vstart + 1).min(bytes.len()))
+        };
+
+        if vend <= vstart || !text.is_char_boundary(vstart) || !text.is_char_boundary(vend) {
+            i += key_len;
+            continue;
+        }
+        out.push_str(&text[cursor..vstart]);
+        out.push_str(service_ipc::redact::REDACTED_PLACEHOLDER);
+        cursor = vend;
+        i = next_i.max(i + 1);
+    }
+    if cursor == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn redact_process_rule_payloads(text: &str) -> String {
+    const NEEDLE: &[u8] = b"process-path";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i + NEEDLE.len() < bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) && key_prefix_boundary(text, i) {
+            let mut p = skip_ascii_ws(bytes, i + NEEDLE.len());
+            if bytes.get(p) == Some(&b',') {
+                p += 1;
+                let vstart = p;
+                let mut token_end = vstart;
+                for (offset, ch) in text[vstart..].char_indices() {
+                    if ch.is_whitespace()
+                        || ch.is_control()
+                        || matches!(ch, '"' | '\'' | '`' | '<' | '>')
+                    {
+                        break;
+                    }
+                    token_end = vstart + offset + ch.len_utf8();
+                }
+                let vend = match text[vstart..token_end].rfind(',') {
+                    Some(rel) if vstart + rel > vstart => vstart + rel,
+                    _ => token_end,
+                };
+                if vend > vstart {
+                    out.push_str(&text[cursor..vstart]);
+                    out.push_str(service_ipc::redact::REDACTED_PLACEHOLDER);
+                    cursor = vend;
+                    i = vend.max(i + NEEDLE.len());
+                    continue;
+                }
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if cursor == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 pub const DIAGNOSTIC_HOME_PLACEHOLDER: &str = "<home>";
@@ -109,7 +269,8 @@ pub fn redact_diagnostic_text(
     if max_chars == 0 {
         return String::new();
     }
-    let urls_summarized = redact_embedded_url_tokens(raw);
+    let path_values_cleaned = redact_process_path_payloads(raw);
+    let urls_summarized = redact_embedded_url_tokens(&path_values_cleaned);
     let home_cleaned = home_dir
         .map(|home| redact_user_home_prefix(&urls_summarized, home))
         .unwrap_or(urls_summarized);

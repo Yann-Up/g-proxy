@@ -322,3 +322,82 @@ async fn export_never_clobbers_existing_and_rejects_invalid_targets_without_leak
 
     handle.force_shutdown().await.ok();
 }
+
+#[test]
+fn connection_entry_and_populated_app_snapshot_debug_mask_process_paths() {
+    use std::sync::Arc;
+
+    let payload = r"C:\Users\SnapVictim\DeepFolder\payload.exe";
+    let proc_path = r"C:\Users\SnapVictim\DeepFolder\Browser.exe";
+    let entry = crate::ConnectionEntry {
+        id: "conn-debug".to_owned(),
+        network: "tcp".to_owned(),
+        connection_type: "HTTP".to_owned(),
+        host: "example.com".to_owned(),
+        destination_ip: "1.2.3.4".to_owned(),
+        destination_port: Some("443".to_owned()),
+        source_ip: "127.0.0.1".to_owned(),
+        source_port: Some("40000".to_owned()),
+        process: "Browser.exe".to_owned(),
+        process_path: proc_path.to_owned(),
+        rule: "PROCESS-PATH".to_owned(),
+        rule_payload: payload.to_owned(),
+        chains: vec!["NodeA".to_owned()],
+        provider_chains: Vec::new(),
+        upload: 1,
+        download: 2,
+        start: String::new(),
+    };
+    let entry_dbg = format!("{entry:?}");
+    assert!(
+        !entry_dbg.contains("SnapVictim") && !entry_dbg.contains("payload.exe"),
+        "{entry_dbg}"
+    );
+    assert!(entry_dbg.contains("Browser.exe") && entry_dbg.contains("NodeA"));
+
+    let snap = crate::AppSnapshot {
+        connections: Arc::new(crate::ConnectionsSnapshot {
+            connections: vec![entry],
+            total_count: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let snap_dbg = format!("{snap:?}");
+    for bad in [
+        "SnapVictim",
+        "DeepFolder",
+        "payload.exe",
+        r"C:\Users\SnapVictim\DeepFolder\Browser.exe",
+    ] {
+        assert!(
+            !snap_dbg.contains(bad),
+            "AppSnapshot Debug leaked {bad}: {snap_dbg}"
+        );
+    }
+}
+
+#[test]
+fn error_text_redaction_erases_unc_paths_without_server_share_or_filename_leak() {
+    for raw in [
+        r"write failed \\server01\private-share\report.json",
+        r"write failed \\?\UNC\nas02\secret-share\out.json",
+        r"write failed //nas03/share-name/diag.json",
+        r"write failed C:\Program Files\ConfidentialApp\report.json",
+    ] {
+        let clean = redact_diagnostic_error_text(raw);
+        for bad in [
+            "server01",
+            "private-share",
+            "report.json",
+            "nas02",
+            "secret-share",
+            "out.json",
+            "nas03",
+            "share-name",
+            "diag.json",
+        ] {
+            assert!(!clean.contains(bad), "leaked {bad} in {clean} from {raw}");
+        }
+    }
+}

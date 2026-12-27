@@ -32,11 +32,15 @@ pub(crate) enum DiagnosticExportStage {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DiagnosticExportUiState {
     pub stage: DiagnosticExportStage,
+    pub next_export_id: u64,
+    pub active_export_id: Option<u64>,
     pub pending_destination: Option<PathBuf>,
     pub last_exported_path: Option<PathBuf>,
     pub bytes_written: u64,
     pub error: Option<String>,
 }
+
+pub(crate) const PICKER_ERROR_STATIC_MESSAGE: &str = "系统保存对话框打开失败，未写入任何文件";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DiagnosticExportEvent {
@@ -44,8 +48,15 @@ pub(crate) enum DiagnosticExportEvent {
     Picked(PathBuf),
     PickerCancelled,
     PickerFailed(String),
-    ExportSucceeded { path: PathBuf, bytes_written: u64 },
-    ExportFailed(String),
+    ExportSucceeded {
+        export_id: u64,
+        path: PathBuf,
+        bytes_written: u64,
+    },
+    ExportFailed {
+        export_id: u64,
+        message: String,
+    },
 }
 
 pub(crate) fn normalize_diagnostic_path(path: &Path) -> Result<PathBuf, &'static str> {
@@ -73,17 +84,16 @@ pub(crate) fn reduce_diagnostic_export(
     state: &mut DiagnosticExportUiState,
     event: DiagnosticExportEvent,
 ) -> bool {
-    match (&state.stage, event) {
-        (
-            DiagnosticExportStage::Picking | DiagnosticExportStage::Exporting,
-            DiagnosticExportEvent::Start,
-        ) => false,
-        (
-            DiagnosticExportStage::Idle
-            | DiagnosticExportStage::Succeeded
-            | DiagnosticExportStage::Failed,
-            DiagnosticExportEvent::Start,
-        ) => {
+    match event {
+        DiagnosticExportEvent::Start => {
+            if matches!(
+                state.stage,
+                DiagnosticExportStage::Picking | DiagnosticExportStage::Exporting
+            ) {
+                return false;
+            }
+            state.next_export_id = state.next_export_id.saturating_add(1);
+            state.active_export_id = Some(state.next_export_id);
             state.stage = DiagnosticExportStage::Picking;
             state.pending_destination = None;
             state.last_exported_path = None;
@@ -91,7 +101,10 @@ pub(crate) fn reduce_diagnostic_export(
             state.error = None;
             true
         }
-        (DiagnosticExportStage::Picking, DiagnosticExportEvent::Picked(path)) => {
+        DiagnosticExportEvent::Picked(path) => {
+            if state.stage != DiagnosticExportStage::Picking || state.active_export_id.is_none() {
+                return false;
+            }
             match normalize_diagnostic_path(&path) {
                 Ok(normalized) => {
                     state.stage = DiagnosticExportStage::Exporting;
@@ -100,44 +113,60 @@ pub(crate) fn reduce_diagnostic_export(
                 }
                 Err(message) => {
                     state.stage = DiagnosticExportStage::Failed;
+                    state.active_export_id = None;
                     state.pending_destination = None;
                     state.error = Some(message.to_owned());
                 }
             }
             true
         }
-        (DiagnosticExportStage::Picking, DiagnosticExportEvent::PickerCancelled) => {
+        DiagnosticExportEvent::PickerCancelled => {
+            if state.stage != DiagnosticExportStage::Picking {
+                return false;
+            }
             state.stage = DiagnosticExportStage::Idle;
+            state.active_export_id = None;
             state.pending_destination = None;
             true
         }
-        (DiagnosticExportStage::Picking, DiagnosticExportEvent::PickerFailed(message)) => {
+        DiagnosticExportEvent::PickerFailed(raw) => {
+            if state.stage != DiagnosticExportStage::Picking {
+                return false;
+            }
+            drop(raw);
             state.stage = DiagnosticExportStage::Failed;
+            state.active_export_id = None;
             state.pending_destination = None;
-            let clean = redact_diagnostic_error_text(&message);
-            state.error = Some(if clean.is_empty() {
-                "系统保存对话框打开失败".to_owned()
-            } else {
-                clean
-            });
+            state.error = Some(PICKER_ERROR_STATIC_MESSAGE.to_owned());
             true
         }
-        (
-            DiagnosticExportStage::Exporting,
-            DiagnosticExportEvent::ExportSucceeded {
-                path,
-                bytes_written,
-            },
-        ) => {
+        DiagnosticExportEvent::ExportSucceeded {
+            export_id,
+            path,
+            bytes_written,
+        } => {
+            if state.stage != DiagnosticExportStage::Exporting
+                || state.active_export_id != Some(export_id)
+                || state.pending_destination.as_deref() != Some(path.as_path())
+            {
+                return false;
+            }
             state.stage = DiagnosticExportStage::Succeeded;
+            state.active_export_id = None;
             state.pending_destination = None;
             state.last_exported_path = Some(path);
             state.bytes_written = bytes_written;
             state.error = None;
             true
         }
-        (DiagnosticExportStage::Exporting, DiagnosticExportEvent::ExportFailed(message)) => {
+        DiagnosticExportEvent::ExportFailed { export_id, message } => {
+            if state.stage != DiagnosticExportStage::Exporting
+                || state.active_export_id != Some(export_id)
+            {
+                return false;
+            }
             state.stage = DiagnosticExportStage::Failed;
+            state.active_export_id = None;
             state.pending_destination = None;
             let clean = redact_diagnostic_error_text(&message);
             state.error = Some(if clean.is_empty() {
@@ -147,7 +176,6 @@ pub(crate) fn reduce_diagnostic_export(
             });
             true
         }
-        _ => false,
     }
 }
 
@@ -272,46 +300,56 @@ impl AppView {
         let Some(destination) = self.logs.diagnostic_export.pending_destination.clone() else {
             return;
         };
+        let Some(export_id) = self.logs.diagnostic_export.active_export_id else {
+            return;
+        };
         self.shell.status = "正在生成并原子写入脱敏诊断包…".to_owned();
         self.shell.status_level = NotificationLevel::Info;
         cx.notify();
         let actor = self.actor.clone();
         cx.spawn(async move |this, cx| {
             let result = actor.export_diagnostics(destination).await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy.ops.remove(&BusyOp::DiagnosticExport);
-                match result {
-                    Ok(exported) => {
-                        reduce_diagnostic_export(
-                            &mut this.logs.diagnostic_export,
-                            DiagnosticExportEvent::ExportSucceeded {
-                                path: exported.path,
-                                bytes_written: exported.bytes_written,
-                            },
-                        );
-                        this.apply_status(
-                            "脱敏诊断包已导出（未覆盖任何现有文件）".to_owned(),
-                            NotificationLevel::Success,
-                            cx,
-                        );
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(exported) => {
+                    if !reduce_diagnostic_export(
+                        &mut this.logs.diagnostic_export,
+                        DiagnosticExportEvent::ExportSucceeded {
+                            export_id,
+                            path: exported.path,
+                            bytes_written: exported.bytes_written,
+                        },
+                    ) {
+                        return;
                     }
-                    Err(err) => {
-                        reduce_diagnostic_export(
-                            &mut this.logs.diagnostic_export,
-                            DiagnosticExportEvent::ExportFailed(err.message),
-                        );
-                        let message = this
-                            .logs
-                            .diagnostic_export
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "诊断包导出失败".to_owned());
-                        this.apply_status(
-                            format!("诊断包导出失败：{message}"),
-                            NotificationLevel::Error,
-                            cx,
-                        );
+                    this.busy.ops.remove(&BusyOp::DiagnosticExport);
+                    this.apply_status(
+                        "脱敏诊断包已导出（未覆盖任何现有文件）".to_owned(),
+                        NotificationLevel::Success,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    if !reduce_diagnostic_export(
+                        &mut this.logs.diagnostic_export,
+                        DiagnosticExportEvent::ExportFailed {
+                            export_id,
+                            message: err.message,
+                        },
+                    ) {
+                        return;
                     }
+                    this.busy.ops.remove(&BusyOp::DiagnosticExport);
+                    let message = this
+                        .logs
+                        .diagnostic_export
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "诊断包导出失败".to_owned());
+                    this.apply_status(
+                        format!("诊断包导出失败：{message}"),
+                        NotificationLevel::Error,
+                        cx,
+                    );
                 }
             });
         })
@@ -399,17 +437,18 @@ impl AppView {
 mod tests {
     use super::{
         DiagnosticExportEvent, DiagnosticExportStage, DiagnosticExportUiState,
-        reduce_diagnostic_export,
+        PICKER_ERROR_STATIC_MESSAGE, reduce_diagnostic_export,
     };
 
     #[test]
-    fn diagnostic_reducer_full_happy_path_normalizes_json_and_stores_result_only_on_success() {
+    fn diagnostic_reducer_happy_path_requires_matching_id_and_exact_destination() {
         let mut state = DiagnosticExportUiState::default();
         assert!(reduce_diagnostic_export(
             &mut state,
             DiagnosticExportEvent::Start
         ));
         assert_eq!(state.stage, DiagnosticExportStage::Picking);
+        let id1 = state.active_export_id.unwrap();
 
         let dir = std::env::temp_dir();
         let raw_dest = dir.join("my-gproxy-report");
@@ -425,29 +464,163 @@ mod tests {
         );
         assert!(state.last_exported_path.is_none());
 
-        let committed = dir.join("actual-committed.json");
+        assert!(!reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::ExportSucceeded {
+                export_id: id1,
+                path: dir.join("actual-committed.json"),
+                bytes_written: 999,
+            }
+        ));
+        assert_eq!(state.stage, DiagnosticExportStage::Exporting);
+        assert!(state.last_exported_path.is_none());
+        assert_eq!(
+            state.pending_destination.as_deref(),
+            Some(expected_dest.as_path())
+        );
+
         assert!(reduce_diagnostic_export(
             &mut state,
             DiagnosticExportEvent::ExportSucceeded {
-                path: committed.clone(),
+                export_id: id1,
+                path: expected_dest.clone(),
                 bytes_written: 12_345,
             }
         ));
         assert_eq!(state.stage, DiagnosticExportStage::Succeeded);
         assert_eq!(
             state.last_exported_path.as_deref(),
-            Some(committed.as_path())
+            Some(expected_dest.as_path())
         );
         assert_eq!(state.bytes_written, 12_345);
         assert!(state.error.is_none());
+
+        assert!(!reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::ExportSucceeded {
+                export_id: id1,
+                path: expected_dest,
+                bytes_written: 1,
+            }
+        ));
+        assert_eq!(state.bytes_written, 12_345);
     }
 
     #[test]
-    fn diagnostic_reducer_rejects_duplicates_stale_callbacks_and_bad_extensions() {
+    fn stale_export_results_during_later_export_cannot_clobber_pending_state() {
+        let dir = std::env::temp_dir();
+        let path_a = dir.join("first-report.json");
+        let path_b = dir.join("second-report.json");
+
+        let mut state = DiagnosticExportUiState::default();
+        assert!(reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::Start
+        ));
+        let id1 = state.active_export_id.unwrap();
+        assert!(reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::Picked(path_a.clone())
+        ));
+        assert!(reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::ExportSucceeded {
+                export_id: id1,
+                path: path_a.clone(),
+                bytes_written: 111,
+            }
+        ));
+        assert_eq!(state.stage, DiagnosticExportStage::Succeeded);
+
+        assert!(reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::Start
+        ));
+        let id2 = state.active_export_id.unwrap();
+        assert!(id2 > id1, "export id must be monotonic ({id1} then {id2})");
+        assert!(reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::Picked(path_b.clone())
+        ));
+        assert_eq!(state.stage, DiagnosticExportStage::Exporting);
+        assert_eq!(state.pending_destination.as_deref(), Some(path_b.as_path()));
+
+        for stale in [
+            DiagnosticExportEvent::ExportSucceeded {
+                export_id: id1,
+                path: path_a.clone(),
+                bytes_written: 999,
+            },
+            DiagnosticExportEvent::ExportSucceeded {
+                export_id: id1,
+                path: path_b.clone(),
+                bytes_written: 888,
+            },
+            DiagnosticExportEvent::ExportFailed {
+                export_id: id1,
+                message: "stale failure".to_owned(),
+            },
+            DiagnosticExportEvent::ExportSucceeded {
+                export_id: id2,
+                path: path_a.clone(),
+                bytes_written: 777,
+            },
+            DiagnosticExportEvent::ExportFailed {
+                export_id: 999_999,
+                message: "unknown id".to_owned(),
+            },
+        ] {
+            assert!(!reduce_diagnostic_export(&mut state, stale));
+            assert_eq!(state.stage, DiagnosticExportStage::Exporting);
+            assert_eq!(state.pending_destination.as_deref(), Some(path_b.as_path()));
+            assert_eq!(state.active_export_id, Some(id2));
+            assert!(state.last_exported_path.is_none());
+            assert_eq!(state.bytes_written, 0);
+            assert!(state.error.is_none());
+        }
+
+        assert!(reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::ExportSucceeded {
+                export_id: id2,
+                path: path_b.clone(),
+                bytes_written: 222,
+            }
+        ));
+        assert_eq!(state.stage, DiagnosticExportStage::Succeeded);
+        assert_eq!(state.last_exported_path.as_deref(), Some(path_b.as_path()));
+
+        assert!(reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::Start
+        ));
+        let id3 = state.active_export_id.unwrap();
+        assert!(id3 > id2);
+        assert!(reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::Picked(path_a.clone())
+        ));
+        assert!(!reduce_diagnostic_export(
+            &mut state,
+            DiagnosticExportEvent::ExportSucceeded {
+                export_id: id2,
+                path: path_b,
+                bytes_written: 1,
+            }
+        ));
+        assert_eq!(state.stage, DiagnosticExportStage::Exporting);
+        assert_eq!(state.last_exported_path, None);
+    }
+
+    #[test]
+    fn diagnostic_reducer_rejects_duplicates_and_bad_extensions() {
         let mut state = DiagnosticExportUiState::default();
         assert!(!reduce_diagnostic_export(
             &mut state,
-            DiagnosticExportEvent::ExportFailed("early".into())
+            DiagnosticExportEvent::ExportFailed {
+                export_id: 1,
+                message: "early".into(),
+            }
         ));
         assert!(reduce_diagnostic_export(
             &mut state,
@@ -457,9 +630,11 @@ mod tests {
             &mut state,
             DiagnosticExportEvent::Start
         ));
+        let id = state.active_export_id.unwrap();
         assert!(!reduce_diagnostic_export(
             &mut state,
             DiagnosticExportEvent::ExportSucceeded {
+                export_id: id,
                 path: std::env::temp_dir().join("stale.json"),
                 bytes_written: 1,
             }
@@ -476,6 +651,8 @@ mod tests {
             &mut state,
             DiagnosticExportEvent::Start
         ));
+        let id2 = state.active_export_id.unwrap();
+        assert!(id2 > id);
         assert!(reduce_diagnostic_export(
             &mut state,
             DiagnosticExportEvent::Picked(std::env::temp_dir().join("ok.JSON"))
@@ -483,41 +660,54 @@ mod tests {
         assert_eq!(state.stage, DiagnosticExportStage::Exporting);
         assert!(reduce_diagnostic_export(
             &mut state,
-            DiagnosticExportEvent::ExportFailed("permission denied at private location".into())
+            DiagnosticExportEvent::ExportFailed {
+                export_id: id2,
+                message: "permission denied".into(),
+            }
         ));
         assert_eq!(state.stage, DiagnosticExportStage::Failed);
         assert!(state.last_exported_path.is_none());
-
-        assert!(reduce_diagnostic_export(
-            &mut state,
-            DiagnosticExportEvent::Start
-        ));
-        assert!(reduce_diagnostic_export(
-            &mut state,
-            DiagnosticExportEvent::PickerCancelled
-        ));
-        assert_eq!(state.stage, DiagnosticExportStage::Idle);
     }
 
     #[test]
-    fn diagnostic_reducer_sanitizes_picker_error_urls_and_home_paths() {
-        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\FixtureUser".into());
-        let input = format!(
-            "dialog failed at {home}\\private-folder\\sub.yaml?token=PickerQuerySecret https://user:PickerPw@host.example/a/b?x=SecretQs"
-        );
-        let mut state = DiagnosticExportUiState {
-            stage: DiagnosticExportStage::Picking,
-            ..Default::default()
-        };
-        assert!(reduce_diagnostic_export(
-            &mut state,
-            DiagnosticExportEvent::PickerFailed(input)
-        ));
-        let err = state.error.unwrap();
-        assert!(!err.contains("PickerQuerySecret"), "{err}");
-        assert!(!err.contains("PickerPw"), "{err}");
-        assert!(!err.contains("SecretQs"), "{err}");
-        assert!(!err.contains("private-folder"), "{err}");
-        assert!(err.chars().count() <= 241);
+    fn picker_unc_and_local_errors_never_reach_status_or_log_strings() {
+        for raw in [
+            r"cannot write \\server01\private-share\report.json",
+            r"cannot write \\?\UNC\nas02\secret-share\out.json",
+            r"cannot write //nas03/share-name/diag.json",
+            r"cannot write C:\Users\VictimName\private-dir\report.json",
+        ] {
+            let mut state = DiagnosticExportUiState {
+                stage: DiagnosticExportStage::Picking,
+                active_export_id: Some(1),
+                next_export_id: 1,
+                ..Default::default()
+            };
+            assert!(reduce_diagnostic_export(
+                &mut state,
+                DiagnosticExportEvent::PickerFailed(raw.to_owned())
+            ));
+            let err = state.error.as_deref().unwrap();
+            assert_eq!(err, PICKER_ERROR_STATIC_MESSAGE);
+            let status_and_log_surface = format!("选择保存位置失败：{err}");
+            for forbidden in [
+                "server01",
+                "private-share",
+                "report.json",
+                "nas02",
+                "secret-share",
+                "out.json",
+                "nas03",
+                "share-name",
+                "diag.json",
+                "VictimName",
+                "private-dir",
+            ] {
+                assert!(
+                    !status_and_log_surface.contains(forbidden),
+                    "leaked {forbidden} in {status_and_log_surface}"
+                );
+            }
+        }
     }
 }

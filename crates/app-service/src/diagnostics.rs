@@ -35,9 +35,53 @@ pub fn default_diagnostic_file_name(now_unix_secs: u64) -> String {
 }
 
 pub fn redact_diagnostic_error_text(raw: &str) -> String {
-    let path_cleaned = redact_drive_path_tokens(raw);
+    let unc_cleaned = redact_unc_path_tokens(raw);
+    let path_cleaned = redact_drive_path_tokens(&unc_cleaned);
     let home = current_user_home_dir();
     redact_diagnostic_log_line(&path_cleaned, &[], home.as_deref(), 240)
+}
+
+fn redact_unc_path_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        let verbatim = bytes[i..].len() >= 8
+            && bytes[i..i + 2] == *b"\\\\"
+            && bytes[i + 2] == b'?'
+            && bytes[i + 3] == b'\\'
+            && bytes[i + 4..i + 8].eq_ignore_ascii_case(b"UNC\\");
+        let pair = bytes[i] == bytes[i + 1] && (bytes[i] == b'\\' || bytes[i] == b'/');
+        if (verbatim || pair) && unc_boundary_before(text, i) {
+            let mut end = i + 2;
+            for (offset, ch) in text[i + 2..].char_indices() {
+                if ch.is_whitespace()
+                    || ch.is_control()
+                    || matches!(ch, '"' | '\'' | '`' | '<' | '>' | ')' | ']')
+                {
+                    break;
+                }
+                end = i + 2 + offset + ch.len_utf8();
+            }
+            out.push_str(&text[cursor..i]);
+            out.push_str("<path>");
+            i = end.max(i + 2);
+            cursor = i;
+            continue;
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn unc_boundary_before(text: &str, start: usize) -> bool {
+    start == 0
+        || text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '_' | ':' | '/' | '\\'))
 }
 
 fn redact_drive_path_tokens(text: &str) -> String {
@@ -60,6 +104,29 @@ fn redact_drive_path_tokens(text: &str) -> String {
                     break;
                 }
                 end = start + 3 + offset + ch.len_utf8();
+            }
+            loop {
+                let mut after_ws = end;
+                while after_ws < bytes.len() && bytes[after_ws].is_ascii_whitespace() {
+                    after_ws += 1;
+                }
+                if after_ws == end || after_ws >= bytes.len() {
+                    break;
+                }
+                let mut tok_end = after_ws;
+                for (offset, ch) in text[after_ws..].char_indices() {
+                    if ch.is_whitespace()
+                        || matches!(ch, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | ',')
+                    {
+                        break;
+                    }
+                    tok_end = after_ws + offset + ch.len_utf8();
+                }
+                if text[after_ws..tok_end].contains(['\\', '/']) {
+                    end = tok_end;
+                } else {
+                    break;
+                }
             }
             out.push_str(&text[cursor..start]);
             out.push_str("<path>");

@@ -390,3 +390,57 @@ fn diagnostic_redaction_enforces_char_bound_and_flattens_log_newlines() {
     assert!(!out.contains("SecretPw123"));
     assert!(out.chars().count() <= 81, "{}", out.chars().count());
 }
+
+#[test]
+fn ordinary_redact_line_masks_process_path_rule_payloads_and_home_prefix() {
+    let home = current_user_home_dir().unwrap_or_else(|| PathBuf::from(r"C:\Users\EnvHomeUser"));
+    let fake_user_path = r"C:\Users\FakeProcVictim\SecretDir\Browser.exe";
+    let other_path = r"D:\OtherRoot\HiddenTools\worker.exe";
+    let rule_path = r"E:\RulePayloadDir\payload-name.exe";
+    let raw = format!(
+        "json={{\"processPath\":\"{fake_user_path}\"}} kv processPath={other_path} snake process_path: {rule_path} \
+         rule=PROCESS-PATH,{rule_path},Proxy lower=process-path,{other_path},DIRECT home={}",
+        home.join("AppData/Local/PrivateDir/under-home.exe")
+            .display()
+    );
+    let out = redact_line(&raw, &[]);
+    for bad in [
+        "FakeProcVictim",
+        "SecretDir",
+        "Browser.exe",
+        "HiddenTools",
+        "worker.exe",
+        "RulePayloadDir",
+        "payload-name.exe",
+        &format!(
+            "{}\\AppData",
+            home.to_string_lossy().trim_end_matches(['\\', '/'])
+        ),
+    ] {
+        assert!(
+            !out.contains(bad),
+            "ordinary redact_line leaked {bad}: {out}"
+        );
+    }
+    if let Some(user) = home.file_name().and_then(|s| s.to_str())
+        && user.len() >= 3
+    {
+        assert!(!out.contains(user), "home username {user} leaked in {out}");
+    }
+    assert!(out.contains("PROCESS-PATH,<redacted>,Proxy"), "{out}");
+    assert!(out.contains("<home>"), "{out}");
+
+    let json_escaped = r#"{"processPath":"C:\\Users\\EscVictim\\Dir With No Spaces\\app.exe"}"#;
+    let clean_json = redact_line(json_escaped, &[]);
+    assert!(
+        !clean_json.contains("EscVictim") && !clean_json.contains("app.exe"),
+        "{clean_json}"
+    );
+    assert!(clean_json.contains("<redacted>"));
+
+    let diag = redact_diagnostic_log_line(&raw, &[], home.parent(), 4096);
+    assert!(
+        !diag.contains("FakeProcVictim") && !diag.contains("RulePayloadDir"),
+        "{diag}"
+    );
+}

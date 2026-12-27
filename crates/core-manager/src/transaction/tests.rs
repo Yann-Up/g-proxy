@@ -306,3 +306,38 @@ impl TestPref for crate::settings::AppSettings {
         self.extra.insert("theme".into(), serde_json::json!("dark"));
     }
 }
+
+#[test]
+fn immutable_create_hard_link_unsupported_fails_closed_without_target_or_temp() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("diag-unsupported.json");
+    let _guard =
+        crate::transaction::store::HardLinkFailureGuard::install(std::io::ErrorKind::Unsupported);
+    let err = write_new_immutable(&target, b"{\"partial\":false}").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    drop(_guard);
+
+    assert!(
+        !target.exists(),
+        "unsupported hard-link must never create target"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "temp file must be removed and no partial target left"
+    );
+
+    let cross_target = dir.path().join("diag-cross.json");
+    let _cross_guard = crate::transaction::store::HardLinkFailureGuard::install(
+        std::io::ErrorKind::CrossesDevices,
+    );
+    let cross_err = write_new_immutable(&cross_target, b"{\"partial\":false}").unwrap_err();
+    assert_eq!(cross_err.kind(), std::io::ErrorKind::Unsupported);
+    drop(_cross_guard);
+    assert!(!cross_target.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // After fault clears, normal atomic creation succeeds and keeps no-clobber semantics.
+    write_new_immutable(&target, b"first").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"first");
+}
