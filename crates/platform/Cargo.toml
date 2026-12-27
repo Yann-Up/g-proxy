@@ -9,6 +9,9 @@ license.workspace = true
 default = ["async-pipe"]
 async-pipe = ["dep:tokio"]
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

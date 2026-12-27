@@ -28,6 +28,9 @@ name = "supervisor_faults"
 path = "tests/supervisor_faults.rs"
 required-features = ["test-support"]
 
+[lints]
+workspace = true
+
 [dependencies]
 async-channel.workspace = true
 core-api = { package = "gpui-proxy-core-api", path = "../core-api" }

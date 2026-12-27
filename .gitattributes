@@ -1,0 +1,21 @@
+# GProxy line-ending and binary policy (WP-18).
+# LF in repository and working tree for Rust, TOML and Markdown.
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+
+# CRLF for Windows PowerShell and NSIS scripts.
+*.ps1 text eol=crlf
+*.nsi text eol=crlf
+
+# Workflows and metadata are normalized to LF.
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+
+# Binary assets must never be line-ending converted.
+*.ico binary
+*.png binary
+*.jpg binary
+*.exe binary
+*.zip binary

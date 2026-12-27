@@ -6,6 +6,35 @@
 - 目标读者：开发者本人、在新电脑上接手的开发者或 AI 编码助手
 - 文档性质：自包含实施蓝图。仅带这一个 Markdown 文件即可在新电脑上从零搭建工程并完成 P0\~P3 开发。
 
+## 文档状态索引（WP-18 质量与文档治理，2026-12-27）
+
+> 本文档为项目早期自包含设计蓝图，部分章节描述的是 P0 起点或初版结构。**代码与当前 `Cargo.toml` / `Cargo.lock` 始终优先于文档**；工程约束与安全红线以 `AGENTS.md` 为准，开发、测试与发布入口以 `README.md` 为准。下表标注各章节的现行有效程度与已演进内容：
+
+| 章节 | 状态 | 说明与演进落点 |
+| --- | --- | --- |
+| §1 背景与产品目标 | 现行有效（品牌名演进） | 产品目标与范围边界不变；对外展示品牌已统一为 **GProxy**，内部 exe/服务/注册表/数据目录标识仍为 `gpui-proxy*` |
+| §2 关键决策（D1–D9） | 现行有效 | GPUI 固定版本、mihomo sidecar、Job Object、TUN/系统代理互斥、YAML Merge、单 Actor、原子写与 `serde_norway` 均有效；工具链固定为 `1.100.1` |
+| §3 总体架构 | 基本现行有效 | 进程拓扑与 sidecar 模型有效；跨 crate 边界与宿主切换细节以 `AGENTS.md` §2 及 9-crate workspace 为准 |
+| §4 技术选型与依赖清单 | 部分已演进 | `gpui-kit`/`tokio`/`async-channel`/`serde_norway` 有效；`core-api` 控制面已改为自有直连 `http1` 与 `ws_client` 传输（普通依赖不再用 `reqwest`/`tokio-tungstenite`）；未采用 `winreg`/`auto-launch`/`muda`/`directories`/`chrono`，Windows API 统一使用 `windows-sys`；以 `Cargo.lock` 为准 |
+| §5 配置与订阅流水线 | 核心规则现行有效，模块归属已演进 | Merge、候选事务与订阅元数据规则有效；`link_parse`、归一化、预览、`ProfileStore`/`ProfileService` 已拆至 `crates/subscription`，`core-manager` 仅保留 Merge/事务/存储与元数据对账回调 |
+| §6 mihomo Sidecar 生命周期管理 | 现行有效 | 普通模式 Supervisor + Job Object 守护有效；TUN 内核由 SYSTEM 服务托管（§10.4），目录与 IPC 细节以 `core-manager`/`service` 代码为准 |
+| §7 mihomo 控制面 API 映射表 | 现行有效（传输实现演进） | API 路径与语义映射有效；底层实现位于 `core-api/src/http1.rs`、`ws_client.rs` 与 `transport/`（Local / Service 传输分离） |
+| §8 数据模型与存储格式 | 基本现行有效 | JSON 元数据与原子替换原则有效；字段与 schema 演进以 `core-manager`、`subscription` 存储代码为准 |
+| §9 UI 设计与状态管理 | 部分已演进 | Actor + Entity + 有界通道与 GPUI 线程模型原则有效；`crates/app/src` 已模块化拆分为 `shell/`、`pages/`、`state/`、`components/`、`tun/` 等，不再是早期扁平文件 |
+| §10 Windows 平台集成细节 | 服务契约有效，安装栈已演进 | 系统代理安全备份/恢复、托盘、深链及 §10.4 服务特权/路径/IPC 契约有效；服务安装/修复/升级/卸载已统一为原生 `gpui-proxy-service-setup.exe`（旧 `packaging/service-setup.ps1` 与 `gpui-proxy-service-setup.nsi` 已废止删除），审计日志与 `EXIT_NOT_ELEVATED`(70) 规则见 `AGENTS.md` §3 |
+| §11 安全与健壮性要求 | 现行有效 | 另叠加 `AGENTS.md` §3 的敏感信息脱敏、不可变 Geo pin、原生 PE 元数据一致性与跨平台隔离红线 |
+| §12 工程代码结构 | 已演进 | 当前为 **9 个 crate**（新增/拆出 `service-ipc`、`service-setup`、`subscription`）；目录结构以仓库代码与 `AGENTS.md` §2 表格为准 |
+| §13 开发环境要求 | 部分已演进 | 工具链已锁定 `1.100.1`（`rust-toolchain.toml`）并强制 MSVC；标准验证命令与宿主机保护以 `AGENTS.md` §4 和 `.github/workflows/ci.yml` 为准，新增 `[workspace.lints]`、`rustfmt.toml`、`clippy.toml`、`deny.toml` |
+| §14 编译配置与打包发行 | profile 有效，打包流程已演进 | 根 `[profile]` 配置一致；NSIS 打包统一使用 `scripts/package.ps1` 与 `packaging/core-pins.json`（固定 mihomo、不可变 commit Geo、便携 NSIS 3.11），品牌为 `GProxy`，支持静默开关与可选 Authenticode 签名及 `SHA256SUMS.txt` 6 产物 `-VerifyOnly` 校验 |
+| §15 错误处理、日志与测试计划 | 原则现行有效 | 测试分层与脱敏原则有效；现行质量门禁命令与宿主机保护以 `AGENTS.md` §4 及 CI 为准；历史验证记录已从 `crates/app/VERIFICATION.md` 归档至 [`docs/archive/VERIFICATION.md`](docs/archive/VERIFICATION.md) |
+| §16 分期里程碑与完成标准 | 历史规划（主体已完成并演进） | P0–P3 主体能力已落地并经历 Wave 0–5 修复与治理；发布工程化与质量门禁以 WP-16 / WP-17 / WP-18 落地状态为准 |
+| 附录 A：初始 Cargo 文件 | 历史起点参考 | P0 单 crate 脚手架示例，**不可直接覆盖**当前 workspace 根 `Cargo.toml` 或 `Cargo.lock` |
+| 附录 B：节点分享链接解析要点 | 现行有效 | 实现位于 `crates/subscription/src/link_parse/`（`ss`/`trojan`/`vmess`/`vless`） |
+| 附录 C：参考资料链接 | 参考性有效 | 内核、Geo 与 NSIS 的具体版本、不可变 URL 与 SHA-256 唯一真源为 `packaging/core-pins.json` |
+| 附录 D：新电脑 AI 启动提示词 | 已演进 | 请以 `README.md` 与 `AGENTS.md` 作为新环境启动入口（包含 PowerShell 执行 cargo、`--locked` 与禁止 `--ignored` 宿主机保护约束） |
+
+---
+
 ---
 
 ## 1\. 背景与产品目标

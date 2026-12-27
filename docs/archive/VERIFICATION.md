@@ -1,3 +1,9 @@
+# 归档说明（WP-18）
+
+本文档原路径为 `crates/app/VERIFICATION.md`，自 WP-18 起归档至 `docs/archive/VERIFICATION.md`，仅作历史验证记录参考，**不再作为当前行为或验收标准的依据**。文中早期手工验证描述的 `GPUI_PROXY_HOME` 隔离单实例锁 / Mock 后端旁路行为已在后续版本中移除；当前架构约束、隔离测试策略与标准验证命令请以仓库根目录 `AGENTS.md`、`README.md` 以及 `.github/workflows/ci.yml` 为准。
+
+---
+
 > 2026-12-25 更新（M33）：下文早期验证记录中的 `GPUI_PROXY_HOME`（isolated_home）旁路单实例锁与内存 Mock 后端行为已移除。现在 `GPUI_PROXY_HOME` 只改变数据目录；生产与 debug 二进制始终使用真实系统代理/自启/深链后端并持有单实例锁。单元/集成测试通过 `cfg(test)` 内存后端与 `GPUI_PROXY_TEST_CORE` 指定测试内核运行，不在生产环境注入 Mock。生产二进制支持 `--exit` 与 `--show-window` 单实例命令，日志写入数据目录 `logs/app.log.*` 按天滚动。
 
 # Live Interface Verification (M6)

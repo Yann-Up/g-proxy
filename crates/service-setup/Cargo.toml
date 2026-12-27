@@ -16,6 +16,9 @@ path = "src/main.rs"
 default = []
 test-faults = []
 
+[lints]
+workspace = true
+
 [dependencies]
 gpui-proxy-platform = { path = "../platform", default-features = false }
 service-ipc = { package = "gpui-proxy-service-ipc", path = "../service-ipc", default-features = false }

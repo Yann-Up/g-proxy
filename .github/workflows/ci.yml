@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+
+jobs:
+  quality:
+    name: Windows MSVC quality gates
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust 1.100.1 MSVC toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component rustfmt,clippy
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version --verbose
+          cargo --version
+
+      - name: Check formatting
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Cargo check (locked, all targets and release)
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          cargo check --workspace --all-targets --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --workspace --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Strict Clippy on production libraries and binaries (-D warnings)
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          cargo clippy --workspace --lib --bins --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clippy on all workspace targets (test helpers exempt from unwrap_used)
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unwrap_used
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings -A clippy::unwrap_used
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify service dependency-tree boundaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setupTree = cargo tree -p gpui-proxy-service-setup -e normal,build --locked | Out-String
+          if ($setupTree -match 'tokio|reqwest|rustls|serde_norway') { throw 'service-setup full tree leaked' }
+          $svcTree = cargo tree -p gpui-proxy-service -e normal,build --locked | Out-String
+          if ($svcTree -match 'base64|subscription') { throw 'service full tree leaked' }
+
+      - name: Fetch SHA-256-pinned core and Geo resources
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-core.ps1
+
+      - name: Run workspace tests (locked, no ignored tests)
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run test-support Supervisor and recovery regression tests
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          cargo test -p gpui-proxy-core-manager --features test-support --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run isolated packaging tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          $mkPath = $null
+          $mkCmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if ($mkCmd) { $mkPath = $mkCmd.Source } else {
+            foreach ($cand in @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")) {
+              if (-not [string]::IsNullOrWhiteSpace($cand) -and (Test-Path -LiteralPath $cand -PathType Leaf)) { $mkPath = $cand; break }
+            }
+          }
+          if (-not $mkPath) {
+            $pins = Get-Content packaging\core-pins.json -Raw -Encoding UTF8 | ConvertFrom-Json
+            $toolDir = Join-Path $PWD 'target\nsis-tool'
+            New-Item -ItemType Directory -Force -Path $toolDir | Out-Null
+            $zipPath = Join-Path $toolDir ("nsis-" + $pins.nsis.version + ".zip")
+            $expected = ([string]$pins.nsis.zipSha256).ToLowerInvariant()
+            $okZip = (Test-Path -LiteralPath $zipPath) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant() -eq $expected)
+            if (-not $okZip) {
+              $downloaded = $false
+              foreach ($url in $pins.nsis.zipUrls) {
+                & curl.exe -L --fail --connect-timeout 30 --max-time 300 -o $zipPath $url
+                if ($LASTEXITCODE -eq 0 -and (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant() -eq $expected) { $downloaded = $true; break }
+              }
+              if (-not $downloaded) { throw 'Failed to fetch SHA-256-verified pinned NSIS zip' }
+            }
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $toolDir -Force
+            $mkPath = Join-Path $toolDir ("nsis-" + $pins.nsis.version + "\makensis.exe")
+            if (-not (Test-Path -LiteralPath $mkPath -PathType Leaf)) { throw 'Portable makensis.exe missing after extraction' }
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packaging.ps1 -MakensisPath $mkPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run cargo-deny policy checks when cargo-deny is available
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          $denyExe = Get-Command cargo-deny -ErrorAction SilentlyContinue
+          if ($denyExe) {
+            cargo deny check licenses bans sources
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host 'cargo-deny is not installed on this runner; skipping optional cargo-deny check.'
+          }
