@@ -6,8 +6,8 @@ use std::process;
 use gpui_proxy_platform::privilege::{ServicePaths, WindowsScmBackend};
 use service_setup::{
     EXIT_ELEVATION_LAUNCH_FAILED, EXIT_INVALID_ARGS, EXIT_NOT_ELEVATED, SETUP_USAGE, SetupContext,
-    SetupOptions, elevate_self_and_wait, emit_report, is_process_elevated, parse_setup_args,
-    run_setup,
+    SetupOptions, elevate_self_and_wait, emit_report, emit_report_with_audit, is_process_elevated,
+    parse_setup_args, run_setup,
 };
 
 fn main() {
@@ -43,7 +43,10 @@ fn main() {
                 "serviceRunning": false,
             }),
         };
-        emit_report(&report, opts.result_path.as_deref());
+        match ServicePaths::discover() {
+            Ok(paths) => emit_report_with_audit(&report, opts.result_path.as_deref(), &paths, true),
+            Err(_) => emit_report(&report, opts.result_path.as_deref()),
+        }
         process::exit(EXIT_NOT_ELEVATED as i32);
     }
 
@@ -61,7 +64,12 @@ fn main() {
     let backend = WindowsScmBackend;
     let ctx = SetupContext::production(paths, &backend, exe_dir);
     let report = run_setup(&opts, &ctx);
-    emit_report(&report, opts.result_path.as_deref());
+    emit_report_with_audit(
+        &report,
+        opts.result_path.as_deref(),
+        &ctx.paths,
+        ctx.strict_acl,
+    );
     process::exit(report.exit_code as i32);
 }
 

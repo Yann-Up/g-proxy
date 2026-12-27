@@ -304,3 +304,141 @@ pub fn base_report(
     });
     SetupReport { exit_code, value }
 }
+
+pub const AUDIT_REPORT_FILE_NAME: &str = "last-service-setup.json";
+const MAX_AUDIT_JSON_BYTES: usize = 64 * 1024;
+
+/// Fixed audit path `<ProgramData>/gpui-proxy/service/logs/last-service-setup.json` derived from
+/// `ServicePaths`, refusing any `ServicePaths` whose `data_dir`/`logs_dir` were redirected elsewhere.
+pub fn audit_report_path(paths: &ServicePaths) -> Result<PathBuf, String> {
+    let expected_data_dir = paths
+        .program_data_root
+        .join(gpui_proxy_platform::privilege::SERVICE_PRODUCT_DIR)
+        .join(gpui_proxy_platform::privilege::SERVICE_SUBDIR);
+    let expected_logs = expected_data_dir.join("logs");
+    if !paths_lexically_equal(&paths.data_dir, &expected_data_dir)
+        || !paths_lexically_equal(&paths.logs_dir, &expected_logs)
+        || !path_is_strictly_inside(&paths.logs_dir, &paths.program_data_root)
+    {
+        return Err(
+            "service logs directory does not match protected ProgramData service root".to_string(),
+        );
+    }
+    validate_absolute_disk_path(&paths.logs_dir).map_err(|e| e.to_string())?;
+    Ok(paths.logs_dir.join(AUDIT_REPORT_FILE_NAME))
+}
+
+pub fn audit_report_value(report: &SetupReport) -> Value {
+    let mut value = report.value.clone();
+    redact_audit_strings(&mut value, 0);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("exitCode".to_string(), json!(report.exit_code));
+        obj.insert("timestampUtc".to_string(), Value::String(utc_now_rfc3339()));
+    } else {
+        value = json!({
+            "exitCode": report.exit_code,
+            "timestampUtc": utc_now_rfc3339(),
+            "status": "failed",
+            "message": clean_redacted(&report.json_compact()),
+        });
+    }
+    value
+}
+
+fn redact_audit_strings(value: &mut Value, depth: usize) {
+    if depth >= 16 {
+        *value = Value::String("<max-depth>".to_string());
+        return;
+    }
+    match value {
+        Value::String(s) => *s = clean_redacted(s),
+        Value::Array(items) => {
+            items.truncate(256);
+            for item in items.iter_mut() {
+                redact_audit_strings(item, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                redact_audit_strings(item, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn utc_now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Atomically writes a redacted audit record under `paths.logs_dir` with the protected runtime DACL
+/// (SYSTEM + Administrators only when `strict_acl`) through pinned directory/file primitives, then
+/// verifies the replaced non-reparse destination via a pinned handle. Never touches `--result-path`.
+pub fn write_audit_report(
+    report: &SetupReport,
+    paths: &ServicePaths,
+    strict_acl: bool,
+) -> Result<PathBuf, String> {
+    let audit_path = audit_report_path(paths)?;
+    apply_dir_acl(&paths.data_dir, false, strict_acl)?;
+    apply_dir_acl(&paths.logs_dir, false, strict_acl)?;
+    let bytes = serde_json::to_vec(&audit_report_value(report))
+        .map_err(|e| format!("serialize audit report failed: {e}"))?;
+    if bytes.len() > MAX_AUDIT_JSON_BYTES {
+        return Err(format!(
+            "audit report exceeds {MAX_AUDIT_JSON_BYTES} byte limit"
+        ));
+    }
+    write_bytes_atomic_protected(&audit_path, &bytes, false, strict_acl)?;
+    assert_acl(
+        &audit_path,
+        ProtectedAclPolicy::default(),
+        AclTarget::File,
+        strict_acl,
+    )?;
+    let pinned = open_pinned_file(&audit_path, GENERIC_READ)
+        .map_err(|e| format!("pin audit report for verification: {e}"))?;
+    let mut file = pinned.into_file();
+    verify_result_handle(&audit_path, file.as_raw_handle())?;
+    let mut read_back = Vec::with_capacity(bytes.len());
+    file.read_to_end(&mut read_back)
+        .map_err(|e| format!("read back audit report: {e}"))?;
+    if read_back != bytes {
+        return Err("audit report content mismatch after replace".to_string());
+    }
+    Ok(audit_path)
+}
+
+/// Production report emitter: preserves `--result-path` + stdout behavior and always attempts the
+/// protected `last-service-setup.json` audit record, warning on stderr without altering exit codes.
+pub fn emit_report_with_audit(
+    report: &SetupReport,
+    result_path: Option<&Path>,
+    paths: &ServicePaths,
+    strict_acl: bool,
+) {
+    emit_report(report, result_path);
+    if let Err(e) = write_audit_report(report, paths, strict_acl) {
+        eprintln!(
+            "gpui-proxy-service-setup: audit log write failed: {}",
+            clean_redacted(&e)
+        );
+    }
+}
