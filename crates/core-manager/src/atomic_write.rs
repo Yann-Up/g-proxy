@@ -121,6 +121,104 @@ fn rename_replace(tmp: &Path, target: &Path) -> io::Result<()> {
     fs::rename(tmp, target)
 }
 
+/// Atomic create-if-absent: write and flush a same-directory temp file, then commit it to `path`
+/// without replacing an existing file. Unlike a hard-link commit, the temp directory entry is
+/// renamed (never linked to a second name and unlinked), so `path` is never left as a multi-link
+/// inode blocked from subsequent rename replacement by filter/AV handle semantics. On failure the
+/// temp file is removed and any existing `path` is left byte-for-byte untouched. Filesystems that
+/// cannot provide atomic no-clobber creation (`Unsupported`/`CrossesDevices`) fail closed without
+/// ever writing the target directly.
+pub(crate) fn atomic_create_bytes(
+    path: &Path,
+    bytes: &[u8],
+    pre_commit: fn() -> io::Result<()>,
+    link: fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let _temp_guard = temp_write_lock();
+    let tmp = temp_sibling(path);
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        retry_on_sharing(|| commit_noclobber(&tmp, path, pre_commit, link))
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
+}
+
+fn map_no_clobber_error(e: io::Error) -> io::Error {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices
+    ) {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "filesystem does not support atomic no-clobber create",
+        )
+    } else {
+        e
+    }
+}
+
+#[cfg(windows)]
+fn commit_noclobber(
+    tmp: &Path,
+    target: &Path,
+    pre_commit: fn() -> io::Result<()>,
+    _link: fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    fn wide_nul(path: &Path) -> io::Result<Vec<u16>> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL",
+            ));
+        }
+        Ok(wide.into_iter().chain(std::iter::once(0)).collect())
+    }
+
+    pre_commit().map_err(map_no_clobber_error)?;
+    let from_w = wide_nul(tmp)?;
+    let to_w = wide_nul(target)?;
+    // SAFETY: `from_w` and `to_w` are NUL-terminated UTF-16 buffers with no interior NULs and stay
+    // alive for the entire call; `MoveFileExW` does not retain the pointers. Omitting
+    // MOVEFILE_REPLACE_EXISTING and MOVEFILE_COPY_ALLOWED makes the OS fail atomically with
+    // ERROR_ALREADY_EXISTS if `target` exists, without copying or clobbering.
+    let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn commit_noclobber(
+    tmp: &Path,
+    target: &Path,
+    _pre_commit: fn() -> io::Result<()>,
+    link: fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match link(tmp, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(e) => Err(map_no_clobber_error(e)),
+    }
+}
+
 /// Prepares and flushes a same-directory temp file first, then runs `check_before_replace` and
 /// immediately performs the atomic rename replacement without yielding between them.
 /// `temp_write_lock` is released around the callback so callers/tests may safely run other atomic
@@ -315,6 +413,15 @@ enum BackedFileState<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn create_new_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        atomic_create_bytes(
+            path,
+            bytes,
+            || Ok(()),
+            |tmp: &Path, target: &Path| fs::hard_link(tmp, target),
+        )
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -450,5 +557,221 @@ mod tests {
             store.load().unwrap_err().to_string(),
             StoreError::CorruptSettings.to_string()
         );
+    }
+
+    fn tmp_leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn atomic_create_bytes_fresh_create_writes_full_payload_and_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("settings.json");
+        let payload = "a".repeat(128 * 1024).into_bytes();
+        create_new_atomic(&target, &payload).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(tmp_leftovers(target.parent().unwrap()).is_empty());
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_create_bytes_external_preexisting_target_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("external.json");
+        let external = b"{\"external\":true,\"owner\":\"other\"}";
+        fs::write(&target, external).unwrap();
+
+        let err = create_new_atomic(&target, b"{\"mine\":1}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), external);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(tmp_leftovers(dir.path()).is_empty());
+
+        let err = crate::transaction::write_new_immutable(&target, b"{\"mine\":2}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), external);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_create_bytes_concurrent_creators_have_exactly_one_winner() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..24 {
+            let target = Arc::new(dir.path().join(format!("race-{round}.json")));
+            let wins = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for worker in 0..8usize {
+                let target = Arc::clone(&target);
+                let wins = Arc::clone(&wins);
+                handles.push(std::thread::spawn(move || {
+                    let payload = format!("winner-{round}-{worker}-{}", "x".repeat(4096));
+                    match create_new_atomic(target.as_path(), payload.as_bytes()) {
+                        Ok(()) => {
+                            wins.fetch_add(1, Ordering::SeqCst);
+                            payload
+                        }
+                        Err(err) => {
+                            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err:?}");
+                            String::new()
+                        }
+                    }
+                }));
+            }
+            let mut expected: Option<String> = None;
+            for handle in handles {
+                let outcome = handle.join().unwrap();
+                if !outcome.is_empty() {
+                    assert!(expected.is_none(), "more than one winner returned Ok");
+                    expected = Some(outcome);
+                }
+            }
+            assert_eq!(wins.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fs::read(target.as_path()).unwrap(),
+                expected.unwrap().as_bytes()
+            );
+            assert!(tmp_leftovers(dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn atomic_create_bytes_concurrent_external_creator_survives() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..16 {
+            let target = dir.path().join(format!("external-race-{round}.json"));
+            let external_payload = format!("external-{round}");
+            let ours_payload = format!("ours-{round}");
+            let external_won = Arc::new(AtomicUsize::new(0));
+            let flag = Arc::clone(&external_won);
+            let ext_path = target.clone();
+            let ext_bytes = external_payload.as_bytes().to_vec();
+            let external = std::thread::spawn(move || {
+                if let Ok(mut f) = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&ext_path)
+                {
+                    f.write_all(&ext_bytes).unwrap();
+                    flag.store(1, Ordering::SeqCst);
+                }
+            });
+            let result = create_new_atomic(&target, ours_payload.as_bytes());
+            external.join().unwrap();
+
+            if external_won.load(Ordering::SeqCst) == 1 {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    io::ErrorKind::AlreadyExists,
+                    "losing against external create_new must report AlreadyExists"
+                );
+            }
+            let final_bytes = fs::read(&target).unwrap();
+            assert!(
+                final_bytes == external_payload.as_bytes()
+                    || final_bytes == ours_payload.as_bytes(),
+                "target must hold one complete writer payload, got {} bytes",
+                final_bytes.len()
+            );
+            assert!(tmp_leftovers(dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn immutable_created_target_supports_immediate_and_repeated_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..80 {
+            let target = dir.path().join(format!("settings-{round}.json"));
+            crate::transaction::write_new_immutable(&target, b"default-settings").unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"default-settings");
+
+            // atomic_write_bytes internally enforces RENAME_RETRY_BUDGET on sharing errors, so a
+            // 12-14s AV block on the created inode fails here instead of stalling.
+            atomic_write_bytes(&target, b"saved-right-after-create").unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"saved-right-after-create");
+
+            atomic_write_bytes_checked(&target, b"checked-replacement", || Ok(())).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"checked-replacement");
+        }
+        assert!(tmp_leftovers(dir.path()).is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 80);
+    }
+
+    #[test]
+    fn atomic_create_bytes_commit_failure_cleans_temp_and_preserves_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("occupied");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("sentinel"), b"keep").unwrap();
+
+        assert!(create_new_atomic(&target, b"payload").is_err());
+        assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(tmp_leftovers(dir.path()).is_empty());
+    }
+
+    fn fail_closed_link_unsupported() -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "injected link unsupported",
+        ))
+    }
+
+    fn fail_closed_cross_devices() -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            "injected cross-device link",
+        ))
+    }
+
+    #[test]
+    fn atomic_create_bytes_unsupported_or_cross_device_fails_closed_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_a = dir.path().join("unsupported.json");
+        let err = atomic_create_bytes(
+            &target_a,
+            b"partial",
+            fail_closed_link_unsupported,
+            |tmp: &Path, target: &Path| fs::hard_link(tmp, target),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(!target_a.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let target_b = dir.path().join("cross-device.json");
+        let err = atomic_create_bytes(
+            &target_b,
+            b"partial",
+            fail_closed_cross_devices,
+            |tmp: &Path, target: &Path| fs::hard_link(tmp, target),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(!target_b.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        create_new_atomic(&target_a, b"committed-after-clear").unwrap();
+        assert_eq!(fs::read(&target_a).unwrap(), b"committed-after-clear");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commit_noclobber_rejects_interior_nul_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join(".nul-test.tmp");
+        fs::write(&tmp, b"payload").unwrap();
+        let bad_target = dir.path().join("bad\0target");
+        let err = commit_noclobber(&tmp, &bad_target, || Ok(()), |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&tmp).unwrap(), b"payload");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

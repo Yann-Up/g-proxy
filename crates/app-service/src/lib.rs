@@ -288,8 +288,9 @@
 //!   temp file is flushed and immediately before the atomic rename, in one synchronous blocking
 //!   closure. On mismatch (or when the file vanished) it fails with `AppErrorKind::MergeExternalModified`
 //!   without writing and without hot-applying. `expected_sha256 == None` (also exposed as
-//!   `create_merge_if_absent`) means expected-absent create-only using OS-atomic `hard_link` no-clobber
-//!   creation: an existing file is never overwritten and also returns `MergeExternalModified`.
+//!   `create_merge_if_absent`) means expected-absent create-only using OS-atomic no-clobber
+//!   creation (`MoveFileExW` rename without replacement on Windows): an existing file is never
+//!   overwritten and also returns `MergeExternalModified`.
 //!   Explicit user force-overwrite remains `save_merge_with_apply` (`MergeWriteCondition::Unconditional`).
 //!   Cross-process note: non-cooperating external editors share no cross-process lock with AppActor,
 //!   so hash-checked replace cannot eliminate the tiny final read-to-rename syscall window against an

@@ -5,8 +5,7 @@ use crate::merge::{MAX_FINAL_YAML_BYTES, MAX_SEMANTIC_CANDIDATE_BYTES, sha256_he
 use crate::paths::{AppPaths, validate_id};
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -487,50 +486,25 @@ fn is_own_temp_name(name: &OsStr) -> bool {
     s.starts_with('.') && s.ends_with(".tmp") && s.len() > ".tmp".len() + 1
 }
 
-/// Atomic create-if-absent in the target directory: write temp + sync_all + hard_link, then unlink temp.
-/// Existing targets are never replaced or deleted first (design §5.4, §11.10). If the filesystem cannot
-/// provide atomic no-clobber linking (`Unsupported`/`CrossesDevices`), fails closed with `Unsupported`
-/// and removes the temp file without ever writing the target directly.
+/// Atomic create-if-absent in the target directory: write temp + sync_all, then commit via a
+/// no-clobber rename on Windows (no hard-linked target inode) or hard_link elsewhere. Existing
+/// targets are never replaced or deleted first (design §5.4, §11.10). If atomic no-clobber creation
+/// is unsupported (`Unsupported`/`CrossesDevices`), fails closed with `Unsupported` and removes
+/// the temp file without ever writing the target directly on any platform.
 pub fn write_new_immutable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)?;
-    let _temp_guard = temp_write_lock();
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "generation.yaml".into());
-    let tmp = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
-    let result = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        match hard_link_immutable(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::CrossesDevices
-                ) =>
-            {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "filesystem does not support atomic no-clobber create",
-                ))
-            }
-            Err(e) => Err(e),
-        }
-    })();
-    let _ = fs::remove_file(&tmp);
-    result
+    crate::atomic_write::atomic_create_bytes(path, bytes, hard_link_pre_commit, hard_link_immutable)
 }
 
-fn hard_link_immutable(tmp: &Path, target: &Path) -> std::io::Result<()> {
+fn hard_link_pre_commit() -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(kind) = HARD_LINK_FAILURE_INJECT.with(std::cell::Cell::get) {
         return Err(std::io::Error::new(kind, "injected hard-link failure"));
     }
+    Ok(())
+}
+
+fn hard_link_immutable(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    hard_link_pre_commit()?;
     fs::hard_link(tmp, target)
 }
 
