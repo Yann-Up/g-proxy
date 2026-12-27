@@ -16,6 +16,9 @@ path = "src/main.rs"
 default = []
 test-faults = []
 
+[lints]
+workspace = true
+
 [dependencies]
 core-api = { package = "gpui-proxy-core-api", path = "../core-api" }
 core-manager = { package = "gpui-proxy-core-manager", path = "../core-manager" }

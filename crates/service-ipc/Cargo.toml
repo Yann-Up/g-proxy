@@ -12,6 +12,9 @@ name = "service_ipc"
 default = ["async-io"]
 async-io = ["dep:tokio"]
 
+[lints]
+workspace = true
+
 [dependencies]
 percent-encoding.workspace = true
 serde.workspace = true

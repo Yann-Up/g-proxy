@@ -1,0 +1,152 @@
+# cargo-deny policy for GProxy (WP-18). See AGENTS.md and .github/workflows/ci.yml.
+# License allow-list covers every SPDX branch used by Cargo.lock crates.io packages:
+# permissive MIT-compatible licenses plus MPL-2.0 weak-copyleft crates (dwrote, cbindgen, option-ext),
+# Apache-2.0 WITH LLVM-exception (target-lexicon / rustix), NCSA (libfuzzer-sys) and CDLA-Permissive-2.0 (webpki-roots).
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSL-1.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# Known transitive duplicate families from third-party deps (mainly gpui-kit/gpui, windows-*,
+# rand/getrandom and toml stacks) are pinned by Cargo.lock and skipped below;
+# multiple-versions = "warn" surfaces any NEW duplicate family not listed in skip.
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+skip = [
+    { name = "accesskit", version = "=0.24.1" }, # multiple locked versions 0.24.1, 0.25.2 (keep 0.25.2)
+    { name = "accesskit_atspi_common", version = "=0.19.1" }, # multiple locked versions 0.19.1, 0.21.2 (keep 0.21.2)
+    { name = "accesskit_consumer", version = "=0.38.0" }, # multiple locked versions 0.38.0, 0.39.3 (keep 0.39.3)
+    { name = "accesskit_macos", version = "=0.26.3" }, # multiple locked versions 0.26.3, 0.27.3 (keep 0.27.3)
+    { name = "accesskit_unix", version = "=0.22.1" }, # multiple locked versions 0.22.1, 0.24.2 (keep 0.24.2)
+    { name = "accesskit_windows", version = "=0.34.0" }, # multiple locked versions 0.34.0, 0.35.3 (keep 0.35.3)
+    { name = "ashpd", version = "=0.13.13" }, # multiple locked versions 0.13.13, 0.14.3 (keep 0.14.3)
+    { name = "base64", version = "=0.22.1" }, # multiple locked versions 0.22.1, 0.23.1 (keep 0.23.1)
+    { name = "bitflags", version = "=1.3.2" }, # multiple locked versions 1.3.2, 2.13.2 (keep 2.13.2)
+    { name = "block-buffer", version = "=0.10.4" }, # multiple locked versions 0.10.4, 0.12.3 (keep 0.12.3)
+    { name = "block2", version = "=0.5.1" }, # multiple locked versions 0.5.1, 0.6.2 (keep 0.6.2)
+    { name = "cbindgen", version = "=0.28.0" }, # multiple locked versions 0.28.0, 0.29.4 (keep 0.29.4)
+    { name = "cpufeatures", version = "=0.2.17" }, # multiple locked versions 0.2.17, 0.3.2 (keep 0.3.2)
+    { name = "crypto-common", version = "=0.1.7" }, # multiple locked versions 0.1.7, 0.2.2 (keep 0.2.2)
+    { name = "digest", version = "=0.10.7" }, # multiple locked versions 0.10.7, 0.11.3 (keep 0.11.3)
+    { name = "dirs", version = "=5.0.1" }, # multiple locked versions 5.0.1, 6.0.0, 7.0.0 (keep 7.0.0)
+    { name = "dirs", version = "=6.0.0" }, # multiple locked versions 5.0.1, 6.0.0, 7.0.0 (keep 7.0.0)
+    { name = "dirs-sys", version = "=0.4.1" }, # multiple locked versions 0.4.1, 0.5.0 (keep 0.5.0)
+    { name = "etagere", version = "=0.2.15" }, # multiple locked versions 0.2.15, 0.3.1 (keep 0.3.1)
+    { name = "font-types", version = "=0.11.3" }, # multiple locked versions 0.11.3, 0.12.7 (keep 0.12.7)
+    { name = "fontdb", version = "=0.23.0" }, # multiple locked versions 0.23.0, 0.24.0 (keep 0.24.0)
+    { name = "getrandom", version = "=0.2.17" }, # multiple locked versions 0.2.17, 0.3.4, 0.4.4 (keep 0.4.4)
+    { name = "getrandom", version = "=0.3.4" }, # multiple locked versions 0.2.17, 0.3.4, 0.4.4 (keep 0.4.4)
+    { name = "harfrust", version = "=0.12.0" }, # multiple locked versions 0.12.0, 0.5.2 (keep 0.5.2)
+    { name = "hashbrown", version = "=0.14.5" }, # multiple locked versions 0.14.5, 0.16.1, 0.17.2 (keep 0.17.2)
+    { name = "hashbrown", version = "=0.16.1" }, # multiple locked versions 0.14.5, 0.16.1, 0.17.2 (keep 0.17.2)
+    { name = "heck", version = "=0.4.1" }, # multiple locked versions 0.4.1, 0.5.0 (keep 0.5.0)
+    { name = "itertools", version = "=0.11.0" }, # multiple locked versions 0.11.0, 0.14.0 (keep 0.14.0)
+    { name = "jiff", version = "=0.2.46" }, # multiple locked versions 0.2.46, 1.1.1 (keep 1.1.1)
+    { name = "jiff-core", version = "=0.1.8" }, # multiple locked versions 0.1.8, 1.1.1 (keep 1.1.1)
+    { name = "jiff-static", version = "=0.2.46" }, # multiple locked versions 0.2.46, 1.1.1 (keep 1.1.1)
+    { name = "jiff-tzdb", version = "=0.1.10" }, # multiple locked versions 0.1.10, 1.0.0 (keep 1.0.0)
+    { name = "jiff-tzdb-platform", version = "=0.1.3" }, # multiple locked versions 0.1.3, 1.0.0 (keep 1.0.0)
+    { name = "jni-sys", version = "=0.3.1" }, # multiple locked versions 0.3.1, 0.4.1 (keep 0.4.1)
+    { name = "libloading", version = "=0.8.9" }, # multiple locked versions 0.8.9, 0.9.1 (keep 0.9.1)
+    { name = "mach2", version = "=0.6.0" }, # multiple locked versions 0.6.0, 0.8.1 (keep 0.8.1)
+    { name = "memoffset", version = "=0.6.5" }, # multiple locked versions 0.6.5, 0.9.1 (keep 0.9.1)
+    { name = "miniz_oxide", version = "=0.8.9" }, # multiple locked versions 0.8.9, 0.9.1 (keep 0.9.1)
+    { name = "objc2", version = "=0.5.3" }, # multiple locked versions 0.5.3, 0.6.5 (keep 0.6.5)
+    { name = "objc2-app-kit", version = "=0.2.2" }, # multiple locked versions 0.2.2, 0.3.2 (keep 0.3.2)
+    { name = "objc2-core-data", version = "=0.2.2" }, # multiple locked versions 0.2.2, 0.3.2 (keep 0.3.2)
+    { name = "objc2-core-image", version = "=0.2.2" }, # multiple locked versions 0.2.2, 0.3.2 (keep 0.3.2)
+    { name = "objc2-foundation", version = "=0.2.2" }, # multiple locked versions 0.2.2, 0.3.2 (keep 0.3.2)
+    { name = "objc2-metal", version = "=0.2.2" }, # multiple locked versions 0.2.2, 0.3.2 (keep 0.3.2)
+    { name = "objc2-quartz-core", version = "=0.2.2" }, # multiple locked versions 0.2.2, 0.3.2 (keep 0.3.2)
+    { name = "pastey", version = "=0.1.1" }, # multiple locked versions 0.1.1, 0.2.3 (keep 0.2.3)
+    { name = "phf", version = "=0.11.3" }, # multiple locked versions 0.11.3, 0.13.1, 0.14.0 (keep 0.14.0)
+    { name = "phf", version = "=0.13.1" }, # multiple locked versions 0.11.3, 0.13.1, 0.14.0 (keep 0.14.0)
+    { name = "phf_generator", version = "=0.11.3" }, # multiple locked versions 0.11.3, 0.13.1, 0.14.0 (keep 0.14.0)
+    { name = "phf_generator", version = "=0.13.1" }, # multiple locked versions 0.11.3, 0.13.1, 0.14.0 (keep 0.14.0)
+    { name = "phf_macros", version = "=0.13.1" }, # multiple locked versions 0.13.1, 0.14.0 (keep 0.14.0)
+    { name = "phf_shared", version = "=0.11.3" }, # multiple locked versions 0.11.3, 0.13.1, 0.14.0 (keep 0.14.0)
+    { name = "phf_shared", version = "=0.13.1" }, # multiple locked versions 0.11.3, 0.13.1, 0.14.0 (keep 0.14.0)
+    { name = "pollster", version = "=0.4.0" }, # multiple locked versions 0.4.0, 1.0.3 (keep 1.0.3)
+    { name = "r-efi", version = "=5.3.0" }, # multiple locked versions 5.3.0, 7.2.0 (keep 7.2.0)
+    { name = "rand", version = "=0.10.5" }, # multiple locked versions 0.10.5, 0.8.8, 0.9.5 (keep 0.9.5)
+    { name = "rand", version = "=0.8.8" }, # multiple locked versions 0.10.5, 0.8.8, 0.9.5 (keep 0.9.5)
+    { name = "rand_chacha", version = "=0.3.1" }, # multiple locked versions 0.3.1, 0.9.0 (keep 0.9.0)
+    { name = "rand_core", version = "=0.10.1" }, # multiple locked versions 0.10.1, 0.6.4, 0.9.5 (keep 0.9.5)
+    { name = "rand_core", version = "=0.6.4" }, # multiple locked versions 0.10.1, 0.6.4, 0.9.5 (keep 0.9.5)
+    { name = "read-fonts", version = "=0.37.0" }, # multiple locked versions 0.37.0, 0.41.0, 0.47.0 (keep 0.47.0)
+    { name = "read-fonts", version = "=0.41.0" }, # multiple locked versions 0.37.0, 0.41.0, 0.47.0 (keep 0.47.0)
+    { name = "redox_users", version = "=0.4.6" }, # multiple locked versions 0.4.6, 0.5.3 (keep 0.5.3)
+    { name = "rustc-hash", version = "=1.1.0" }, # multiple locked versions 1.1.0, 2.1.5 (keep 2.1.5)
+    { name = "serde_spanned", version = "=0.6.9" }, # multiple locked versions 0.6.9, 1.1.3 (keep 1.1.3)
+    { name = "sha2", version = "=0.10.9" }, # multiple locked versions 0.10.9, 0.11.3 (keep 0.11.3)
+    { name = "skrifa", version = "=0.40.0" }, # multiple locked versions 0.40.0, 0.44.0, 0.50.0 (keep 0.50.0)
+    { name = "skrifa", version = "=0.44.0" }, # multiple locked versions 0.40.0, 0.44.0, 0.50.0 (keep 0.50.0)
+    { name = "spin", version = "=0.10.1" }, # multiple locked versions 0.10.1, 0.9.9 (keep 0.9.9)
+    { name = "syn", version = "=2.0.119" }, # multiple locked versions 2.0.119, 3.0.10 (keep 3.0.10)
+    { name = "thiserror", version = "=1.0.69" }, # multiple locked versions 1.0.69, 2.0.22 (keep 2.0.22)
+    { name = "thiserror-impl", version = "=1.0.69" }, # multiple locked versions 1.0.69, 2.0.22 (keep 2.0.22)
+    { name = "toml", version = "=0.8.23" }, # multiple locked versions 0.8.23, 0.9.12+spec-1.1.0, 1.2.3+spec-1.1.0 (keep 1.2.3+spec-1.1.0)
+    { name = "toml", version = "=0.9.12+spec-1.1.0" }, # multiple locked versions 0.8.23, 0.9.12+spec-1.1.0, 1.2.3+spec-1.1.0 (keep 1.2.3+spec-1.1.0)
+    { name = "toml_datetime", version = "=0.6.11" }, # multiple locked versions 0.6.11, 0.7.5+spec-1.1.0, 1.1.3+spec-1.1.0 (keep 1.1.3+spec-1.1.0)
+    { name = "toml_datetime", version = "=0.7.5+spec-1.1.0" }, # multiple locked versions 0.6.11, 0.7.5+spec-1.1.0, 1.1.3+spec-1.1.0 (keep 1.1.3+spec-1.1.0)
+    { name = "toml_edit", version = "=0.22.27" }, # multiple locked versions 0.22.27, 0.25.22+spec-1.1.0 (keep 0.25.22+spec-1.1.0)
+    { name = "windows", version = "=0.57.0" }, # multiple locked versions 0.57.0, 0.61.3, 0.62.2 (keep 0.62.2)
+    { name = "windows", version = "=0.61.3" }, # multiple locked versions 0.57.0, 0.61.3, 0.62.2 (keep 0.62.2)
+    { name = "windows-collections", version = "=0.2.0" }, # multiple locked versions 0.2.0, 0.3.2 (keep 0.3.2)
+    { name = "windows-core", version = "=0.57.0" }, # multiple locked versions 0.57.0, 0.61.2, 0.62.2 (keep 0.62.2)
+    { name = "windows-core", version = "=0.61.2" }, # multiple locked versions 0.57.0, 0.61.2, 0.62.2 (keep 0.62.2)
+    { name = "windows-future", version = "=0.2.1" }, # multiple locked versions 0.2.1, 0.3.2 (keep 0.3.2)
+    { name = "windows-implement", version = "=0.57.0" }, # multiple locked versions 0.57.0, 0.60.2 (keep 0.60.2)
+    { name = "windows-interface", version = "=0.57.0" }, # multiple locked versions 0.57.0, 0.59.3 (keep 0.59.3)
+    { name = "windows-link", version = "=0.1.3" }, # multiple locked versions 0.1.3, 0.101.0, 0.2.1 (keep 0.2.1)
+    { name = "windows-link", version = "=0.101.0" }, # multiple locked versions 0.1.3, 0.101.0, 0.2.1 (keep 0.2.1)
+    { name = "windows-numerics", version = "=0.2.0" }, # multiple locked versions 0.2.0, 0.3.1 (keep 0.3.1)
+    { name = "windows-registry", version = "=0.101.0" }, # multiple locked versions 0.101.0, 0.6.1 (keep 0.6.1)
+    { name = "windows-result", version = "=0.1.2" }, # multiple locked versions 0.1.2, 0.101.0, 0.3.4, 0.4.1 (keep 0.4.1)
+    { name = "windows-result", version = "=0.101.0" }, # multiple locked versions 0.1.2, 0.101.0, 0.3.4, 0.4.1 (keep 0.4.1)
+    { name = "windows-result", version = "=0.3.4" }, # multiple locked versions 0.1.2, 0.101.0, 0.3.4, 0.4.1 (keep 0.4.1)
+    { name = "windows-strings", version = "=0.101.0" }, # multiple locked versions 0.101.0, 0.4.2, 0.5.1 (keep 0.5.1)
+    { name = "windows-strings", version = "=0.4.2" }, # multiple locked versions 0.101.0, 0.4.2, 0.5.1 (keep 0.5.1)
+    { name = "windows-sys", version = "=0.101.0" }, # multiple locked versions 0.101.0, 0.48.0, 0.52.0, 0.61.2 (keep 0.61.2)
+    { name = "windows-sys", version = "=0.48.0" }, # multiple locked versions 0.101.0, 0.48.0, 0.52.0, 0.61.2 (keep 0.61.2)
+    { name = "windows-sys", version = "=0.52.0" }, # multiple locked versions 0.101.0, 0.48.0, 0.52.0, 0.61.2 (keep 0.61.2)
+    { name = "windows-targets", version = "=0.48.5" }, # multiple locked versions 0.48.5, 0.52.6 (keep 0.52.6)
+    { name = "windows-threading", version = "=0.1.0" }, # multiple locked versions 0.1.0, 0.2.1 (keep 0.2.1)
+    { name = "windows_aarch64_gnullvm", version = "=0.48.5" }, # multiple locked versions 0.48.5, 0.52.6 (keep 0.52.6)
+    { name = "windows_aarch64_msvc", version = "=0.48.5" }, # multiple locked versions 0.48.5, 0.52.6 (keep 0.52.6)
+    { name = "windows_i686_gnu", version = "=0.48.5" }, # multiple locked versions 0.48.5, 0.52.6 (keep 0.52.6)
+    { name = "windows_i686_msvc", version = "=0.48.5" }, # multiple locked versions 0.48.5, 0.52.6 (keep 0.52.6)
+    { name = "windows_x86_64_gnu", version = "=0.48.5" }, # multiple locked versions 0.48.5, 0.52.6 (keep 0.52.6)
+    { name = "windows_x86_64_gnullvm", version = "=0.48.5" }, # multiple locked versions 0.48.5, 0.52.6 (keep 0.52.6)
+    { name = "windows_x86_64_msvc", version = "=0.48.5" }, # multiple locked versions 0.48.5, 0.52.6 (keep 0.52.6)
+    { name = "winnow", version = "=0.7.15" }, # multiple locked versions 0.7.15, 1.0.5 (keep 1.0.5)
+    { name = "xkbcommon", version = "=0.8.0" }, # multiple locked versions 0.8.0, 0.9.0 (keep 0.9.0)
+    { name = "zbus", version = "=5.19.0" }, # multiple locked versions 5.19.0, 6.8.0 (keep 6.8.0)
+    { name = "zbus_macros", version = "=5.19.0" }, # multiple locked versions 5.19.0, 6.8.0 (keep 6.8.0)
+    { name = "zed-font-kit", version = "=0.14.1-zed" }, # multiple locked versions 0.14.1-zed, 0.3.0 (keep 0.3.0)
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

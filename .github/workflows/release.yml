@@ -1,0 +1,200 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version; must equal workspace.package.version in Cargo.toml (defaults to tag or Cargo.toml)'
+        required: false
+        type: string
+      sign:
+        description: 'Require Authenticode signing using SIGN_CERT_THUMBPRINT / SIGN_TIMESTAMP_URL secrets'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+
+jobs:
+  build-verify-package:
+    name: Reproducible Windows build and 6-artifact verification
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install pinned Rust 1.100.1 MSVC toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+          rustc --version --verbose
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toml = Get-Content -LiteralPath Cargo.toml -Raw -Encoding UTF8
+          $m = [regex]::Match($toml, '(?ms)\[workspace\.package\].*?version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw 'Could not read [workspace.package] version from Cargo.toml' }
+          $cargoVersion = $m.Groups[1].Value
+          $requested = '${{ inputs.version }}'
+          if ([string]::IsNullOrWhiteSpace($requested)) {
+            if ($env:GITHUB_REF_TYPE -eq 'tag') { $requested = $env:GITHUB_REF_NAME.TrimStart('v') } else { $requested = $cargoVersion }
+          }
+          if ($requested -ne $cargoVersion) {
+            throw "Release version '$requested' must match Cargo.toml workspace.package.version '$cargoVersion' (override is disabled)."
+          }
+          "RELEASE_VERSION=$requested" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "version=$requested" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Fetch pinned mihomo core and immutable Geo resources
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-core.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows release (optional Authenticode signing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          $wantSign = '${{ github.event_name == ''workflow_dispatch'' && inputs.sign }}' -eq 'true'
+          $thumb = $env:SIGN_CERT_THUMBPRINT
+          $signArgs = @()
+          if ($wantSign) {
+            if ($thumb -notmatch '^[0-9a-fA-F]{40}$') {
+              throw 'Signing was requested (inputs.sign=true) but secret SIGN_CERT_THUMBPRINT is missing or not a 40-hex thumbprint.'
+            }
+            $signtool = $env:SIGNTOOL_PATH
+            if ([string]::IsNullOrWhiteSpace($signtool)) {
+              $sdkBin = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending | Select-Object -First 1
+              if ($sdkBin) { $candidate = Join-Path $sdkBin.FullName 'x64\signtool.exe'; if (Test-Path -LiteralPath $candidate) { $signtool = $candidate } }
+            }
+            if (-not $signtool -or -not (Test-Path -LiteralPath $signtool)) {
+              throw 'signtool.exe not found; set SIGNTOOL_PATH repository variable or install Windows SDK.'
+            }
+            $tsUrl = if ([string]::IsNullOrWhiteSpace($env:SIGN_TIMESTAMP_URL)) { 'https://timestamp.digicert.com' } else { $env:SIGN_TIMESTAMP_URL }
+            $signArgs = @('-SignToolPath', $signtool, '-SignCertThumbprint', $thumb, '-TimestampUrl', $tsUrl, '-RequireSigned')
+          } elseif (-not [string]::IsNullOrWhiteSpace($thumb)) {
+            Write-Host 'SIGN_CERT_THUMBPRINT is present but signing input is false; producing unsigned build.'
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 `
+            -Configuration Release `
+            -Version $env:RELEASE_VERSION `
+            -OutputDir target\package\Release `
+            @signArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        env:
+          SIGN_CERT_THUMBPRINT: ${{ secrets.SIGN_CERT_THUMBPRINT }}
+          SIGN_TIMESTAMP_URL: ${{ secrets.SIGN_TIMESTAMP_URL }}
+          SIGNTOOL_PATH: ${{ vars.SIGNTOOL_PATH }}
+
+      - name: Verify release outputs (6-artifact SHA256SUMS and VerifyOnly)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          $outDir = Join-Path $PWD 'target\package\Release'
+          $installer = Join-Path $outDir "gpui-proxy-$env:RELEASE_VERSION-win-x64.exe"
+          $setupExe = Join-Path $outDir 'gpui-proxy-service-setup.exe'
+          $svcExe = Join-Path $outDir 'gpui-proxy-service.exe'
+          $wantSign = '${{ github.event_name == ''workflow_dispatch'' && inputs.sign }}' -eq 'true'
+          $reqSigned = @()
+          if ($wantSign) { $reqSigned += '-RequireSigned' }
+
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $installer @reqSigned
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $setupExe @reqSigned
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $expectedFiles = @(
+            "gpui-proxy-$env:RELEASE_VERSION-win-x64.exe",
+            'gpui-proxy-service-setup.exe',
+            'gpui-proxy-service.exe',
+            'core-manifest.json',
+            'service-manifest.json',
+            'build-info.json'
+          )
+          $sumLines = @(Get-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($sumLines.Count -ne 6) { throw "SHA256SUMS.txt must contain 6 entries, found $($sumLines.Count)" }
+          $listedNames = New-Object System.Collections.Generic.List[string]
+          foreach ($line in $sumLines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed SHA256SUMS.txt line: $line" }
+            $expectedHash = $Matches[1]
+            $leaf = $Matches[2]
+            if ($leaf -ne (Split-Path -Leaf $leaf)) { throw "SHA256SUMS.txt entry must be a leaf filename: $leaf" }
+            $listedNames.Add($leaf)
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $outDir $leaf)).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) { throw "SHA-256 mismatch for $leaf" }
+          }
+          foreach ($f in $expectedFiles) {
+            if (-not (Test-Path -LiteralPath (Join-Path $outDir $f) -PathType Leaf)) { throw "Missing release artifact: $f" }
+            if (-not $listedNames.Contains($f)) { throw "SHA256SUMS.txt is missing artifact: $f" }
+          }
+          foreach ($exe in @($installer, $setupExe, $svcExe)) {
+            $vi = (Get-Item -LiteralPath $exe).VersionInfo
+            if ($vi.ProductName -ne 'GProxy') { throw "Unexpected ProductName on $exe : $($vi.ProductName)" }
+          }
+
+          $bundleZip = Join-Path $outDir "gproxy-$env:RELEASE_VERSION-win-x64-release-bundle.zip"
+          $bundleItems = @($expectedFiles + 'SHA256SUMS.txt') | ForEach-Object { Join-Path $outDir $_ }
+          Compress-Archive -LiteralPath $bundleItems -DestinationPath $bundleZip -Force
+          Write-Host "RELEASE_VERIFY_OK version=$env:RELEASE_VERSION artifacts=$($expectedFiles.Count + 1) zip=$bundleZip"
+
+      - name: Upload release workflow artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gproxy-${{ steps.version.outputs.version }}-win-x64
+          path: |
+            target/package/Release/gpui-proxy-${{ steps.version.outputs.version }}-win-x64.exe
+            target/package/Release/gpui-proxy-service-setup.exe
+            target/package/Release/gpui-proxy-service.exe
+            target/package/Release/core-manifest.json
+            target/package/Release/service-manifest.json
+            target/package/Release/build-info.json
+            target/package/Release/SHA256SUMS.txt
+            target/package/Release/gproxy-${{ steps.version.outputs.version }}-win-x64-release-bundle.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release for tag pushes
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'target\package\Release'
+          $assets = @(
+            (Join-Path $outDir "gproxy-$env:RELEASE_VERSION-win-x64-release-bundle.zip"),
+            (Join-Path $outDir "gpui-proxy-$env:RELEASE_VERSION-win-x64.exe"),
+            (Join-Path $outDir 'gpui-proxy-service-setup.exe'),
+            (Join-Path $outDir 'gpui-proxy-service.exe'),
+            (Join-Path $outDir 'core-manifest.json'),
+            (Join-Path $outDir 'service-manifest.json'),
+            (Join-Path $outDir 'build-info.json'),
+            (Join-Path $outDir 'SHA256SUMS.txt')
+          )
+          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:GITHUB_REF_NAME $assets --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $env:GITHUB_REF_NAME $assets --repo $env:GITHUB_REPOSITORY --title "GProxy $env:RELEASE_VERSION" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed with exit code $LASTEXITCODE" }

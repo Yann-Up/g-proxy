@@ -1,4 +1,6 @@
 #![cfg(windows)]
+// Test-only integration crate: plain fixture helpers outside #[test] functions use unwrap.
+#![allow(clippy::unwrap_used)]
 
 use std::fs;
 use std::os::windows::io::{AsRawHandle, IntoRawHandle};
