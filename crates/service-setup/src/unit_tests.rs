@@ -241,3 +241,176 @@ mod wave1_fixup_tests {
         assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"important");
     }
 }
+
+#[cfg(test)]
+mod audit_report_tests {
+    use crate::*;
+
+    fn sample_report(message: &str) -> SetupReport {
+        SetupReport {
+            exit_code: EXIT_ROLLED_BACK,
+            value: json!({
+                "action": "Install",
+                "status": "rolled_back",
+                "exitCode": EXIT_ROLLED_BACK,
+                "message": message,
+                "serviceInstalled": true,
+                "serviceRunning": true,
+                "rolledBack": true,
+                "nested": { "detail": "Bearer secret-token-123456789" },
+                "items": ["https://sub.example.com/path?token=query-secret-value", "safe-item"]
+            }),
+        }
+    }
+
+    #[test]
+    fn audit_path_matches_fixed_programdata_service_logs_location() {
+        let paths =
+            ServicePaths::from_roots(Path::new(r"C:\Program Files"), Path::new(r"C:\ProgramData"))
+                .unwrap();
+        assert_eq!(
+            audit_report_path(&paths).unwrap(),
+            PathBuf::from(r"C:\ProgramData\gpui-proxy\service\logs\last-service-setup.json")
+        );
+
+        let mut tampered = paths.clone();
+        tampered.logs_dir = PathBuf::from(r"C:\Users\Public\logs");
+        assert!(audit_report_path(&tampered).is_err());
+        let mut tampered_data = paths;
+        tampered_data.data_dir = PathBuf::from(r"C:\ProgramData\gpui-proxy\other");
+        assert!(audit_report_path(&tampered_data).is_err());
+    }
+
+    #[test]
+    fn audit_written_with_and_without_result_path_and_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ServicePaths::from_roots(
+            &tmp.path().join("Program Files"),
+            &tmp.path().join("ProgramData"),
+        )
+        .unwrap();
+        let expected_audit = paths
+            .program_data_root
+            .join("gpui-proxy")
+            .join("service")
+            .join("logs")
+            .join("last-service-setup.json");
+
+        let msg = "failed https://sub.example.com/api?token=supersecret123 password=hunter42password Authorization: Bearer abcdefghijklmnop";
+        let rep = sample_report(msg);
+
+        // 1. Without --result-path: audit record is still written and redacted.
+        emit_report_with_audit(&rep, None, &paths, false);
+        assert!(expected_audit.is_file(), "default audit file must exist");
+        let audit_raw = fs::read_to_string(&expected_audit).unwrap();
+        for leaked in [
+            "supersecret123",
+            "hunter42password",
+            "abcdefghijklmnop",
+            "secret-token-123456789",
+            "query-secret-value",
+        ] {
+            assert!(
+                !audit_raw.contains(leaked),
+                "audit leaked {leaked}: {audit_raw}"
+            );
+        }
+        let audit_json: Value = serde_json::from_str(&audit_raw).unwrap();
+        assert_eq!(audit_json["exitCode"], json!(EXIT_ROLLED_BACK));
+        assert_eq!(audit_json["status"], json!("rolled_back"));
+        assert_eq!(audit_json["rolledBack"], json!(true));
+        assert_eq!(audit_json["items"][1], json!("safe-item"));
+        let ts = audit_json["timestampUtc"].as_str().unwrap();
+        assert_eq!(ts.len(), 20, "expected YYYY-MM-DDTHH:MM:SSZ, got {ts}");
+        assert!(ts.ends_with('Z') && ts.as_bytes()[4] == b'-' && ts.as_bytes()[10] == b'T');
+
+        // 2. With --result-path: result file bytes are byte-for-byte legacy compact JSON and audit
+        //    is independently replaced in logs_dir with zero leftover temp files.
+        let result_path = tmp.path().join("caller-result.json");
+        let rep2 = base_report(SetupAction::Repair, EXIT_OK, "repaired", "ok", true, true);
+        emit_report_with_audit(&rep2, Some(&result_path), &paths, false);
+        assert_eq!(
+            fs::read(&result_path).unwrap(),
+            rep2.json_compact().as_bytes(),
+            "--result-path behavior must stay unchanged"
+        );
+        let audit_after: Value =
+            serde_json::from_str(&fs::read_to_string(&expected_audit).unwrap()).unwrap();
+        assert_eq!(audit_after["status"], json!("repaired"));
+        assert_eq!(audit_after["exitCode"], json!(0));
+        let names: Vec<String> = fs::read_dir(expected_audit.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["last-service-setup.json".to_string()]);
+
+        // 3. Existing audit ACL policy is the runtime SYSTEM/Administrators-only SDDL.
+        assert_eq!(
+            gpui_proxy_platform::privilege::service_runtime_dacl_sddl(),
+            "D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)"
+        );
+    }
+
+    #[test]
+    fn audit_refuses_junction_logs_dir_without_touching_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths =
+            ServicePaths::from_roots(&tmp.path().join("pf"), &tmp.path().join("pd")).unwrap();
+        let real_logs = tmp.path().join("real-logs-target");
+        fs::create_dir_all(&real_logs).unwrap();
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let junction = paths.data_dir.join("logs");
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real_logs)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(out.success());
+
+        let rep = base_report(
+            SetupAction::Install,
+            EXIT_FAILED,
+            "failed",
+            "err",
+            false,
+            false,
+        );
+        assert!(write_audit_report(&rep, &paths, false).is_err());
+        assert!(
+            fs::read_dir(&real_logs).unwrap().next().is_none(),
+            "junction target must receive zero audit writes"
+        );
+        assert!(!junction.join("last-service-setup.json").exists());
+    }
+
+    #[test]
+    fn audit_oversized_report_rejected_without_corrupting_prior_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths =
+            ServicePaths::from_roots(&tmp.path().join("pf"), &tmp.path().join("pd")).unwrap();
+        let good = base_report(SetupAction::Install, EXIT_OK, "ok", "first", true, true);
+        let audit_path = write_audit_report(&good, &paths, false).unwrap();
+        let prior = fs::read(&audit_path).unwrap();
+
+        // Strings are bounded per-field by clean_redacted, so build thousands of keys to exceed
+        // the total audit byte cap without any single field exceeding 1200 chars.
+        let mut map = serde_json::Map::new();
+        for i in 0..2000 {
+            map.insert(
+                format!("extra_field_key_number_{i}"),
+                json!("x".repeat(200)),
+            );
+        }
+        let huge = SetupReport {
+            exit_code: EXIT_OK,
+            value: Value::Object(map),
+        };
+        assert!(write_audit_report(&huge, &paths, false).is_err());
+        assert_eq!(fs::read(&audit_path).unwrap(), prior);
+    }
+}
