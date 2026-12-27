@@ -4,7 +4,7 @@ use gpui_kit::component::button::*;
 use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_proxy_app_service::{NotificationLevel, ProfileKind, ProfileSummary};
+use gpui_proxy_app_service::{MergeTarget, NotificationLevel, ProfileKind, ProfileSummary};
 
 use crate::theme;
 
@@ -309,6 +309,52 @@ impl AppView {
                                 }),
                         )
                     },
+                ),
+        );
+
+        card_el = card_el.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .pt_1()
+                .flex_wrap()
+                .child(
+                    Button::new(format!("profile-merge-edit-{}", profile.id))
+                        .secondary()
+                        .small()
+                        .h_9()
+                        .label("覆写配置（Merge）")
+                        .accessibility_label(format!("编辑订阅 {} 的 Merge 覆写配置", profile_name))
+                        .on_click({
+                            let id = profile_id.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_merge_editor(
+                                    MergeTarget::Profile {
+                                        profile_id: id.clone(),
+                                    },
+                                    cx,
+                                );
+                            })
+                        }),
+                )
+                .child(
+                    Button::new(format!("profile-merge-effective-{}", profile.id))
+                        .ghost()
+                        .small()
+                        .h_9()
+                        .label("查看脱敏生效配置")
+                        .accessibility_label(format!("查看订阅 {} 的脱敏生效配置", profile_name))
+                        .on_click({
+                            let id = profile_id.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_merge_viewer(
+                                    MergeTarget::Profile {
+                                        profile_id: id.clone(),
+                                    },
+                                    cx,
+                                );
+                            })
+                        }),
                 ),
         );
 

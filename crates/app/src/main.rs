@@ -17,6 +17,8 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_merge;
+#[cfg(test)]
 mod tests_tun;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
