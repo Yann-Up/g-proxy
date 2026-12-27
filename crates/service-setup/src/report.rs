@@ -426,8 +426,9 @@ pub fn write_audit_report(
     Ok(audit_path)
 }
 
-/// Production report emitter: preserves `--result-path` + stdout behavior and always attempts the
-/// protected `last-service-setup.json` audit record, warning on stderr without altering exit codes.
+/// Elevated installation-context report emitter: preserves `--result-path` + stdout behavior and
+/// attempts the protected `last-service-setup.json` audit record, warning on stderr without altering
+/// exit codes. Never call for pre-elevation refusals such as `EXIT_NOT_ELEVATED`.
 pub fn emit_report_with_audit(
     report: &SetupReport,
     result_path: Option<&Path>,
