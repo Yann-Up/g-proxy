@@ -362,10 +362,10 @@ impl ActorState {
                 self.close_connection_inner(Some(id.as_str()), op_seq).await
             }
             AppCommand::CloseAllConnections => self.close_connection_inner(None, op_seq).await,
-            AppCommand::FlushFakeIpCache => self
-                .flush_fake_ip_cache_inner()
-                .await
-                .map(CommandOutcome::FakeIpCacheFlushed),
+            AppCommand::FlushFakeIpCache => Err(AppError::new(
+                AppErrorKind::ActorClosed,
+                "fake-ip cache flush runs in background",
+            )),
             AppCommand::SetConnectionsPageVisible { visible } => {
                 self.snapshot.visibility.connections_page_visible = *visible;
                 self.sync_connection_polling();
@@ -509,6 +509,7 @@ impl ActorState {
             }
             AppCommand::RefreshServiceStatus => {
                 self.refresh_service_status_command_inner().await?;
+                self.reconcile_uncertain_settings_outcome().await;
                 Ok(CommandOutcome::ServiceStatusChanged(
                     self.snapshot.service.clone(),
                 ))

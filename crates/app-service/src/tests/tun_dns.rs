@@ -35,12 +35,14 @@ struct TestCoreShared {
     flush_delay_ms: u64,
     flush_fail_message: Option<String>,
     bump_gen_during_flush: bool,
+    flush_gate: Option<Arc<tokio::sync::Barrier>>,
 }
 
 #[derive(Clone)]
 struct TestCore {
     shared: Arc<Mutex<TestCoreShared>>,
     events_rx: async_channel::Receiver<CoreRuntimeEvent>,
+    flush_started: Arc<tokio::sync::Notify>,
 }
 
 impl TestCore {
@@ -62,8 +64,10 @@ impl TestCore {
                 flush_delay_ms: 0,
                 flush_fail_message: None,
                 bump_gen_during_flush: false,
+                flush_gate: None,
             })),
             events_rx: rx,
+            flush_started: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -177,16 +181,21 @@ impl CoreBackend for TestCore {
 
     fn flush_fake_ip_cache<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
         Box::pin(async move {
-            let (delay, fail, bump, gen_after) = {
+            let (delay, fail, bump, gate, started) = {
                 let mut s = self.shared.lock().unwrap();
                 s.flush_calls += 1;
                 (
                     s.flush_delay_ms,
                     s.flush_fail_message.clone(),
                     s.bump_gen_during_flush,
-                    s.core_gen,
+                    s.flush_gate.clone(),
+                    self.flush_started.clone(),
                 )
             };
+            started.notify_one();
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
@@ -200,7 +209,6 @@ impl CoreBackend for TestCore {
             if let Some(msg) = fail {
                 return Err(AppError::new(AppErrorKind::CoreQueryFailed, msg));
             }
-            let _ = gen_after;
             Ok(())
         })
     }
@@ -668,4 +676,477 @@ async fn service_backend_fakeip_flush_reports_success_unsupported_and_errors_hon
             other => panic!("unexpected flush result: {other:?}"),
         }
     }
+}
+
+struct ServiceTunEnv {
+    _tmp: tempfile::TempDir,
+    paths: AppPaths,
+    handle: AppActorHandle,
+    sim: Arc<Mutex<super::harness::ServiceSim>>,
+}
+
+async fn spawn_service_tun_env() -> ServiceTunEnv {
+    let (tmp, paths, world, local, service, sim) = super::harness::fixture_env();
+    let opts = super::harness::base_options(&paths, &local, &service, &world);
+    let handle =
+        AppActor::spawn_with_tokio_handle(tokio::runtime::Handle::current(), opts).unwrap();
+    handle.set_tun_enabled(true).await.unwrap();
+    assert_eq!(
+        handle.snapshot().active_host,
+        crate::host_switch::HostKind::Service
+    );
+    assert!(handle.snapshot().core.is_running());
+    handle
+        .update_settings(SettingsPatch {
+            tun_strict_route: Some(false),
+            dns_ipv6: Some(false),
+            dns_enhanced_mode: Some("fake-ip".into()),
+            custom_fake_ip_filter: Some(vec!["baseline.example".into()]),
+            upstream_dns: Some(vec!["223.5.5.5".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    ServiceTunEnv {
+        _tmp: tmp,
+        paths,
+        handle,
+        sim,
+    }
+}
+
+fn disk_tun_dns(paths: &AppPaths) -> (bool, bool, Vec<String>, Vec<String>) {
+    let s = disk_settings(paths);
+    (
+        s.tun_strict_route,
+        s.dns_ipv6,
+        s.custom_fake_ip_filter,
+        s.upstream_dns,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_after_commit_timeout_aligns_committed_settings_and_survives_restart() {
+    let env = spawn_service_tun_env().await;
+    let baseline_close_tray = disk_settings(&env.paths).close_to_tray;
+    env.sim.lock().unwrap().apply_timeout_after_commit = true;
+
+    let err = env
+        .handle
+        .update_settings(SettingsPatch {
+            tun_strict_route: Some(true),
+            dns_ipv6: Some(true),
+            dns_enhanced_mode: Some("fake-ip".into()),
+            custom_fake_ip_filter: Some(vec!["after.timeout.example".into()]),
+            upstream_dns: Some(vec!["https://doh.pub/dns-query".into()]),
+            close_to_tray: Some(!baseline_close_tray),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_ne!(err.kind, AppErrorKind::CoreConfigRejected);
+    assert!(
+        err.message.contains("已核实") || err.message.contains("已对齐"),
+        "{}",
+        err.message
+    );
+
+    let want_filter = vec!["after.timeout.example".to_string()];
+    let want_dns = vec!["https://doh.pub/dns-query".to_string()];
+    assert_eq!(
+        disk_tun_dns(&env.paths),
+        (true, true, want_filter.clone(), want_dns.clone()),
+        "after-commit timeout that committed must persist committed TUN/DNS settings"
+    );
+    assert_eq!(
+        disk_settings(&env.paths).close_to_tray,
+        baseline_close_tray,
+        "non-core patch is not applied on Err return and matches published snapshot"
+    );
+    {
+        let s = env.sim.lock().unwrap();
+        let meta = s.status.committed.as_ref().unwrap();
+        assert_eq!(
+            meta.core_settings_snapshot.custom_fake_ip_filter,
+            want_filter
+        );
+        assert_eq!(disk_settings(&env.paths).mixed_port, meta.actual_mixed_port);
+    }
+    let snap = env.handle.snapshot();
+    assert!(snap.settings.tun_strict_route && snap.settings.dns_ipv6);
+    assert_eq!(snap.settings.custom_fake_ip_filter, want_filter);
+    assert_eq!(snap.settings.upstream_dns, want_dns);
+    assert_eq!(snap.settings.close_to_tray, baseline_close_tray);
+    assert!(!snap.settings.apply_outcome_unknown);
+    assert!(snap.settings.apply_outcome_note.is_none());
+    assert_eq!(
+        snap.core.active_config_generation,
+        env.sim
+            .lock()
+            .unwrap()
+            .status
+            .active_config_generation
+            .map(|g| g.to_string())
+    );
+
+    // Service restart / replay from committed LKG must keep settings aligned with committed snapshot.
+    let restart_before = env.sim.lock().unwrap().restart_count;
+    env.handle.restart_core().await.unwrap();
+    assert!(env.sim.lock().unwrap().restart_count > restart_before);
+    assert_eq!(
+        disk_tun_dns(&env.paths),
+        (true, true, want_filter.clone(), want_dns.clone())
+    );
+    let after_restart = env.handle.snapshot();
+    assert_eq!(after_restart.settings.custom_fake_ip_filter, want_filter);
+    assert!(after_restart.settings.tun_strict_route && after_restart.settings.dns_ipv6);
+    assert!(!after_restart.settings.apply_outcome_unknown);
+    assert_eq!(
+        after_restart.settings.upstream_dns,
+        env.sim
+            .lock()
+            .unwrap()
+            .status
+            .committed
+            .as_ref()
+            .unwrap()
+            .core_settings_snapshot
+            .upstream_dns
+    );
+
+    let _ = env.handle.force_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_before_commit_timeout_marks_unknown_and_refresh_aligns_to_committed() {
+    let env = spawn_service_tun_env().await;
+    let gen_before = env.handle.snapshot().core.active_config_generation.clone();
+    env.sim.lock().unwrap().apply_timeout_before_commit = true;
+
+    let err = env
+        .handle
+        .update_settings(SettingsPatch {
+            tun_strict_route: Some(true),
+            custom_fake_ip_filter: Some(vec!["before.timeout.example".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_ne!(err.kind, AppErrorKind::CoreConfigRejected);
+    assert!(err.message.contains("未确认"), "{}", err.message);
+
+    assert_eq!(
+        disk_tun_dns(&env.paths).2,
+        vec!["baseline.example".to_string()],
+        "before-commit timeout must not persist uncommitted candidate to disk"
+    );
+    let snap = env.handle.snapshot();
+    assert_eq!(
+        snap.settings.custom_fake_ip_filter,
+        vec!["baseline.example".to_string()]
+    );
+    assert!(snap.settings.apply_outcome_unknown);
+    assert!(
+        snap.settings
+            .apply_outcome_note
+            .as_deref()
+            .is_some_and(|n| n.contains("未确认"))
+    );
+    assert_eq!(snap.core.active_config_generation, gen_before);
+
+    // Explicit refresh/reconcile converges settings.json and snapshot to verified service committed LKG.
+    env.handle.refresh_service_status().await.unwrap();
+    let snap2 = env.handle.snapshot();
+    assert!(!snap2.settings.apply_outcome_unknown);
+    assert!(snap2.settings.apply_outcome_note.is_none());
+    let committed_filter = env
+        .sim
+        .lock()
+        .unwrap()
+        .status
+        .committed
+        .as_ref()
+        .unwrap()
+        .core_settings_snapshot
+        .custom_fake_ip_filter
+        .clone();
+    assert_eq!(snap2.settings.custom_fake_ip_filter, committed_filter);
+    assert_eq!(
+        disk_settings(&env.paths).custom_fake_ip_filter,
+        committed_filter
+    );
+
+    // After convergence, normal updates commit cleanly again.
+    let ok = env
+        .handle
+        .update_settings(SettingsPatch {
+            custom_fake_ip_filter: Some(vec!["after.reconcile.example".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        ok.custom_fake_ip_filter,
+        vec!["after.reconcile.example".to_string()]
+    );
+    assert!(!env.handle.snapshot().settings.apply_outcome_unknown);
+
+    let _ = env.handle.force_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_unverifiable_timeout_blocks_stale_candidate_and_refresh_recovers_commit() {
+    let env = spawn_service_tun_env().await;
+    let apply_count_before = env.sim.lock().unwrap().apply_count;
+    {
+        let mut s = env.sim.lock().unwrap();
+        s.unreachable = true;
+        s.apply_timeout_after_commit = true;
+    }
+
+    let err = env
+        .handle
+        .update_settings(SettingsPatch {
+            tun_strict_route: Some(true),
+            custom_fake_ip_filter: Some(vec!["hidden.commit.example".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("未确认"), "{}", err.message);
+    assert_eq!(env.sim.lock().unwrap().apply_count, apply_count_before + 1);
+    // Disk not overwritten with unverified candidate values, and unknown is explicit.
+    assert_eq!(
+        disk_tun_dns(&env.paths).2,
+        vec!["baseline.example".to_string()]
+    );
+    assert!(env.handle.snapshot().settings.apply_outcome_unknown);
+
+    // While still unverifiable, another settings update must not send a candidate built from stale disk values.
+    let err2 = env
+        .handle
+        .update_settings(SettingsPatch {
+            custom_fake_ip_filter: Some(vec!["stale.disk.apply.example".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err2.kind, AppErrorKind::SettingsInvalid);
+    assert!(err2.message.contains("尚未确认"), "{}", err2.message);
+    assert_eq!(env.sim.lock().unwrap().apply_count, apply_count_before + 1);
+    assert!(env.handle.snapshot().settings.apply_outcome_unknown);
+
+    // Once service reachable again, explicit refresh proves the timed-out candidate committed and aligns disk+UI.
+    env.sim.lock().unwrap().unreachable = false;
+    env.handle.refresh_service_status().await.unwrap();
+    let snap = env.handle.snapshot();
+    assert!(!snap.settings.apply_outcome_unknown);
+    assert_eq!(
+        snap.settings.custom_fake_ip_filter,
+        vec!["hidden.commit.example".to_string()]
+    );
+    assert!(snap.settings.tun_strict_route);
+    assert_eq!(
+        disk_tun_dns(&env.paths),
+        (
+            true,
+            snap.settings.dns_ipv6,
+            vec!["hidden.commit.example".to_string()],
+            snap.settings.upstream_dns.clone(),
+        )
+    );
+
+    let _ = env.handle.force_shutdown().await;
+}
+
+#[test]
+fn service_committed_candidate_identity_matcher_is_strict() {
+    let input = CandidateInput {
+        source_yaml: None,
+        global_merge_yaml: None,
+        merge_yaml: None,
+        settings: core_manager::settings::CoreSettingsSnapshot {
+            mixed_port: 17890,
+            controller_port: 19091,
+            tun_strict_route: true,
+            custom_fake_ip_filter: vec!["strict.example".into()],
+            ..Default::default()
+        },
+        profile_id: Some("prof-1".into()),
+        source_revision: Some("rev-1".into()),
+        settings_revision: 42,
+        op_seq: 77,
+    };
+    let core_gen = Uuid::new_v4();
+    let cfg_gen = Uuid::new_v4();
+    let meta = service_ipc::CommittedMetadata {
+        operation_id: Uuid::new_v4(),
+        op_seq: 77,
+        profile_id: Some("prof-1".into()),
+        source_revision: Some("rev-1".into()),
+        settings_revision: 42,
+        core_settings_snapshot: crate::host_switch::to_service_core_snapshot(&input.settings),
+        actual_mixed_port: 17890,
+        actual_controller_port: 19091,
+        merge_hash: None,
+    };
+    let st = ServiceStatus {
+        state: service_ipc::ServiceCoreState::Running,
+        core_generation: Some(core_gen),
+        active_config_generation: Some(cfg_gen),
+        committed: Some(meta.clone()),
+        ..Default::default()
+    };
+    assert!(
+        crate::actor::settings_reconcile::service_committed_matches_candidate(&st, &input)
+            .is_some()
+    );
+
+    let mut wrong_rev = meta.clone();
+    wrong_rev.settings_revision += 1;
+    let mut st_bad = st.clone();
+    st_bad.committed = Some(wrong_rev);
+    assert!(
+        crate::actor::settings_reconcile::service_committed_matches_candidate(&st_bad, &input)
+            .is_none()
+    );
+
+    let mut wrong_seq = meta.clone();
+    wrong_seq.op_seq += 1;
+    st_bad.committed = Some(wrong_seq);
+    assert!(
+        crate::actor::settings_reconcile::service_committed_matches_candidate(&st_bad, &input)
+            .is_none()
+    );
+
+    let mut wrong_snap = meta.clone();
+    wrong_snap.core_settings_snapshot.upstream_dns = vec!["9.9.9.9".into()];
+    st_bad.committed = Some(wrong_snap);
+    assert!(
+        crate::actor::settings_reconcile::service_committed_matches_candidate(&st_bad, &input)
+            .is_none()
+    );
+
+    let mut st_stopped = st.clone();
+    st_stopped.state = service_ipc::ServiceCoreState::Stopped;
+    assert!(
+        crate::actor::settings_reconcile::service_committed_matches_candidate(&st_stopped, &input)
+            .is_none()
+    );
+    let mut st_no_cfg = st.clone();
+    st_no_cfg.active_config_generation = None;
+    assert!(
+        crate::actor::settings_reconcile::service_committed_matches_candidate(&st_no_cfg, &input)
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fakeip_flush_concurrent_typed_calls_run_backend_once_and_keep_actor_responsive() {
+    let ta = spawn_test_actor("fake-ip").await;
+    ta.start_core_and_set("fake-ip").await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    {
+        let mut s = ta.core.shared.lock().unwrap();
+        s.flush_calls = 0;
+        s.flush_delay_ms = 0;
+        s.flush_fail_message = None;
+        s.bump_gen_during_flush = false;
+        s.flush_gate = Some(barrier.clone());
+    }
+
+    let h1 = ta.handle.clone();
+    let c1 = tokio::spawn(async move { h1.flush_fake_ip_cache().await });
+    timeout(Duration::from_secs(3), ta.core.flush_started.notified())
+        .await
+        .expect("first flush reached backend");
+
+    // Actor loop is responsive while backend flush is blocked on gate.
+    let clear = timeout(
+        Duration::from_secs(2),
+        ta.handle.execute(crate::AppCommand::ClearLogs),
+    )
+    .await
+    .expect("actor remains responsive during flush I/O")
+    .unwrap();
+    assert_eq!(clear, crate::CommandOutcome::LogsCleared);
+    assert!(ta.handle.snapshot().fake_ip_flush.in_flight);
+
+    for _ in 0..2 {
+        let err = timeout(Duration::from_secs(2), ta.handle.flush_fake_ip_cache())
+            .await
+            .expect("duplicate typed flush rejected immediately, not queued behind I/O")
+            .unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::QueueFull);
+    }
+    assert_eq!(ta.core.shared.lock().unwrap().flush_calls, 1);
+    assert!(ta.handle.snapshot().fake_ip_flush.in_flight);
+
+    {
+        ta.core.shared.lock().unwrap().flush_gate = None;
+    }
+    barrier.wait().await;
+    let res1 = timeout(Duration::from_secs(3), c1)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!ta.handle.snapshot().fake_ip_flush.in_flight);
+    assert_eq!(ta.core.shared.lock().unwrap().flush_calls, 1);
+    assert_eq!(
+        ta.handle
+            .snapshot()
+            .fake_ip_flush
+            .last_core_generation
+            .as_deref(),
+        Some(res1.core_generation.as_str())
+    );
+
+    // Fresh flush after completion still works.
+    ta.handle.flush_fake_ip_cache().await.unwrap();
+    assert_eq!(ta.core.shared.lock().unwrap().flush_calls, 2);
+    ta.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fakeip_flush_in_flight_recovers_after_backend_error_and_stale_generation() {
+    let ta = spawn_test_actor("fake-ip").await;
+    ta.handle.start_core().await.unwrap();
+
+    {
+        ta.core.shared.lock().unwrap().flush_fail_message =
+            Some("injected flush failure".to_string());
+    }
+    let err = ta.handle.flush_fake_ip_cache().await.unwrap_err();
+    assert_eq!(err.kind, AppErrorKind::CoreQueryFailed);
+    assert!(!ta.handle.snapshot().fake_ip_flush.in_flight);
+    assert!(ta.handle.snapshot().fake_ip_flush.last_error.is_some());
+
+    // Immediate recovery after backend error: no leaked flag or occupied slot.
+    {
+        ta.core.shared.lock().unwrap().flush_fail_message = None;
+    }
+    ta.handle.flush_fake_ip_cache().await.unwrap();
+    assert!(!ta.handle.snapshot().fake_ip_flush.in_flight);
+
+    {
+        ta.core.shared.lock().unwrap().bump_gen_during_flush = true;
+    }
+    let stale = ta.handle.flush_fake_ip_cache().await.unwrap_err();
+    assert_eq!(stale.kind, AppErrorKind::CoreLifecycle);
+    assert!(!ta.handle.snapshot().fake_ip_flush.in_flight);
+    assert!(
+        ta.handle
+            .snapshot()
+            .fake_ip_flush
+            .last_core_generation
+            .is_none()
+    );
+
+    {
+        ta.core.shared.lock().unwrap().bump_gen_during_flush = false;
+    }
+    ta.handle.flush_fake_ip_cache().await.unwrap();
+    assert!(!ta.handle.snapshot().fake_ip_flush.in_flight);
+    ta.finish().await;
 }

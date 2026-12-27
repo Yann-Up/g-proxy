@@ -109,13 +109,27 @@ impl ActorState {
     }
 
     pub(crate) fn refresh_settings_snapshot(&mut self) {
+        self.refresh_settings_snapshot_inner(false);
+    }
+
+    pub(crate) fn refresh_settings_snapshot_clear_unknown(&mut self) {
+        self.refresh_settings_snapshot_inner(true);
+    }
+
+    fn refresh_settings_snapshot_inner(&mut self, clear_unknown: bool) {
         let status = self
             .host
             .core
             .as_ref()
             .map(|c| c.status())
             .unwrap_or_default();
+        let prev_unknown = self.snapshot.settings.apply_outcome_unknown;
+        let prev_note = self.snapshot.settings.apply_outcome_note.clone();
         self.snapshot.settings = SettingsSnapshot::from_settings(&self.storage.settings, &status);
+        if !clear_unknown {
+            self.snapshot.settings.apply_outcome_unknown = prev_unknown;
+            self.snapshot.settings.apply_outcome_note = prev_note;
+        }
         self.snapshot.system_proxy.enabled = self.storage.settings.system_proxy_enabled;
         self.snapshot.tun.enabled = tun_enabled_setting(&self.storage.settings);
         self.snapshot.tun.stack = tun_stack_setting(&self.storage.settings);
@@ -239,6 +253,8 @@ impl ActorState {
             }
         }
 
+        self.guard_no_unresolved_settings_unknown().await?;
+
         let mut settings = self.load_settings_from_disk().await?;
         if !patch.has_core_fields() {
             apply_non_core_patch(&mut settings, patch);
@@ -339,6 +355,55 @@ impl ActorState {
                                 .await;
                             }
                         }
+                        self.reload_settings_best_effort().await;
+                        self.refresh_core_snapshot();
+                        self.refresh_settings_snapshot();
+                        if let Err(err) = self.refresh_profiles_snapshot().await {
+                            tracing::warn!(error = %err, "profiles refresh after settings failure failed");
+                        }
+                        self.publish();
+                        return Err(failure.error);
+                    }
+                    if failure.commit == crate::backend::CandidateCommitState::Uncertain {
+                        if let Some(committed) = self
+                            .resolve_uncertain_candidate_commit(&reconcile_input)
+                            .await
+                        {
+                            if let Err(err) = self
+                                .persist_verified_committed_settings(
+                                    &committed,
+                                    reconcile_input.profile_id.as_deref(),
+                                    reconcile_input.source_revision.as_deref(),
+                                )
+                                .await
+                            {
+                                tracing::warn!(error = %err, "persist of verified committed settings failed after uncertain outcome");
+                                self.reload_settings_best_effort().await;
+                                self.refresh_core_snapshot();
+                                self.refresh_settings_snapshot();
+                                let note = self.mark_unknown_settings_note();
+                                self.publish();
+                                return Err(AppError::new(
+                                    failure.error.kind,
+                                    format!("{}；{}", failure.error.message, note),
+                                ));
+                            }
+                            self.publish();
+                            let msg = format!(
+                                "候选请求结果不确定但已核实服务端已提交本次设置，已对齐为已提交快照（非核心表单项未保存）。原错误：{}",
+                                failure.error.message
+                            );
+                            return Err(AppError::new(failure.error.kind, msg));
+                        }
+                        self.reload_settings_best_effort().await;
+                        self.refresh_core_snapshot();
+                        self.refresh_settings_snapshot();
+                        let note = self.mark_unknown_settings_note();
+                        self.publish();
+                        return Err(AppError::new(
+                            failure.error.kind,
+                            format!("{}；{}", failure.error.message, note),
+                        ));
                     }
                     self.reload_settings_best_effort().await;
                     self.refresh_core_snapshot();

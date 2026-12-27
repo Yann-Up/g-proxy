@@ -159,6 +159,11 @@ pub enum BgOutcome {
         host_at_start: HostKind,
         payload: ProviderBgPayload,
     },
+    FakeIpFlushed {
+        gen_at_start: String,
+        host_at_start: HostKind,
+        result: Result<(), AppError>,
+    },
 }
 
 pub fn prioritize_force_shutdown(pending: &mut VecDeque<Envelope>) {

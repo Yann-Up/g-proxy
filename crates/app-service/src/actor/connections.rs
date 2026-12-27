@@ -440,6 +440,9 @@ impl ActorState {
             return;
         };
         let env = task.env;
+        if matches!(env.command, AppCommand::FlushFakeIpCache) {
+            self.snapshot.fake_ip_flush.in_flight = false;
+        }
         self.provider_contexts.remove(&env.operation_id);
         let op_seq = env.op_seq.unwrap_or(0);
         if matches!(
@@ -628,6 +631,11 @@ impl ActorState {
                 payload,
                 op_seq,
             ),
+            BgOutcome::FakeIpFlushed {
+                gen_at_start,
+                host_at_start,
+                result,
+            } => self.complete_fake_ip_flush_background(gen_at_start, host_at_start, result),
         };
 
         self.clear_busy_for(&env.command, env.selection_seq);
@@ -663,6 +671,9 @@ impl ActorState {
         self.polling.bg_pending = kept_pending;
 
         for task in cancelled {
+            if matches!(task.env.command, AppCommand::FlushFakeIpCache) {
+                self.snapshot.fake_ip_flush.in_flight = false;
+            }
             task.cancel.cancel();
             task.join.abort();
             self.provider_contexts.remove(&task.env.operation_id);

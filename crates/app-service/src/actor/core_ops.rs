@@ -579,6 +579,7 @@ impl ActorState {
                 | AppCommand::TestNodeDelay { .. }
                 | AppCommand::TestGroupDelay { .. }
                 | AppCommand::StartStream { .. }
+                | AppCommand::FlushFakeIpCache
         ) || is_provider_command(command)
     }
 
@@ -619,6 +620,26 @@ impl ActorState {
                 );
                 return;
             }
+        }
+        if matches!(env.command, AppCommand::FlushFakeIpCache)
+            && (self.snapshot.fake_ip_flush.in_flight
+                || self.polling.bg_slots[slot_idx]
+                    .as_ref()
+                    .is_some_and(|task| matches!(task.env.command, AppCommand::FlushFakeIpCache))
+                || self
+                    .polling
+                    .bg_pending
+                    .iter()
+                    .any(|queued| matches!(queued.command, AppCommand::FlushFakeIpCache)))
+        {
+            self.finish_background_now(
+                env,
+                Err(AppError::new(
+                    AppErrorKind::QueueFull,
+                    "正在清空 Fake-IP 缓存，请勿重复提交",
+                )),
+            );
+            return;
         }
         if self.polling.bg_slots[slot_idx].is_some() {
             let cap = self.options.command_capacity.max(1);

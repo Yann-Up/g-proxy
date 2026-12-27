@@ -92,6 +92,7 @@ mod proxies;
 mod queue;
 mod scheduler;
 mod settings;
+pub(crate) mod settings_reconcile;
 mod sysproxy;
 #[cfg(test)]
 pub use self::host::ForwardContext;

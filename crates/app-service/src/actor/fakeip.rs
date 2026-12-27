@@ -1,10 +1,16 @@
 use super::*;
 use crate::snapshot::FakeIpFlushResult;
 
+pub(crate) struct FakeIpFlushTicket {
+    pub(crate) core: Arc<dyn CoreBackend>,
+    pub(crate) core_generation: String,
+    pub(crate) host: HostKind,
+}
+
 impl ActorState {
-    pub(crate) async fn flush_fake_ip_cache_inner(
+    pub(crate) async fn prepare_fake_ip_flush_background(
         &mut self,
-    ) -> Result<FakeIpFlushResult, AppError> {
+    ) -> Result<FakeIpFlushTicket, AppError> {
         if self.snapshot.fake_ip_flush.in_flight {
             return Err(AppError::new(
                 AppErrorKind::QueueFull,
@@ -27,25 +33,36 @@ impl ActorState {
 
         let core = self.ensure_core_backend().await?;
         let before = core.status();
-        let gen_before = if matches!(before.state, CoreState::Running { .. }) {
+        let core_generation = if matches!(before.state, CoreState::Running { .. }) {
             status_core_generation(&before)
         } else {
             None
         };
-        let Some(gen_before) = gen_before else {
+        let Some(core_generation) = core_generation else {
             return Err(AppError::new(
                 AppErrorKind::CoreNotRunning,
                 "内核未运行，无法清空 Fake-IP 缓存",
             ));
         };
-        let host_before = self.host.active_host;
+        let host = self.host.active_host;
 
         self.snapshot.fake_ip_flush.in_flight = true;
         self.snapshot.fake_ip_flush.last_error = None;
         self.publish();
 
-        let call_res = core.flush_fake_ip_cache().await;
+        Ok(FakeIpFlushTicket {
+            core,
+            core_generation,
+            host,
+        })
+    }
 
+    pub(crate) fn complete_fake_ip_flush_background(
+        &mut self,
+        core_generation: String,
+        host_at_start: HostKind,
+        call_res: Result<(), AppError>,
+    ) -> Result<CommandOutcome, AppError> {
         self.refresh_core_snapshot();
         let after = self
             .host
@@ -58,18 +75,18 @@ impl ActorState {
         } else {
             None
         };
-        let still_current = self.host.active_host == host_before
-            && gen_after.as_deref() == Some(gen_before.as_str());
+        let still_current = self.host.active_host == host_at_start
+            && gen_after.as_deref() == Some(core_generation.as_str());
 
         self.snapshot.fake_ip_flush.in_flight = false;
         let outcome = match call_res {
             Ok(()) if still_current => {
                 let now = super::settings::now_unix_seconds();
-                self.snapshot.fake_ip_flush.last_core_generation = Some(gen_before.clone());
+                self.snapshot.fake_ip_flush.last_core_generation = Some(core_generation.clone());
                 self.snapshot.fake_ip_flush.last_completed_at_unix = Some(now);
                 self.snapshot.fake_ip_flush.last_error = None;
                 Ok(FakeIpFlushResult {
-                    core_generation: gen_before,
+                    core_generation,
                     completed_at_unix: now,
                 })
             }
@@ -81,18 +98,25 @@ impl ActorState {
                 Err(AppError::new(AppErrorKind::CoreLifecycle, message))
             }
             Err(err) => {
-                let clean = redact_text(&err.message, &[&self.storage.settings.controller_secret]);
-                self.snapshot.fake_ip_flush.last_error = Some(clean.chars().take(256).collect());
-                Err(err)
+                let redacted = AppError::with_secrets(
+                    err.kind,
+                    &err.message,
+                    &[&self.storage.settings.controller_secret],
+                );
+                self.snapshot.fake_ip_flush.last_error =
+                    Some(redacted.message.chars().take(256).collect());
+                Err(redacted)
             }
         };
-        self.publish();
-        outcome
+        match outcome {
+            Ok(result) => Ok(CommandOutcome::FakeIpCacheFlushed(result)),
+            Err(err) => Err(err),
+        }
     }
 }
 
 impl AppActorHandle {
-    /// Flushes Fake-IP cache on the active host with bounded in-flight state and generation checks.
+    /// Flushes Fake-IP cache via bounded background admission; concurrent callers reject with QueueFull.
     pub async fn flush_fake_ip_cache(&self) -> Result<FakeIpFlushResult, AppError> {
         self.execute_typed(AppCommand::FlushFakeIpCache, |out| match out {
             CommandOutcome::FakeIpCacheFlushed(result) => Some(result),

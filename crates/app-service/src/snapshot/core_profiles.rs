@@ -226,6 +226,8 @@ pub struct SettingsSnapshot {
     pub dns_enhanced_mode: String,
     pub custom_fake_ip_filter: Vec<String>,
     pub upstream_dns: Vec<String>,
+    pub apply_outcome_unknown: bool,
+    pub apply_outcome_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +263,8 @@ impl SettingsSnapshot {
             dns_enhanced_mode: settings.dns_enhanced_mode.clone(),
             custom_fake_ip_filter: settings.custom_fake_ip_filter.clone(),
             upstream_dns: settings.upstream_dns.clone(),
+            apply_outcome_unknown: false,
+            apply_outcome_note: None,
         }
     }
 }

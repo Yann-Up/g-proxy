@@ -177,6 +177,39 @@ impl AppView {
         card()
             .v_flex()
             .w_full()
+            .when(settings.apply_outcome_unknown, |col| {
+                col.child(
+                    div()
+                        .w_full()
+                        .px_5()
+                        .py_3()
+                        .v_flex()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(rgb(theme::colors().border))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::colors().warning))
+                                .child(settings.apply_outcome_note.clone().unwrap_or_else(|| {
+                                    "上次设置提交结果未确认，请刷新服务状态核对。".to_string()
+                                })),
+                        )
+                        .child(h_flex().child(
+                            Button::new("reconcile-unknown-settings")
+                                .outline()
+                                .small()
+                                .h_8()
+                                .label("刷新并核对已提交设置")
+                                .accessibility_label("刷新服务状态并核对已提交设置")
+                                .accessibility_id("reconcile-unknown-settings")
+                                .disabled(settings_busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_service_status_action(cx);
+                                })),
+                        )),
+                )
+            })
             .child(setting_row(
                 "严格路由（strict-route）",
                 if settings.tun_strict_route {

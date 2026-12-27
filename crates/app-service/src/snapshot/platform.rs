@@ -244,6 +244,8 @@ impl Default for SettingsSnapshot {
             dns_enhanced_mode: "fake-ip".to_string(),
             custom_fake_ip_filter: Vec::new(),
             upstream_dns: Vec::new(),
+            apply_outcome_unknown: false,
+            apply_outcome_note: None,
         }
     }
 }
