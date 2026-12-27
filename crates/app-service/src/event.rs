@@ -195,6 +195,7 @@ pub enum CommandOutcome {
     MergeSaved(Box<MergeApplyResult>),
     MergeReloaded(Box<MergeApplyResult>),
     MergeLocationOpened(MergeOpenResult),
+    DiagnosticsExported(crate::diagnostics::DiagnosticExportResult),
     Coalesced {
         superseded_by_operation_id: String,
     },

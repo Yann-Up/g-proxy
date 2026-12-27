@@ -362,6 +362,10 @@ impl ActorState {
                 self.close_connection_inner(Some(id.as_str()), op_seq).await
             }
             AppCommand::CloseAllConnections => self.close_connection_inner(None, op_seq).await,
+            AppCommand::ExportDiagnostics { destination } => self
+                .export_diagnostics_inner(destination.clone())
+                .await
+                .map(CommandOutcome::DiagnosticsExported),
             AppCommand::FlushFakeIpCache => Err(AppError::new(
                 AppErrorKind::ActorClosed,
                 "fake-ip cache flush runs in background",

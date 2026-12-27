@@ -362,6 +362,7 @@ pub struct ConnectionInfo {
 
 impl fmt::Debug for ConnectionInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rule_payload = redact_text(&self.rule_payload, &[], 256);
         f.debug_struct("ConnectionInfo")
             .field("id", &self.id)
             .field("metadata", &self.metadata)
@@ -371,7 +372,7 @@ impl fmt::Debug for ConnectionInfo {
             .field("chains", &self.chains)
             .field("provider_chains", &self.provider_chains)
             .field("rule", &self.rule)
-            .field("rule_payload", &self.rule_payload)
+            .field("rule_payload", &rule_payload)
             .finish()
     }
 }
@@ -421,6 +422,11 @@ pub struct ConnectionMetadata {
 
 impl fmt::Debug for ConnectionMetadata {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let process_path = if self.process_path.is_empty() {
+            ""
+        } else {
+            "<redacted-path>"
+        };
         f.debug_struct("ConnectionMetadata")
             .field("network", &self.network)
             .field("connection_type", &self.connection_type)
@@ -430,7 +436,7 @@ impl fmt::Debug for ConnectionMetadata {
             .field("destination_port", &self.destination_port)
             .field("host", &redact_text(&self.host, &[], 128))
             .field("process", &self.process)
-            .field("process_path", &self.process_path)
+            .field("process_path", &process_path)
             .finish()
     }
 }
@@ -682,6 +688,34 @@ mod tests {
             );
         }
         assert_eq!(snapshot.connections[0].metadata.host, "example.invalid");
+    }
+
+    #[test]
+    fn connection_process_path_and_rule_url_never_appear_in_debug() {
+        let conn: ConnectionInfo = serde_json::from_value(serde_json::json!({
+            "id": "c-1",
+            "metadata": {
+                "process": "chrome.exe",
+                "processPath": r"C:\Users\RealPerson\secret-folder\chrome.exe"
+            },
+            "rule": "RULE-SET",
+            "rulePayload": "https://user:RuleUrlPass@example.com/a.yaml?token=RuleQuerySecret"
+        }))
+        .unwrap();
+        let rendered = format!("{conn:?}");
+        assert_absent(
+            &rendered,
+            &[
+                "RealPerson",
+                "secret-folder",
+                "RuleUrlPass",
+                "RuleQuerySecret",
+            ],
+        );
+        assert_eq!(
+            conn.metadata.process_path,
+            r"C:\Users\RealPerson\secret-folder\chrome.exe"
+        );
     }
 
     #[test]

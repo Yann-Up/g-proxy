@@ -22,6 +22,7 @@ pub(crate) enum BusyOp {
     HealthcheckAllProxyProviders,
     ImportLinks,
     ImportLocalYaml,
+    DiagnosticExport,
     EditProfile(String),
     ProfileAutoUpdate(String),
     ProfileInterval(String),

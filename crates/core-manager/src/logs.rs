@@ -23,6 +23,269 @@ pub fn redact_line(raw: &str, secrets: &[&str]) -> String {
     service_ipc::redact::redact_log_line(raw, secrets)
 }
 
+pub const DIAGNOSTIC_HOME_PLACEHOLDER: &str = "<home>";
+
+pub fn current_user_home_dir() -> Option<PathBuf> {
+    ["USERPROFILE", "HOME"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|p| !p.as_os_str().is_empty())
+}
+
+pub fn redact_user_home_prefix(text: &str, home_dir: &Path) -> String {
+    let raw_home = home_dir.to_string_lossy();
+    let trimmed = raw_home.trim_end_matches(['\\', '/']);
+    if trimmed.len() < 4 || trimmed.ends_with(':') || trimmed.is_empty() {
+        return text.to_string();
+    }
+    let mut variants = vec![trimmed.replace('/', "\\"), trimmed.replace('\\', "/")];
+    variants.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
+    variants.dedup();
+
+    let mut out = text.to_string();
+    for variant in variants {
+        if variant.len() < 4 {
+            continue;
+        }
+        out = replace_home_variant(&out, &variant);
+    }
+    out
+}
+
+fn replace_home_variant(text: &str, variant: &str) -> String {
+    let bytes = text.as_bytes();
+    let needle = variant.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].len() >= needle.len()
+            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
+            && home_prefix_before_ok(text, i)
+            && home_prefix_after_ok(text, i + needle.len())
+        {
+            out.push_str(&text[cursor..i]);
+            out.push_str(DIAGNOSTIC_HOME_PLACEHOLDER);
+            i += needle.len();
+            cursor = i;
+            continue;
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if cursor == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn home_prefix_before_ok(text: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_' && ch != '\\' && ch != '/')
+}
+
+fn home_prefix_after_ok(text: &str, end: usize) -> bool {
+    let Some(ch) = text[end..].chars().next() else {
+        return true;
+    };
+    ch == '\\'
+        || ch == '/'
+        || ch.is_whitespace()
+        || (!ch.is_alphanumeric() && !matches!(ch, '.' | '-' | '_' | ':'))
+}
+
+pub fn redact_diagnostic_text(
+    raw: &str,
+    secrets: &[&str],
+    home_dir: Option<&Path>,
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let urls_summarized = redact_embedded_url_tokens(raw);
+    let home_cleaned = home_dir
+        .map(|home| redact_user_home_prefix(&urls_summarized, home))
+        .unwrap_or(urls_summarized);
+    let inner_cap = max_chars.saturating_add(1024);
+    let base = service_ipc::redact::redact_text(&home_cleaned, secrets, inner_cap);
+    let cleaned = redact_bare_tokens(&base).replace(
+        "<redacted><redacted>",
+        service_ipc::redact::REDACTED_PLACEHOLDER,
+    );
+    let count = cleaned.chars().count();
+    let mut out: String = cleaned.chars().take(max_chars).collect();
+    if count > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn redact_embedded_url_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut search = 0;
+    while search + 3 <= bytes.len() {
+        let Some(rel) = text[search..].find("://") else {
+            break;
+        };
+        let colon = search + rel;
+        let mut start = colon;
+        while start > 0 {
+            let b = bytes[start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if start == colon || !bytes[start].is_ascii_alphabetic() {
+            search = colon + 3;
+            continue;
+        }
+        let scan_from = colon + 3;
+        let mut end = scan_from;
+        for (offset, ch) in text[scan_from..].char_indices() {
+            if ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\'' | '`' | '<' | '>') {
+                break;
+            }
+            end = scan_from + offset + ch.len_utf8();
+        }
+        if end == colon + 3 {
+            search = colon + 3;
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(&service_ipc::redact::redact_url_summary(&text[start..end]));
+        cursor = end;
+        search = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+pub fn redact_diagnostic_log_line(
+    raw: &str,
+    secrets: &[&str],
+    home_dir: Option<&Path>,
+    max_chars: usize,
+) -> String {
+    redact_diagnostic_text(raw, secrets, home_dir, max_chars)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn redact_bare_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = bare_uuid_end(bytes, i) {
+            out.push_str(&text[cursor..i]);
+            out.push_str(service_ipc::redact::REDACTED_PLACEHOLDER);
+            i = end;
+            cursor = i;
+            continue;
+        }
+        if let Some(end) = jwt_end(bytes, i) {
+            out.push_str(&text[cursor..i]);
+            out.push_str(service_ipc::redact::REDACTED_PLACEHOLDER);
+            i = end;
+            cursor = i;
+            continue;
+        }
+        if let Some(end) = long_hex_end(bytes, i) {
+            out.push_str(&text[cursor..i]);
+            out.push_str(service_ipc::redact::REDACTED_PLACEHOLDER);
+            i = end;
+            cursor = i;
+            continue;
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if cursor == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn token_boundary_before(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_')
+}
+
+fn token_boundary_after(bytes: &[u8], end: usize) -> bool {
+    end >= bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_')
+}
+
+fn bare_uuid_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 36 > bytes.len() || !token_boundary_before(bytes, i) {
+        return None;
+    }
+    let slice = &bytes[i..i + 36];
+    for (idx, b) in slice.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if *b != b'-' {
+                return None;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    if !token_boundary_after(bytes, i + 36) {
+        return None;
+    }
+    Some(i + 36)
+}
+
+fn jwt_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !bytes[i..].starts_with(b"eyJ") || !token_boundary_before(bytes, i) {
+        return None;
+    }
+    let mut pos = i;
+    let mut dots = 0;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') {
+            pos += 1;
+        } else if b == b'.' {
+            dots += 1;
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if dots >= 2 && pos.saturating_sub(i) >= 24 && token_boundary_after(bytes, pos) {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
+fn long_hex_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !bytes[i].is_ascii_hexdigit() || !token_boundary_before(bytes, i) {
+        return None;
+    }
+    let mut pos = i;
+    while pos < bytes.len() && bytes[pos].is_ascii_hexdigit() {
+        pos += 1;
+    }
+    if pos.saturating_sub(i) >= 32 && token_boundary_after(bytes, pos) {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LogBuffer {
     inner: Arc<Mutex<VecDeque<String>>>,

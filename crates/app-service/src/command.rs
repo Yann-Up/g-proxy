@@ -188,6 +188,7 @@ pub enum CommandKind {
     SaveMerge,
     ReloadMerge,
     OpenMerge,
+    ExportDiagnostics,
     Shutdown,
     ForceShutdown,
 }
@@ -356,6 +357,9 @@ pub enum AppCommand {
         target: MergeTarget,
         mode: MergeOpenMode,
     },
+    ExportDiagnostics {
+        destination: PathBuf,
+    },
     Shutdown,
     ForceShutdown,
 }
@@ -422,6 +426,7 @@ impl AppCommand {
             Self::SaveMerge { .. } => CommandKind::SaveMerge,
             Self::ReloadMerge { .. } => CommandKind::ReloadMerge,
             Self::OpenMerge { .. } => CommandKind::OpenMerge,
+            Self::ExportDiagnostics { .. } => CommandKind::ExportDiagnostics,
             Self::Shutdown => CommandKind::Shutdown,
             Self::ForceShutdown => CommandKind::ForceShutdown,
         }
@@ -498,6 +503,10 @@ impl fmt::Debug for AppCommand {
                 .field("path", &"<redacted>")
                 .field("name", name)
                 .field("activate", activate)
+                .finish(),
+            Self::ExportDiagnostics { .. } => f
+                .debug_struct("ExportDiagnostics")
+                .field("destination", &"<redacted>")
                 .finish(),
             Self::EditSubscription { profile_id, patch } => f
                 .debug_struct("EditSubscription")

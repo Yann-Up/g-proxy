@@ -1,3 +1,4 @@
+pub(crate) mod detail;
 pub(crate) mod model;
 pub(crate) mod table;
 pub(crate) mod traffic_chart;
@@ -122,18 +123,37 @@ impl AppView {
                 .child(
                     h_flex()
                         .w_full()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_3()
                         .child(
-                            div().flex_1().min_w_0().max_w(px(420.)).child(
-                                Input::new(&self.connections.conn_search_input)
-                                    .id("conn-search-input")
-                                    .aria_label("过滤连接")
-                                    .accessibility_id("conn-search-input")
-                                    .cleanable(true)
-                                    .h(px(36.)),
-                            ),
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div().flex_1().min_w_0().max_w(px(380.)).child(
+                                        Input::new(&self.connections.conn_search_input)
+                                            .id("conn-search-input")
+                                            .aria_label("过滤连接")
+                                            .accessibility_id("conn-search-input")
+                                            .cleanable(true)
+                                            .h(px(36.)),
+                                    ),
+                                )
+                                .child(
+                                    div().w(px(250.)).flex_shrink_0().child(
+                                        Input::new(&self.connections.conn_process_input)
+                                            .id("conn-process-filter-input")
+                                            .aria_label("按进程名过滤连接")
+                                            .accessibility_id("conn-process-filter-input")
+                                            .cleanable(true)
+                                            .h(px(36.)),
+                                    ),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -262,6 +282,9 @@ impl AppView {
         );
 
         root = root.child(self.render_connections_table(cx));
+        if let Some(drawer) = self.render_connection_detail_drawer(cx) {
+            root = root.child(drawer);
+        }
         root.into_any_element()
     }
 

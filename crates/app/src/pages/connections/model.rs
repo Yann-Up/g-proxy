@@ -55,9 +55,29 @@ pub(crate) fn connection_rule(entry: &ConnectionEntry) -> String {
     }
 }
 
+pub(crate) const MAX_PROCESS_FILTER_CHARS: usize = 128;
+
+pub(crate) fn process_name_matches(entry: &ConnectionEntry, process_query: &str) -> bool {
+    let bounded: String = process_query
+        .trim()
+        .chars()
+        .take(MAX_PROCESS_FILTER_CHARS)
+        .collect();
+    let pq = bounded.trim().to_lowercase();
+    if pq.is_empty() {
+        return true;
+    }
+    if entry.process.to_lowercase().contains(&pq) {
+        return true;
+    }
+    crate::pages::connections::detail::process_basename(&entry.process_path)
+        .is_some_and(|base| base.to_lowercase().contains(&pq))
+}
+
 pub(crate) fn filter_sort_connections(
     rows: &[ConnectionEntry],
     query: &str,
+    process_query: &str,
     network: ConnectionNetworkFilter,
     sort: ConnectionSort,
     ascending: bool,
@@ -112,7 +132,9 @@ pub(crate) fn filter_sort_connections(
         .iter()
         .enumerate()
         .filter(|(index, entry)| {
-            network.matches(entry) && (q.is_empty() || search_keys[*index].contains(&q))
+            network.matches(entry)
+                && process_name_matches(entry, process_query)
+                && (q.is_empty() || search_keys[*index].contains(&q))
         })
         .map(|(index, _)| index)
         .collect();
@@ -187,6 +209,7 @@ impl AppView {
         let indices = filter_sort_connections(
             &rows,
             &self.connections.conn_query,
+            &self.connections.conn_process_query,
             self.connections.conn_network_filter,
             self.connections.conn_sort,
             self.connections.conn_sort_asc,
@@ -211,6 +234,16 @@ impl AppView {
             return;
         }
         self.connections.selected_connection_id = Some(id);
+        cx.notify();
+    }
+
+    pub(crate) fn open_connection_detail(&mut self, id: String, cx: &mut Context<Self>) {
+        self.connections.selected_connection_id = Some(id);
+        cx.notify();
+    }
+
+    pub(crate) fn close_connection_detail(&mut self, cx: &mut Context<Self>) {
+        self.connections.selected_connection_id = None;
         cx.notify();
     }
 }

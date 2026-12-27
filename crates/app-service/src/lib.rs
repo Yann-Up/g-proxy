@@ -344,6 +344,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 mod actor;
 mod backend;
 mod command;
+mod diagnostics;
 mod error;
 mod event;
 mod host_switch;
@@ -369,6 +370,13 @@ pub use core_manager::paths::GPUI_PROXY_HOME_ENV;
 pub use core_manager::tun_dns::{
     MAX_FAKE_IP_FILTER_APPEND, MAX_UPSTREAM_DNS,
     default_fake_ip_filter as default_fake_ip_filter_baseline,
+};
+pub use diagnostics::{
+    DIAGNOSTIC_BUNDLE_VERSION, DiagnosticBundle, DiagnosticConfigSummary, DiagnosticCoreSummary,
+    DiagnosticExportResult, DiagnosticHostSummary, DiagnosticLogEntry, DiagnosticLogsSummary,
+    DiagnosticSystemInfo, MAX_DIAGNOSTIC_BUNDLE_BYTES, MAX_DIAGNOSTIC_CONFIG_YAML_CHARS,
+    MAX_DIAGNOSTIC_LOG_ENTRIES, MAX_DIAGNOSTIC_LOG_LINE_CHARS, default_diagnostic_file_name,
+    redact_diagnostic_error_text, validate_diagnostic_destination,
 };
 pub use error::{AppError, AppErrorKind};
 pub use event::{

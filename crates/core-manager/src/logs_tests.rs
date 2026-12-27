@@ -322,3 +322,71 @@ fn failed_rotation_preserves_size_retries_next_write_and_bounds_disk() {
     );
     assert_eq!(fs::metadata(&base).unwrap().len(), next_line.len() as u64);
 }
+
+#[test]
+fn diagnostic_redaction_masks_home_uuid_jwt_hex_urls_and_punctuation() {
+    let home = Path::new(r"C:\Users\Victim.User");
+    let jwt =
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let hex_tok = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    let raw = format!(
+        r#"proc=C:\Users\Victim.User\AppData\Local\chrome.exe alt=c:/users/victim.user/bin.exe sibling=C:\Users\Victim.User2\keep.exe uuid=550e8400-e29b-41d4-a716-446655440000 bare 6ba7b810-9dad-11d1-80b4-00c04fd430c8 jwt={jwt} hex={hex_tok} url=https://user:UrlPass@sub.example.com/priv/path?token=QueryTok),"#
+    ) + " password=PwdPunct! end Authorization: Bearer BearTok123";
+    let out = redact_diagnostic_log_line(&raw, &["ExplicitSecret123"], Some(home), 4096);
+    for bad in [
+        r"Victim.User\AppData",
+        "Victim.User/bin",
+        "c:/users/victim.user",
+        "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        jwt,
+        hex_tok,
+        "UrlPass",
+        "QueryTok",
+        "PwdPunct",
+        "BearTok123",
+    ] {
+        assert!(!out.contains(bad), "leaked {bad} in {out}");
+    }
+    assert!(
+        out.contains("<home>\\AppData\\Local\\chrome.exe") || out.contains("<home>/AppData"),
+        "{out}"
+    );
+    assert!(
+        out.contains(r"sibling=C:\Users\Victim.User2\keep.exe"),
+        "{out}"
+    );
+
+    let unclean_home = redact_user_home_prefix(r"C:\Users\Victim.User2\a.txt", home);
+    assert_eq!(unclean_home, r"C:\Users\Victim.User2\a.txt");
+}
+
+#[test]
+fn diagnostic_redaction_covers_hyphen_prefixed_urls_and_custom_schemes() {
+    for input in [
+        "trailing-https://u:p@example.com/a/b?q=qsSecret done",
+        "ctx:(wss://user:wsPass@example.com:8443/ws/path?auth=wssQuery).",
+        "custom-vpn://user:customPass@node.example.com:443/cfg?key=customKey;",
+    ] {
+        let out = redact_diagnostic_log_line(input, &[], None, 1024);
+        for bad in [
+            "qsSecret",
+            "wsPass",
+            "wssQuery",
+            "customPass",
+            "customKey",
+            "/a/b",
+            "/ws/path",
+        ] {
+            assert!(!out.contains(bad), "leaked {bad} from {input} in {out}");
+        }
+    }
+}
+
+#[test]
+fn diagnostic_redaction_enforces_char_bound_and_flattens_log_newlines() {
+    let raw = "prefix\nline2 password=SecretPw123 ".to_string() + &"中文测试".repeat(200);
+    let out = redact_diagnostic_log_line(&raw, &[], None, 80);
+    assert!(!out.contains('\n'));
+    assert!(!out.contains("SecretPw123"));
+    assert!(out.chars().count() <= 81, "{}", out.chars().count());
+}

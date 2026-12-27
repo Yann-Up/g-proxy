@@ -1010,3 +1010,30 @@ fn expected_absent_create_never_clobbers_file_created_between_check_and_commit()
         Some("append-rules: []\n")
     );
 }
+
+#[test]
+fn effective_config_redacts_authentication_and_credential_suffix_keys() {
+    let yaml = r#"
+authentication:
+  - admin:HttpAuthPassword123
+custom-password: CustomPasswordSecret456
+my_token: TokenSuffixSecret789
+tls_secret: TlsSecretValue999
+proxies:
+  - name: NodeKeep
+    type: ss
+    server: example.com
+    port: 8388
+    password: NodePass
+"#;
+    let redacted = redact_effective_config_yaml(yaml).unwrap();
+    for bad in [
+        "HttpAuthPassword123",
+        "CustomPasswordSecret456",
+        "TokenSuffixSecret789",
+        "TlsSecretValue999",
+    ] {
+        assert!(!redacted.contains(bad), "{bad} leaked in {redacted}");
+    }
+    assert!(redacted.contains("NodeKeep"));
+}

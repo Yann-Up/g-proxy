@@ -627,6 +627,27 @@ impl ActorState {
                 let res = self.refresh_auto_launch_status_now().await;
                 let _ = reply.send(res);
             }
+            #[cfg(test)]
+            ActorQuery::TestSeedDiagnosticLogs(lines, reply) => {
+                {
+                    let mut guard = self
+                        .streams_rt
+                        .log_buffer
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for line in lines {
+                        guard.entries.push_back(line);
+                        guard.received_total = guard.received_total.saturating_add(1);
+                        guard.next_seq = guard.next_seq.saturating_add(1);
+                        while guard.entries.len() > crate::MAX_LOG_ENTRIES {
+                            guard.entries.pop_front();
+                            guard.evicted_oldest = guard.evicted_oldest.saturating_add(1);
+                        }
+                    }
+                    guard.revision = guard.revision.saturating_add(1);
+                }
+                let _ = reply.send(());
+            }
             ActorQuery::InspectCoreResources(reply) => {
                 let explicit = self.options.core_path.clone();
                 let settings = self.storage.settings.clone();

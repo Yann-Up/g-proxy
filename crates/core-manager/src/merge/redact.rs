@@ -40,7 +40,19 @@ fn sensitive_key(key: &str) -> bool {
             | "credential"
             | "credentials"
             | "username"
-    )
+            | "authentication"
+            | "auth-token"
+    ) || [
+        "-password",
+        "-passwd",
+        "-token",
+        "-secret",
+        "-credential",
+        "-private-key",
+        "-api-key",
+    ]
+    .iter()
+    .any(|suffix| normalized.ends_with(suffix))
 }
 
 fn url_key(key: &str) -> bool {
