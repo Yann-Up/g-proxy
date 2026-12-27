@@ -19,6 +19,8 @@ pub enum ActorQuery {
     TestProviderSetHost(HostKind, oneshot::Sender<()>),
     #[cfg(test)]
     TestProviderSetHostSwitch(Option<HostSwitchRecord>, oneshot::Sender<()>),
+    #[cfg(test)]
+    TestGeoAdmissionFault(GeoAdmissionTestFault, oneshot::Sender<()>),
 }
 
 pub struct HandleInner {

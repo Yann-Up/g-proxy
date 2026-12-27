@@ -232,16 +232,7 @@ impl ActorState {
             ));
         }
 
-        self.geo_update.next_id = self.geo_update.next_id.saturating_add(1);
-        let id = self.geo_update.next_id;
         let host_at_start = self.host.active_host;
-        let cancel = CancellationToken::new();
-        self.geo_update.in_flight = Some(GeoUpdateInFlight {
-            id,
-            host: host_at_start,
-            cancel: cancel.clone(),
-        });
-
         let local_gen_at_start = if host_at_start == HostKind::Local {
             if self.snapshot.settings.apply_outcome_unknown {
                 return Err(AppError::new(
@@ -285,6 +276,18 @@ impl ActorState {
             .clone()
             .unwrap_or_else(GeoSourceEndpoints::fixed_production);
         let done_send = self.geo_update.done_tx.clone();
+
+        // Register single-flight ONLY after every fallible Local/Service admission check and
+        // all infallible argument preparation have completed; tokio::spawn on the actor runtime
+        // cannot fail to spawn.
+        self.geo_update.next_id = self.geo_update.next_id.saturating_add(1);
+        let id = self.geo_update.next_id;
+        let cancel = CancellationToken::new();
+        self.geo_update.in_flight = Some(GeoUpdateInFlight {
+            id,
+            host: host_at_start,
+            cancel: cancel.clone(),
+        });
 
         tokio::spawn(async move {
             let result = run_geo_update_job(
@@ -722,4 +725,12 @@ pub fn map_ipc_status_to_core_fields(
             g.bytes = entry.bytes;
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) enum GeoAdmissionTestFault {
+    UnknownSettings,
+    ClearUnknownSettings,
+    MissingBackend,
+    RestoreBackend(Arc<dyn CoreBackend>),
 }

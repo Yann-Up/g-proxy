@@ -944,3 +944,153 @@ async fn local_actor_surfaces_rollback_and_recovery_failures_distinctly() {
 fn dir_has_bundle(dir: &std::path::Path) -> bool {
     GEO_FILE_NAMES.iter().any(|n| dir.join(n).exists())
 }
+
+async fn send_test_fault(
+    handle: &crate::AppActorHandle,
+    fault: crate::actor::GeoAdmissionTestFault,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle
+        .inner
+        .query_tx
+        .send(ActorQuery::TestGeoAdmissionFault(fault, tx))
+        .await
+        .unwrap();
+    rx.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_admission_rejections_leave_no_stuck_single_flight_and_retry_succeeds() {
+    let server = spawn_geo_mock().await;
+    install_geo_routes(&server, 90, 'a');
+    let ep = GeoSourceEndpoints::for_loopback_test(&server.url_str()).unwrap();
+    let env = make_env(
+        gpui_proxy_platform::sysproxy::ProxySnapshot::default(),
+        true,
+    );
+    let handle = spawn_geo_actor(local_opts(&env, ep)).await;
+
+    // 1) Local apply_outcome_unknown early rejection (happens AFTER single-flight checks).
+    send_test_fault(
+        &handle,
+        crate::actor::GeoAdmissionTestFault::UnknownSettings,
+    )
+    .await;
+    let err = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, AppErrorKind::SettingsInvalid, "{err}");
+    assert_ne!(err.kind, AppErrorKind::QueueFull);
+    send_test_fault(
+        &handle,
+        crate::actor::GeoAdmissionTestFault::ClearUnknownSettings,
+    )
+    .await;
+
+    let t1 = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .expect("retry after unknown-settings rejection must be admitted");
+    let r1 = t1.wait().await.expect("retry job completes");
+    assert!(r1.updated || r1.already_current);
+    // State cleared after retry too: immediate follow-up admitted (not QueueFull).
+    let follow = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .expect("in_flight cleared after retry");
+    follow.wait().await.unwrap();
+
+    // 2) Local missing backend early rejection.
+    send_test_fault(&handle, crate::actor::GeoAdmissionTestFault::MissingBackend).await;
+    let err2 = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .unwrap_err();
+    assert_eq!(err2.kind, AppErrorKind::CoreNotFound, "{err2}");
+    assert_ne!(err2.kind, AppErrorKind::QueueFull);
+    let restored: std::sync::Arc<dyn CoreBackend> =
+        std::sync::Arc::new(MockLocalGeoBackend::new(&env));
+    send_test_fault(
+        &handle,
+        crate::actor::GeoAdmissionTestFault::RestoreBackend(restored),
+    )
+    .await;
+
+    let t2 = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .expect("retry after missing-backend rejection admitted");
+    t2.wait()
+        .await
+        .expect("retry after missing-backend completes");
+    let follow2 = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .expect("in_flight cleared after retry 2");
+    follow2.wait().await.unwrap();
+
+    // 3) Local non-idle core state (Starting) early rejection.
+    {
+        let mut shared = env.core.shared.lock().unwrap();
+        shared.status.state = core_manager::supervisor::CoreState::Starting {
+            core_generation: Uuid::new_v4().to_string(),
+        };
+    }
+    let err3 = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .unwrap_err();
+    assert_eq!(err3.kind, AppErrorKind::CoreLifecycle, "{err3}");
+    assert_ne!(err3.kind, AppErrorKind::QueueFull);
+    env.core.set_running_gen(Uuid::new_v4());
+
+    let t3 = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .expect("retry after non-idle rejection admitted");
+    t3.wait().await.expect("retry after non-idle completes");
+    let follow3 = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .expect("in_flight cleared after retry 3");
+    follow3.wait().await.unwrap();
+
+    handle.shutdown().await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_second_admission_during_real_in_flight_job_is_still_queue_full() {
+    let server = spawn_geo_mock().await;
+    install_geo_routes(&server, 91, 'b');
+    server.delay_ms.store(500, Ordering::SeqCst);
+    let ep = GeoSourceEndpoints::for_loopback_test(&server.url_str()).unwrap();
+    let env = make_env(
+        gpui_proxy_platform::sysproxy::ProxySnapshot::default(),
+        true,
+    );
+    let handle = spawn_geo_actor(local_opts(&env, ep)).await;
+
+    let first = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .expect("first admitted");
+    let dup = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dup.kind,
+        AppErrorKind::QueueFull,
+        "real in-flight job must keep single-flight rejection: {dup}"
+    );
+    first.wait().await.expect("first job completes");
+
+    server.delay_ms.store(0, Ordering::SeqCst);
+    let after = handle
+        .start_geo_update(SubscriptionUpdatePolicy::Direct)
+        .await
+        .expect("after completion single-flight released");
+    after.wait().await.unwrap();
+    handle.shutdown().await.ok();
+}

@@ -110,6 +110,8 @@ pub use self::core_ops::{
     CoreResourceStatus, GeoResourceState, resolve_core_path, resolve_core_selection,
     run_blocking_io,
 };
+#[cfg(test)]
+pub(crate) use self::geo_update::GeoAdmissionTestFault;
 pub(crate) use self::geo_update::GeoUpdateActorState;
 pub use self::geo_update::{
     GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage, GeoUpdateTicket,

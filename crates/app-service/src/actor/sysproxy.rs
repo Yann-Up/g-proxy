@@ -669,6 +669,24 @@ impl ActorState {
                 self.start_geo_update_from_query(policy, events_tx, reply);
             }
             #[cfg(test)]
+            ActorQuery::TestGeoAdmissionFault(fault, reply) => {
+                match fault {
+                    GeoAdmissionTestFault::UnknownSettings => {
+                        self.snapshot.settings.apply_outcome_unknown = true;
+                    }
+                    GeoAdmissionTestFault::ClearUnknownSettings => {
+                        self.snapshot.settings.apply_outcome_unknown = false;
+                    }
+                    GeoAdmissionTestFault::MissingBackend => {
+                        self.host.core = None;
+                    }
+                    GeoAdmissionTestFault::RestoreBackend(backend) => {
+                        self.host.core = Some(backend);
+                    }
+                }
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
             ActorQuery::TestProviderEnqueue(command, reply) => {
                 let (reply_tx, receiver) = oneshot::channel();
                 let env = Envelope {
