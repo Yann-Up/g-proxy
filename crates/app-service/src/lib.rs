@@ -104,7 +104,11 @@
 //!   http/https without embedded credentials (`file://` rejected, URL only editable on `Remote`
 //!   profiles); `user_agent: Some("")` clears the custom UA back to default `mihomo`. Editing never
 //!   performs an implicit network download or core apply — call `refresh_subscription` afterwards
-//!   to pull the new URL. `SubscriptionUpdatePolicy` is `Auto` (default: direct then proxy fallback),
+//!   to pull the new URL. Metadata edits bump a persisted `metadata_revision` token so any manual
+//!   or auto refresh (and direct `ProfileService::refresh_profile`) started before the edit is
+//!   discarded as stale at store commit — explicit stale error for manual/direct refresh, quiet
+//!   drop for auto refresh without persisting/applying or counting success/failure.
+//!   `SubscriptionUpdatePolicy` is `Auto` (default: direct then proxy fallback),
 //!   `Direct` (direct only) or `Proxy` (local core proxy only, fails `ProfileDownload` if unavailable).
 //! - Subscription scheduling: `SetSubscriptionAutoUpdate` / `set_subscription_auto_update` and
 //!   `SetSubscriptionInterval` / `set_subscription_interval` (persisted user override via

@@ -41,6 +41,18 @@ pub fn read_local_yaml_subscription(
     let body = bytes
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(bytes.as_slice());
+    let text = std::str::from_utf8(body)
+        .map_err(|_| LocalImportError::Parse(crate::error::ParseError::InvalidUtf8))?;
+    if text.trim().is_empty() {
+        return Err(LocalImportError::Parse(
+            crate::error::ParseError::EmptyResponse,
+        ));
+    }
+    let raw_value = core_manager::yaml_bounds::parse_yaml_value_bounded(text, limits)
+        .map_err(LocalImportError::Parse)?;
+    if !raw_value.is_mapping() {
+        return Err(LocalImportError::NotYamlProfile);
+    }
     let normalized = parse_subscription(body, limits)?;
     if normalized.format() != SourceFormat::MihomoYaml {
         return Err(LocalImportError::NotYamlProfile);
@@ -281,6 +293,72 @@ mod tests {
             err2,
             SubscriptionError::LocalFile(LocalImportError::InvalidExtension)
         ));
+    }
+
+    #[test]
+    fn local_yaml_rejects_base64_and_non_mapping_top_level() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let secret_yaml = sample_yaml(2);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret_yaml.as_bytes());
+        let wrapped_b64 = b64
+            .as_bytes()
+            .chunks(40)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for (name, content, expect_empty) in [
+            ("b64.yaml", b64.as_str(), false),
+            ("b64-wrapped.yml", wrapped_b64.as_str(), false),
+            (
+                "seq.yaml",
+                "- {name: TopSeqNodeSecret, type: direct}\n",
+                false,
+            ),
+            (
+                "scalar.yaml",
+                "just a plain scalar SecretScalarToken\n",
+                false,
+            ),
+            ("null.yaml", "null\n", false),
+            ("empty.yaml", "   \n\t\n", true),
+        ] {
+            let p = dir.path().join(name);
+            fs::write(&p, content).unwrap();
+            let err = read_local_yaml_subscription(&p, &ParseLimits::default(), 10).unwrap_err();
+            if expect_empty {
+                assert!(matches!(
+                    err,
+                    LocalImportError::Parse(ParseError::EmptyResponse)
+                ));
+            } else {
+                assert!(
+                    matches!(err, LocalImportError::NotYamlProfile),
+                    "{name} should be NotYamlProfile, got {err:?}"
+                );
+            }
+            let disp = err.to_string();
+            let dbg = format!("{err:?}");
+            for forbidden in [
+                name,
+                "b64",
+                "TopSeqNodeSecret",
+                "SecretScalarToken",
+                b64.get(..24).unwrap_or(""),
+            ] {
+                if !forbidden.is_empty() {
+                    assert!(!disp.contains(forbidden), "{name} error leaked {forbidden}");
+                    assert!(!dbg.contains(forbidden), "{name} Debug leaked {forbidden}");
+                }
+            }
+        }
+
+        let valid = dir.path().join("plain-mapping.yaml");
+        fs::write(&valid, secret_yaml).unwrap();
+        let norm = read_local_yaml_subscription(&valid, &ParseLimits::default(), 10).unwrap();
+        assert_eq!(norm.proxy_count(), 2);
+        assert_eq!(norm.format(), SourceFormat::MihomoYaml);
     }
 
     #[test]

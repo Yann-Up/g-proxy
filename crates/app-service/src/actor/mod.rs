@@ -67,7 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subscription::download::{DownloadOptions, DownloadedSubscription, SubscriptionDownloader};
-use subscription::profile::{ProfileEditPatch, ProfileKind, ProfileStore};
+use subscription::profile::{ProfileEditPatch, ProfileKind, ProfileRefreshToken, ProfileStore};
 use subscription::service::{ProfileFetchOutcome, ProfileService, RemoteFetchRequest};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;

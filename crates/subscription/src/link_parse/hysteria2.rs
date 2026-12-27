@@ -1,7 +1,7 @@
 use super::common::{
     apply_skip_cert_verify, check_allowed_query_params, clean_server_host, fragment_name,
     insert_str, insert_u64, percent_decode_credential, query_pairs_lower, raw_authority_userinfo,
-    resolved_sni_param, unsupported_kind, validate_root_path,
+    raw_query_value_strict, resolved_sni_param, unsupported_kind, validate_root_path,
 };
 use serde_norway::{Mapping, Value};
 use url::Url;
@@ -45,22 +45,21 @@ pub(crate) fn parse_hysteria2(line: &str) -> Result<Mapping, String> {
     let sni = resolved_sni_param(&params)?;
 
     let obfs_raw = params.get("obfs").map(|s| s.trim()).unwrap_or("");
-    let obfs_password = params
-        .get("obfs-password")
-        .map(String::as_str)
-        .unwrap_or("");
+    let obfs_password =
+        raw_query_value_strict(url.query(), "obfs-password", "hysteria2 obfs-password")?;
+    let obfs_password_ref = obfs_password.as_deref().unwrap_or("");
     let mut obfs_opts: Option<(&str, &str)> = None;
     if !obfs_raw.is_empty() {
         if !obfs_raw.eq_ignore_ascii_case("salamander") {
             return Err(unsupported_kind("hysteria2", "obfs type", obfs_raw));
         }
-        if obfs_password.is_empty() {
+        if obfs_password_ref.is_empty() {
             return Err(
                 "hysteria2 'obfs=salamander' requires non-empty 'obfs-password'".to_string(),
             );
         }
-        obfs_opts = Some(("salamander", obfs_password));
-    } else if !obfs_password.is_empty() {
+        obfs_opts = Some(("salamander", obfs_password_ref));
+    } else if !obfs_password_ref.is_empty() {
         return Err("hysteria2 'obfs-password' requires 'obfs=salamander'".to_string());
     }
 

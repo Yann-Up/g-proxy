@@ -70,6 +70,29 @@ pub struct ProfileEntry {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub update_policy: SubscriptionUpdatePolicy,
+    #[serde(default)]
+    pub metadata_revision: u64,
+}
+
+impl ProfileEntry {
+    fn bump_metadata_revision(&mut self) {
+        self.metadata_revision = self.metadata_revision.saturating_add(1);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProfileRefreshToken {
+    pub metadata_revision: u64,
+    pub url: String,
+}
+
+impl fmt::Debug for ProfileRefreshToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileRefreshToken")
+            .field("metadata_revision", &self.metadata_revision)
+            .field("url", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Default for ProfileEntry {
@@ -88,6 +111,7 @@ impl Default for ProfileEntry {
             userinfo: None,
             user_agent: None,
             update_policy: SubscriptionUpdatePolicy::default(),
+            metadata_revision: 0,
         }
     }
 }
@@ -108,6 +132,7 @@ impl fmt::Debug for ProfileEntry {
             .field("userinfo", &self.userinfo)
             .field("has_custom_user_agent", &self.user_agent.is_some())
             .field("update_policy", &self.update_policy)
+            .field("metadata_revision", &self.metadata_revision)
             .finish()
     }
 }
@@ -159,6 +184,14 @@ struct SourceRevisionMeta<'a> {
     name_hint: &'a str,
     kind: ProfileKind,
     remote_url: Option<&'a str>,
+    expected_refresh: Option<&'a ProfileRefreshToken>,
+}
+
+fn into_store_only_error(err: SubscriptionError) -> StoreError {
+    match err {
+        SubscriptionError::Store(store) => store,
+        _ => StoreError::InvalidRevisionYaml,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +303,7 @@ impl ProfileStore {
             entry.interval_hours = entry
                 .interval_override_hours
                 .or(entry.header_interval_hours);
+            entry.bump_metadata_revision();
             Ok(())
         })
     }
@@ -300,6 +334,7 @@ impl ProfileStore {
                     profile_id: profile_id.to_string(),
                 })?;
             entry.auto_update = auto_update;
+            entry.bump_metadata_revision();
             Ok(())
         })
     }
@@ -319,11 +354,13 @@ impl ProfileStore {
                 name_hint,
                 kind,
                 remote_url,
+                expected_refresh: None,
             },
             normalized,
             metadata,
             false,
         )
+        .map_err(into_store_only_error)
     }
 
     pub fn save_source_revision_if_present(
@@ -341,6 +378,31 @@ impl ProfileStore {
                 name_hint,
                 kind,
                 remote_url,
+                expected_refresh: None,
+            },
+            normalized,
+            metadata,
+            true,
+        )
+        .map_err(into_store_only_error)
+    }
+
+    pub fn save_refreshed_source_revision(
+        &self,
+        profile_id: &str,
+        name_hint: &str,
+        remote_url: &str,
+        normalized: &NormalizedSubscription,
+        metadata: &SubscriptionMetadata,
+        expected: &ProfileRefreshToken,
+    ) -> Result<StoredSourceRevision, SubscriptionError> {
+        self.save_source_revision_inner(
+            SourceRevisionMeta {
+                profile_id,
+                name_hint,
+                kind: ProfileKind::Remote,
+                remote_url: Some(remote_url),
+                expected_refresh: Some(expected),
             },
             normalized,
             metadata,
@@ -354,7 +416,7 @@ impl ProfileStore {
         normalized: &NormalizedSubscription,
         metadata: &SubscriptionMetadata,
         require_existing: bool,
-    ) -> Result<StoredSourceRevision, StoreError> {
+    ) -> Result<StoredSourceRevision, SubscriptionError> {
         validate_id(meta.profile_id, "profile")?;
         let revision = Uuid::new_v4().to_string();
         let revision_path = self.paths.revision_yaml(meta.profile_id, &revision)?;
@@ -371,14 +433,16 @@ impl ProfileStore {
                 if require_existing && file.profiles[idx].kind != meta.kind {
                     return Err(StoreError::ProfileNotFound {
                         profile_id: meta.profile_id.to_string(),
-                    });
+                    }
+                    .into());
                 }
                 idx
             }
             None if require_existing => {
                 return Err(StoreError::ProfileNotFound {
                     profile_id: meta.profile_id.to_string(),
-                });
+                }
+                .into());
             }
             None => {
                 file.profiles.push(ProfileEntry {
@@ -390,6 +454,15 @@ impl ProfileStore {
                 file.profiles.len() - 1
             }
         };
+
+        if let Some(expected) = meta.expected_refresh {
+            let current = &file.profiles[entry_index];
+            if current.metadata_revision != expected.metadata_revision
+                || current.url.as_deref() != Some(expected.url.as_str())
+            {
+                return Err(SubscriptionError::StaleRefresh);
+            }
+        }
 
         atomic_write_bytes(&revision_path, normalized.yaml().as_bytes())
             .map_err(|e| StoreError::io("write source revision", &revision_path, e))?;
@@ -421,10 +494,11 @@ impl ProfileStore {
             .interval_override_hours
             .or(entry.header_interval_hours);
         entry.last_updated_at = Some(now);
+        entry.bump_metadata_revision();
 
         if let Err(err) = self.json.save_before_backup_locked(&file, &before) {
             let _ = fs::remove_file(&revision_path);
-            return Err(err);
+            return Err(err.into());
         }
 
         let skipped = normalized.skipped().to_vec();
@@ -617,6 +691,7 @@ impl ProfileStore {
             if let Some(policy) = update_policy {
                 entry.update_policy = policy;
             }
+            entry.bump_metadata_revision();
             Ok(entry.clone())
         })
     }

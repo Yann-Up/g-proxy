@@ -469,11 +469,15 @@ impl ActorState {
                         ))
                     } else {
                         let persisted = self
-                            .persist_download_off_actor(None, name_hint, url, downloaded)
+                            .persist_download_off_actor(None, name_hint, url, downloaded, None)
                             .await;
                         match persisted {
                             Err(err) => Err(err),
-                            Ok(fetch) => {
+                            Ok(None) => Err(AppError::new(
+                                AppErrorKind::ProfileDownload,
+                                "subscription profile changed while refresh was in progress; stale result discarded",
+                            )),
+                            Ok(Some(fetch)) => {
                                 let pid = fetch.profile_id.clone();
                                 if activate {
                                     self.snapshot.busy.refreshing_profiles.insert(pid.clone());
@@ -511,6 +515,7 @@ impl ActorState {
                 name_hint,
                 url,
                 downloaded,
+                token,
             } => {
                 self.snapshot.busy.refreshing_profiles.remove(&profile_id);
                 match downloaded {
@@ -531,11 +536,20 @@ impl ActorState {
                                     name_hint,
                                     url,
                                     downloaded,
+                                    Some(token),
                                 )
                                 .await
                             {
                                 Err(err) => Err(err),
-                                Ok(fetch) => {
+                                Ok(None) => {
+                                    self.refresh_profiles_snapshot().await.ok();
+                                    self.publish();
+                                    Err(AppError::new(
+                                        AppErrorKind::ProfileDownload,
+                                        "subscription profile changed while refresh was in progress; stale result discarded",
+                                    ))
+                                }
+                                Ok(Some(fetch)) => {
                                     let is_active = self
                                         .load_profiles_file()
                                         .await

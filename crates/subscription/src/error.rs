@@ -98,6 +98,8 @@ pub enum SubscriptionError {
     LocalFile(#[from] LocalImportError),
     #[error("invalid profile edit: {0}")]
     InvalidProfileEdit(&'static str),
+    #[error("subscription profile changed while refresh was in progress; stale result discarded")]
+    StaleRefresh,
 }
 
 impl SubscriptionError {

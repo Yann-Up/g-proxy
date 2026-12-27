@@ -25,10 +25,11 @@ pub use normalize::{
     NormalizedSubscription, ParseLimits, SourceFormat, direct_only_template, parse_subscription,
 };
 pub use profile::{
-    ProfileEditPatch, ProfileEntry, ProfileKind, ProfileStore, ProfilesFile, StoredSourceRevision,
-    SubscriptionUpdatePolicy,
+    ProfileEditPatch, ProfileEntry, ProfileKind, ProfileRefreshToken, ProfileStore, ProfilesFile,
+    StoredSourceRevision, SubscriptionUpdatePolicy,
 };
 pub use service::{
-    ProfileFetchOutcome, ProfileService, RemoteFetchRequest, apply_profile_revision,
-    profile_reconcile_hook, reconcile_committed_metadata, reconcile_committed_metadata_for_host,
+    ProfileFetchOutcome, ProfileRefreshSpec, ProfileService, RemoteFetchRequest,
+    apply_profile_revision, profile_reconcile_hook, reconcile_committed_metadata,
+    reconcile_committed_metadata_for_host,
 };

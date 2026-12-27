@@ -794,6 +794,82 @@ fn new_protocols_skip_unsupported_parameters_without_silent_loss_or_secret_leak(
 }
 
 #[test]
+fn hysteria2_obfs_password_strict_percent_decoding_and_redaction() {
+    let ok = parse_share_links(
+        "hysteria2://mainpw@h.example.com:443?obfs=salamander&obfs-password=strict%20pw%2Bplus+literal#ok",
+    );
+    assert_eq!(ok.imported_count(), 1, "skipped: {:?}", ok.skipped);
+    assert_eq!(
+        str_field(&ok.proxies[0], "obfs-password"),
+        "strict pw+plus+literal"
+    );
+
+    let upper_key = parse_share_links(
+        "hysteria2://mainpw@h.example.com:443?obfs=salamander&OBFS-PASSWORD=Upper%40Case",
+    );
+    assert_eq!(upper_key.imported_count(), 1);
+    assert_eq!(
+        str_field(&upper_key.proxies[0], "obfs-password"),
+        "Upper@Case"
+    );
+
+    for raw_val in [
+        "%FF",
+        "SecretObfsPrefix%0ATail",
+        "SecretObfsPrefix%00Tail",
+        "SecretObfsPrefix%7FTail",
+        "SecretObfsPrefix%E4%B8%Tail",
+    ] {
+        let link = format!(
+            "hysteria2://mainpwSecret@h.example.com:443?obfs=salamander&obfs-password={raw_val}#node"
+        );
+        let batch = parse_share_links(&link);
+        assert_eq!(
+            batch.imported_count(),
+            0,
+            "must skip invalid obfs-password {raw_val}"
+        );
+        assert_eq!(batch.skipped_count(), 1);
+        let reason = &batch.skipped[0].reason;
+        assert!(
+            reason.contains("obfs-password"),
+            "unexpected reason: {reason}"
+        );
+        assert!(reason.contains("UTF-8") || reason.contains("invalid characters"));
+        let dbg = format!("{batch:?}");
+        for forbidden in [
+            "SecretObfsPrefix",
+            "Tail",
+            "mainpwSecret",
+            "%FF",
+            "\u{fffd}",
+        ] {
+            assert!(
+                !reason.contains(forbidden),
+                "reason leaked {forbidden}: {reason}"
+            );
+            assert!(
+                !dbg.contains(forbidden),
+                "batch Debug leaked {forbidden}: {dbg}"
+            );
+        }
+    }
+
+    let long_val = format!("SecretLongObfs{}", "a".repeat(1100));
+    let long_link =
+        format!("hysteria2://mainpw@h.example.com:443?obfs=salamander&obfs-password={long_val}");
+    let long_batch = parse_share_links(&long_link);
+    assert_eq!(long_batch.imported_count(), 0);
+    assert!(!long_batch.skipped[0].reason.contains("SecretLongObfs"));
+
+    let dup = parse_share_links(
+        "hysteria2://pw@h.example.com:443?obfs=salamander&obfs-password=one&Obfs-Password=two",
+    );
+    assert_eq!(dup.imported_count(), 0);
+    assert!(dup.skipped[0].reason.contains("duplicate"));
+}
+
+#[test]
 fn parse_subscription_accepts_new_share_links_end_to_end() {
     use crate::normalize::{ParseLimits, SourceFormat, parse_subscription};
     let text = "hy2://pass1@hy2.example.com:443?sni=hy2.example.com#HY2\n\

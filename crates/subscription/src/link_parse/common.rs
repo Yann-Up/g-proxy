@@ -291,6 +291,25 @@ pub(crate) fn percent_decode_credential(raw: &str, field: &str) -> Result<String
     Ok(decoded.into_owned())
 }
 
+pub(crate) fn raw_query_value_strict(
+    query: Option<&str>,
+    target_key: &str,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    for segment in query.split('&') {
+        let (raw_key, raw_value) = segment.split_once('=').unwrap_or((segment, ""));
+        let key_decoded = percent_decode_str(raw_key).decode_utf8_lossy();
+        if key_decoded.eq_ignore_ascii_case(target_key) {
+            let decoded = percent_decode_credential(raw_value, field)?;
+            return Ok(Some(decoded));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn validate_root_path(url: &Url, label: &str) -> Result<(), String> {
     if !url.has_host() {
         return Err(format!("{label} share link is missing a host"));

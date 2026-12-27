@@ -11,7 +11,8 @@ use crate::local_import::{DEFAULT_MAX_LOCAL_PROXIES, read_local_yaml_subscriptio
 use crate::metadata::SubscriptionMetadata;
 use crate::normalize::{ParseLimits, SourceFormat, parse_subscription};
 use crate::profile::{
-    ProfileEditPatch, ProfileEntry, ProfileKind, ProfileStore, SubscriptionUpdatePolicy,
+    ProfileEditPatch, ProfileEntry, ProfileKind, ProfileRefreshToken, ProfileStore,
+    SubscriptionUpdatePolicy,
 };
 
 #[derive(Clone)]
@@ -27,6 +28,26 @@ impl fmt::Debug for RemoteFetchRequest<'_> {
             .field("profile_id", &self.profile_id)
             .field("name_hint", &self.name_hint)
             .field("url", &"<redacted>")
+            .finish()
+    }
+}
+
+pub struct ProfileRefreshSpec {
+    pub name_hint: String,
+    pub url: String,
+    pub user_agent: Option<String>,
+    pub update_policy: SubscriptionUpdatePolicy,
+    pub token: ProfileRefreshToken,
+}
+
+impl fmt::Debug for ProfileRefreshSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileRefreshSpec")
+            .field("name_hint", &self.name_hint)
+            .field("url", &"<redacted>")
+            .field("has_custom_user_agent", &self.user_agent.is_some())
+            .field("update_policy", &self.update_policy)
+            .field("token", &self.token)
             .finish()
     }
 }
@@ -104,14 +125,14 @@ impl ProfileService {
         &self,
         profile_id: &str,
     ) -> Result<(String, String), SubscriptionError> {
-        let (name, url, _, _) = self.remote_request_spec(profile_id)?;
-        Ok((name, url))
+        let spec = self.remote_request_spec(profile_id)?;
+        Ok((spec.name_hint, spec.url))
     }
 
     pub fn remote_request_spec(
         &self,
         profile_id: &str,
-    ) -> Result<(String, String, Option<String>, SubscriptionUpdatePolicy), SubscriptionError> {
+    ) -> Result<ProfileRefreshSpec, SubscriptionError> {
         core_manager::paths::validate_id(profile_id, "profile")?;
         let entry =
             self.store
@@ -119,12 +140,23 @@ impl ProfileService {
                 .ok_or_else(|| StoreError::ProfileNotFound {
                     profile_id: profile_id.to_string(),
                 })?;
+        let metadata_revision = entry.metadata_revision;
         let url = entry.url.filter(|u| !u.trim().is_empty()).ok_or_else(|| {
             StoreError::RemoteUrlMissing {
                 profile_id: profile_id.to_string(),
             }
         })?;
-        Ok((entry.name, url, entry.user_agent, entry.update_policy))
+        let token = ProfileRefreshToken {
+            metadata_revision,
+            url: url.clone(),
+        };
+        Ok(ProfileRefreshSpec {
+            name_hint: entry.name,
+            url,
+            user_agent: entry.user_agent,
+            update_policy: entry.update_policy,
+            token,
+        })
     }
 
     pub async fn download_remote(
@@ -195,17 +227,22 @@ impl ProfileService {
         profile_id: &str,
         cancel: Option<&CancellationToken>,
     ) -> Result<ProfileFetchOutcome, SubscriptionError> {
-        let (name_hint, url, user_agent, policy) = self.remote_request_spec(profile_id)?;
+        let spec = self.remote_request_spec(profile_id)?;
         tracing::debug!(profile_id = %profile_id, "refreshing stored remote profile");
         let request = RemoteFetchRequest {
             profile_id: Some(profile_id),
-            name_hint: &name_hint,
-            url: &url,
+            name_hint: &spec.name_hint,
+            url: &spec.url,
         };
         let downloaded = self
-            .download_remote_with_policy(&request, user_agent.as_deref(), policy, cancel)
+            .download_remote_with_policy(
+                &request,
+                spec.user_agent.as_deref(),
+                spec.update_policy,
+                cancel,
+            )
             .await?;
-        self.persist_downloaded(&request, downloaded)
+        self.persist_downloaded_with_token(&request, downloaded, Some(&spec.token))
     }
 
     pub fn edit_profile(
@@ -306,6 +343,15 @@ impl ProfileService {
         request: &RemoteFetchRequest<'_>,
         downloaded: DownloadedSubscription,
     ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        self.persist_downloaded_with_token(request, downloaded, None)
+    }
+
+    pub fn persist_downloaded_with_token(
+        &self,
+        request: &RemoteFetchRequest<'_>,
+        downloaded: DownloadedSubscription,
+        expected_token: Option<&ProfileRefreshToken>,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
         if let Some(id) = request.profile_id {
             core_manager::paths::validate_id(id, "profile")?;
         }
@@ -317,8 +363,16 @@ impl ProfileService {
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let kind = ProfileKind::Remote;
 
-        let stored = match request.profile_id {
-            Some(_) => self.store.save_source_revision_if_present(
+        let stored = match (request.profile_id, expected_token) {
+            (Some(_), Some(expected)) => self.store.save_refreshed_source_revision(
+                &profile_id,
+                request.name_hint,
+                request.url,
+                &normalized,
+                &metadata,
+                expected,
+            )?,
+            (Some(_), None) => self.store.save_source_revision_if_present(
                 &profile_id,
                 request.name_hint,
                 kind,
@@ -326,7 +380,7 @@ impl ProfileService {
                 &normalized,
                 &metadata,
             )?,
-            None => self.store.save_source_revision(
+            (None, _) => self.store.save_source_revision(
                 &profile_id,
                 request.name_hint,
                 kind,

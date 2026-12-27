@@ -4,6 +4,7 @@ pub struct ActiveAutoRefresh {
     pub profile_id: String,
     pub name_hint: String,
     pub url: String,
+    pub token: ProfileRefreshToken,
     pub cancel: CancellationToken,
     pub join: JoinHandle<()>,
     pub result_rx: oneshot::Receiver<Result<DownloadedSubscription, AppError>>,

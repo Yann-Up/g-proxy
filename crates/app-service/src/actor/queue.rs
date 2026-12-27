@@ -109,6 +109,7 @@ pub enum BgOutcome {
         name_hint: String,
         url: String,
         downloaded: Result<DownloadedSubscription, AppError>,
+        token: ProfileRefreshToken,
     },
     NodeDelay {
         name: String,
@@ -447,7 +448,8 @@ impl ActorState {
         name_hint: String,
         url: String,
         downloaded: DownloadedSubscription,
-    ) -> Result<ProfileFetchOutcome, AppError> {
+        expected_token: Option<ProfileRefreshToken>,
+    ) -> Result<Option<ProfileFetchOutcome>, AppError> {
         let service = self.profile_service()?;
         let secret = self.storage.settings.controller_secret.clone();
         tokio::task::spawn_blocking(move || {
@@ -456,9 +458,11 @@ impl ActorState {
                 name_hint: &name_hint,
                 url: &url,
             };
-            service
-                .persist_downloaded(&req, downloaded)
-                .map_err(|e| AppError::from_subscription(&e, &[&secret, &url]))
+            match service.persist_downloaded_with_token(&req, downloaded, expected_token.as_ref()) {
+                Ok(outcome) => Ok(Some(outcome)),
+                Err(subscription::SubscriptionError::StaleRefresh) => Ok(None),
+                Err(e) => Err(AppError::from_subscription(&e, &[&secret, &url])),
+            }
         })
         .await
         .map_err(|err| {

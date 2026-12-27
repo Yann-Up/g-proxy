@@ -8,6 +8,7 @@ pub(crate) struct PreparedSubscriptionRefresh {
     pub(crate) url: String,
     pub(crate) user_agent: Option<String>,
     pub(crate) update_policy: SubscriptionUpdatePolicy,
+    pub(crate) token: ProfileRefreshToken,
 }
 
 pub fn resolve_profile_revision_sync(
@@ -181,29 +182,29 @@ impl ActorState {
         let service = self.profile_service()?;
         let pid = profile_id.to_string();
         let pid_for_lookup = pid.clone();
-        let (service, name_hint, url, user_agent, update_policy) =
-            tokio::task::spawn_blocking(move || {
-                service
-                    .remote_request_spec(&pid_for_lookup)
-                    .map(|(name, url, ua, policy)| (service, name, url, ua, policy))
-            })
-            .await
-            .map_err(|err| {
-                AppError::new(
-                    AppErrorKind::StorageFailed,
-                    format!("profile lookup task failed: {err}"),
-                )
-            })?
-            .map_err(|e| AppError::from_subscription(&e, &[&secret]))?;
+        let (service, spec) = tokio::task::spawn_blocking(move || {
+            service
+                .remote_request_spec(&pid_for_lookup)
+                .map(|spec| (service, spec))
+        })
+        .await
+        .map_err(|err| {
+            AppError::new(
+                AppErrorKind::StorageFailed,
+                format!("profile lookup task failed: {err}"),
+            )
+        })?
+        .map_err(|e| AppError::from_subscription(&e, &[&secret]))?;
         self.snapshot.busy.refreshing_profiles.insert(pid.clone());
         self.publish();
         Ok(PreparedSubscriptionRefresh {
             service,
             profile_id: pid,
-            name_hint,
-            url,
-            user_agent,
-            update_policy,
+            name_hint: spec.name_hint,
+            url: spec.url,
+            user_agent: spec.user_agent,
+            update_policy: spec.update_policy,
+            token: spec.token,
         })
     }
 
@@ -302,42 +303,44 @@ impl ActorState {
         };
 
         let pid_for_lookup = profile_id.clone();
-        let (service, name_hint, url, user_agent, update_policy) =
-            match tokio::task::spawn_blocking(move || {
-                service
-                    .remote_request_spec(&pid_for_lookup)
-                    .map(|(name, url, ua, policy)| (service, name, url, ua, policy))
-            })
-            .await
-            .map_err(|err| {
-                AppError::new(
-                    AppErrorKind::StorageFailed,
-                    format!("auto refresh lookup task failed: {err}"),
-                )
-            }) {
-                Ok(Ok(parts)) => parts,
-                Ok(Err(e)) => {
-                    let err = AppError::from_subscription(
-                        &e,
-                        &[&self.storage.settings.controller_secret],
-                    );
-                    self.record_auto_refresh_failure(&profile_id, tick, &err);
-                    self.publish();
-                    return;
-                }
-                Err(err) => {
-                    self.record_auto_refresh_failure(&profile_id, tick, &err);
-                    self.publish();
-                    return;
-                }
-            };
+        let (service, spec) = match tokio::task::spawn_blocking(move || {
+            service
+                .remote_request_spec(&pid_for_lookup)
+                .map(|spec| (service, spec))
+        })
+        .await
+        .map_err(|err| {
+            AppError::new(
+                AppErrorKind::StorageFailed,
+                format!("auto refresh lookup task failed: {err}"),
+            )
+        }) {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(e)) => {
+                let err =
+                    AppError::from_subscription(&e, &[&self.storage.settings.controller_secret]);
+                self.record_auto_refresh_failure(&profile_id, tick, &err);
+                self.publish();
+                return;
+            }
+            Err(err) => {
+                self.record_auto_refresh_failure(&profile_id, tick, &err);
+                self.publish();
+                return;
+            }
+        };
 
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let secret = self.storage.settings.controller_secret.clone();
         let task_pid = profile_id.clone();
-        let task_name = name_hint.clone();
-        let task_url = url.clone();
+        let task_name = spec.name_hint.clone();
+        let task_url = spec.url.clone();
+        let user_agent = spec.user_agent.clone();
+        let update_policy = spec.update_policy;
+        let token = spec.token;
+        let name_hint = spec.name_hint;
+        let url = spec.url;
         let (tx, result_rx) = oneshot::channel();
         let join = tokio::spawn(async move {
             let req = RemoteFetchRequest {
@@ -364,6 +367,7 @@ impl ActorState {
             profile_id: profile_id.clone(),
             name_hint,
             url,
+            token,
             cancel,
             join,
             result_rx,
@@ -387,6 +391,7 @@ impl ActorState {
             profile_id,
             name_hint,
             url,
+            token,
             ..
         } = active;
         let tick = self
@@ -418,10 +423,21 @@ impl ActorState {
         };
 
         let fetch = match self
-            .persist_download_off_actor(Some(profile_id.clone()), name_hint, url, downloaded)
+            .persist_download_off_actor(
+                Some(profile_id.clone()),
+                name_hint,
+                url,
+                downloaded,
+                Some(token),
+            )
             .await
         {
-            Ok(fetch) => fetch,
+            Ok(Some(fetch)) => fetch,
+            Ok(None) => {
+                self.refresh_profiles_snapshot().await.ok();
+                self.publish();
+                return;
+            }
             Err(err) => {
                 if err.kind == AppErrorKind::ProfileNotFound {
                     self.refresh_profiles_snapshot().await.ok();

@@ -1,3 +1,4 @@
+use super::profiles::PreparedSubscriptionRefresh;
 use super::*;
 
 pub fn now_unix_seconds() -> i64 {
@@ -375,11 +376,15 @@ impl ActorState {
                     Ok(prepared) => {
                         let secret = self.storage.settings.controller_secret.clone();
                         let task_c = task_cancel.clone();
-                        let pid_owned = prepared.profile_id;
-                        let name_hint = prepared.name_hint;
-                        let url_owned = prepared.url;
-                        let user_agent = prepared.user_agent;
-                        let update_policy = prepared.update_policy;
+                        let PreparedSubscriptionRefresh {
+                            service,
+                            profile_id: pid_owned,
+                            name_hint,
+                            url: url_owned,
+                            user_agent,
+                            update_policy,
+                            token,
+                        } = prepared;
                         let name_for_done = name_hint.clone();
                         let url_for_done = url_owned.clone();
                         let join = tokio::spawn(async move {
@@ -389,7 +394,7 @@ impl ActorState {
                                     name_hint: &name_hint,
                                     url: &url_owned,
                                 };
-                                let fut = prepared.service.download_remote_with_policy(
+                                let fut = service.download_remote_with_policy(
                                     &req,
                                     user_agent.as_deref(),
                                     update_policy,
@@ -410,6 +415,7 @@ impl ActorState {
                                         name_hint: name_for_done,
                                         url: url_for_done,
                                         downloaded,
+                                        token,
                                     },
                                 })
                                 .await;

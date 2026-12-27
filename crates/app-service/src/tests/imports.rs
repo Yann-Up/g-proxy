@@ -365,3 +365,504 @@ async fn app_actor_edit_subscription_persists_without_implicit_fetch_or_core_rel
     let _ = handle.force_shutdown().await;
     server_task.abort();
 }
+
+type GatedTestRouteMap =
+    Arc<Mutex<std::collections::HashMap<String, (String, tokio::sync::watch::Receiver<bool>)>>>;
+
+struct GatedRouteServer {
+    port: u16,
+    hits: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl GatedRouteServer {
+    fn url(&self, path_and_query: &str) -> String {
+        format!("http://127.0.0.1:{}{path_and_query}", self.port)
+    }
+
+    fn path_hits(&self, key: &str) -> usize {
+        self.hits.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for GatedRouteServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn gated_route_server(
+    specs: Vec<(&str, String, bool)>,
+) -> (
+    GatedRouteServer,
+    std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits: Arc<Mutex<std::collections::HashMap<String, usize>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let mut routes_map = std::collections::HashMap::new();
+    let mut senders = std::collections::HashMap::new();
+    for (key, body, open) in specs {
+        let (tx, rx) = tokio::sync::watch::channel(open);
+        routes_map.insert(key.to_string(), (body, rx));
+        senders.insert(key.to_string(), tx);
+    }
+    let routes: GatedTestRouteMap = Arc::new(Mutex::new(routes_map));
+    let hits_c = hits.clone();
+    let routes_c = routes.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits_c = hits_c.clone();
+            let routes_c = routes_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut total = 0usize;
+                while total < buf.len() {
+                    let n = match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        stream.read(&mut buf[total..]),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf[..total]).into_owned();
+                let target = text
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let key = target.split('?').next().unwrap_or("/").to_string();
+                *hits_c.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+                let found = routes_c.lock().unwrap().get(&key).cloned();
+                if let Some((body, mut gate)) = found {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(10), gate.wait_for(|open| *open))
+                            .await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\nContent-Length: {}\r\nConnection: close\r\nprofile-title: ServerHeaderTitle\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
+        }
+    });
+    (GatedRouteServer { port, hits, task }, senders)
+}
+
+fn rev_yaml_count(env: &RealtimeTestEnv, profile_id: &str) -> usize {
+    env.paths
+        .revisions_dir(profile_id)
+        .ok()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("yaml"))
+        .count()
+}
+
+#[test]
+fn actor_manual_refresh_edit_and_delete_races_discard_stale() {
+    run_rt(|rt| async move {
+        let env = RealtimeTestEnv::new(true);
+        let (server, gates) = gated_route_server(vec![
+            ("/ma", proxies_yaml("ManualRouteA"), true),
+            ("/mb", proxies_yaml("ManualRouteB"), true),
+        ])
+        .await;
+        let handle = env.spawn_with(&rt, |_| {}).await;
+
+        let url_a = server.url("/ma?token=ManualSecretTokenA");
+        let url_b = server.url("/mb?token=ManualSecretTokenB");
+        let added = handle
+            .add_subscription(&url_a, Some("ManualInit".to_string()), true)
+            .await
+            .unwrap();
+        let pid = added.profile_id.clone();
+        let rev_initial = added.active_revision.clone().unwrap();
+
+        let _ = gates.get("/ma").unwrap().send(false);
+        let base_hits = server.path_hits("/ma");
+        let h2 = handle.clone();
+        let pid_c = pid.clone();
+        let refresh_task = tokio::spawn(async move { h2.refresh_subscription(&pid_c).await });
+        wait_for(
+            "manual refresh A reached server",
+            Duration::from_secs(5),
+            || server.path_hits("/ma") > base_hits,
+        )
+        .await;
+
+        handle
+            .edit_subscription(
+                &pid,
+                ProfileEditPatch {
+                    url: Some(url_b.clone()),
+                    name: Some("UserEditedActive".to_string()),
+                    user_agent: Some("ManualUA/1".to_string()),
+                    update_policy: Some(SubscriptionUpdatePolicy::Direct),
+                },
+            )
+            .await
+            .unwrap();
+        let after_edit_entry = env
+            .profiles_file()
+            .profiles
+            .into_iter()
+            .find(|p| p.id == pid)
+            .unwrap();
+        let after_edit_mr = after_edit_entry.metadata_revision;
+        let rev_count_after_edit = rev_yaml_count(&env, &pid);
+        let gen_after_edit = handle.snapshot().core.active_config_generation.clone();
+        let active_id_after_edit = env.profiles_file().active_profile_id;
+
+        let _ = gates.get("/ma").unwrap().send(true);
+        let res = tokio::time::timeout(Duration::from_secs(5), refresh_task)
+            .await
+            .expect("manual refresh task resolves")
+            .unwrap();
+        let err = res.expect_err("stale manual refresh must return Err");
+        assert_eq!(err.kind, AppErrorKind::ProfileDownload);
+        assert!(
+            err.message.contains("stale"),
+            "unexpected message: {}",
+            err.message
+        );
+        let dbg = format!("{err:?}");
+        for forbidden in ["ManualSecretTokenA", "ManualSecretTokenB"] {
+            assert!(!err.to_string().contains(forbidden));
+            assert!(!dbg.contains(forbidden));
+            assert!(!format!("{:?}", handle.snapshot().last_notification).contains(forbidden));
+        }
+        if let Some(note) = &handle.snapshot().last_notification {
+            assert_ne!(note.level, NotificationLevel::Success);
+        }
+
+        let stored = env
+            .profiles_file()
+            .profiles
+            .into_iter()
+            .find(|p| p.id == pid)
+            .unwrap();
+        assert_eq!(stored.url.as_deref(), Some(url_b.as_str()));
+        assert_eq!(stored.name, "UserEditedActive");
+        assert_eq!(stored.user_agent.as_deref(), Some("ManualUA/1"));
+        assert_eq!(stored.metadata_revision, after_edit_mr);
+        assert_eq!(
+            stored.active_revision.as_deref(),
+            Some(rev_initial.as_str())
+        );
+        assert_eq!(rev_yaml_count(&env, &pid), rev_count_after_edit);
+        assert_eq!(env.profiles_file().active_profile_id, active_id_after_edit);
+        assert_eq!(
+            handle.snapshot().core.active_config_generation,
+            gen_after_edit
+        );
+        assert!(handle.snapshot().busy.refreshing_profiles.is_empty());
+        assert!(
+            handle
+                .snapshot()
+                .profiles
+                .profiles
+                .iter()
+                .any(|p| p.id == pid && p.name == "UserEditedActive" && p.is_active)
+        );
+
+        // Inactive manual refresh + edit interleaving.
+        let added2 = handle
+            .add_subscription(
+                &server.url("/ma?token=SecondInitSecretToken"),
+                Some("SecondSub".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!added2.is_active_profile);
+        let pid2 = added2.profile_id.clone();
+        assert!(added2.active_revision.is_none());
+        let _ = gates.get("/ma").unwrap().send(false);
+        let base_hits2 = server.path_hits("/ma");
+        let h3 = handle.clone();
+        let pid2_c = pid2.clone();
+        let task2 = tokio::spawn(async move { h3.refresh_subscription(&pid2_c).await });
+        wait_for(
+            "second manual refresh reached server",
+            Duration::from_secs(5),
+            || server.path_hits("/ma") > base_hits2,
+        )
+        .await;
+        let active_id_before2 = env.profiles_file().active_profile_id;
+        handle
+            .edit_subscription(
+                &pid2,
+                ProfileEditPatch {
+                    url: Some(url_b.clone()),
+                    name: Some("InactiveEdited".to_string()),
+                    ..ProfileEditPatch::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mr2 = env
+            .profiles_file()
+            .profiles
+            .into_iter()
+            .find(|p| p.id == pid2)
+            .unwrap()
+            .metadata_revision;
+        let rev_count2 = rev_yaml_count(&env, &pid2);
+        let _ = gates.get("/ma").unwrap().send(true);
+        let res2 = tokio::time::timeout(Duration::from_secs(5), task2)
+            .await
+            .expect("inactive manual refresh resolves")
+            .unwrap();
+        let err2 = res2.expect_err("inactive stale refresh must fail");
+        assert_eq!(err2.kind, AppErrorKind::ProfileDownload);
+        let entry2 = env
+            .profiles_file()
+            .profiles
+            .into_iter()
+            .find(|p| p.id == pid2)
+            .unwrap();
+        assert_eq!(entry2.url.as_deref(), Some(url_b.as_str()));
+        assert_eq!(entry2.name, "InactiveEdited");
+        assert!(entry2.active_revision.is_none());
+        assert_eq!(entry2.metadata_revision, mr2);
+        assert_eq!(rev_yaml_count(&env, &pid2), rev_count2);
+        assert_eq!(env.profiles_file().active_profile_id, active_id_before2);
+
+        // Deletion during in-flight manual refresh must never resurrect the profile.
+        let added3 = handle
+            .add_subscription(
+                &server.url("/ma?token=ThirdInitSecretToken"),
+                Some("ThirdSub".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let pid3 = added3.profile_id;
+        let _ = gates.get("/ma").unwrap().send(false);
+        let base_hits3 = server.path_hits("/ma");
+        let h4 = handle.clone();
+        let pid3_c = pid3.clone();
+        let task3 = tokio::spawn(async move { h4.refresh_subscription(&pid3_c).await });
+        wait_for(
+            "third manual refresh reached server",
+            Duration::from_secs(5),
+            || server.path_hits("/ma") > base_hits3,
+        )
+        .await;
+        handle.delete_subscription(&pid3).await.unwrap();
+        let _ = gates.get("/ma").unwrap().send(true);
+        let res3 = tokio::time::timeout(Duration::from_secs(5), task3)
+            .await
+            .expect("delete-interleaved manual refresh resolves")
+            .unwrap();
+        let err3 = res3.expect_err("deleted profile refresh must fail");
+        assert_eq!(err3.kind, AppErrorKind::ProfileNotFound);
+        assert!(!env.profiles_file().profiles.iter().any(|p| p.id == pid3));
+        assert!(
+            !handle
+                .snapshot()
+                .profiles
+                .profiles
+                .iter()
+                .any(|p| p.id == pid3)
+        );
+        assert_ne!(
+            env.profiles_file().active_profile_id.as_deref(),
+            Some(pid3.as_str())
+        );
+
+        let _ = handle.force_shutdown().await;
+    });
+}
+
+#[test]
+fn actor_auto_refresh_edit_race_drops_stale_without_fake_counts() {
+    run_rt(|rt| async move {
+        let env = RealtimeTestEnv::new(true);
+        let (server, gates) = gated_route_server(vec![
+            ("/aa", proxies_yaml("AutoRouteA"), true),
+            ("/ab", proxies_yaml("AutoRouteB"), false),
+        ])
+        .await;
+        let url_a = server.url("/aa?token=AutoSecretTokenA");
+        let url_b = server.url("/ab?token=AutoSecretTokenB");
+
+        let handle1 = env.spawn_with(&rt, |_| {}).await;
+        let added = handle1
+            .add_subscription(&url_a, Some("AutoInitial".to_string()), true)
+            .await
+            .unwrap();
+        let pid = added.profile_id.clone();
+        let initial_rev = added.active_revision.clone().unwrap();
+        handle1
+            .set_subscription_auto_update(&pid, true)
+            .await
+            .unwrap();
+        assert!(handle1.shutdown().await.unwrap().clean_exit);
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        backdate_last_updated(&env.paths, &pid, now_secs - 48 * 3600);
+        let _ = gates.get("/aa").unwrap().send(false);
+
+        env.core.set_running(uuid::Uuid::new_v4(), false);
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.auto_refresh_initial_delay = Duration::from_millis(60);
+                opts.auto_refresh_tick_interval = Duration::from_millis(40);
+            })
+            .await;
+
+        wait_for(
+            "auto refresh A reached server",
+            Duration::from_secs(5),
+            || server.path_hits("/aa") >= 2,
+        )
+        .await;
+
+        handle
+            .edit_subscription(
+                &pid,
+                ProfileEditPatch {
+                    url: Some(url_b.clone()),
+                    name: Some("AutoEditedName".to_string()),
+                    user_agent: Some("AutoEditedUA/1".to_string()),
+                    update_policy: Some(SubscriptionUpdatePolicy::Direct),
+                },
+            )
+            .await
+            .unwrap();
+        let after_edit_mr = env
+            .profiles_file()
+            .profiles
+            .into_iter()
+            .find(|p| p.id == pid)
+            .unwrap()
+            .metadata_revision;
+        let rev_count_after_edit = rev_yaml_count(&env, &pid);
+        let gen_after_edit = handle.snapshot().core.active_config_generation.clone();
+
+        let _ = gates.get("/aa").unwrap().send(true);
+
+        // Any subsequent auto-refresh of URL B blocks on the closed /ab gate, so only a stale
+        // acceptance of A could write a revision, apply config, or advance counters here.
+        assert_condition_never(
+            "stale auto refresh result must not be persisted, applied, or counted",
+            Duration::from_millis(600),
+            || {
+                let entry = env
+                    .profiles_file()
+                    .profiles
+                    .into_iter()
+                    .find(|p| p.id == pid)
+                    .unwrap();
+                handle.snapshot().auto_update.completed_refreshes != 0
+                    || handle.snapshot().auto_update.failed_refreshes != 0
+                    || handle.snapshot().core.active_config_generation != gen_after_edit
+                    || entry.metadata_revision != after_edit_mr
+                    || entry.active_revision.as_deref() != Some(initial_rev.as_str())
+                    || entry.url.as_deref() != Some(url_b.as_str())
+                    || entry.user_agent.as_deref() != Some("AutoEditedUA/1")
+                    || rev_yaml_count(&env, &pid) != rev_count_after_edit
+            },
+        )
+        .await;
+
+        assert_eq!(handle.snapshot().auto_update.completed_refreshes, 0);
+        assert_eq!(handle.snapshot().auto_update.failed_refreshes, 0);
+        assert!(
+            handle
+                .snapshot()
+                .profiles
+                .profiles
+                .iter()
+                .any(|p| p.id == pid && p.name == "AutoEditedName" && p.is_active)
+        );
+        let _ = handle.force_shutdown().await;
+    });
+}
+
+#[test]
+fn actor_auto_refresh_delete_race_never_resurrects_profile() {
+    run_rt(|rt| async move {
+        let env = RealtimeTestEnv::new(true);
+        let (server, gates) =
+            gated_route_server(vec![("/da", proxies_yaml("AutoDelA"), true)]).await;
+        let url_a = server.url("/da?token=AutoDelSecretToken");
+
+        let handle1 = env.spawn_with(&rt, |_| {}).await;
+        let added = handle1
+            .add_subscription(&url_a, Some("AutoDelInit".to_string()), false)
+            .await
+            .unwrap();
+        let pid = added.profile_id.clone();
+        assert!(handle1.shutdown().await.unwrap().clean_exit);
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        backdate_last_updated(&env.paths, &pid, now_secs - 48 * 3600);
+        let _ = gates.get("/da").unwrap().send(false);
+
+        env.core.set_running(uuid::Uuid::new_v4(), false);
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.auto_refresh_initial_delay = Duration::from_millis(60);
+                opts.auto_refresh_tick_interval = Duration::from_millis(40);
+            })
+            .await;
+
+        wait_for(
+            "auto refresh for delete target reached server",
+            Duration::from_secs(5),
+            || server.path_hits("/da") >= 2,
+        )
+        .await;
+
+        handle.delete_subscription(&pid).await.unwrap();
+        let _ = gates.get("/da").unwrap().send(true);
+
+        assert_condition_never(
+            "deleted profile must never be resurrected by an in-flight auto refresh",
+            Duration::from_millis(500),
+            || {
+                env.profiles_file().profiles.iter().any(|p| p.id == pid)
+                    || handle
+                        .snapshot()
+                        .profiles
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == pid)
+                    || env.profiles_file().active_profile_id.as_deref() == Some(pid.as_str())
+                    || handle.snapshot().auto_update.completed_refreshes != 0
+            },
+        )
+        .await;
+        assert!(env.profiles_file().profiles.iter().all(|p| p.id != pid));
+        assert_ne!(
+            env.profiles_file().active_profile_id.as_deref(),
+            Some(pid.as_str())
+        );
+        let _ = handle.force_shutdown().await;
+    });
+}
