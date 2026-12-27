@@ -71,9 +71,11 @@ Get-ChildItem target\release -Filter *.exe -File
 # crates/app 并发测试偶发竞争时：
 cargo test -p gpui-proxy --locked -- --test-threads=1
 # 打包脚本隔离测试（仅写临时目录，可在无签名证书/无宿主安装条件下编译 NSIS 与测试假签名钩子；
-# 本机未安装 NSIS 时务必传 -MakensisPath 指向已按 core-pins.json 校验 SHA-256 的便携 makensis.exe，
-# 否则 Resolve-TestMakensis 返回 $null 会使部分 Geo 负例在 package.ps1 参数绑定处因空 -MakensisPath 提前失败）：
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packaging.ps1 -MakensisPath <便携 makensis.exe 路径>
+# 默认命令无需本机安装 NSIS：未找到 >= 3.11 的 makensis 时会按 packaging/core-pins.json 固定版本与 zip SHA-256
+# 自动下载校验便携 NSIS 3.11 并解压到每次运行的隔离临时目录，绝不写入宿主安装或静默跳过编译检查；
+# 也可选传 -MakensisPath 指向已预校验（>= 3.11 且文件存在）的 makensis.exe，无效显式路径会直接报错而非回退）：
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packaging.ps1
+# 可选显式 makensis 示例：powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packaging.ps1 -MakensisPath <便携 makensis.exe 路径>
 # 内核与 Geo 资源按 packaging/core-pins.json 固定版本与 SHA-256 拉取（不进 git）：
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-core.ps1
 # 已有离线安装产物时执行发布级元数据/哈希校验（-RequireSigned 额外强制 Authenticode 有效签名）：
