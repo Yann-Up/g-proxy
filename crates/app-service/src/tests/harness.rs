@@ -214,6 +214,7 @@ pub struct MockCoreShared {
     pub candidate_modes: Vec<CandidateRecord>,
     pub candidate_inputs: Vec<CandidateInput>,
     pub apply_queue: VecDeque<Result<(), SupervisorError>>,
+    pub apply_commit_fault: Option<crate::backend::CandidateCommitState>,
     pub switch_queue: VecDeque<SupervisorError>,
     pub apply_delay_ms: u64,
     pub restart_delay_ms: u64,
@@ -292,6 +293,7 @@ impl MockCore {
                 candidate_modes: Vec::new(),
                 candidate_inputs: Vec::new(),
                 apply_queue: VecDeque::new(),
+                apply_commit_fault: None,
                 switch_queue: VecDeque::new(),
                 apply_delay_ms: 0,
                 restart_delay_ms: 0,
@@ -387,7 +389,21 @@ impl CoreBackend for MockCore {
         &'a self,
         input: CandidateInput,
     ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
-        Box::pin(async move { self.run_candidate(input, false).await.map_err(Into::into) })
+        Box::pin(async move {
+            match self.run_candidate(input, false).await {
+                Ok(status) => Ok(status),
+                Err(source) => {
+                    let commit = self
+                        .shared
+                        .lock()
+                        .unwrap()
+                        .apply_commit_fault
+                        .take()
+                        .unwrap_or(crate::backend::CandidateCommitState::Rejected);
+                    Err(crate::backend::CandidateBackendError { source, commit })
+                }
+            }
+        })
     }
 
     fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {

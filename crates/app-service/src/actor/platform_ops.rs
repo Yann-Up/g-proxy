@@ -82,6 +82,7 @@ impl ActorState {
         let bg_done_rx = self.polling.bg_done_rx.clone();
         let geo_done_rx = self.geo_update.done_rx.clone();
         let uwp_done_rx = self.uwp_loopback.done_rx.clone();
+        let hotkey_rx = self.hotkeys.event_rx.clone();
 
         loop {
             self.sync_service_polling();
@@ -93,6 +94,7 @@ impl ActorState {
                 }
             }
             drain_bounded(&cmd_rx, &mut pending, max_backlog);
+            self.drain_hotkey_triggers(&hotkey_rx, &mut pending, 4);
             prioritize_force_shutdown(&mut pending);
 
             if pending.is_empty() {
@@ -197,6 +199,12 @@ impl ActorState {
                     query = query_rx.recv(), if !query_rx.is_closed() => {
                         if let Ok(query) = query {
                             self.handle_actor_query(query).await;
+                        }
+                        continue;
+                    }
+                    trigger = hotkey_rx.recv() => {
+                        if let Ok(trigger) = trigger {
+                            self.enqueue_hotkey_trigger(trigger, &mut pending);
                         }
                         continue;
                     }
@@ -369,6 +377,7 @@ impl ActorState {
                         send_envelope_completion(item, seq, Err(AppError::shutting_down()));
                     }
 
+                    self.shutdown_hotkeys_runtime().await;
                     send_envelope_completion(env, op_seq, Ok(CommandOutcome::Shutdown(report)));
                     return;
                 }
@@ -449,6 +458,7 @@ impl ActorState {
         self.cancel_background_tasks_where(|_| true, AppError::shutting_down());
         self.cancel_active_service_poll();
         let report = self.run_shutdown_cleanup(true).await;
+        self.shutdown_hotkeys_runtime().await;
         if !report.clean_exit {
             for err in &report.errors {
                 tracing::warn!(error = %err, kind = ?err.kind, "shutdown cleanup on loop exit reported error");

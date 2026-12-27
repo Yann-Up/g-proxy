@@ -40,6 +40,7 @@ pub struct AppActorOptions {
     pub(crate) deep_link_backend: Option<Box<dyn DeepLinkBackend + Send>>,
     pub(crate) service_manager: Option<Arc<dyn PrivilegedServiceManager>>,
     pub(crate) config_shell_backend: Option<Arc<dyn crate::merge::ConfigShellBackend>>,
+    pub(crate) hotkey_runtime: Option<Arc<dyn gpui_proxy_platform::hotkey::GlobalHotkeyRuntime>>,
     #[cfg(test)]
     pub(crate) fail_next_settings_save: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -187,6 +188,7 @@ impl Default for AppActorOptions {
             deep_link_backend: None,
             service_manager: None,
             config_shell_backend: None,
+            hotkey_runtime: None,
             #[cfg(test)]
             fail_next_settings_save: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -269,6 +271,14 @@ impl AppActorOptions {
         backend: Arc<dyn crate::merge::ConfigShellBackend>,
     ) -> Self {
         self.config_shell_backend = Some(backend);
+        self
+    }
+
+    pub fn with_hotkey_runtime(
+        mut self,
+        runtime: Arc<dyn gpui_proxy_platform::hotkey::GlobalHotkeyRuntime>,
+    ) -> Self {
+        self.hotkey_runtime = Some(runtime);
         self
     }
 

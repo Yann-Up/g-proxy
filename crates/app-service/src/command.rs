@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use core_api::LogLevel;
+use core_manager::hotkeys::GlobalHotkeys;
 use serde::{Deserialize, Serialize};
+
+use crate::backup::BackupImportOptions;
 
 use crate::merge::{MergeOpenMode, MergeTarget, MergeWriteCondition};
 use crate::snapshot::StreamKind;
@@ -189,6 +192,10 @@ pub enum CommandKind {
     ReloadMerge,
     OpenMerge,
     ExportDiagnostics,
+    ExportBackup,
+    ImportBackup,
+    SetGlobalHotkeys,
+    CycleProxyMode,
     Shutdown,
     ForceShutdown,
 }
@@ -360,6 +367,17 @@ pub enum AppCommand {
     ExportDiagnostics {
         destination: PathBuf,
     },
+    ExportBackup {
+        path: PathBuf,
+    },
+    ImportBackup {
+        path: PathBuf,
+        options: BackupImportOptions,
+    },
+    SetGlobalHotkeys {
+        hotkeys: GlobalHotkeys,
+    },
+    CycleProxyMode,
     Shutdown,
     ForceShutdown,
 }
@@ -427,6 +445,10 @@ impl AppCommand {
             Self::ReloadMerge { .. } => CommandKind::ReloadMerge,
             Self::OpenMerge { .. } => CommandKind::OpenMerge,
             Self::ExportDiagnostics { .. } => CommandKind::ExportDiagnostics,
+            Self::ExportBackup { .. } => CommandKind::ExportBackup,
+            Self::ImportBackup { .. } => CommandKind::ImportBackup,
+            Self::SetGlobalHotkeys { .. } => CommandKind::SetGlobalHotkeys,
+            Self::CycleProxyMode => CommandKind::CycleProxyMode,
             Self::Shutdown => CommandKind::Shutdown,
             Self::ForceShutdown => CommandKind::ForceShutdown,
         }
@@ -530,6 +552,11 @@ impl fmt::Debug for AppCommand {
                         .field("name", name)
                         .field("test_url", test_url)
                         .field("timeout_ms", timeout_ms)
+                        .finish(),
+                    Self::ExportBackup { .. } | Self::ImportBackup { .. } => f
+                        .debug_struct("BackupFileCommand")
+                        .field("path", &"<redacted>")
+                        .field("kind", &self.kind())
                         .finish(),
                     Self::TestGroupDelay {
                         group,

@@ -75,6 +75,10 @@ impl AppView {
         if !self.settings.settings_dirty {
             self.sync_settings_inputs_from(&snapshot.settings, cx);
         }
+        if !self.settings.hotkeys_dirty && !self.hotkeys_busy() {
+            let hotkeys = snapshot.settings.global_hotkeys.clone();
+            self.sync_hotkey_inputs_from(&hotkeys, cx);
+        }
         self.lifecycle
             .close_to_tray_flag
             .store(snapshot.settings.close_to_tray, Ordering::SeqCst);

@@ -77,12 +77,14 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 use uuid::Uuid;
 
+mod backup;
 mod connections;
 mod core_ops;
 mod fakeip;
 mod geo_update;
 mod handle;
 mod host;
+mod hotkeys;
 mod lifecycle;
 mod merge;
 mod options;
@@ -261,6 +263,7 @@ pub(crate) struct ActorState {
     pub(crate) streams_rt: StreamsRuntime,
     pub(crate) stream_notices_rx: async_channel::Receiver<StreamNotice>,
     pub(crate) geo_update: GeoUpdateActorState,
+    pub(crate) hotkeys: hotkeys::HotkeyActorState,
 }
 
 pub fn initial_placeholder_snapshot() -> AppSnapshot {
@@ -429,6 +432,10 @@ impl ActorState {
             .take()
             .unwrap_or_else(|| Arc::new(crate::merge::PlatformConfigShellBackend));
         let (bg_done_tx, bg_done_rx) = async_channel::bounded(32);
+        let hotkey_runtime = options
+            .hotkey_runtime
+            .take()
+            .unwrap_or_else(gpui_proxy_platform::hotkey::default_global_hotkey_runtime);
         let mut state = Self {
             options,
             storage: StorageContext {
@@ -506,6 +513,7 @@ impl ActorState {
             streams_rt,
             stream_notices_rx,
             geo_update: GeoUpdateActorState::new(),
+            hotkeys: hotkeys::HotkeyActorState::new(hotkey_runtime),
         };
         state.refresh_auto_launch_snapshot().await;
         state.refresh_deep_link_registration_snapshot().await;

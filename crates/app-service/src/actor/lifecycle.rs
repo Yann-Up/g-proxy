@@ -552,6 +552,22 @@ impl ActorState {
                 .open_merge_inner(target, *mode)
                 .await
                 .map(CommandOutcome::MergeLocationOpened),
+            AppCommand::ExportBackup { path } => self
+                .export_backup_inner(path)
+                .await
+                .map(CommandOutcome::BackupExported),
+            AppCommand::ImportBackup { path, options } => self
+                .import_backup_inner(path, *options, op_seq)
+                .await
+                .map(CommandOutcome::BackupImported),
+            AppCommand::SetGlobalHotkeys { hotkeys } => self
+                .set_global_hotkeys_inner(hotkeys.clone())
+                .await
+                .map(CommandOutcome::HotkeysChanged),
+            AppCommand::CycleProxyMode => self
+                .cycle_proxy_mode_inner(op_seq)
+                .await
+                .map(|mode| CommandOutcome::ModeChanged { mode }),
             AppCommand::Shutdown | AppCommand::ForceShutdown => Ok(CommandOutcome::Shutdown(
                 self.run_shutdown_cleanup(true).await,
             )),

@@ -6,7 +6,7 @@ use crate::subscription::ParseLimits;
 
 const REDACTED_PLACEHOLDER: &str = "<redacted>";
 
-fn sensitive_key(key: &str) -> bool {
+pub(crate) fn sensitive_key(key: &str) -> bool {
     let normalized = key.trim().to_ascii_lowercase().replace('_', "-");
     matches!(
         normalized.as_str(),

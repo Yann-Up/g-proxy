@@ -317,6 +317,7 @@ impl ActorState {
         {
             tracing::warn!(error = %err, "proxy snapshot refresh failed");
         }
+        self.reconcile_startup_hotkeys().await;
         self.snapshot.phase = ActorPhase::Ready;
         self.publish();
         Ok(())
@@ -420,6 +421,9 @@ impl ActorState {
                     } else {
                         "覆写配置校验通过".to_string()
                     }),
+                    CommandOutcome::BackupExported(_)
+                    | CommandOutcome::BackupImported(_)
+                    | CommandOutcome::HotkeysChanged(_) => None,
                     _ => None,
                 };
                 if let Some(text) = text {

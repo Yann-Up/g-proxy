@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 pub use layers::{apply_merge_layer, validate_static_config};
 pub use redact::redact_effective_config_yaml;
+pub(crate) use redact::sensitive_key as is_sensitive_merge_key;
 pub use store::{
     MAX_MERGE_YAML_BYTES, MergeTarget, MergeWriteCondition, ensure_merge_directory,
     is_merge_external_conflict, merge_parse_limits, read_merge_file, remove_merge_file_if_exists,

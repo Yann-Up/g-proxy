@@ -189,6 +189,30 @@ pub struct FakeIpFlushSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeySlotSnapshot {
+    pub desired: Option<String>,
+    pub state: gpui_proxy_platform::hotkey::HotkeyRegistrationState,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotkeysSnapshot {
+    pub toggle_system_proxy: HotkeySlotSnapshot,
+    pub cycle_proxy_mode: HotkeySlotSnapshot,
+    pub generation: u64,
+}
+
+impl Default for HotkeySlotSnapshot {
+    fn default() -> Self {
+        Self {
+            desired: None,
+            state: gpui_proxy_platform::hotkey::HotkeyRegistrationState::Disabled,
+            message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSnapshot {
     pub revision: u64,
     pub phase: ActorPhase,
@@ -202,6 +226,7 @@ pub struct AppSnapshot {
     pub profiles: Arc<ProfilesSnapshot>,
     pub proxies: Arc<ProxiesSnapshot>,
     pub settings: SettingsSnapshot,
+    pub hotkeys: HotkeysSnapshot,
     pub system_proxy: SystemProxySnapshot,
     pub busy: BusySnapshot,
     pub last_notification: Option<AppNotification>,
@@ -245,6 +270,7 @@ impl Default for SettingsSnapshot {
             dns_enhanced_mode: "fake-ip".to_string(),
             custom_fake_ip_filter: Vec::new(),
             upstream_dns: Vec::new(),
+            global_hotkeys: core_manager::hotkeys::GlobalHotkeys::default(),
             apply_outcome_unknown: false,
             apply_outcome_note: None,
         }
@@ -276,6 +302,7 @@ impl Default for AppSnapshot {
             profiles: Arc::new(ProfilesSnapshot::default()),
             proxies: Arc::new(ProxiesSnapshot::default()),
             settings: SettingsSnapshot::default(),
+            hotkeys: HotkeysSnapshot::default(),
             system_proxy: SystemProxySnapshot::default(),
             busy: BusySnapshot::default(),
             last_notification: None,
