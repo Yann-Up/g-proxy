@@ -417,12 +417,12 @@ async fn base64_share_links_partial_and_all_unsupported() {
     let links = [
         "ss://YWVzLTI1Ni1nY206cDE=@h1.example.com:8388#Good",
         "garbage line without scheme",
-        "hysteria2://supersecretpw@hy.example.com:443#Hy",
+        "wireguard://supersecretpw@hy.example.com:51820#Wg",
     ]
     .join("\n");
     let b64 = base64::engine::general_purpose::STANDARD.encode(links.as_bytes());
     let only_bad_b64 = base64::engine::general_purpose::STANDARD
-        .encode("hy2://supersecretpw@h1:443#1\ntuic://u:supersecretpw@h2:443#2\n".as_bytes());
+        .encode("wireguard://supersecretpw@h1:51820#1\nssr://abc#2\n".as_bytes());
     let b64_clone = b64.clone();
     let server = start_server(move |target| {
         if target.contains("all-bad") {
@@ -483,7 +483,7 @@ async fn failure_preservation_across_http_empty_malformed_size_timeout_and_redir
     let slow_yaml = SAMPLE_YAML.to_string();
     let oversized_body = vec![b'x'; 2 * 1024 * 1024];
     let b64_bad = base64::engine::general_purpose::STANDARD
-        .encode("hysteria2://pw@h1:443#1\nssr://abc#2\n".as_bytes());
+        .encode("wireguard://pw@h1:51820#1\nssr://abc#2\n".as_bytes());
     let server = start_server(move |target| match target {
         "/good" => MockResponse::new(200, SAMPLE_YAML.as_bytes()),
         "/good2" => MockResponse::new(200, SAMPLE_YAML_2.as_bytes()),

@@ -399,3 +399,218 @@ fn assert_no_leftover_temp(root: &Path) {
     }
     walk(root);
 }
+
+fn save_remote_fixture(store: &ProfileStore, url: &str) -> String {
+    let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let stored = store
+        .save_source_revision(
+            id,
+            "OriginalName",
+            ProfileKind::Remote,
+            Some(url),
+            &sample_norm(),
+            &SubscriptionMetadata::default(),
+        )
+        .unwrap();
+    store
+        .commit_active_revision(id, &stored.source_revision, true)
+        .unwrap();
+    id.to_string()
+}
+
+#[test]
+fn edit_profile_persists_atomically_and_preserves_identity_and_active_revision() {
+    use super::{ProfileEditPatch, SubscriptionUpdatePolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path());
+    let id = save_remote_fixture(&store, "https://old.example.com/sub?token=OldTokenSecret");
+
+    let patch = ProfileEditPatch {
+        name: Some("  新订阅名称  ".to_string()),
+        url: Some("https://new.example.com/sub?token=NewTokenSecret".to_string()),
+        user_agent: Some("custom-agent/1.0".to_string()),
+        update_policy: Some(SubscriptionUpdatePolicy::Proxy),
+    };
+    let patch_dbg = format!("{patch:?}");
+    assert!(!patch_dbg.contains("NewTokenSecret"));
+    assert!(!patch_dbg.contains("custom-agent/1.0"));
+
+    let edited = store.edit_profile(&id, &patch).unwrap();
+    assert_eq!(edited.id, id);
+    assert_eq!(edited.name, "新订阅名称");
+    assert_eq!(
+        edited.url.as_deref(),
+        Some("https://new.example.com/sub?token=NewTokenSecret")
+    );
+    assert_eq!(edited.user_agent.as_deref(), Some("custom-agent/1.0"));
+    assert_eq!(edited.update_policy, SubscriptionUpdatePolicy::Proxy);
+
+    let reloaded = ProfileStore::new(dir.path());
+    let loaded = reloaded.find_profile(&id).unwrap().unwrap();
+    assert_eq!(loaded, edited);
+    let file = reloaded.load_profiles().unwrap();
+    assert_eq!(file.active_profile_id.as_deref(), Some(id.as_str()));
+    let entry_after_edit = file.profiles.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(
+        entry_after_edit.active_revision.as_deref(),
+        edited.active_revision.as_deref()
+    );
+
+    store
+        .save_source_revision(
+            &id,
+            "NameHint",
+            ProfileKind::Remote,
+            loaded.url.as_deref(),
+            &sample_norm(),
+            &SubscriptionMetadata::default(),
+        )
+        .unwrap();
+    let after_refresh = store.find_profile(&id).unwrap().unwrap();
+    assert_eq!(
+        after_refresh.user_agent.as_deref(),
+        Some("custom-agent/1.0")
+    );
+    assert_eq!(after_refresh.update_policy, SubscriptionUpdatePolicy::Proxy);
+
+    let clear_ua = ProfileEditPatch {
+        user_agent: Some("   ".to_string()),
+        ..ProfileEditPatch::default()
+    };
+    let cleared = store.edit_profile(&id, &clear_ua).unwrap();
+    assert_eq!(cleared.user_agent, None);
+
+    let dbg = format!("{cleared:?}");
+    assert!(!dbg.contains("NewTokenSecret"));
+    assert!(!dbg.contains("custom-agent"));
+}
+
+#[test]
+fn edit_profile_invalid_fields_rollback_whole_patch() {
+    use super::{ProfileEditPatch, SubscriptionUpdatePolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path());
+    let id = save_remote_fixture(&store, "https://old.example.com/sub");
+    let before = store.find_profile(&id).unwrap().unwrap();
+
+    let bad_urls = [
+        "file:///C:/Users/test/profile.yaml",
+        "ftp://example.com/sub",
+        "https://user:pw@example.com/sub",
+        "https://example.com/sub path",
+        "",
+        "   ",
+    ];
+    for bad in bad_urls {
+        let patch = ProfileEditPatch {
+            name: Some("ShouldNotStick".to_string()),
+            url: Some(bad.to_string()),
+            user_agent: Some("ua-ok".to_string()),
+            update_policy: Some(SubscriptionUpdatePolicy::Direct),
+        };
+        let err = store.edit_profile(&id, &patch).unwrap_err();
+        assert!(
+            matches!(err, SubscriptionError::InvalidProfileEdit(_)),
+            "{bad}"
+        );
+        assert_eq!(
+            store.find_profile(&id).unwrap().unwrap(),
+            before,
+            "failed patch must not mutate any field ({bad})"
+        );
+    }
+
+    for bad_name in ["", "   ", "bad\nname", &"x".repeat(129)] {
+        let patch = ProfileEditPatch {
+            name: Some(bad_name.to_string()),
+            ..ProfileEditPatch::default()
+        };
+        assert!(store.edit_profile(&id, &patch).is_err());
+        assert_eq!(store.find_profile(&id).unwrap().unwrap(), before);
+    }
+
+    for bad_ua in ["agent\r\nX-Injected: 1", "代理UA", &"a".repeat(257)] {
+        let patch = ProfileEditPatch {
+            user_agent: Some(bad_ua.to_string()),
+            ..ProfileEditPatch::default()
+        };
+        assert!(store.edit_profile(&id, &patch).is_err());
+        assert_eq!(store.find_profile(&id).unwrap().unwrap(), before);
+    }
+
+    let not_found = store.edit_profile(
+        "00000000-0000-0000-0000-000000000000",
+        &ProfileEditPatch {
+            name: Some("X".to_string()),
+            ..ProfileEditPatch::default()
+        },
+    );
+    assert!(matches!(
+        not_found,
+        Err(SubscriptionError::Store(StoreError::ProfileNotFound { .. }))
+    ));
+}
+
+#[test]
+fn local_profile_rejects_url_change_and_legacy_json_loads_defaults() {
+    use super::{ProfileEditPatch, SubscriptionUpdatePolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path());
+    let local_id = uuid::Uuid::new_v4().to_string();
+    store
+        .save_source_revision(
+            &local_id,
+            "LocalFile",
+            ProfileKind::Local,
+            None,
+            &sample_norm(),
+            &SubscriptionMetadata::default(),
+        )
+        .unwrap();
+
+    let patch = ProfileEditPatch {
+        name: Some("RenamedLocal".to_string()),
+        url: Some("https://example.com/sub".to_string()),
+        ..ProfileEditPatch::default()
+    };
+    let err = store.edit_profile(&local_id, &patch).unwrap_err();
+    assert!(matches!(err, SubscriptionError::InvalidProfileEdit(_)));
+    let unchanged = store.find_profile(&local_id).unwrap().unwrap();
+    assert_eq!(unchanged.name, "LocalFile");
+    assert!(unchanged.url.is_none());
+
+    let ok_patch = ProfileEditPatch {
+        name: Some("RenamedLocal".to_string()),
+        user_agent: Some("local-ua/2".to_string()),
+        update_policy: Some(SubscriptionUpdatePolicy::Direct),
+        ..ProfileEditPatch::default()
+    };
+    let updated = store.edit_profile(&local_id, &ok_patch).unwrap();
+    assert_eq!(updated.name, "RenamedLocal");
+    assert_eq!(updated.user_agent.as_deref(), Some("local-ua/2"));
+    assert_eq!(updated.update_policy, SubscriptionUpdatePolicy::Direct);
+
+    let raw_json = serde_json::json!({
+        "version": 1,
+        "active_profile_id": null,
+        "profiles": [{
+            "id": "11111111-1111-1111-1111-111111111111",
+            "name": "Legacy",
+            "kind": "remote",
+            "url": "https://legacy.example.com/sub"
+        }]
+    });
+    let legacy_store = ProfileStore::new(dir.path().join("legacy"));
+    fs::create_dir_all(legacy_store.paths().root()).unwrap();
+    fs::write(
+        legacy_store.paths().profiles_json(),
+        serde_json::to_vec(&raw_json).unwrap(),
+    )
+    .unwrap();
+    let legacy = legacy_store
+        .find_profile("11111111-1111-1111-1111-111111111111")
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.user_agent, None);
+    assert_eq!(legacy.update_policy, SubscriptionUpdatePolicy::Auto);
+}

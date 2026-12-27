@@ -532,6 +532,44 @@ impl ActorState {
             })
     }
 
+    pub(crate) async fn edit_subscription_inner(
+        &mut self,
+        profile_id: &str,
+        patch: &ProfileEditPatch,
+    ) -> Result<ProfileSummary, AppError> {
+        let secret = self.storage.settings.controller_secret.clone();
+        let service = self.profile_service()?;
+        let pid_owned = profile_id.to_string();
+        let patch_owned = patch.clone();
+        let extra_secret_a = patch.url.clone().unwrap_or_default();
+        let extra_secret_b = patch.user_agent.clone().unwrap_or_default();
+        let entry = run_blocking_io(move || {
+            service.edit_profile(&pid_owned, &patch_owned).map_err(|e| {
+                AppError::from_subscription(&e, &[&secret, &extra_secret_a, &extra_secret_b])
+            })
+        })
+        .await?;
+        if patch.url.is_some() || patch.update_policy.is_some() {
+            self.polling.auto_refresh_backoff.remove(profile_id);
+        }
+        self.refresh_profiles_snapshot().await?;
+        self.publish();
+        self.snapshot
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.id == entry.id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::from_store(
+                    &StoreError::ProfileNotFound {
+                        profile_id: profile_id.to_string(),
+                    },
+                    &self.storage.settings.controller_secret,
+                )
+            })
+    }
+
     pub(crate) fn is_background_command(&self, command: &AppCommand) -> bool {
         matches!(
             command,

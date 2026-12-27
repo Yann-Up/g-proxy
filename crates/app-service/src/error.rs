@@ -102,8 +102,16 @@ impl AppError {
 
     pub(crate) fn from_subscription(err: &SubscriptionError, secrets: &[&str]) -> Self {
         let kind = match err {
-            SubscriptionError::Download(_) => AppErrorKind::ProfileDownload,
+            SubscriptionError::Download(_)
+            | SubscriptionError::StaleRefresh
+            | SubscriptionError::MissingRefreshToken => AppErrorKind::ProfileDownload,
             SubscriptionError::Parse(_) => AppErrorKind::ProfileParse,
+            SubscriptionError::LocalFile(subscription::LocalImportError::Parse(_)) => {
+                AppErrorKind::ProfileParse
+            }
+            SubscriptionError::LocalFile(_) | SubscriptionError::InvalidProfileEdit(_) => {
+                AppErrorKind::SettingsInvalid
+            }
             SubscriptionError::Store(StoreError::ProfileNotFound { .. }) => {
                 AppErrorKind::ProfileNotFound
             }

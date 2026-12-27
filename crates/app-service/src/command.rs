@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::merge::{MergeOpenMode, MergeTarget, MergeWriteCondition};
 use crate::snapshot::StreamKind;
+use subscription::profile::ProfileEditPatch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,6 +84,8 @@ pub enum CommandKind {
     RecoverStartup,
     AddSubscription,
     ImportLocalLinks,
+    ImportLocalYamlFile,
+    EditSubscription,
     RefreshSubscription,
     ActivateSubscription,
     DeleteSubscription,
@@ -143,6 +146,15 @@ pub enum AppCommand {
         name: String,
         text: String,
         activate: bool,
+    },
+    ImportLocalYamlFile {
+        path: PathBuf,
+        name: Option<String>,
+        activate: bool,
+    },
+    EditSubscription {
+        profile_id: String,
+        patch: ProfileEditPatch,
     },
     RefreshSubscription {
         profile_id: String,
@@ -276,6 +288,8 @@ impl AppCommand {
             Self::RecoverStartup => CommandKind::RecoverStartup,
             Self::AddSubscription { .. } => CommandKind::AddSubscription,
             Self::ImportLocalLinks { .. } => CommandKind::ImportLocalLinks,
+            Self::ImportLocalYamlFile { .. } => CommandKind::ImportLocalYamlFile,
+            Self::EditSubscription { .. } => CommandKind::EditSubscription,
             Self::RefreshSubscription { .. } => CommandKind::RefreshSubscription,
             Self::ActivateSubscription { .. } => CommandKind::ActivateSubscription,
             Self::DeleteSubscription { .. } => CommandKind::DeleteSubscription,
@@ -380,6 +394,17 @@ impl fmt::Debug for AppCommand {
                 .field("text_bytes", &text.len())
                 .field("text", &"<redacted>")
                 .field("activate", activate)
+                .finish(),
+            Self::ImportLocalYamlFile { name, activate, .. } => f
+                .debug_struct("ImportLocalYamlFile")
+                .field("path", &"<redacted>")
+                .field("name", name)
+                .field("activate", activate)
+                .finish(),
+            Self::EditSubscription { profile_id, patch } => f
+                .debug_struct("EditSubscription")
+                .field("profile_id", profile_id)
+                .field("patch", patch)
                 .finish(),
             other => {
                 let kind = other.kind();

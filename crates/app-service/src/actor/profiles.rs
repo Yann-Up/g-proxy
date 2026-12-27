@@ -1,4 +1,15 @@
 use super::*;
+use subscription::profile::SubscriptionUpdatePolicy;
+
+pub(crate) struct PreparedSubscriptionRefresh {
+    pub(crate) service: ProfileService,
+    pub(crate) profile_id: String,
+    pub(crate) name_hint: String,
+    pub(crate) url: String,
+    pub(crate) user_agent: Option<String>,
+    pub(crate) update_policy: SubscriptionUpdatePolicy,
+    pub(crate) token: ProfileRefreshToken,
+}
 
 pub fn resolve_profile_revision_sync(
     store: &ProfileStore,
@@ -157,7 +168,7 @@ impl ActorState {
     pub(crate) async fn prepare_manual_refresh(
         &mut self,
         profile_id: &str,
-    ) -> Result<(ProfileService, String, String, String), AppError> {
+    ) -> Result<PreparedSubscriptionRefresh, AppError> {
         if self.host.host_switch.is_some()
             || self.persisted_host_switch_present()
             || self.host.host_ownership_unconfirmed
@@ -171,9 +182,10 @@ impl ActorState {
         let service = self.profile_service()?;
         let pid = profile_id.to_string();
         let pid_for_lookup = pid.clone();
-        let (service, name_hint, url) = tokio::task::spawn_blocking(move || {
-            let parts = service.remote_request_parts(&pid_for_lookup);
-            parts.map(|(name, url)| (service, name, url))
+        let (service, spec) = tokio::task::spawn_blocking(move || {
+            service
+                .remote_request_spec(&pid_for_lookup)
+                .map(|spec| (service, spec))
         })
         .await
         .map_err(|err| {
@@ -185,7 +197,15 @@ impl ActorState {
         .map_err(|e| AppError::from_subscription(&e, &[&secret]))?;
         self.snapshot.busy.refreshing_profiles.insert(pid.clone());
         self.publish();
-        Ok((service, pid, name_hint, url))
+        Ok(PreparedSubscriptionRefresh {
+            service,
+            profile_id: pid,
+            name_hint: spec.name_hint,
+            url: spec.url,
+            user_agent: spec.user_agent,
+            update_policy: spec.update_policy,
+            token: spec.token,
+        })
     }
 
     pub(crate) async fn run_auto_refresh_tick(&mut self) {
@@ -283,9 +303,10 @@ impl ActorState {
         };
 
         let pid_for_lookup = profile_id.clone();
-        let (service, name_hint, url) = match tokio::task::spawn_blocking(move || {
-            let parts = service.remote_request_parts(&pid_for_lookup);
-            parts.map(|(n, u)| (service, n, u))
+        let (service, spec) = match tokio::task::spawn_blocking(move || {
+            service
+                .remote_request_spec(&pid_for_lookup)
+                .map(|spec| (service, spec))
         })
         .await
         .map_err(|err| {
@@ -313,8 +334,13 @@ impl ActorState {
         let task_cancel = cancel.clone();
         let secret = self.storage.settings.controller_secret.clone();
         let task_pid = profile_id.clone();
-        let task_name = name_hint.clone();
-        let task_url = url.clone();
+        let task_name = spec.name_hint.clone();
+        let task_url = spec.url.clone();
+        let user_agent = spec.user_agent.clone();
+        let update_policy = spec.update_policy;
+        let token = spec.token;
+        let name_hint = spec.name_hint;
+        let url = spec.url;
         let (tx, result_rx) = oneshot::channel();
         let join = tokio::spawn(async move {
             let req = RemoteFetchRequest {
@@ -322,7 +348,12 @@ impl ActorState {
                 name_hint: &task_name,
                 url: &task_url,
             };
-            let fetch = service.download_remote(&req, Some(&task_cancel));
+            let fetch = service.download_remote_with_policy(
+                &req,
+                user_agent.as_deref(),
+                update_policy,
+                Some(&task_cancel),
+            );
             tokio::pin!(fetch);
             let res = tokio::select! {
                 biased;
@@ -336,6 +367,7 @@ impl ActorState {
             profile_id: profile_id.clone(),
             name_hint,
             url,
+            token,
             cancel,
             join,
             result_rx,
@@ -359,6 +391,7 @@ impl ActorState {
             profile_id,
             name_hint,
             url,
+            token,
             ..
         } = active;
         let tick = self
@@ -390,10 +423,21 @@ impl ActorState {
         };
 
         let fetch = match self
-            .persist_download_off_actor(Some(profile_id.clone()), name_hint, url, downloaded)
+            .persist_download_off_actor(
+                Some(profile_id.clone()),
+                name_hint,
+                url,
+                downloaded,
+                Some(token),
+            )
             .await
         {
-            Ok(fetch) => fetch,
+            Ok(Some(fetch)) => fetch,
+            Ok(None) => {
+                self.refresh_profiles_snapshot().await.ok();
+                self.publish();
+                return;
+            }
             Err(err) => {
                 if err.kind == AppErrorKind::ProfileNotFound {
                     self.refresh_profiles_snapshot().await.ok();

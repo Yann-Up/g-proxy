@@ -1,3 +1,4 @@
+use super::profiles::PreparedSubscriptionRefresh;
 use super::*;
 
 pub fn now_unix_seconds() -> i64 {
@@ -372,9 +373,18 @@ impl ActorState {
             }
             AppCommand::RefreshSubscription { profile_id } => {
                 match self.prepare_manual_refresh(profile_id).await {
-                    Ok((service, pid_owned, name_hint, url_owned)) => {
+                    Ok(prepared) => {
                         let secret = self.storage.settings.controller_secret.clone();
                         let task_c = task_cancel.clone();
+                        let PreparedSubscriptionRefresh {
+                            service,
+                            profile_id: pid_owned,
+                            name_hint,
+                            url: url_owned,
+                            user_agent,
+                            update_policy,
+                            token,
+                        } = prepared;
                         let name_for_done = name_hint.clone();
                         let url_for_done = url_owned.clone();
                         let join = tokio::spawn(async move {
@@ -384,7 +394,12 @@ impl ActorState {
                                     name_hint: &name_hint,
                                     url: &url_owned,
                                 };
-                                let fut = service.download_remote(&req, Some(&task_c));
+                                let fut = service.download_remote_with_policy(
+                                    &req,
+                                    user_agent.as_deref(),
+                                    update_policy,
+                                    Some(&task_c),
+                                );
                                 tokio::pin!(fut);
                                 tokio::select! {
                                     biased;
@@ -400,6 +415,7 @@ impl ActorState {
                                         name_hint: name_for_done,
                                         url: url_for_done,
                                         downloaded,
+                                        token,
                                     },
                                 })
                                 .await;

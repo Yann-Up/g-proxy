@@ -149,6 +149,8 @@ mod actor_publish_perf_tests {
                     interval_hours: Some(24),
                     last_updated_at: None,
                     userinfo: None,
+                    user_agent: None,
+                    update_policy: subscription::profile::SubscriptionUpdatePolicy::Auto,
                 })
                 .collect(),
         });

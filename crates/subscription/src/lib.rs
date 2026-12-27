@@ -3,6 +3,7 @@
 pub mod download;
 pub mod error;
 pub mod link_parse;
+pub mod local_import;
 pub mod metadata;
 pub mod normalize;
 pub mod preview;
@@ -13,17 +14,22 @@ pub use core_manager::atomic_write;
 pub use core_manager::error::{ParseError, StoreError};
 pub use core_manager::paths;
 pub use download::{DownloadOptions, DownloadedSubscription, SubscriptionDownloader};
-pub use error::{DownloadError, SubscriptionError, TimeoutKind};
+pub use error::{DownloadError, LocalImportError, SubscriptionError, TimeoutKind};
 pub use link_parse::{
     ShareLinkBatch, ShareLinkPreview, ShareLinkPreviewItem, ShareLinkSkipItem, SkippedEntry,
     parse_share_links, preview_share_links,
 };
+pub use local_import::DEFAULT_MAX_LOCAL_PROXIES;
 pub use metadata::{SubscriptionMetadata, UserInfo};
 pub use normalize::{
     NormalizedSubscription, ParseLimits, SourceFormat, direct_only_template, parse_subscription,
 };
-pub use profile::{ProfileEntry, ProfileKind, ProfileStore, ProfilesFile, StoredSourceRevision};
+pub use profile::{
+    ProfileEditPatch, ProfileEntry, ProfileKind, ProfileRefreshToken, ProfileStore, ProfilesFile,
+    StoredSourceRevision, SubscriptionUpdatePolicy,
+};
 pub use service::{
-    ProfileFetchOutcome, ProfileService, RemoteFetchRequest, apply_profile_revision,
-    profile_reconcile_hook, reconcile_committed_metadata, reconcile_committed_metadata_for_host,
+    ProfileFetchOutcome, ProfileRefreshSpec, ProfileService, RemoteFetchRequest,
+    apply_profile_revision, profile_reconcile_hook, reconcile_committed_metadata,
+    reconcile_committed_metadata_for_host,
 };

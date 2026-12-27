@@ -123,6 +123,8 @@ pub struct ProfileSummary {
     pub interval_hours: Option<u64>,
     pub last_updated_at: Option<i64>,
     pub userinfo: Option<UserInfo>,
+    pub user_agent: Option<String>,
+    pub update_policy: subscription::profile::SubscriptionUpdatePolicy,
 }
 
 impl ProfileSummary {
@@ -143,6 +145,8 @@ impl ProfileSummary {
             interval_hours: entry.interval_hours,
             last_updated_at: entry.last_updated_at,
             userinfo: entry.userinfo,
+            user_agent: entry.user_agent.clone(),
+            update_policy: entry.update_policy,
         }
     }
 }

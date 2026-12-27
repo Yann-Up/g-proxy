@@ -220,6 +220,18 @@ impl ActorState {
                 .import_local_links_inner(name, text, *activate, op_seq)
                 .await
                 .map(CommandOutcome::LocalLinksImported),
+            AppCommand::ImportLocalYamlFile {
+                path,
+                name,
+                activate,
+            } => self
+                .import_local_yaml_file_inner(path, name.as_deref(), *activate, op_seq)
+                .await
+                .map(CommandOutcome::LocalYamlFileImported),
+            AppCommand::EditSubscription { profile_id, patch } => self
+                .edit_subscription_inner(profile_id, patch)
+                .await
+                .map(CommandOutcome::ProfileUpdated),
             AppCommand::RefreshSubscription { .. } => Err(AppError::new(
                 AppErrorKind::ActorClosed,
                 "subscription refresh runs in background",

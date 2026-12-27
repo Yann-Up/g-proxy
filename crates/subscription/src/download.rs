@@ -163,6 +163,16 @@ impl SubscriptionDownloader {
         &self.options
     }
 
+    pub fn with_user_agent(&self, user_agent: Option<&str>) -> Result<Self, DownloadError> {
+        let mut options = self.options.clone();
+        if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            options.user_agent = ua.to_string();
+        }
+        let mut next = Self::build(options, self.proxy.clone())?;
+        next.target_lookup = self.target_lookup.clone();
+        Ok(next)
+    }
+
     pub async fn download(&self, url: &str) -> Result<DownloadedSubscription, DownloadError> {
         self.download_with_cancel(url, None).await
     }

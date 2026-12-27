@@ -1058,7 +1058,7 @@ fn p2_share_link_preview_never_leaks_credentials_or_query() {
          vless://fixture-uuid-secret-002@example.test:443?type=ws#VLESS-Node\n\
          ss://YWVzLTEyOC1nY206c2VjcmV0LXB3QDEyNy4wLjAuMTo4Mzgw#SS-Node\n\
          vmess://{}\n\
-         hysteria2://fixture-hy-secret@example.test:443\n\
+         wireguard://fixture-hy-secret@example.test:51820\n\
          not-a-link\n",
         encode_base64_test(vmess_json.as_bytes())
     );
