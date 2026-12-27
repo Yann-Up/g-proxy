@@ -1,4 +1,6 @@
 //! Regressions for metadata host ownership, crash/cancel state machine, and non-blocking delay tests.
+// Test-only integration crate: plain fixture helpers outside #[test] functions use unwrap.
+#![allow(clippy::unwrap_used)]
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

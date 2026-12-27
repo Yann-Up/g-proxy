@@ -35,7 +35,7 @@ GProxy 是面向 Windows 10 / Windows 11（`x86_64-pc-windows-msvc`）的原生�
 - Windows 10 / 11 x86_64，Visual Studio Build Tools / Visual Studio（MSVC C++ 工具链与 Windows SDK）。
 - 工具链固定为 **Rust `1.100.1`**（见 `rust-toolchain.toml`，含 `rustfmt`、`clippy` 组件与 `x86_64-pc-windows-msvc` target）。
 - Windows PowerShell 5.1 或 PowerShell 7（**必须在 PowerShell / CMD 中执行 `cargo`**，不要在 Git Bash 中直接编译，避免 GNU `link.exe` 覆盖 MSVC `link.exe`）。
-- 可选：`cargo-deny`（用于本地 `deny.toml` 许可证与依赖重复策略检查；CI 中仅在已安装时运行）。
+- 本地可选：`cargo-deny`（用于本地手动运行 `deny.toml` 许可证与依赖重复策略检查；CI 会固定安装 `0.22.3` 并强制执行，本地默认不要求安装）。
 
 ## 常用开发、质量检查与测试命令
 
@@ -52,11 +52,9 @@ cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 cargo check --workspace --release --locked
 
-# Clippy：生产库与 3 个发布二进制严格 -D warnings（含 unwrap_used）
-cargo clippy --workspace --lib --bins --locked -- -D warnings
-# 全部测试目标：测试辅助函数允许 unwrap，其余 lint 全部 -D warnings
-cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unwrap_used
-cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings -A clippy::unwrap_used
+# Clippy：全目标严格 -D warnings（含 unwrap_used；测试豁免仅在集成测试根/fake-mihomo 的 #[allow] 中）
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings
 
 # 工作区测试与 fake-mihomo Supervisor/恢复回归测试
 cargo test --workspace --locked
@@ -68,7 +66,7 @@ cargo test -p gpui-proxy --locked -- --test-threads=1
 # 若本机未安装 NSIS，传 -MakensisPath 指向按 packaging/core-pins.json 校验 SHA-256 后解压的便携 makensis.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packaging.ps1 [-MakensisPath <makensis.exe 路径>]
 
-# 可选：已安装 cargo-deny 时检查许可证、重复版本与来源策略
+# 本机手动审计（本机已自行安装 cargo-deny 时可用；本地验证不会自动安装 cargo-deny）
 cargo deny check licenses bans sources
 ```
 
@@ -93,7 +91,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyO
 
 ## CI 与 Release 工作流
 
-- `.github/workflows/ci.yml`：`windows-latest` + Rust `1.100.1` MSVC，执行 `cargo fmt --all -- --check`、`check --locked`（含 `--release`）、严格 Clippy `-D warnings`、服务依赖树边界检查、`cargo test --workspace --locked`（外加 `test-support` Supervisor 回归测试）、隔离打包测试 `test-packaging.ps1`，以及可用时的 `cargo deny check licenses bans sources`。
+- `.github/workflows/ci.yml`：`windows-latest` + Rust `1.100.1` MSVC，执行 `cargo fmt --all -- --check`、`check --locked`（含 `--release`）、两条全目标严格 Clippy `-D warnings`、服务依赖树边界检查、`cargo test --workspace --locked`（外加 `test-support` Supervisor 回归测试）与隔离打包测试 `test-packaging.ps1`；并通过 `cargo install --locked --version 0.22.3 cargo-deny` 固定安装 cargo-deny（上游 `0.22.3`、MSRV `1.95.0`，兼容 Rust `1.100.1`）后**无条件**运行 `cargo deny check licenses bans sources`（安装失败或审计失败均使 CI 失败）。GitHub Actions 均固定到上游完整 commit SHA（`actions/checkout` `11d5960...` v4.4.0、`actions/upload-artifact` `ea165f8...` v4.6.2）。
 - `.github/workflows/release.yml`：tag `v*` 推送或手动 `workflow_dispatch` 触发；固定 Rust `1.100.1` 与 `Cargo.lock`，通过 `fetch-core.ps1` 拉取 SHA-256 固定内核/Geo，调用 `package.ps1` 打包，执行 `VerifyOnly`、6 个产物 `SHA256SUMS.txt` 哈希核对与 PE `ProductName` 校验。默认不签名；手动触发且 `inputs.sign = true` 且配置了 `SIGN_CERT_THUMBPRINT` 时启用 `-RequireSigned` 签名。测试绝不使用真实证书签名。
 
 ## 文档索引

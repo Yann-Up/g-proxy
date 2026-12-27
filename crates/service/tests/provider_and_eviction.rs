@@ -1,3 +1,6 @@
+// Test-only integration crate: plain fixture helpers outside #[test] functions use unwrap.
+#![allow(clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

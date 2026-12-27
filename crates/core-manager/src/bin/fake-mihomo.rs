@@ -1,5 +1,7 @@
 //! Scripted loopback-only mihomo stand-in for deterministic supervisor fault-injection tests.
 //! Reads `fake-behavior.json` from `-d` on each `PUT /configs` and writes `fake-stats.json`.
+// Test-support mock binary: fixture setup and mock assertion paths intentionally use unwrap.
+#![allow(clippy::unwrap_used)]
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;

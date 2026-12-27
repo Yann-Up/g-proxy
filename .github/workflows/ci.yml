@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install pinned Rust 1.100.1 MSVC toolchain
         shell: pwsh
@@ -52,20 +52,13 @@ jobs:
           cargo check --workspace --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Strict Clippy on production libraries and binaries (-D warnings)
+      - name: Strict Clippy on all workspace targets (-D warnings)
         shell: pwsh
         run: |
           Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
-          cargo clippy --workspace --lib --bins --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Clippy on all workspace targets (test helpers exempt from unwrap_used)
-        shell: pwsh
-        run: |
-          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
-          cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unwrap_used
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings -A clippy::unwrap_used
+          cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify service dependency-tree boundaries
@@ -131,14 +124,19 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packaging.ps1 -MakensisPath $mkPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run cargo-deny policy checks when cargo-deny is available
+      - name: Provision pinned cargo-deny 0.22.3
         shell: pwsh
         run: |
           Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
-          $denyExe = Get-Command cargo-deny -ErrorAction SilentlyContinue
-          if ($denyExe) {
-            cargo deny check licenses bans sources
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host 'cargo-deny is not installed on this runner; skipping optional cargo-deny check.'
-          }
+          cargo install --locked --version 0.22.3 cargo-deny
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run cargo-deny policy checks (licenses, bans, sources)
+        shell: pwsh
+        run: |
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          $denyVersion = cargo deny --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($denyVersion -notmatch '^cargo-deny 0\.22\.3') { throw "Unexpected cargo-deny version: $denyVersion" }
+          cargo deny check licenses bans sources
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

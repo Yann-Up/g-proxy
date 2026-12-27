@@ -5,6 +5,8 @@
 //! All files are written under
 //! an isolated `GPUI_PROXY_HOME`, which is removed (and the core stopped) even when body assertions
 //! panic, before the panic is resumed. Never prints the subscription URL, node credentials, or secret.
+// Test-only integration crate: plain fixture helpers outside #[test] functions use unwrap.
+#![allow(clippy::unwrap_used)]
 
 use std::future::Future;
 use std::net::TcpListener;

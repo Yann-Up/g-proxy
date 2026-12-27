@@ -1,3 +1,6 @@
+// Test-only integration crate: plain fixture helpers outside #[test] functions use unwrap.
+#![allow(clippy::unwrap_used)]
+
 use std::time::Duration;
 
 use service_host::{HostOptions, ServiceHost, evaluate_client_access};

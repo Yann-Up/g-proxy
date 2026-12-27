@@ -1,4 +1,6 @@
 //! Deterministic fault-injection regressions driven by the scripted loopback `fake-mihomo` binary.
+// Test-only integration crate: plain fixture helpers outside #[test] functions use unwrap.
+#![allow(clippy::unwrap_used)]
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};

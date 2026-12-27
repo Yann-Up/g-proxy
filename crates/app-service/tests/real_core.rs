@@ -3,6 +3,8 @@
 //! `GPUI_PROXY_TEST_CORE_PATH` or a `resources/core/mihomo.exe` checkout). Uses a mock system-proxy
 //! backend, so automated runs
 //! never touch HKCU and never connect to a real subscription URL.
+// Test-only integration crate: plain fixture helpers outside #[test] functions use unwrap.
+#![allow(clippy::unwrap_used)]
 
 use std::net::TcpListener as StdTcpListener;
 use std::path::PathBuf;

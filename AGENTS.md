@@ -7,7 +7,7 @@ Windows 10/11 (`x86_64-pc-windows-msvc`) 原生代理客户端 `gpui-proxy`：Ru
 - 工具链固定为 `1.100.1`（见 `rust-toolchain.toml`）；锁定 `Cargo.lock`，除非明确要求，不升级 `gpui-kit`/`gpui` 或新增依赖，检查与测试默认加 `--locked`。
 - **必须在 PowerShell / CMD 中执行 `cargo`**，不要在 Git Bash 中直接编译（避免 GNU `link.exe` 覆盖 MSVC `link.exe`）。
 - 保留根 `Cargo.toml` 中 `[profile.dev.package.gpui*]` 的 `opt-level = 3` 与默认 `panic = "unwind"`。
-- **Workspace Lint 策略**：根 `Cargo.toml` 的 `[workspace.lints.rust]` 固定 `unsafe_op_in_unsafe_fn = "deny"`，`[workspace.lints.clippy]` 固定 `undocumented_unsafe_blocks` / `await_holding_lock` / `dbg_macro` / `todo` 为 `"deny"`、`unwrap_used` 为 `"warn"`；全部 9 个 crate 均配置 `[lints] workspace = true`。`clippy.toml` 开启 `allow-unwrap-in-tests = true` 并设 `msrv = "1.100"`；`rustfmt.toml` 设 `edition`/`style_edition = "2024"` 与 `newline_style = "Auto"`（兼容 Windows CRLF 工作区与 CI LF checkout）。新增或修改 `unsafe` 块必须有精确 `// SAFETY:` 说明；生产代码不得新增 `.unwrap()`。
+- **Workspace Lint 策略**：根 `Cargo.toml` 的 `[workspace.lints.rust]` 固定 `unsafe_op_in_unsafe_fn = "deny"`，`[workspace.lints.clippy]` 固定 `undocumented_unsafe_blocks` / `await_holding_lock` / `dbg_macro` / `todo` 为 `"deny"`、`unwrap_used` 为 `"warn"`；全部 9 个 crate 均配置 `[lints] workspace = true`。`clippy.toml` 开启 `allow-unwrap-in-tests = true` 并设 `msrv = "1.100"`；`rustfmt.toml` 设 `edition`/`style_edition = "2024"` 与 `newline_style = "Auto"`（兼容 Windows CRLF 工作区与 CI LF checkout）。新增或修改 `unsafe` 块必须有精确 `// SAFETY:` 说明；生产代码不得新增 `.unwrap()`。仅在包含普通 fixture 辅助 fn 的集成测试目标 crate 根与 `test-support` 测试桩 `fake-mihomo.rs` 内允许窄范围 `#![allow(clippy::unwrap_used)]`（覆盖 `#[test]` 函数之外的测试辅助代码）；生产 lib/发布 bin 无 `allow`，命令行严禁全局 `-A clippy::unwrap_used`。
 - **依赖与许可证策略**：`deny.toml` 定义 MIT 兼容 SPDX 白名单（含生态必需的 `MPL-2.0`、`Apache-2.0 WITH LLVM-exception`、`NCSA`、`CDLA-Permissive-2.0` 等）及 `Cargo.lock` 已记录的传递重复版本 `bans.skip`（`multiple-versions = "warn"` 监控新重复），并拒绝未知 registry/git 来源。严禁为通过 lint 或安全策略而升级第三方依赖或改动 `Cargo.lock` 第三方版本。
 
 ## 2. Workspace 模块边界
@@ -48,11 +48,9 @@ Windows 10/11 (`x86_64-pc-windows-msvc`) 原生代理客户端 `gpui-proxy`：Ru
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --locked
 cargo check --workspace --release --locked
-# 生产库与默认 Release 二进制严格 Clippy（unwrap_used 经 -D warnings 强制零告警；fake-mihomo 受 test-support 门控不参与）：
-cargo clippy --workspace --lib --bins --locked -- -D warnings
-# 全测试目标 Clippy：集成测试辅助 fn 不受 #[test]/#[cfg(test)] 标记覆盖，故仅对测试目标附加 -A clippy::unwrap_used，其余告警一律 -D warnings：
-cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::unwrap_used
-cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings -A clippy::unwrap_used
+# 全目标严格 Clippy（unwrap_used 经 -D warnings 强制零告警；测试豁免仅限测试目标 crate 根，禁止命令行全局 -A）：
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings
 cargo test --workspace --locked
 # 运行由 fake-mihomo 驱动的 Supervisor/恢复回归测试：
 cargo test -p gpui-proxy-core-manager --features test-support --locked
@@ -80,11 +78,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packagi
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-core.ps1
 # 已有离线安装产物时执行发布级元数据/哈希校验（-RequireSigned 额外强制 Authenticode 有效签名）：
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -InstallerPath <installer.exe>
-# 可选：本机已安装 cargo-deny 时运行许可证/重复版本/来源策略（未安装则不强制本地执行；CI 同样仅在可用时运行）：
+# 本机手动审计（仅在本机已自行安装 cargo-deny 时可用；本机默认未安装，不在本地验证中自动安装）：
 cargo deny check licenses bans sources
 ```
 
-- **CI 与 Release 工作流**：`.github/workflows/ci.yml` 在 `windows-latest` 固定 Rust `1.100.1-x86_64-pc-windows-msvc` 运行上述 fmt、check、严格 Clippy、workspace 测试、`test-packaging.ps1` 及可用时的 `cargo deny` 检查；`.github/workflows/release.yml` 按 tag `v*` 或手动触发构建 Release，默认不签名（仅手动 `inputs.sign=true` 且配置 `SIGN_CERT_THUMBPRINT` 等 secrets 时启用 `-RequireSigned`），执行 `package.ps1 -VerifyOnly`、6 产物 `SHA256SUMS.txt` 哈希与 PE `ProductName = GProxy` 核对。新增 `.gitattributes` 强制 `.rs`/`.toml`/`.md` LF、`.ps1`/`.nsi` CRLF。
+- **CI 与 Release 工作流**：`.github/workflows/ci.yml` 在 `windows-latest` 固定 Rust `1.100.1-x86_64-pc-windows-msvc` 运行上述 fmt、check、两条全目标严格 Clippy、workspace 测试、`test-packaging.ps1`，并先通过 `cargo install --locked --version 0.22.3 cargo-deny` 固定安装（上游 crates.io 0.22.3，MSRV 1.95.0）再**无条件**执行 `cargo deny check licenses bans sources`（安装或审计失败均失败）；GitHub Actions 全部按上游完整 commit SHA 固定（`actions/checkout` v4.4.0、`actions/upload-artifact` v4.6.2）。`.github/workflows/release.yml` 按 tag `v*` 或手动触发构建 Release，默认不签名（仅手动 `inputs.sign=true` 且配置 `SIGN_CERT_THUMBPRINT` 等 secrets 时启用 `-RequireSigned`），执行 `package.ps1 -VerifyOnly`、6 产物 `SHA256SUMS.txt` 哈希与 PE `ProductName = GProxy` 核对。`.gitattributes` 强制 `.rs`/`.toml`/`.md` LF、`.ps1`/`.nsi` CRLF。
 
 - **宿主机保护**：未经用户明确许可，禁止运行会修改真实宿主机环境的 `--ignored` 测试（如 `live_registry`、`live_sysproxy` 会写真实 HKCU 注册表和系统代理），禁止执行真实安装/卸载器。
 - **运行隔离现状**：`GPUI_PROXY_HOME` 仅切换数据目录，生产/debug 二进制始终持有真实单实例锁并使用真实平台后端；单元/集成测试通过 `cfg(test)` 内存后端与测试内核路径隔离。测试 `mihomo.exe` 按 `GPUI_PROXY_TEST_CORE` → `GPUI_PROXY_TEST_CORE_PATH`（向后兼容别名）→ 由 `CARGO_MANIFEST_DIR` 推导的 `<workspace>/resources/core/mihomo.exe` 顺序查找；`gpui-proxy-service.exe` 优先使用 Cargo 提供的 `CARGO_BIN_EXE_gpui-proxy-service` 或由测试 `current_exe()` 同级目录推导。

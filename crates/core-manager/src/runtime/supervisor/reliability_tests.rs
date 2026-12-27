@@ -83,8 +83,8 @@ fn behavior_path(paths: &AppPaths) -> PathBuf {
 }
 
 fn write_behavior(paths: &AppPaths, json: &str) {
-    std::fs::create_dir_all(paths.core_data_dir()).unwrap();
-    std::fs::write(behavior_path(paths), json).unwrap();
+    std::fs::create_dir_all(paths.core_data_dir()).expect("create fake behavior directory");
+    std::fs::write(behavior_path(paths), json).expect("write fake behavior json");
 }
 
 fn spawn_log_count(paths: &AppPaths) -> usize {

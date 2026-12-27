@@ -4,6 +4,8 @@
 //! adapter creation/routes and SCM installation/UAC are never invoked. System proxy uses an in-memory
 //! backend (never HKCU). Requires `mihomo.exe` from `GPUI_PROXY_TEST_CORE`,
 //! `GPUI_PROXY_TEST_CORE_PATH` (compatibility alias), or `resources/core`.
+// Test-only integration crate: plain fixture helpers outside #[test] functions use unwrap.
+#![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
