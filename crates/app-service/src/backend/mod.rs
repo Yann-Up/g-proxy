@@ -14,8 +14,8 @@ use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry};
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
 use service_ipc::{
-    ApplyConfigCommand, ApplyConfigResult, OperationStatusReport, ServiceStatus, StartCoreCommand,
-    StartCoreResult,
+    ApplyConfigCommand, ApplyConfigResult, ApplyGeoUpdateCommand, ApplyGeoUpdateResult,
+    GeoStatusResult, OperationStatusReport, ServiceStatus, StartCoreCommand, StartCoreResult,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -282,6 +282,17 @@ pub trait ServiceClient: Send + Sync {
     fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult>;
     fn stop_core(&self) -> ServiceUnitFut<'_>;
     fn restart_core(&self) -> ServiceUnitFut<'_>;
+
+    fn geo_status(&self) -> ServiceFut<'_, GeoStatusResult> {
+        Box::pin(async move { Err(unavailable_transport_error()) })
+    }
+
+    fn apply_geo_update(&self, cmd: ApplyGeoUpdateCommand) -> ServiceFut<'_, ApplyGeoUpdateResult> {
+        Box::pin(async move {
+            let _ = cmd;
+            Err(unavailable_transport_error())
+        })
+    }
 
     fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})

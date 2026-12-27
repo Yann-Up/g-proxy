@@ -41,6 +41,14 @@ impl ServiceClient for ServiceTransportClient {
         Box::pin(async move { self.transport.restart_core().await })
     }
 
+    fn geo_status(&self) -> ServiceFut<'_, GeoStatusResult> {
+        Box::pin(async move { self.transport.geo_status().await })
+    }
+
+    fn apply_geo_update(&self, cmd: ApplyGeoUpdateCommand) -> ServiceFut<'_, ApplyGeoUpdateResult> {
+        Box::pin(async move { self.transport.apply_geo_update(cmd).await })
+    }
+
     fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move { self.transport.close().await })
     }

@@ -581,6 +581,14 @@ pub(super) fn result_matches_command(command: &ServiceCommand, result: &ServiceR
                 ServiceResult::UnsubscribeEvents(_)
             )
             | (ServiceCommand::GetLogTail(_), ServiceResult::GetLogTail(_))
+            | (
+                ServiceCommand::ApplyGeoUpdate(_),
+                ServiceResult::ApplyGeoUpdate(_)
+            )
+            | (
+                ServiceCommand::GetGeoStatus {},
+                ServiceResult::GetGeoStatus(_)
+            )
     )
 }
 
@@ -591,6 +599,7 @@ pub(super) fn command_seq_mut(command: &mut ServiceCommand) -> Option<&mut u64> 
         ServiceCommand::StopCore { op_seq, .. } | ServiceCommand::RestartCore { op_seq, .. } => {
             Some(op_seq)
         }
+        ServiceCommand::ApplyGeoUpdate(c) => Some(&mut c.op_seq),
         ServiceCommand::CoreRequest(c) => Some(&mut c.op_seq),
         ServiceCommand::SubscribeEvents(c) => Some(&mut c.op_seq),
         ServiceCommand::UnsubscribeEvents(c) => Some(&mut c.op_seq),

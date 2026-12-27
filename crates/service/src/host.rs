@@ -5,8 +5,9 @@ use std::time::Duration;
 use core_manager::transaction::{OperationStatus as CmOperationStatus, RuntimeStore};
 use serde_json::Value;
 use service_ipc::{
-    AdmissionDecision, OperationState, OperationStatusReport, ResponseEnvelope, ServerFrame,
-    ServiceCommand, ServiceError, ServiceErrorCode, ServiceRequest, ServiceResult, ServiceStatus,
+    AdmissionDecision, ApplyGeoUpdateCommand, ApplyGeoUpdateResult, GeoStatusResult,
+    OperationState, OperationStatusReport, ResponseEnvelope, ServerFrame, ServiceCommand,
+    ServiceCoreState, ServiceError, ServiceErrorCode, ServiceRequest, ServiceResult, ServiceStatus,
     StreamEndReason, UnsubscribeEventsResult,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -233,6 +234,76 @@ impl ServiceHost {
         self.inner.service_cancel.clone()
     }
 
+    pub(crate) async fn geo_status_now(&self) -> Result<GeoStatusResult, ServiceError> {
+        let dir = self.inner.options.paths.core_home_dir.clone();
+        tokio::task::spawn_blocking(move || crate::geo_update::geo_status_from_dir(&dir))
+            .await
+            .map_err(|_| ServiceError::new(ServiceErrorCode::Internal, "Geo 状态读取任务失败"))
+    }
+
+    pub(crate) async fn apply_geo_update_now(
+        &self,
+        cmd: ApplyGeoUpdateCommand,
+    ) -> Result<ApplyGeoUpdateResult, ServiceError> {
+        cmd.validate()?;
+        let st = self.status();
+        if matches!(
+            st.state,
+            ServiceCoreState::Starting | ServiceCoreState::Restarting | ServiceCoreState::Stopping
+        ) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::CoreGenerationMismatch,
+                "内核处于启动/重启/停止转换中，拒绝应用 Geo 更新",
+            ));
+        }
+        if st.core_generation != cmd.expected_core_generation {
+            return Err(ServiceError::new(
+                ServiceErrorCode::CoreGenerationMismatch,
+                "Geo 更新代次与当前内核代次不一致，拒绝应用",
+            ));
+        }
+        let was_running = matches!(st.state, ServiceCoreState::Running);
+        let cmd_for_io = cmd.clone();
+        let files = tokio::task::spawn_blocking(move || {
+            crate::geo_update::read_and_verify_user_staging(&cmd_for_io)
+        })
+        .await
+        .map_err(|_| ServiceError::new(ServiceErrorCode::Internal, "Geo staging 复核任务失败"))??;
+        let prov = crate::geo_update::provenance_for_apply(&cmd);
+        let stop_f = || {
+            let core = &self.inner.core;
+            async move { core.stop_core().await }
+        };
+        let restart_f = || {
+            let core = &self.inner.core;
+            async move { core.restart_core().await }
+        };
+        let summary = crate::geo_update::apply_verified_files_transaction(
+            &self.inner.options.paths.core_home_dir,
+            self.inner.options.enforce_protected_acl,
+            prov,
+            files,
+            crate::geo_update::GeoQuiesceControl {
+                was_running,
+                stop_core: stop_f,
+                restart_core: restart_f,
+            },
+            std::sync::Arc::new(core_manager::geo::NoopGeoHooks),
+        )
+        .await?;
+        let after = self.status();
+        let core_running = matches!(after.state, ServiceCoreState::Running);
+        let result = ApplyGeoUpdateResult {
+            commit_sha: summary.commit_sha,
+            updated: summary.updated,
+            reloaded: summary.reloaded && core_running,
+            core_running,
+            core_generation: after.core_generation,
+        };
+        result.validate()?;
+        Ok(result)
+    }
+
     pub async fn handle_request(&self, request: ServiceRequest) -> ResponseEnvelope {
         self.dispatch(request, None).await
     }
@@ -259,6 +330,7 @@ impl ServiceHost {
             ServiceCommand::Status { .. }
                 | ServiceCommand::OperationStatus { .. }
                 | ServiceCommand::GetLogTail(_)
+                | ServiceCommand::GetGeoStatus {}
         );
         if self.is_stopping() && !is_query {
             return request.error_response(
@@ -281,6 +353,12 @@ impl ServiceHost {
                     Err(e) => request.error_response(e),
                 };
             }
+            ServiceCommand::GetGeoStatus {} => {
+                return match self.geo_status_now().await {
+                    Ok(r) => request.ok_response(ServiceResult::GetGeoStatus(r)),
+                    Err(e) => request.error_response(e),
+                };
+            }
             _ => {}
         }
 
@@ -297,6 +375,7 @@ impl ServiceHost {
                 | ServiceCommand::ApplyConfig(_)
                 | ServiceCommand::StopCore { .. }
                 | ServiceCommand::RestartCore { .. }
+                | ServiceCommand::ApplyGeoUpdate(_)
         );
         let _guard = if is_lifecycle {
             Some(self.inner.config_lock.lock().await)
@@ -377,6 +456,16 @@ impl ServiceHost {
                 .restart_core()
                 .await
                 .map(|_| (OperationState::Completed, ServiceResult::RestartCore)),
+            ServiceCommand::ApplyGeoUpdate(c) => {
+                self.apply_geo_update_now(c.clone()).await.map(|r| {
+                    let state = if r.updated {
+                        OperationState::Committed
+                    } else {
+                        OperationState::Completed
+                    };
+                    (state, ServiceResult::ApplyGeoUpdate(r))
+                })
+            }
             ServiceCommand::CoreRequest(c) => self
                 .inner
                 .core
@@ -402,7 +491,8 @@ impl ServiceHost {
             )),
             ServiceCommand::Status { .. }
             | ServiceCommand::OperationStatus { .. }
-            | ServiceCommand::GetLogTail(_) => Err(ServiceError::new(
+            | ServiceCommand::GetLogTail(_)
+            | ServiceCommand::GetGeoStatus {} => Err(ServiceError::new(
                 ServiceErrorCode::Internal,
                 "query command routed through journal",
             )),

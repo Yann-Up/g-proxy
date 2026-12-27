@@ -11,6 +11,7 @@ pub(crate) enum BusyOp {
     GroupDelay(String),
     Settings,
     ResourceCheck,
+    GeoUpdate,
     FetchConnections,
     FetchRules,
     FetchProviders,

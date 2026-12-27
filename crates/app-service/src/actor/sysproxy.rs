@@ -641,7 +641,32 @@ impl ActorState {
                         format!("core resource inspection task failed: {err}"),
                     )
                 });
+                let mut res = res;
+                if self.host.active_host == HostKind::Service {
+                    if let Ok(st) = res.as_mut() {
+                        st.geo_service_host = true;
+                    }
+                    if let Some(client) = self.host.service_client.clone() {
+                        if let Ok(gs) = client.geo_status().await {
+                            if let Ok(st) = res.as_mut() {
+                                super::geo_update::map_ipc_status_to_core_fields(st, &gs);
+                            }
+                        } else if let Ok(st) = res.as_mut() {
+                            st.geo_source_label =
+                                "服务模式（受保护目录状态查询暂不可用）".to_owned();
+                        }
+                    } else if let Ok(st) = res.as_mut() {
+                        st.geo_source_label = "服务模式（受保护目录状态查询不可用）".to_owned();
+                    }
+                }
                 let _ = reply.send(res);
+            }
+            ActorQuery::StartGeoUpdate {
+                policy,
+                events_tx,
+                reply,
+            } => {
+                self.start_geo_update_from_query(policy, events_tx, reply);
             }
             #[cfg(test)]
             ActorQuery::TestProviderEnqueue(command, reply) => {

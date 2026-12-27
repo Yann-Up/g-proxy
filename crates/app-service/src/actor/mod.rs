@@ -80,6 +80,7 @@ use uuid::Uuid;
 mod connections;
 mod core_ops;
 mod fakeip;
+mod geo_update;
 mod handle;
 mod host;
 mod lifecycle;
@@ -108,6 +109,10 @@ pub use self::connections::{
 pub use self::core_ops::{
     CoreResourceStatus, GeoResourceState, resolve_core_path, resolve_core_selection,
     run_blocking_io,
+};
+pub(crate) use self::geo_update::GeoUpdateActorState;
+pub use self::geo_update::{
+    GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage, GeoUpdateTicket,
 };
 pub use self::handle::{ActorQuery, AppActorHandle, HandleInner};
 pub use self::host::{
@@ -252,6 +257,7 @@ pub(crate) struct ActorState {
     pub(crate) notification_seq: u64,
     pub(crate) streams_rt: StreamsRuntime,
     pub(crate) stream_notices_rx: async_channel::Receiver<StreamNotice>,
+    pub(crate) geo_update: GeoUpdateActorState,
 }
 
 pub fn initial_placeholder_snapshot() -> AppSnapshot {
@@ -495,6 +501,7 @@ impl ActorState {
             notification_seq: 0,
             streams_rt,
             stream_notices_rx,
+            geo_update: GeoUpdateActorState::new(),
         };
         state.refresh_auto_launch_snapshot().await;
         state.refresh_deep_link_registration_snapshot().await;

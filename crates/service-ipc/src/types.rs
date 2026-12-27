@@ -797,6 +797,8 @@ impl fmt::Debug for LogTailResult {
 pub enum ServiceResult {
     StartCore(StartCoreResult),
     ApplyConfig(ApplyConfigResult),
+    ApplyGeoUpdate(crate::geo::ApplyGeoUpdateResult),
+    GetGeoStatus(crate::geo::GeoStatusResult),
     StopCore,
     RestartCore,
     Status(Box<ServiceStatus>),
@@ -815,6 +817,8 @@ impl ServiceResult {
     pub fn validate(&self) -> Result<(), ServiceError> {
         match self {
             Self::CoreRequest(r) => r.validate(),
+            Self::ApplyGeoUpdate(r) => r.validate(),
+            Self::GetGeoStatus(r) => r.validate(),
             Self::GetLogTail(r) => {
                 if r.lines.len() > MAX_LOG_TAIL_LINES {
                     return Err(ServiceError::new(

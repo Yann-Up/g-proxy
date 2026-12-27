@@ -2294,3 +2294,102 @@ fn silent_start_cli_precedence_primary_and_secondary_combinations() {
     assert!(bootstrap_src.contains("focus: primary_visibility.focus,"));
     assert!(bootstrap_src.contains("show: primary_visibility.show,"));
 }
+
+mod geo_panel_reducer_tests {
+    use crate::pages::settings::core_resources::GeoUpdatePanelState;
+    use gpui_proxy_app_service::{
+        AppError, AppErrorKind, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage,
+    };
+
+    fn report(updated: bool, reloaded: bool, already: bool, msg: &str) -> GeoUpdateReport {
+        GeoUpdateReport {
+            commit_sha: "4f81db400b04d08fc61fe1c525f1cc432fc00fb7".to_owned(),
+            updated,
+            core_reloaded: reloaded,
+            core_running: true,
+            already_current: already,
+            via_proxy: false,
+            message: msg.to_owned(),
+        }
+    }
+
+    #[test]
+    fn progress_never_marks_applied_before_terminal_success() {
+        let mut panel = GeoUpdatePanelState::default();
+        let seq = panel.begin();
+        assert!(panel.running && panel.last_succeeded.is_none());
+        let p = GeoUpdateProgress::bounded(GeoUpdateStage::Applying, 85, "正在原子替换文件…");
+        assert!(panel.apply_progress(seq, p));
+        assert!(
+            panel.last_succeeded.is_none(),
+            "progress alone claimed success"
+        );
+        let res = panel.apply_done(
+            seq,
+            Ok(report(true, true, false, "Geo 数据已更新，内核已重启生效")),
+        );
+        assert!(res.is_some());
+        assert!(!panel.running);
+        assert_eq!(panel.last_succeeded, Some(true));
+        assert_eq!(panel.progress.as_ref().unwrap().percent, 100);
+        assert!(
+            panel
+                .status_message
+                .as_deref()
+                .unwrap()
+                .contains("内核已重启")
+        );
+    }
+
+    #[test]
+    fn stale_progress_and_done_are_ignored_and_do_not_clear_newer_busy() {
+        let mut panel = GeoUpdatePanelState::default();
+        let seq1 = panel.begin();
+        let seq2 = panel.begin();
+        assert_ne!(seq1, seq2);
+        assert!(!panel.apply_progress(
+            seq1,
+            GeoUpdateProgress::bounded(GeoUpdateStage::Downloading, 30, "旧任务进度"),
+        ));
+        let stale_done = panel.apply_done(seq1, Ok(report(true, true, false, "旧任务已完成")));
+        assert!(stale_done.is_none());
+        assert!(
+            panel.running,
+            "stale done cleared newer operation busy state"
+        );
+        assert_ne!(panel.status_message.as_deref(), Some("旧任务已完成"));
+        assert!(panel.apply_progress(
+            seq2,
+            GeoUpdateProgress::bounded(GeoUpdateStage::Verifying, 45, "新任务校验中"),
+        ));
+        assert_eq!(panel.status_message.as_deref(), Some("新任务校验中"));
+    }
+
+    #[test]
+    fn error_and_noop_results_are_truthful() {
+        let mut panel = GeoUpdatePanelState::default();
+        let seq = panel.begin();
+        let prev_pct = panel.progress.as_ref().map(|p| p.percent).unwrap_or(0);
+        let err = AppError::new(AppErrorKind::ProfileDownload, "SHA-256 mismatch");
+        panel.apply_done(seq, Err(err));
+        assert!(!panel.running);
+        assert_eq!(panel.last_succeeded, Some(false));
+        assert!(panel.status_message.as_deref().unwrap().contains("未生效"));
+        assert_eq!(panel.progress.as_ref().unwrap().percent, prev_pct);
+
+        let seq2 = panel.begin();
+        panel.apply_done(
+            seq2,
+            Ok(report(false, false, true, "当前已是最新版本，无需重启")),
+        );
+        assert_eq!(
+            panel.progress.as_ref().unwrap().stage,
+            GeoUpdateStage::NoChange
+        );
+        assert_eq!(panel.last_succeeded, Some(true));
+        assert_eq!(
+            panel.status_message.as_deref(),
+            Some("当前已是最新版本，无需重启")
+        );
+    }
+}

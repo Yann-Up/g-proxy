@@ -14,6 +14,7 @@ pub mod config;
 pub mod envelope;
 pub mod error;
 pub mod framing;
+pub mod geo;
 pub mod idempotency;
 pub mod redact;
 pub mod route;
@@ -45,6 +46,10 @@ pub use framing::{
     write_server_frame,
 };
 
+pub use geo::{
+    ApplyGeoUpdateCommand, ApplyGeoUpdateResult, GeoFileStatusEntry, GeoStatusResult,
+    GeoUpdateFileSpec,
+};
 pub use idempotency::{
     AdmissionDecision, AdmissionError, MAX_STORED_RESULT_BYTES, MAX_TRACKED_OPERATIONS,
     OperationJournal, OperationJournalSnapshot, OperationRecord, RestartRecovery,

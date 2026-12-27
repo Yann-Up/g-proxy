@@ -3305,3 +3305,105 @@ async fn service_transport_rule_provider_list_and_refresh_over_ipc() {
     assert_eq!(err.status(), Some(503), "{err:?}");
     server_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn geo_update_and_geo_status_transport_roundtrip_and_commit_guard() {
+    use service_ipc::{
+        ApplyGeoUpdateCommand, ApplyGeoUpdateResult, GeoStatusResult, GeoUpdateFileSpec,
+    };
+
+    let mut pipe = start_mock_pipe("geo");
+    let pipe_name = pipe.name.clone();
+    let core_gen_uuid = Uuid::new_v4();
+    let commit = "4f81db400b04d08fc61fe1c525f1cc432fc00fb7".to_string();
+    let commit_b = "b".repeat(40);
+    let commit_c = commit.clone();
+
+    let server_task = tokio::spawn(async move {
+        let mut s = next_server(&mut pipe).await;
+
+        let r1 = s.read_req_or_panic(Duration::from_secs(3)).await;
+        assert!(matches!(r1.command, ServiceCommand::GetGeoStatus {}));
+        s.send_resp(
+            &r1.ok_response(ServiceResult::GetGeoStatus(GeoStatusResult {
+                commit_sha: Some(commit),
+                source_label: "github-meta-rules-dat".to_owned(),
+                applied_at_unix: Some(1_800_000_000),
+                files: service_ipc::geo::GEO_FILE_NAMES
+                    .iter()
+                    .map(|n| service_ipc::GeoFileStatusEntry {
+                        name: (*n).to_owned(),
+                        present: true,
+                        bytes: 8192,
+                    })
+                    .collect(),
+            })),
+        )
+        .await;
+
+        let r2 = s.read_req_or_panic(Duration::from_secs(3)).await;
+        let ServiceCommand::ApplyGeoUpdate(c2) = &r2.command else {
+            panic!("expected apply_geo_update, got {:?}", r2.command.kind_str());
+        };
+        assert!(c2.op_seq > 0, "transport must allocate non-zero op_seq");
+        s.send_resp(
+            &r2.ok_response(ServiceResult::ApplyGeoUpdate(ApplyGeoUpdateResult {
+                commit_sha: c2.commit_sha.clone(),
+                updated: true,
+                reloaded: true,
+                core_running: true,
+                core_generation: Some(core_gen_uuid),
+            })),
+        )
+        .await;
+
+        let r3 = s.read_req_or_panic(Duration::from_secs(3)).await;
+        s.send_resp(
+            &r3.ok_response(ServiceResult::ApplyGeoUpdate(ApplyGeoUpdateResult {
+                commit_sha: "f".repeat(40),
+                updated: true,
+                reloaded: false,
+                core_running: false,
+                core_generation: None,
+            })),
+        )
+        .await;
+    });
+
+    let t = ServiceTransport::connect_with_options(test_options(&pipe_name))
+        .await
+        .unwrap();
+    let gs = t.geo_status().await.unwrap();
+    assert_eq!(gs.commit_sha.as_deref(), Some(commit_c.as_str()));
+
+    let op_id = Uuid::new_v4();
+    let cmd = ApplyGeoUpdateCommand {
+        operation_id: op_id,
+        op_seq: 0,
+        expected_core_generation: Some(core_gen_uuid),
+        staging_dir: format!(r"C:\Users\u\geo-update-staging\{}", op_id.simple()),
+        commit_sha: commit_c,
+        release_id: 700,
+        asset_ids: vec![1000, 1001, 1002],
+        files: service_ipc::geo::GEO_FILE_NAMES
+            .iter()
+            .map(|n| GeoUpdateFileSpec {
+                name: (*n).to_owned(),
+                sha256: "a".repeat(64),
+                size: 8192,
+            })
+            .collect(),
+    };
+    let applied = t.apply_geo_update(cmd.clone()).await.unwrap();
+    assert!(applied.updated && applied.reloaded && applied.core_running);
+
+    let mut cmd_bad = cmd;
+    cmd_bad.commit_sha = commit_b;
+    let bad_op_id = Uuid::new_v4();
+    cmd_bad.operation_id = bad_op_id;
+    cmd_bad.staging_dir = format!(r"C:\Users\u\geo-update-staging\{}", bad_op_id.simple());
+    let err = t.apply_geo_update(cmd_bad).await.unwrap_err();
+    assert!(format!("{err:?}").contains("commit_sha"), "{err:?}");
+    server_task.await.unwrap();
+    t.close().await;
+}

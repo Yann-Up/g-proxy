@@ -1,4 +1,5 @@
 mod connection;
+mod geo;
 mod reconcile;
 mod streams;
 #[cfg(test)]
@@ -23,12 +24,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use service_ipc::types::MAX_LOG_TAIL_LINES;
 use service_ipc::{
-    ApplyConfigCommand, ApplyConfigResult, CoreMethod, CoreRequestCommand, CoreResponseResult,
-    EventEnvelope, EventStreamKind, EventStreamSpec, GetLogTailCommand, LogTailResult,
-    OperationState, OperationStatusReport, ResponseEnvelope, ServerFrame, ServiceCommand,
-    ServiceCoreState, ServiceError, ServiceErrorCode, ServiceEvent, ServiceRequest, ServiceResult,
-    ServiceStatus, StartCoreCommand, StartCoreResult, StreamEndReason, SubscribeEventsCommand,
-    SubscribeEventsResult, UnsubscribeEventsCommand,
+    ApplyConfigCommand, ApplyConfigResult, ApplyGeoUpdateCommand, ApplyGeoUpdateResult, CoreMethod,
+    CoreRequestCommand, CoreResponseResult, EventEnvelope, EventStreamKind, EventStreamSpec,
+    GeoStatusResult, GetLogTailCommand, LogTailResult, OperationState, OperationStatusReport,
+    ResponseEnvelope, ServerFrame, ServiceCommand, ServiceCoreState, ServiceError,
+    ServiceErrorCode, ServiceEvent, ServiceRequest, ServiceResult, ServiceStatus, StartCoreCommand,
+    StartCoreResult, StreamEndReason, SubscribeEventsCommand, SubscribeEventsResult,
+    UnsubscribeEventsCommand,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;

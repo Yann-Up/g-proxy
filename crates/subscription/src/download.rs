@@ -1,4 +1,5 @@
 mod body;
+pub(crate) mod geo_fetch;
 mod ssrf;
 #[cfg(test)]
 mod tests;

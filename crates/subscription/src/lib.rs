@@ -2,6 +2,7 @@
 
 pub mod download;
 pub mod error;
+pub mod geo_update;
 pub mod link_parse;
 pub mod local_import;
 pub mod metadata;
@@ -15,6 +16,11 @@ pub use core_manager::error::{ParseError, StoreError};
 pub use core_manager::paths;
 pub use download::{DownloadOptions, DownloadedSubscription, SubscriptionDownloader};
 pub use error::{DownloadError, LocalImportError, SubscriptionError, TimeoutKind};
+pub use geo_update::{
+    DownloadedGeoBundle, GeoFetchStage, GeoRemoteManifest, GeoSourceEndpoints, GeoUpdateError,
+    default_geo_download_options, download_verified_geo_bundle, parse_branch_commit_json,
+    parse_verified_release_manifest, validate_immutable_prod_raw_url,
+};
 pub use link_parse::{
     ShareLinkBatch, ShareLinkPreview, ShareLinkPreviewItem, ShareLinkSkipItem, SkippedEntry,
     parse_share_links, preview_share_links,

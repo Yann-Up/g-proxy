@@ -31,6 +31,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub enum ServiceCommand {
     StartCore(StartCoreCommand),
     ApplyConfig(ApplyConfigCommand),
+    ApplyGeoUpdate(crate::geo::ApplyGeoUpdateCommand),
+    GetGeoStatus {},
     StopCore {
         operation_id: Uuid,
         op_seq: u64,
@@ -57,6 +59,8 @@ impl ServiceCommand {
         match self {
             Self::StartCore(_) => "start_core",
             Self::ApplyConfig(_) => "apply_config",
+            Self::ApplyGeoUpdate(_) => "apply_geo_update",
+            Self::GetGeoStatus {} => "get_geo_status",
             Self::StopCore { .. } => "stop_core",
             Self::RestartCore { .. } => "restart_core",
             Self::Status { .. } => "status",
@@ -72,6 +76,7 @@ impl ServiceCommand {
         match self {
             Self::StartCore(c) => Some(c.operation_id),
             Self::ApplyConfig(c) => Some(c.operation_id),
+            Self::ApplyGeoUpdate(c) => Some(c.operation_id),
             Self::StopCore { operation_id, .. }
             | Self::RestartCore { operation_id, .. }
             | Self::OperationStatus { operation_id }
@@ -81,7 +86,7 @@ impl ServiceCommand {
             Self::Status { operation_id } => *operation_id,
             Self::CoreRequest(c) => Some(c.operation_id),
             Self::SubscribeEvents(c) => Some(c.operation_id),
-            Self::GetLogTail(_) => None,
+            Self::GetLogTail(_) | Self::GetGeoStatus {} => None,
         }
     }
 
@@ -94,7 +99,11 @@ impl ServiceCommand {
             | Self::UnsubscribeEvents(UnsubscribeEventsCommand { op_seq, .. }) => Some(*op_seq),
             Self::CoreRequest(c) => Some(c.op_seq),
             Self::SubscribeEvents(c) => Some(c.op_seq),
-            Self::Status { .. } | Self::OperationStatus { .. } | Self::GetLogTail(_) => None,
+            Self::ApplyGeoUpdate(c) => Some(c.op_seq),
+            Self::Status { .. }
+            | Self::OperationStatus { .. }
+            | Self::GetLogTail(_)
+            | Self::GetGeoStatus {} => None,
         }
     }
 
@@ -106,6 +115,7 @@ impl ServiceCommand {
         match self {
             Self::StartCore(c) => c.validate(),
             Self::ApplyConfig(c) => c.validate(),
+            Self::ApplyGeoUpdate(c) => c.validate(),
             Self::CoreRequest(c) => c.validate().map(|_| ()),
             Self::SubscribeEvents(c) => c.validate(),
             Self::GetLogTail(c) => c.validate(),
@@ -113,7 +123,8 @@ impl ServiceCommand {
             | Self::RestartCore { .. }
             | Self::Status { .. }
             | Self::OperationStatus { .. }
-            | Self::UnsubscribeEvents(_) => Ok(()),
+            | Self::UnsubscribeEvents(_)
+            | Self::GetGeoStatus {} => Ok(()),
         }
     }
 
@@ -133,6 +144,8 @@ impl fmt::Debug for ServiceCommand {
         match self {
             Self::StartCore(c) => fmt::Debug::fmt(c, f),
             Self::ApplyConfig(c) => fmt::Debug::fmt(c, f),
+            Self::ApplyGeoUpdate(c) => fmt::Debug::fmt(c, f),
+            Self::GetGeoStatus {} => f.debug_struct("GetGeoStatus").finish(),
             Self::StopCore {
                 operation_id,
                 op_seq,
@@ -270,6 +283,19 @@ impl Serialize for ServiceRequest {
                 map.serialize_entry("settings_revision", &c.settings_revision)?;
                 map.serialize_entry("source_revision", &c.source_revision)?;
             }
+            ServiceCommand::ApplyGeoUpdate(c) => {
+                map.serialize_entry("asset_ids", &c.asset_ids)?;
+                map.serialize_entry("commit_sha", &c.commit_sha)?;
+                if let Some(core_gen) = &c.expected_core_generation {
+                    map.serialize_entry("expected_core_generation", core_gen)?;
+                }
+                map.serialize_entry("files", &c.files)?;
+                map.serialize_entry("op_seq", &c.op_seq)?;
+                map.serialize_entry("operation_id", &c.operation_id)?;
+                map.serialize_entry("release_id", &c.release_id)?;
+                map.serialize_entry("staging_dir", &c.staging_dir)?;
+            }
+            ServiceCommand::GetGeoStatus {} => {}
             ServiceCommand::ApplyConfig(c) => {
                 map.serialize_entry(
                     "core_settings_snapshot",
@@ -632,6 +658,7 @@ mod tests {
     #[test]
     fn streaming_service_request_serialization_is_canonical_and_roundtrips_all_variants() {
         let core_gen = Uuid::new_v4();
+        let geo_op_id = Uuid::new_v4();
         let commands = vec![
             ServiceCommand::StartCore(StartCoreCommand {
                 operation_id: Uuid::new_v4(),
@@ -702,6 +729,24 @@ mod tests {
             ServiceCommand::GetLogTail(GetLogTailCommand {
                 core_generation: core_gen,
                 max_lines: 50,
+            }),
+            ServiceCommand::GetGeoStatus {},
+            ServiceCommand::ApplyGeoUpdate(crate::geo::ApplyGeoUpdateCommand {
+                operation_id: geo_op_id,
+                op_seq: 11,
+                expected_core_generation: Some(core_gen),
+                staging_dir: format!(r"C:\Users\u\geo-update-staging\{}", geo_op_id.simple()),
+                commit_sha: "4f81db400b04d08fc61fe1c525f1cc432fc00fb7".to_string(),
+                release_id: 700,
+                asset_ids: vec![1000, 1001, 1002],
+                files: crate::geo::GEO_FILE_NAMES
+                    .iter()
+                    .map(|name| crate::geo::GeoUpdateFileSpec {
+                        name: (*name).to_string(),
+                        sha256: "a".repeat(64),
+                        size: 8192,
+                    })
+                    .collect(),
             }),
         ];
         for command in commands {
