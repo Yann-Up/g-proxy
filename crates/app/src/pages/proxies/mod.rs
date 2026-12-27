@@ -1,4 +1,5 @@
 pub(crate) mod delay;
+pub(crate) mod model;
 pub(crate) mod node_grid;
 pub(crate) mod overview;
 
@@ -11,9 +12,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_proxy_app_service::{
-    ActorPhase, NotificationLevel, ProxyGroupSnapshot, ProxyMode, ProxyNodeSnapshot,
-};
+use gpui_proxy_app_service::{ActorPhase, NotificationLevel, ProxyGroupSnapshot, ProxyMode};
 
 use crate::theme;
 
@@ -102,6 +101,16 @@ impl AppView {
             CoreAction::Start
         };
         self.run_core_action(action, cx);
+    }
+
+    pub(crate) fn set_proxy_mode_from_tray(&mut self, mode: ProxyMode, cx: &mut Context<Self>) {
+        if self.busy.ops.contains(&BusyOp::Mode)
+            || self.snapshot.phase != ActorPhase::Ready
+            || mode == self.snapshot.settings.mode
+        {
+            return;
+        }
+        self.set_proxy_mode(mode, cx);
     }
 
     pub(crate) fn set_proxy_mode(&mut self, mode: ProxyMode, cx: &mut Context<Self>) {
@@ -303,6 +312,7 @@ impl AppView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.proxies.selected_group = Some(group_name.clone());
                             this.proxies.filter = NodeDelayFilter::All;
+                            this.proxies.locate_anchor = None;
                             this.shell.status = format!("已切换到策略组「{group_name}」");
                             this.shell.status_level = NotificationLevel::Info;
                             cx.notify();
@@ -353,54 +363,190 @@ impl AppView {
         });
 
         card()
-            .h_flex()
+            .v_flex()
             .w_full()
-            .items_center()
-            .justify_between()
             .px_4()
             .py_3()
-            .gap_4()
-            .child(
-                div().w(px(340.)).child(
-                    Input::new(&self.proxies.search_input)
-                        .id("node-search-input")
-                        .aria_label("搜索节点")
-                        .accessibility_id("node-search-input")
-                        .cleanable(true)
-                        .h(px(36.)),
-                ),
-            )
+            .gap_3()
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
-                    .gap_3()
+                    .justify_between()
+                    .gap_4()
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::colors().muted_text))
-                            .child(format!("显示 {visible} / {total} 个节点")),
+                        div().w(px(340.)).child(
+                            Input::new(&self.proxies.search_input)
+                                .id("node-search-input")
+                                .aria_label("搜索节点")
+                                .accessibility_id("node-search-input")
+                                .cleanable(true)
+                                .h(px(36.)),
+                        ),
                     )
                     .child(
                         h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child(format!("显示 {visible} / {total} 个节点")),
+                            )
+                            .child(h_flex().gap_2().children(
+                                NodeDelayFilter::ALL.into_iter().map(|filter| {
+                                    let selected = self.proxies.filter == filter;
+                                    segmented_filter_button(
+                                        ("node-filter", filter as usize),
+                                        filter.label(),
+                                        format!("筛选节点：{}", filter.label()),
+                                        selected,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.proxies.filter = filter;
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
                             .gap_2()
-                            .children(NodeDelayFilter::ALL.into_iter().map(|filter| {
-                                let selected = self.proxies.filter == filter;
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child("排序"),
+                            )
+                            .children(model::ProxySortOrder::ALL.into_iter().map(|order| {
+                                let selected = self.proxies.sort_order == order;
                                 segmented_filter_button(
-                                    ("node-filter", filter as usize),
-                                    filter.label(),
-                                    format!("筛选节点：{}", filter.label()),
+                                    ("node-sort-order", order as usize),
+                                    order.label(),
+                                    format!("切换节点排序为：{}", order.label()),
                                     selected,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.proxies.filter = filter;
+                                        this.proxies.sort_order = order;
                                         cx.notify();
                                     },
                                 ))
                             })),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                segmented_filter_button(
+                                    "node-hide-timeout",
+                                    if self.proxies.hide_timeout {
+                                        "隐藏超时：开"
+                                    } else {
+                                        "隐藏超时：关"
+                                    },
+                                    "切换隐藏测速超时节点（未测速节点不受影响）",
+                                    self.proxies.hide_timeout,
+                                )
+                                .tooltip("隐藏已测速但超时的节点（未测速节点不受影响）")
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.proxies.hide_timeout = !this.proxies.hide_timeout;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new("locate-selected-node")
+                                    .secondary()
+                                    .small()
+                                    .h_9()
+                                    .px_3()
+                                    .label("定位选中节点")
+                                    .icon(Icon::new(IconName::Search).size_4())
+                                    .disabled(self.snapshot.proxies.groups.is_empty())
+                                    .accessibility_label("定位当前选中节点并滚动到其位置")
+                                    .tooltip(
+                                        "滚动到当前策略组的选中节点；若被筛选隐藏则先清除筛选条件",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.locate_selected_node_action(cx);
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
+    }
+
+    pub(crate) fn locate_selected_node_action(&mut self, cx: &mut Context<Self>) {
+        let search_lower = self
+            .proxies
+            .search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let current_group = self.selected_group_name().map(str::to_owned);
+        let plan = match model::plan_locate_selected_node(
+            &self.snapshot.proxies.groups,
+            current_group.as_deref(),
+            self.proxies.filter,
+            self.proxies.hide_timeout,
+            &search_lower,
+        ) {
+            Ok(plan) => plan,
+            Err(message) => {
+                self.apply_status(message.to_owned(), NotificationLevel::Info, cx);
+                return;
+            }
+        };
+
+        self.proxies.selected_group = Some(plan.group_name.clone());
+        if plan.reveal_by_clearing_filters {
+            self.proxies.filter = NodeDelayFilter::All;
+            self.proxies.hide_timeout = false;
+            let search_input = self.proxies.search_input.clone();
+            let _ = self.window_handle.update(cx, |_, window, app| {
+                search_input.update(app, |state, cx| state.set_value("", window, cx));
+            });
+        }
+        self.refresh_node_filter_cache_if_needed(cx);
+
+        let anchor = ScrollAnchor::for_handle(self.shell.main_scroll_handle.clone());
+        self.proxies.locate_anchor = Some((
+            plan.group_name.clone(),
+            plan.node_name.clone(),
+            anchor.clone(),
+        ));
+        let message = if plan.reveal_by_clearing_filters {
+            format!("已清除隐藏筛选条件并定位到选中节点「{}」", plan.node_name)
+        } else {
+            format!(
+                "已定位到当前选中节点「{}」（{}）",
+                plan.node_name, plan.group_name
+            )
+        };
+        self.apply_status(message, NotificationLevel::Success, cx);
+
+        let _ = self.window_handle.update(cx, move |_, window, _| {
+            window.on_next_frame(move |window, app| {
+                anchor.scroll_to(window, app);
+            });
+        });
     }
 
     pub(crate) fn refresh_node_filter_cache_if_needed(&mut self, cx: &App) {
@@ -416,6 +562,8 @@ impl AppView {
             && Arc::ptr_eq(cached_proxies, &self.snapshot.proxies)
             && self.proxies.node_cache_group == group_name
             && self.proxies.node_cache_filter == self.proxies.filter
+            && self.proxies.node_cache_sort == self.proxies.sort_order
+            && self.proxies.node_cache_hide_timeout == self.proxies.hide_timeout
             && self.proxies.node_cache_query == query
         {
             return;
@@ -423,39 +571,22 @@ impl AppView {
         let indices = self
             .selected_group_snapshot()
             .map(|group| {
-                group
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, node)| self.node_matches_filter(group, node, &query))
-                    .map(|(index, _)| index)
-                    .collect()
+                model::visible_node_indices(
+                    group,
+                    &query,
+                    self.proxies.filter,
+                    self.proxies.hide_timeout,
+                    self.proxies.sort_order,
+                )
             })
             .unwrap_or_default();
         self.proxies.node_visible_indices = Arc::new(indices);
         self.proxies.node_cache_proxies = Some(Arc::clone(&self.snapshot.proxies));
         self.proxies.node_cache_group = group_name;
         self.proxies.node_cache_filter = self.proxies.filter;
+        self.proxies.node_cache_sort = self.proxies.sort_order;
+        self.proxies.node_cache_hide_timeout = self.proxies.hide_timeout;
         self.proxies.node_cache_query = query;
-    }
-
-    pub(crate) fn node_matches_filter(
-        &self,
-        _group: &ProxyGroupSnapshot,
-        node: &ProxyNodeSnapshot,
-        search: &str,
-    ) -> bool {
-        if !search.is_empty()
-            && !node.name.to_lowercase().contains(search)
-            && !node.proxy_type.to_lowercase().contains(search)
-        {
-            return false;
-        }
-        match self.proxies.filter {
-            NodeDelayFilter::All => true,
-            NodeDelayFilter::Available => node.delay_ms.is_some(),
-            NodeDelayFilter::Pending => node.delay_ms.is_none(),
-        }
     }
 
     pub(crate) fn selected_group_name(&self) -> Option<&str> {

@@ -126,7 +126,10 @@
 //!   verified via readback; custom exact backends can be injected with
 //!   `with_exact_auto_launch_backend` / `AutoLaunchRestoreBackend`);
 //!   `SettingsPatch` intentionally does not carry `auto_launch` or `custom_core_path` so generic
-//!   settings saves cannot fake registry effects. `set_custom_core_path(Option<PathBuf>)` persists
+//!   settings saves cannot fake registry effects. `set_silent_start_to_tray(bool)` persists
+//!   `settings.silent_start_to_tray` and, when auto-launch is enabled, rewrites the Run command with
+//!   or without `gpui_proxy_platform::autolaunch::SILENT_START_ARG` (with rollback on failure).
+//!   `set_custom_core_path(Option<PathBuf>)` persists
 //!   an existing executable file path (or clears it) and rebuilds the core backend while stopped
 //!   (rejected with `CoreLifecycle` while running). For `clash://install-config?url=...` or IPC
 //!   `InstanceCommand::ImportUrl`, submit `request_deep_link_import` / `request_import_url`:
@@ -305,7 +308,11 @@ pub use snapshot::{
     TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
 };
 pub use subscription::metadata::UserInfo;
-pub use subscription::profile::{ProfileEditPatch, ProfileKind, SubscriptionUpdatePolicy};
+pub use subscription::profile::{
+    ProfileEditPatch, ProfileKind, SubscriptionUpdatePolicy,
+    validate_subscription_url as validate_profile_subscription_url,
+    validate_user_agent as validate_profile_user_agent,
+};
 
 #[derive(Debug)]
 pub enum UiEvent {

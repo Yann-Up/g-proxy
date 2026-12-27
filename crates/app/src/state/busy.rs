@@ -14,6 +14,8 @@ pub(crate) enum BusyOp {
     FetchConnections,
     FetchRules,
     ImportLinks,
+    ImportLocalYaml,
+    EditProfile(String),
     ProfileAutoUpdate(String),
     ProfileInterval(String),
     AutoLaunch,

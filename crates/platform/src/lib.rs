@@ -11,6 +11,7 @@ use windows_sys::core::PWSTR;
 pub mod autolaunch;
 pub mod command_line;
 pub mod deeplink;
+pub mod lan_ipv4;
 pub mod privilege;
 pub mod shell;
 pub mod single_instance;

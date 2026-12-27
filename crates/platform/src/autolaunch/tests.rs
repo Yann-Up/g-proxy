@@ -166,3 +166,52 @@ fn live_value_name_safeguard_is_case_insensitive() {
     assert!(ensure_live_autolaunch_value_name_safe("gpui-proxy-live-test-123").is_ok());
     assert!(ensure_live_autolaunch_value_name_safe("GPUI-PROXY-test").is_ok());
 }
+
+#[test]
+fn extra_args_append_to_expected_command_and_are_quoted_safely() {
+    let exe = PathBuf::from(r"C:\Program Files\gpui-proxy\gpui-proxy.exe");
+    assert_eq!(
+        format_autolaunch_command(&exe).unwrap(),
+        r#""C:\Program Files\gpui-proxy\gpui-proxy.exe""#
+    );
+    let args = vec![SILENT_START_ARG.to_string()];
+    let cmd = format_autolaunch_command_with_args(&exe, &args).unwrap();
+    assert_eq!(
+        cmd,
+        format!(r#""C:\Program Files\gpui-proxy\gpui-proxy.exe" {SILENT_START_ARG}"#)
+    );
+    let spaced =
+        format_autolaunch_command_with_args(&exe, &["arg with space".to_string()]).unwrap();
+    assert!(spaced.ends_with(r#""arg with space""#));
+
+    for bad in ["", r#"bad"arg"#, "bad\narg"] {
+        assert!(format_autolaunch_command_with_args(&exe, &[bad.to_string()]).is_err());
+    }
+}
+
+#[test]
+fn manager_with_extra_args_roundtrips_silent_registration() {
+    let backend = MemoryBackend::default();
+    let mut plain = manager_with_backend(backend);
+    plain.enable().unwrap();
+    assert_eq!(
+        plain.status().unwrap().command.as_deref(),
+        Some(r#""C:\Program Files\gpui-proxy\gpui-proxy.exe""#)
+    );
+
+    let mut silent_mgr = AutoLaunchManager::with_extra_args(
+        plain.backend,
+        r"C:\Program Files\gpui-proxy\gpui-proxy.exe",
+        "gpui-proxy",
+        vec![SILENT_START_ARG.to_string()],
+    )
+    .unwrap();
+    assert!(!silent_mgr.status().unwrap().matches_current_exe);
+    silent_mgr.enable().unwrap();
+    let status = silent_mgr.status().unwrap();
+    assert!(status.enabled && status.matches_current_exe);
+    assert_eq!(
+        status.command.as_deref(),
+        Some(r#""C:\Program Files\gpui-proxy\gpui-proxy.exe" --silent-start-to-tray"#)
+    );
+}

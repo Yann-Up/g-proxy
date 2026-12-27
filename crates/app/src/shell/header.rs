@@ -1,6 +1,8 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex};
+use gpui_kit::component::button::*;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::component::{Disableable as _, Icon, Sizable};
 use gpui_kit::*;
 use gpui_proxy_app_service::{ActorPhase, NotificationLevel, SystemProxyOwnership};
 
@@ -11,6 +13,7 @@ use crate::components::core_state_label;
 use crate::components::primitives::dot;
 use crate::state::AppView;
 use crate::state::busy::BusyOp;
+use crate::terminal_proxy::TerminalShell;
 use crate::tun;
 
 impl AppView {
@@ -125,6 +128,20 @@ impl AppView {
                 h_flex()
                     .items_center()
                     .gap_2p5()
+                    .child(
+                        Button::new("header-copy-terminal-proxy")
+                            .secondary()
+                            .small()
+                            .h_9()
+                            .px_3()
+                            .label("复制终端代理命令")
+                            .icon(Icon::new(IconName::Copy).size_4())
+                            .tooltip("默认复制 PowerShell 终端代理命令（仅含 127.0.0.1 混合端口，不含密钥）；CMD / Bash 命令可在设置页复制")
+                            .accessibility_label("复制终端代理命令（PowerShell）到剪贴板")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_terminal_proxy_command(TerminalShell::PowerShell, cx);
+                            })),
+                    )
                     .child(
                         h_flex()
                             .items_center()

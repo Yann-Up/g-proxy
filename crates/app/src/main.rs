@@ -7,6 +7,7 @@ mod pages;
 mod platform_window;
 mod shell;
 mod state;
+mod terminal_proxy;
 mod theme;
 mod tray;
 mod tun;
@@ -25,6 +26,7 @@ mod tests_tun;
 pub(crate) struct LaunchArgs {
     pub(crate) exit: bool,
     pub(crate) show_window: bool,
+    pub(crate) silent_start_to_tray: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +34,7 @@ pub(crate) enum SecondaryAction {
     Exit,
     Import(String),
     ShowWindow,
+    IgnoreSilentDuplicate,
 }
 
 pub(crate) fn parse_launch_args<'a, I>(args: I) -> LaunchArgs
@@ -43,10 +46,34 @@ where
         match arg {
             "--exit" => parsed.exit = true,
             "--show-window" => parsed.show_window = true,
+            gpui_proxy_platform::autolaunch::SILENT_START_ARG => {
+                parsed.silent_start_to_tray = true;
+            }
             _ => {}
         }
     }
     parsed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrimaryWindowVisibility {
+    pub(crate) show: bool,
+    pub(crate) focus: bool,
+}
+
+pub(crate) fn effective_silent_start(launch: LaunchArgs, initial_import_url: Option<&str>) -> bool {
+    launch.silent_start_to_tray
+        && !launch.exit
+        && !launch.show_window
+        && initial_import_url.is_none()
+}
+
+pub(crate) fn primary_window_visibility(
+    launch: LaunchArgs,
+    initial_import_url: Option<&str>,
+) -> PrimaryWindowVisibility {
+    let show = !effective_silent_start(launch, initial_import_url);
+    PrimaryWindowVisibility { show, focus: show }
 }
 
 pub(crate) fn secondary_action(
@@ -57,6 +84,8 @@ pub(crate) fn secondary_action(
         SecondaryAction::Exit
     } else if let Some(url) = initial_import_url {
         SecondaryAction::Import(url.to_owned())
+    } else if effective_silent_start(launch, initial_import_url) {
+        SecondaryAction::IgnoreSilentDuplicate
     } else {
         SecondaryAction::ShowWindow
     }

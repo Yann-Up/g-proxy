@@ -23,7 +23,7 @@ use crate::state;
 use crate::state::AppView;
 use crate::theme;
 use crate::tray::{self, TrayAction};
-use crate::{SecondaryAction, parse_launch_args, secondary_action};
+use crate::{SecondaryAction, parse_launch_args, primary_window_visibility, secondary_action};
 use crate::{logging, platform_window};
 
 fn pipe_server_options(pipe_name: Option<&str>) -> Result<ServerOptions> {
@@ -131,6 +131,7 @@ pub(crate) fn run() -> Result<()> {
     tracing::info!(
         exit_flag = launch.exit,
         show_window_flag = launch.show_window,
+        silent_start_to_tray_flag = launch.silent_start_to_tray,
         "gpui-proxy starting"
     );
 
@@ -160,6 +161,12 @@ pub(crate) fn run() -> Result<()> {
                     InstanceCommand::import_url(&url).map_err(|err| anyhow::anyhow!("{err}"))?
                 }
                 SecondaryAction::ShowWindow => InstanceCommand::ShowWindow,
+                SecondaryAction::IgnoreSilentDuplicate => {
+                    tracing::info!(
+                        "silent start requested while primary is running; primary window left unchanged"
+                    );
+                    return Ok(());
+                }
             };
             send_to_primary(&command, pipe_name_override.as_deref())?;
             tracing::info!("command forwarded to running primary instance; secondary exiting");
@@ -199,6 +206,7 @@ pub(crate) fn run() -> Result<()> {
     let theme_preset_path = theme::preset_path_for_root(&data_root);
     let initial_theme_preset = theme::load_preset(&theme_preset_path);
     let initial_theme_colors = theme::load_initial_colors(&theme::colors_path());
+    let primary_visibility = primary_window_visibility(launch, initial_import_url.as_deref());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -226,6 +234,8 @@ pub(crate) fn run() -> Result<()> {
                     cx,
                 )),
                 window_min_size: Some(size(px(1100.0), px(700.0))),
+                focus: primary_visibility.focus,
+                show: primary_visibility.show,
                 ..TitleBar::window_options()
             };
 
@@ -350,6 +360,7 @@ pub(crate) fn run() -> Result<()> {
                 .detach();
 
                 let view_weak_tray = view.downgrade();
+                let window_handle_tray = window.window_handle();
                 cx.spawn(async move |cx| {
                     while let Ok(action) = tray_actions_rx.recv().await {
                         let result = match action {
@@ -361,6 +372,18 @@ pub(crate) fn run() -> Result<()> {
                             TrayAction::Tun => {
                                 view_weak_tray.update(cx, |view, cx| view.toggle_tun_from_tray(cx))
                             }
+                            TrayAction::OpenWindow => {
+                                window_handle_tray.update(cx, |_, window, app| {
+                                    platform_window::show_and_activate(window);
+                                    let _ = view_weak_tray.update(app, |view, cx| {
+                                        view.note_window_visibility_changed(true, cx);
+                                    });
+                                })
+                            }
+                            TrayAction::SetMode(mode) => view_weak_tray
+                                .update(cx, |view, cx| view.set_proxy_mode_from_tray(mode, cx)),
+                            TrayAction::CopyTerminal(shell) => view_weak_tray
+                                .update(cx, |view, cx| view.copy_terminal_proxy_command(shell, cx)),
                         };
                         if result.is_err() {
                             break;

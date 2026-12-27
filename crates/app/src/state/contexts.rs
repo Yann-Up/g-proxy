@@ -49,10 +49,13 @@ pub(crate) struct ShellState {
     pub(crate) sidebar_collapsed: bool,
     pub(crate) theme_preset: theme::ThemePreset,
     pub(crate) theme_menu_open: bool,
+    pub(crate) main_scroll_handle: ScrollHandle,
 }
 
 pub(crate) struct ProxiesState {
     pub(crate) filter: NodeDelayFilter,
+    pub(crate) sort_order: crate::pages::proxies::model::ProxySortOrder,
+    pub(crate) hide_timeout: bool,
     pub(crate) selected_group: Option<String>,
     pub(crate) testing_all: bool,
     pub(crate) delay_probe_progress: Option<DelayProbeProgress>,
@@ -64,7 +67,10 @@ pub(crate) struct ProxiesState {
     pub(crate) node_cache_proxies: Option<Arc<ProxiesSnapshot>>,
     pub(crate) node_cache_group: Option<String>,
     pub(crate) node_cache_filter: NodeDelayFilter,
+    pub(crate) node_cache_sort: crate::pages::proxies::model::ProxySortOrder,
+    pub(crate) node_cache_hide_timeout: bool,
     pub(crate) node_cache_query: String,
+    pub(crate) locate_anchor: Option<(String, String, ScrollAnchor)>,
     pub(crate) search_input: Entity<InputState>,
 }
 
@@ -103,6 +109,10 @@ pub(crate) struct ProfilesState {
     pub(crate) activate_links: bool,
     pub(crate) url_input: Entity<InputState>,
     pub(crate) name_input: Entity<InputState>,
+    pub(crate) local_yaml_picker: Arc<dyn crate::pages::profiles::local_import::LocalYamlPicker>,
+    pub(crate) activate_local_yaml: bool,
+    pub(crate) local_yaml_error: Option<String>,
+    pub(crate) edit_form: Option<crate::pages::profiles::edit_form::ProfileEditFormState>,
 }
 
 pub(crate) struct RulesState {
@@ -143,6 +153,8 @@ pub(crate) struct SettingsState {
     pub(crate) controller_port_input: Entity<InputState>,
     pub(crate) test_url_input: Entity<InputState>,
     pub(crate) bypass_input: Entity<InputState>,
+    pub(crate) lan: crate::pages::settings::lan::LanAddressState,
+    pub(crate) lan_discovery: Arc<dyn gpui_proxy_platform::lan_ipv4::LanIpv4Discovery>,
 }
 
 pub(crate) struct TunState {
@@ -200,6 +212,7 @@ impl ShellState {
             sidebar_collapsed: false,
             theme_preset: theme::current_preset(),
             theme_menu_open: false,
+            main_scroll_handle: ScrollHandle::new(),
         }
     }
 }
@@ -219,6 +232,8 @@ impl ProxiesState {
             .map(|group| group.name.clone());
         Self {
             filter: NodeDelayFilter::All,
+            sort_order: crate::pages::proxies::model::ProxySortOrder::Default,
+            hide_timeout: false,
             selected_group,
             testing_all: false,
             delay_probe_progress: None,
@@ -230,7 +245,10 @@ impl ProxiesState {
             node_cache_proxies: None,
             node_cache_group: None,
             node_cache_filter: NodeDelayFilter::All,
+            node_cache_sort: crate::pages::proxies::model::ProxySortOrder::Default,
+            node_cache_hide_timeout: false,
             node_cache_query: String::new(),
+            locate_anchor: None,
             search_input,
         }
     }
@@ -300,6 +318,10 @@ impl ProfilesState {
             activate_links: true,
             url_input,
             name_input,
+            local_yaml_picker: Arc::new(crate::pages::profiles::local_import::GpuiLocalYamlPicker),
+            activate_local_yaml: true,
+            local_yaml_error: None,
+            edit_form: None,
         }
     }
 }
@@ -403,6 +425,8 @@ impl SettingsState {
             controller_port_input,
             test_url_input,
             bypass_input,
+            lan: crate::pages::settings::lan::LanAddressState::default(),
+            lan_discovery: gpui_proxy_platform::lan_ipv4::default_lan_ipv4_discovery(),
         }
     }
 }

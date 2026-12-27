@@ -30,6 +30,7 @@ impl AppView {
             .w_full()
             .min_w_0()
             .overflow_y_scroll()
+            .track_scroll(&self.shell.main_scroll_handle)
             .p_6()
             .gap_5()
             .when(

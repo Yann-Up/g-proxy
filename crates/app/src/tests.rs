@@ -1709,21 +1709,32 @@ fn launch_args_and_secondary_actions_match_packaging_contract() {
         parse_launch_args(["--exit"]),
         LaunchArgs {
             exit: true,
-            show_window: false
+            show_window: false,
+            silent_start_to_tray: false,
         }
     );
     assert_eq!(
         parse_launch_args(["gpui-proxy.exe", "--show-window"]),
         LaunchArgs {
             exit: false,
-            show_window: true
+            show_window: true,
+            silent_start_to_tray: false,
+        }
+    );
+    assert_eq!(
+        parse_launch_args(["--silent-start-to-tray"]),
+        LaunchArgs {
+            exit: false,
+            show_window: false,
+            silent_start_to_tray: true,
         }
     );
     assert_eq!(
         secondary_action(
             LaunchArgs {
                 exit: true,
-                show_window: false
+                show_window: false,
+                silent_start_to_tray: false,
             },
             Some("https://example.com/s")
         ),
@@ -1737,7 +1748,8 @@ fn launch_args_and_secondary_actions_match_packaging_contract() {
         secondary_action(
             LaunchArgs {
                 exit: false,
-                show_window: true
+                show_window: true,
+                silent_start_to_tray: false,
             },
             None
         ),
@@ -1746,6 +1758,28 @@ fn launch_args_and_secondary_actions_match_packaging_contract() {
     assert_eq!(
         secondary_action(LaunchArgs::default(), None),
         SecondaryAction::ShowWindow
+    );
+    assert_eq!(
+        secondary_action(
+            LaunchArgs {
+                exit: false,
+                show_window: false,
+                silent_start_to_tray: true,
+            },
+            None
+        ),
+        SecondaryAction::IgnoreSilentDuplicate
+    );
+    assert_eq!(
+        secondary_action(
+            LaunchArgs {
+                exit: false,
+                show_window: false,
+                silent_start_to_tray: true,
+            },
+            Some("https://example.com/s")
+        ),
+        SecondaryAction::Import("https://example.com/s".to_owned())
     );
     assert_eq!(
         serde_json::to_string(&gpui_proxy_platform::single_instance::InstanceCommand::Exit)
@@ -1885,4 +1919,378 @@ fn single_instance_pipe_delivers_exit_show_window_and_stops_cleanly() {
     );
     sender.join().expect("pipe sender thread finished");
     server.stop();
+}
+
+#[test]
+fn actor_silent_start_to_tray_updates_run_command_and_persists() {
+    use gpui_proxy_platform::autolaunch::SILENT_START_ARG;
+
+    let runtime = AppRuntime::new(2).expect("create runtime");
+    let handle = runtime.handle();
+    let home = temp_home("silent-start-it");
+
+    handle.tokio_handle().block_on(async {
+        let mut options = AppActorOptions::default()
+            .with_paths(AppPaths::new(&home))
+            .with_sysproxy_backend(MemoryProxyBackend::default())
+            .with_auto_launch_backend(MemoryAutoLaunchBackend::default())
+            .with_deep_link_backend(MemoryDeepLinkBackend::default())
+            .with_platform_exe_path(r"C:\Program Files\gpui proxy\gpui-proxy.exe");
+        options.auto_start_core_after_recovery = false;
+        let actor = AppActor::spawn(&handle, options).expect("spawn actor");
+
+        let off = actor
+            .set_silent_start_to_tray(false)
+            .await
+            .expect("disable silent");
+        assert!(!off.silent_start_to_tray && !off.auto_launch);
+
+        let pre = actor
+            .set_silent_start_to_tray(true)
+            .await
+            .expect("enable silent pref");
+        assert!(pre.silent_start_to_tray && !pre.auto_launch);
+        assert!(!actor.snapshot().auto_launch.entry_present);
+
+        let al = actor
+            .set_auto_launch(true)
+            .await
+            .expect("enable auto launch");
+        assert!(al.enabled && al.matches_current_exe);
+        assert!(al.expected_command.contains(SILENT_START_ARG));
+
+        let off_silent = actor
+            .set_silent_start_to_tray(false)
+            .await
+            .expect("disable silent with al");
+        assert!(!off_silent.silent_start_to_tray && off_silent.auto_launch);
+        assert!(
+            !actor
+                .snapshot()
+                .auto_launch
+                .expected_command
+                .contains(SILENT_START_ARG)
+        );
+        assert!(actor.snapshot().auto_launch.matches_current_exe);
+
+        actor.set_silent_start_to_tray(true).await.unwrap();
+        let raw = std::fs::read_to_string(home.join("settings.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            json.get("silent_start_to_tray").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let al_off = actor
+            .set_auto_launch(false)
+            .await
+            .expect("disable auto launch");
+        assert!(!al_off.enabled && !al_off.entry_present);
+        assert!(actor.snapshot().settings.silent_start_to_tray);
+
+        actor.shutdown().await.expect("shutdown");
+    });
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn actor_local_yaml_import_and_profile_edit_contracts_redact_and_skip_fetch() {
+    use gpui_proxy_app_service::{ProfileEditPatch, ProfileKind, SubscriptionUpdatePolicy};
+
+    let runtime = AppRuntime::new(4).expect("create runtime");
+    let handle = runtime.handle();
+    let home = temp_home("profile-edit-it");
+    let server = FixtureServer::start();
+
+    handle.tokio_handle().block_on(async {
+        let mut options = AppActorOptions::default()
+            .with_paths(AppPaths::new(&home))
+            .with_sysproxy_backend(MemoryProxyBackend::default())
+            .with_auto_launch_backend(MemoryAutoLaunchBackend::default())
+            .with_deep_link_backend(MemoryDeepLinkBackend::default())
+            .with_platform_exe_path(r"C:\fixture\gpui-proxy.exe");
+        options.download_options.allow_private_addresses = true;
+        options.auto_start_core_after_recovery = false;
+        let actor = AppActor::spawn(&handle, options).expect("spawn actor");
+
+        let dir = home.join("picked-secret-dir-marker");
+        fs::create_dir_all(&dir).unwrap();
+        let yaml_file = dir.join("local-fixture.yaml");
+        fs::write(
+            &yaml_file,
+            "proxies:\n  - {name: N1, type: direct}\n  - {name: N2, type: direct}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [N1, N2]}\nrules:\n  - MATCH,Proxy\n",
+        )
+        .unwrap();
+
+        let imported = actor
+            .import_local_yaml_file(&yaml_file, Some("本地 YAML A".to_owned()), false)
+            .await
+            .expect("import local yaml");
+        assert_eq!(imported.imported_count, 2);
+        let local_summary = actor
+            .snapshot()
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.id == imported.profile_id)
+            .cloned()
+            .expect("local profile in snapshot");
+        assert_eq!(local_summary.kind, ProfileKind::Local);
+        assert!(!local_summary.has_url);
+        assert_eq!(local_summary.update_policy, SubscriptionUpdatePolicy::Auto);
+        assert_eq!(local_summary.user_agent, None);
+
+        let edited_local = actor
+            .edit_subscription(
+                &local_summary.id,
+                ProfileEditPatch {
+                    name: Some("改名后的本地配置".to_owned()),
+                    user_agent: Some("LocalUA/3.1".to_owned()),
+                    update_policy: Some(SubscriptionUpdatePolicy::Proxy),
+                    url: None,
+                },
+            )
+            .await
+            .expect("edit local profile");
+        assert_eq!(edited_local.name, "改名后的本地配置");
+        assert_eq!(edited_local.user_agent.as_deref(), Some("LocalUA/3.1"));
+        assert_eq!(edited_local.update_policy, SubscriptionUpdatePolicy::Proxy);
+        assert_eq!(edited_local.active_revision, local_summary.active_revision);
+        assert_eq!(edited_local.last_updated_at, local_summary.last_updated_at);
+        assert!(actor.snapshot().core.state != CoreLifecycleState::Running);
+
+        let local_url_err = actor
+            .edit_subscription(
+                &local_summary.id,
+                ProfileEditPatch {
+                    url: Some("https://example.com/pathTokenSecret99".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("local profile url must be rejected");
+        assert!(!local_url_err.message.contains("pathTokenSecret99"));
+
+        let bad_ext = dir.join("not-yaml.txt");
+        fs::write(&bad_ext, "proxies: [] # bodySecretToken77").unwrap();
+        let bad_err = actor
+            .import_local_yaml_file(&bad_ext, None, false)
+            .await
+            .expect_err("txt file must be rejected");
+        assert!(!bad_err.message.contains("not-yaml.txt"));
+        assert!(!bad_err.message.contains("picked-secret-dir-marker"));
+        assert!(!bad_err.message.contains("bodySecretToken77"));
+
+        let remote_added = actor
+            .add_subscription(&server.url, Some("远程配置".to_owned()), false)
+            .await
+            .expect("add remote fixture subscription");
+        let remote_before = actor
+            .snapshot()
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.id == remote_added.profile_id)
+            .cloned()
+            .expect("remote profile");
+        assert_eq!(remote_before.kind, ProfileKind::Remote);
+        assert_eq!(remote_before.update_policy, SubscriptionUpdatePolicy::Auto);
+
+        let new_url = "https://example.com/new-sub?token=newTokenSecret888";
+        let edited_remote = actor
+            .edit_subscription(
+                &remote_before.id,
+                ProfileEditPatch {
+                    name: Some("远程改名".to_owned()),
+                    url: Some(new_url.to_owned()),
+                    user_agent: Some("RemoteUA/1.0".to_owned()),
+                    update_policy: Some(SubscriptionUpdatePolicy::Direct),
+                },
+            )
+            .await
+            .expect("edit remote profile");
+        assert_eq!(edited_remote.name, "远程改名");
+        assert_eq!(edited_remote.user_agent.as_deref(), Some("RemoteUA/1.0"));
+        assert_eq!(edited_remote.update_policy, SubscriptionUpdatePolicy::Direct);
+        assert_eq!(edited_remote.active_revision, remote_before.active_revision);
+        assert_eq!(edited_remote.last_updated_at, remote_before.last_updated_at);
+        if let Some(display) = &edited_remote.url_display {
+            assert!(!display.contains("newTokenSecret888"), "url_display must redact query: {display}");
+        }
+        assert!(!format!("{edited_remote:?}").contains("newTokenSecret888"));
+
+        let cred_err = actor
+            .edit_subscription(
+                &remote_before.id,
+                ProfileEditPatch {
+                    url: Some("https://user:embeddedCredSecret@example.com/sub".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("embedded credentials in URL must be rejected");
+        assert!(!cred_err.message.contains("embeddedCredSecret"));
+
+        let stored_after = actor
+            .snapshot()
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.id == remote_before.id)
+            .cloned()
+            .unwrap();
+        assert_eq!(stored_after.name, "远程改名");
+        assert_eq!(stored_after.user_agent.as_deref(), Some("RemoteUA/1.0"));
+
+        let _ = actor.shutdown().await;
+    });
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn silent_start_cli_precedence_primary_and_secondary_combinations() {
+    use crate::{
+        LaunchArgs, SecondaryAction, effective_silent_start, parse_launch_args,
+        primary_window_visibility, secondary_action,
+    };
+
+    let url = "https://example.com/import-token-fixture";
+    struct Case {
+        label: &'static str,
+        args: &'static [&'static str],
+        import_url: Option<&'static str>,
+        want_silent: bool,
+        want_show: bool,
+        want_focus: bool,
+        want_secondary: SecondaryAction,
+    }
+    let cases = [
+        Case {
+            label: "silent-only",
+            args: &["--silent-start-to-tray"],
+            import_url: None,
+            want_silent: true,
+            want_show: false,
+            want_focus: false,
+            want_secondary: SecondaryAction::IgnoreSilentDuplicate,
+        },
+        Case {
+            label: "silent+show-window",
+            args: &["--silent-start-to-tray", "--show-window"],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::ShowWindow,
+        },
+        Case {
+            label: "show-window+silent (order independent)",
+            args: &["--show-window", "--silent-start-to-tray"],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::ShowWindow,
+        },
+        Case {
+            label: "silent+import",
+            args: &["--silent-start-to-tray"],
+            import_url: Some(url),
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Import(url.to_owned()),
+        },
+        Case {
+            label: "silent+show+import",
+            args: &["--silent-start-to-tray", "--show-window"],
+            import_url: Some(url),
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Import(url.to_owned()),
+        },
+        Case {
+            label: "exit precedence over silent",
+            args: &["--silent-start-to-tray", "--exit"],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Exit,
+        },
+        Case {
+            label: "exit precedence over silent+show+import",
+            args: &["--exit", "--silent-start-to-tray", "--show-window"],
+            import_url: Some(url),
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Exit,
+        },
+        Case {
+            label: "manual default",
+            args: &[],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::ShowWindow,
+        },
+        Case {
+            label: "manual show-window only",
+            args: &["--show-window"],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::ShowWindow,
+        },
+        Case {
+            label: "deep link without silent",
+            args: &[],
+            import_url: Some(url),
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Import(url.to_owned()),
+        },
+    ];
+
+    for case in cases {
+        let launch = parse_launch_args(case.args.iter().copied());
+        assert_eq!(
+            effective_silent_start(launch, case.import_url),
+            case.want_silent,
+            "effective silent mismatch for {}",
+            case.label
+        );
+        let vis = primary_window_visibility(launch, case.import_url);
+        assert_eq!(
+            (vis.show, vis.focus),
+            (case.want_show, case.want_focus),
+            "primary visibility mismatch for {}",
+            case.label
+        );
+        assert_eq!(
+            secondary_action(launch, case.import_url),
+            case.want_secondary,
+            "secondary action mismatch for {}",
+            case.label
+        );
+    }
+
+    let manual_lit = LaunchArgs {
+        exit: false,
+        show_window: true,
+        silent_start_to_tray: false,
+    };
+    assert!(!effective_silent_start(manual_lit, None));
+
+    let bootstrap_src = include_str!("bootstrap.rs");
+    assert!(
+        bootstrap_src.contains("primary_window_visibility(launch, initial_import_url.as_deref())")
+    );
+    assert!(bootstrap_src.contains("focus: primary_visibility.focus,"));
+    assert!(bootstrap_src.contains("show: primary_visibility.show,"));
 }

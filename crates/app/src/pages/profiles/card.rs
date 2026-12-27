@@ -128,7 +128,12 @@ impl AppView {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::colors().muted_text))
-                            .child(format!("{auto_update} · {updated}")),
+                            .child(format!(
+                                "{auto_update} · 更新策略：{} · {updated}",
+                                crate::pages::profiles::edit_form::update_policy_label(
+                                    profile.update_policy
+                                )
+                            )),
                     )
                     .child(
                         div()
@@ -244,6 +249,21 @@ impl AppView {
                             let id = profile_id.clone();
                             cx.listener(move |this, _, _, cx| {
                                 this.run_profile_action(id.clone(), ProfileActionKind::Refresh, cx)
+                            })
+                        }),
+                )
+                .child(
+                    Button::new(format!("profile-edit-{}", profile.id))
+                        .ghost()
+                        .small()
+                        .h_9()
+                        .label("编辑资料")
+                        .accessibility_label(format!("编辑配置资料 {profile_name}"))
+                        .disabled(busy)
+                        .on_click({
+                            let id = profile_id.clone();
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_profile_edit_form(&id, window, cx);
                             })
                         }),
                 )

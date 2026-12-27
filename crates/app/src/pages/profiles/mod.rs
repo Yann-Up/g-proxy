@@ -1,4 +1,6 @@
 pub(crate) mod card;
+pub(crate) mod edit_form;
+pub(crate) mod local_import;
 pub(crate) mod merge;
 pub(crate) mod share_links;
 
@@ -218,6 +220,7 @@ impl AppView {
         );
 
         list = list.child(self.render_subscription_form(cx, adding));
+        list = list.child(self.render_local_yaml_import_card(cx));
         list = list.child(self.render_global_merge_card(cx));
         list = list.child(self.render_share_link_import_card(cx));
 

@@ -46,6 +46,7 @@ use core_manager::transaction::{CommittedMetadataHost, RuntimeStore};
 use core_manager::{AppPaths, StoreError, SupervisorError};
 use gpui_proxy_platform::autolaunch::{
     AutoLaunchBackend, AutoLaunchManager, DEFAULT_AUTOLAUNCH_VALUE_NAME, RunValueEntry,
+    SILENT_START_ARG,
 };
 use gpui_proxy_platform::deeplink::{
     CLASH_SCHEME, DeepLinkBackend, DeepLinkRegistrar, parse_clash_deep_link,

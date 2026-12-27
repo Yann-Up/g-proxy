@@ -113,6 +113,7 @@ pub enum CommandKind {
     SetSubscriptionAutoUpdate,
     SetSubscriptionInterval,
     SetAutoLaunch,
+    SetSilentStartToTray,
     SetDeepLinkRegistration,
     RequestDeepLinkImport,
     RequestImportUrl,
@@ -228,6 +229,9 @@ pub enum AppCommand {
     SetAutoLaunch {
         enabled: bool,
     },
+    SetSilentStartToTray {
+        enabled: bool,
+    },
     SetDeepLinkRegistration {
         enabled: bool,
     },
@@ -317,6 +321,7 @@ impl AppCommand {
             Self::SetSubscriptionAutoUpdate { .. } => CommandKind::SetSubscriptionAutoUpdate,
             Self::SetSubscriptionInterval { .. } => CommandKind::SetSubscriptionInterval,
             Self::SetAutoLaunch { .. } => CommandKind::SetAutoLaunch,
+            Self::SetSilentStartToTray { .. } => CommandKind::SetSilentStartToTray,
             Self::SetDeepLinkRegistration { .. } => CommandKind::SetDeepLinkRegistration,
             Self::RequestDeepLinkImport { .. } => CommandKind::RequestDeepLinkImport,
             Self::RequestImportUrl { .. } => CommandKind::RequestImportUrl,
@@ -486,6 +491,10 @@ impl fmt::Debug for AppCommand {
                         .finish(),
                     Self::SetAutoLaunch { enabled } => f
                         .debug_struct("SetAutoLaunch")
+                        .field("enabled", enabled)
+                        .finish(),
+                    Self::SetSilentStartToTray { enabled } => f
+                        .debug_struct("SetSilentStartToTray")
                         .field("enabled", enabled)
                         .finish(),
                     Self::SetDeepLinkRegistration { enabled } => f
