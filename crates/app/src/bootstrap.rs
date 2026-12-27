@@ -23,7 +23,7 @@ use crate::state;
 use crate::state::AppView;
 use crate::theme;
 use crate::tray::{self, TrayAction};
-use crate::{SecondaryAction, parse_launch_args, secondary_action};
+use crate::{SecondaryAction, parse_launch_args, primary_window_visibility, secondary_action};
 use crate::{logging, platform_window};
 
 fn pipe_server_options(pipe_name: Option<&str>) -> Result<ServerOptions> {
@@ -206,6 +206,7 @@ pub(crate) fn run() -> Result<()> {
     let theme_preset_path = theme::preset_path_for_root(&data_root);
     let initial_theme_preset = theme::load_preset(&theme_preset_path);
     let initial_theme_colors = theme::load_initial_colors(&theme::colors_path());
+    let primary_visibility = primary_window_visibility(launch, initial_import_url.as_deref());
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -233,8 +234,8 @@ pub(crate) fn run() -> Result<()> {
                     cx,
                 )),
                 window_min_size: Some(size(px(1100.0), px(700.0))),
-                focus: !launch.silent_start_to_tray,
-                show: !launch.silent_start_to_tray,
+                focus: primary_visibility.focus,
+                show: primary_visibility.show,
                 ..TitleBar::window_options()
             };
 

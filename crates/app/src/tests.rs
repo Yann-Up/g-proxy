@@ -2146,3 +2146,151 @@ fn actor_local_yaml_import_and_profile_edit_contracts_redact_and_skip_fetch() {
     });
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn silent_start_cli_precedence_primary_and_secondary_combinations() {
+    use crate::{
+        LaunchArgs, SecondaryAction, effective_silent_start, parse_launch_args,
+        primary_window_visibility, secondary_action,
+    };
+
+    let url = "https://example.com/import-token-fixture";
+    struct Case {
+        label: &'static str,
+        args: &'static [&'static str],
+        import_url: Option<&'static str>,
+        want_silent: bool,
+        want_show: bool,
+        want_focus: bool,
+        want_secondary: SecondaryAction,
+    }
+    let cases = [
+        Case {
+            label: "silent-only",
+            args: &["--silent-start-to-tray"],
+            import_url: None,
+            want_silent: true,
+            want_show: false,
+            want_focus: false,
+            want_secondary: SecondaryAction::IgnoreSilentDuplicate,
+        },
+        Case {
+            label: "silent+show-window",
+            args: &["--silent-start-to-tray", "--show-window"],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::ShowWindow,
+        },
+        Case {
+            label: "show-window+silent (order independent)",
+            args: &["--show-window", "--silent-start-to-tray"],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::ShowWindow,
+        },
+        Case {
+            label: "silent+import",
+            args: &["--silent-start-to-tray"],
+            import_url: Some(url),
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Import(url.to_owned()),
+        },
+        Case {
+            label: "silent+show+import",
+            args: &["--silent-start-to-tray", "--show-window"],
+            import_url: Some(url),
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Import(url.to_owned()),
+        },
+        Case {
+            label: "exit precedence over silent",
+            args: &["--silent-start-to-tray", "--exit"],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Exit,
+        },
+        Case {
+            label: "exit precedence over silent+show+import",
+            args: &["--exit", "--silent-start-to-tray", "--show-window"],
+            import_url: Some(url),
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Exit,
+        },
+        Case {
+            label: "manual default",
+            args: &[],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::ShowWindow,
+        },
+        Case {
+            label: "manual show-window only",
+            args: &["--show-window"],
+            import_url: None,
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::ShowWindow,
+        },
+        Case {
+            label: "deep link without silent",
+            args: &[],
+            import_url: Some(url),
+            want_silent: false,
+            want_show: true,
+            want_focus: true,
+            want_secondary: SecondaryAction::Import(url.to_owned()),
+        },
+    ];
+
+    for case in cases {
+        let launch = parse_launch_args(case.args.iter().copied());
+        assert_eq!(
+            effective_silent_start(launch, case.import_url),
+            case.want_silent,
+            "effective silent mismatch for {}",
+            case.label
+        );
+        let vis = primary_window_visibility(launch, case.import_url);
+        assert_eq!(
+            (vis.show, vis.focus),
+            (case.want_show, case.want_focus),
+            "primary visibility mismatch for {}",
+            case.label
+        );
+        assert_eq!(
+            secondary_action(launch, case.import_url),
+            case.want_secondary,
+            "secondary action mismatch for {}",
+            case.label
+        );
+    }
+
+    let manual_lit = LaunchArgs {
+        exit: false,
+        show_window: true,
+        silent_start_to_tray: false,
+    };
+    assert!(!effective_silent_start(manual_lit, None));
+
+    let bootstrap_src = include_str!("bootstrap.rs");
+    assert!(
+        bootstrap_src.contains("primary_window_visibility(launch, initial_import_url.as_deref())")
+    );
+    assert!(bootstrap_src.contains("focus: primary_visibility.focus,"));
+    assert!(bootstrap_src.contains("show: primary_visibility.show,"));
+}

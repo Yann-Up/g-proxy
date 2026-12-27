@@ -26,6 +26,7 @@ use gpui_proxy_platform::autolaunch::RunValueEntry;
 use gpui_proxy_platform::sysproxy::ProxyBackend;
 use gpui_proxy_platform::sysproxy::ProxySnapshot;
 use gpui_proxy_platform::sysproxy::RegistryValue;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -1150,6 +1151,337 @@ fn silent_start_to_tray_updates_run_args_persists_and_rolls_back() {
         assert!(!stored_silent());
         assert!(!handle.snapshot().auto_launch.entry_present);
 
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn silent_start_to_tray_only_rewrites_enabled_matching_old_registration() {
+    use gpui_proxy_platform::autolaunch::{RegistryValueKind, SILENT_START_ARG};
+
+    run_rt(|rt| async move {
+        let env = RealtimeTestEnv::new(false);
+        let handle = env.spawn_with(&rt, |_| {}).await;
+        let key = "gpui-proxy".to_string();
+        let stored_silent = || {
+            SettingsStore::from_paths(env.paths.clone())
+                .load()
+                .unwrap()
+                .silent_start_to_tray
+        };
+
+        let initial_al = handle.set_auto_launch(true).await.unwrap();
+        assert!(initial_al.enabled && initial_al.matches_current_exe);
+        let plain_expected = initial_al.expected_command.clone();
+        assert!(!plain_expected.contains(SILENT_START_ARG));
+
+        // 1. Absent actual Run entry while persisted settings.auto_launch == true: no creation.
+        env.auto_launch.inner.lock().unwrap().entries.clear();
+        let (writes_before, snapshot_entries) = {
+            let s = env.auto_launch.inner.lock().unwrap();
+            assert!(s.entries.is_empty());
+            (s.writes, s.entries.clone())
+        };
+        env.auto_launch.inner.lock().unwrap().fail_writes = true;
+        let snap = handle.set_silent_start_to_tray(true).await.unwrap();
+        assert!(snap.silent_start_to_tray && snap.auto_launch);
+        assert!(stored_silent());
+        {
+            let s = env.auto_launch.inner.lock().unwrap();
+            assert_eq!(s.entries, snapshot_entries);
+            assert!(s.entries.is_empty());
+            assert_eq!(s.writes, writes_before);
+        }
+        assert!(!handle.snapshot().auto_launch.entry_present);
+        assert!(!handle.snapshot().auto_launch.enabled);
+        assert!(handle.snapshot().auto_launch.desired);
+        assert!(!handle.snapshot().auto_launch.matches_current_exe);
+        env.auto_launch.inner.lock().unwrap().fail_writes = false;
+
+        // Reset preference to false while entry still absent (no write attempted either).
+        handle.set_silent_start_to_tray(false).await.unwrap();
+        assert!(!stored_silent());
+
+        // 2. Disabled entries (non-REG_SZ carrying exact old text, and empty REG_SZ): no rewrite.
+        for disabled_entry in [
+            RunValueEntry {
+                kind: RegistryValueKind::ExpandSz,
+                data: plain_expected.clone(),
+            },
+            RunValueEntry {
+                kind: RegistryValueKind::Sz,
+                data: String::new(),
+            },
+        ] {
+            {
+                let mut s = env.auto_launch.inner.lock().unwrap();
+                s.entries.clear();
+                s.entries.insert(key.clone(), disabled_entry.clone());
+            }
+            let (writes_before, before_map) = {
+                let s = env.auto_launch.inner.lock().unwrap();
+                (s.writes, s.entries.clone())
+            };
+            env.auto_launch.inner.lock().unwrap().fail_writes = true;
+            let target = !stored_silent();
+            handle.set_silent_start_to_tray(target).await.unwrap();
+            {
+                let s = env.auto_launch.inner.lock().unwrap();
+                assert_eq!(
+                    s.entries, before_map,
+                    "disabled entry must stay byte-identical"
+                );
+                assert_eq!(
+                    s.entries.get(&key),
+                    Some(&disabled_entry),
+                    "disabled entry kind/data must not be converted or repaired"
+                );
+                assert_eq!(s.writes, writes_before);
+            }
+            assert!(handle.snapshot().auto_launch.entry_present);
+            assert!(!handle.snapshot().auto_launch.enabled);
+            assert!(!handle.snapshot().auto_launch.matches_current_exe);
+            assert_eq!(stored_silent(), target);
+            env.auto_launch.inner.lock().unwrap().fail_writes = false;
+        }
+
+        // 3. Stale/mismatched entries: enabled SZ but different exe or wrong args -> unchanged.
+        let stale_variants = [
+            r#""C:\Old App\gpui-proxy.exe""#.to_string(),
+            format!("{plain_expected} --unexpected-arg"),
+        ];
+        for stale_cmd in stale_variants {
+            let stale_entry = RunValueEntry {
+                kind: RegistryValueKind::Sz,
+                data: stale_cmd,
+            };
+            {
+                let mut s = env.auto_launch.inner.lock().unwrap();
+                s.entries.clear();
+                s.entries.insert(key.clone(), stale_entry.clone());
+            }
+            let target = !stored_silent();
+            let (writes_before, before_map) = {
+                let s = env.auto_launch.inner.lock().unwrap();
+                (s.writes, s.entries.clone())
+            };
+            env.auto_launch.inner.lock().unwrap().fail_writes = true;
+            handle.set_silent_start_to_tray(target).await.unwrap();
+            {
+                let s = env.auto_launch.inner.lock().unwrap();
+                assert_eq!(s.entries, before_map, "stale entry must stay unchanged");
+                assert_eq!(s.entries.get(&key), Some(&stale_entry));
+                assert_eq!(s.writes, writes_before);
+            }
+            assert!(handle.snapshot().auto_launch.entry_present);
+            assert!(handle.snapshot().auto_launch.enabled);
+            assert!(!handle.snapshot().auto_launch.matches_current_exe);
+            assert!(handle.snapshot().auto_launch.desired);
+            assert_eq!(stored_silent(), target);
+            env.auto_launch.inner.lock().unwrap().fail_writes = false;
+        }
+
+        // Explicit set_auto_launch(true) remains the intentional repair/enable action.
+        handle.set_silent_start_to_tray(true).await.unwrap();
+        assert!(stored_silent());
+        assert!(!handle.snapshot().auto_launch.matches_current_exe);
+        let repaired = handle.set_auto_launch(true).await.unwrap();
+        assert!(repaired.enabled && repaired.matches_current_exe);
+        assert!(
+            repaired.expected_command.contains(SILENT_START_ARG),
+            "explicit enable must apply current silent preference"
+        );
+        assert!(stored_silent() && handle.snapshot().settings.auto_launch);
+
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[derive(Clone, Default)]
+struct PostWriteFailAutoLaunch {
+    inner: Arc<Mutex<PostWriteFailState>>,
+}
+
+#[derive(Default)]
+struct PostWriteFailState {
+    entries: HashMap<String, RunValueEntry>,
+    next_write_seen: bool,
+    reads_after_write: usize,
+    fail_read_at_after_write: Option<usize>,
+    corrupt_read_at_after_write: Option<usize>,
+    fail_restore: bool,
+    restore_calls: usize,
+}
+
+impl AutoLaunchBackend for PostWriteFailAutoLaunch {
+    fn read_entry(&mut self, value_name: &str) -> anyhow::Result<Option<RunValueEntry>> {
+        let mut s = self.inner.lock().unwrap();
+        if s.next_write_seen {
+            let idx = s.reads_after_write;
+            s.reads_after_write += 1;
+            if s.fail_read_at_after_write == Some(idx) {
+                s.fail_read_at_after_write = None;
+                anyhow::bail!("injected post-write registry readback failure");
+            }
+            if s.corrupt_read_at_after_write == Some(idx) {
+                s.corrupt_read_at_after_write = None;
+                return Ok(Some(RunValueEntry {
+                    kind: RegistryValueKind::Sz,
+                    data: r#""C:\Simulated Corruption\other.exe""#.to_string(),
+                }));
+            }
+        }
+        Ok(s.entries.get(value_name).cloned())
+    }
+
+    fn write_sz_entry(&mut self, value_name: &str, data: &str) -> anyhow::Result<()> {
+        let mut s = self.inner.lock().unwrap();
+        s.next_write_seen = true;
+        s.reads_after_write = 0;
+        s.entries.insert(
+            value_name.to_string(),
+            RunValueEntry {
+                kind: RegistryValueKind::Sz,
+                data: data.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    fn delete_entry(&mut self, value_name: &str) -> anyhow::Result<()> {
+        let mut s = self.inner.lock().unwrap();
+        s.next_write_seen = false;
+        s.reads_after_write = 0;
+        s.entries.remove(value_name);
+        Ok(())
+    }
+}
+
+impl AutoLaunchRestoreBackend for PostWriteFailAutoLaunch {
+    fn restore_run_value(&mut self, value_name: &str, entry: &RunValueEntry) -> anyhow::Result<()> {
+        let mut s = self.inner.lock().unwrap();
+        if s.fail_restore {
+            anyhow::bail!("injected rollback restore failure");
+        }
+        s.restore_calls += 1;
+        s.next_write_seen = false;
+        s.reads_after_write = 0;
+        s.entries.insert(value_name.to_string(), entry.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn silent_start_to_tray_post_write_failures_roll_back_exact_prior_entry() {
+    use gpui_proxy_platform::autolaunch::SILENT_START_ARG;
+
+    run_rt(|rt| async move {
+        let env = RealtimeTestEnv::new(false);
+        let scripted = PostWriteFailAutoLaunch::default();
+        let state = scripted.inner.clone();
+        let handle = env
+            .spawn_with(&rt, |opts| {
+                opts.auto_launch_backend = Some(Box::new(scripted.clone()));
+            })
+            .await;
+        let key = "gpui-proxy".to_string();
+
+        handle.set_auto_launch(true).await.unwrap();
+        let prior_entry = state.lock().unwrap().entries[&key].clone();
+        assert!(!prior_entry.data.contains(SILENT_START_ARG));
+
+        // Also verify exact rollback with a non-plain SZ data string via stored exact RunValueEntry.
+        let prior_map = state.lock().unwrap().entries.clone();
+
+        for mode in 0..3 {
+            // Ensure starting preference is false without failure knobs armed.
+            handle.set_silent_start_to_tray(false).await.unwrap();
+            assert!(!state.lock().unwrap().fail_restore);
+            {
+                let mut s = state.lock().unwrap();
+                assert_eq!(s.entries, prior_map);
+                s.next_write_seen = false;
+                s.reads_after_write = 0;
+                match mode {
+                    // enable() internal readback read fails after accepted write.
+                    0 => s.fail_read_at_after_write = Some(0),
+                    // enable() internal readback returns mismatched command after accepted write.
+                    1 => s.corrupt_read_at_after_write = Some(0),
+                    // enable() succeeds (read idx 0), subsequent mgr.status() read (idx 1) fails.
+                    2 => s.fail_read_at_after_write = Some(1),
+                    _ => unreachable!(),
+                }
+            }
+            let restore_calls_before = state.lock().unwrap().restore_calls;
+
+            let err = handle.set_silent_start_to_tray(true).await.unwrap_err();
+            assert_eq!(
+                err.kind,
+                AppErrorKind::AutoLaunchFailed,
+                "mode {mode}: {err}"
+            );
+            assert!(
+                state.lock().unwrap().fail_read_at_after_write.is_none()
+                    && state.lock().unwrap().corrupt_read_at_after_write.is_none(),
+                "mode {mode}: failure injection must have been triggered"
+            );
+            {
+                let s = state.lock().unwrap();
+                assert_eq!(
+                    s.entries, prior_map,
+                    "mode {mode}: exact prior Run entry must be restored"
+                );
+                assert_eq!(
+                    s.restore_calls,
+                    restore_calls_before + 1,
+                    "mode {mode}: exact restore path used"
+                );
+            }
+            assert!(!handle.snapshot().settings.silent_start_to_tray);
+            assert!(
+                !SettingsStore::from_paths(env.paths.clone())
+                    .load()
+                    .unwrap()
+                    .silent_start_to_tray,
+                "mode {mode}: persisted settings must remain unchanged"
+            );
+            assert!(handle.snapshot().auto_launch.enabled);
+            assert!(
+                handle.snapshot().auto_launch.matches_current_exe,
+                "mode {mode}: refreshed snapshot must match restored prior entry"
+            );
+        }
+
+        // Rollback failure itself is surfaced honestly while settings stay unchanged.
+        {
+            let mut s = state.lock().unwrap();
+            s.next_write_seen = false;
+            s.reads_after_write = 0;
+            s.fail_read_at_after_write = Some(0);
+            s.fail_restore = true;
+        }
+        let err = handle.set_silent_start_to_tray(true).await.unwrap_err();
+        assert_eq!(err.kind, AppErrorKind::AutoLaunchFailed);
+        assert!(
+            err.message.contains("rollback failed") || err.message.contains("rollback"),
+            "rollback failure must be surfaced in message: {}",
+            err.message
+        );
+        {
+            let mut s = state.lock().unwrap();
+            s.fail_restore = false;
+        }
+        assert!(!handle.snapshot().settings.silent_start_to_tray);
+        assert!(
+            !SettingsStore::from_paths(env.paths.clone())
+                .load()
+                .unwrap()
+                .silent_start_to_tray
+        );
+
+        // Actor remains healthy and an explicit enable can repair again.
+        let recovered = handle.set_auto_launch(true).await.unwrap();
+        assert!(recovered.enabled && recovered.matches_current_exe);
         handle.shutdown().await.unwrap();
     });
 }

@@ -256,27 +256,32 @@ impl ActorState {
             return Ok(self.snapshot.settings.clone());
         }
 
+        let mut old_mgr = self.auto_launch_mgr_with_silent(settings.silent_start_to_tray)?;
         let backend = self.platform.auto_launch_backend.clone();
-        let prior_entry = tokio::task::spawn_blocking(move || {
-            backend
+        let pre_read = tokio::task::spawn_blocking(move || {
+            let prior_entry = backend
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .read_entry(DEFAULT_AUTOLAUNCH_VALUE_NAME)
+                .read_entry(DEFAULT_AUTOLAUNCH_VALUE_NAME)?;
+            let prior_status = old_mgr.status()?;
+            Ok::<_, anyhow::Error>((prior_entry, prior_status))
         })
         .await
         .map_err(|err| {
             AppError::new(
                 AppErrorKind::AutoLaunchFailed,
-                format!("auto-launch read task failed: {err}"),
+                format!("auto-launch pre-change read task failed: {err}"),
             )
         })?
         .map_err(|e| AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret]))?;
+        let (prior_entry, prior_status) = pre_read;
 
+        let rewrite_existing = prior_status.enabled && prior_status.matches_current_exe;
         let mut updated_status = None;
-        if settings.auto_launch {
+        if rewrite_existing {
             let mut mgr = self.auto_launch_mgr_with_silent(enabled)?;
             let secret_for_task = secret.clone();
-            let apply_res = tokio::task::spawn_blocking(move || {
+            let apply_res = match tokio::task::spawn_blocking(move || {
                 mgr.enable().map_err(|e| {
                     AppError::from_anyhow(AppErrorKind::AutoLaunchFailed, &e, &[&secret_for_task])
                 })?;
@@ -285,25 +290,40 @@ impl ActorState {
                 })
             })
             .await
-            .map_err(|err| {
-                AppError::new(
+            {
+                Ok(res) => res,
+                Err(join_err) => Err(AppError::new(
                     AppErrorKind::AutoLaunchFailed,
-                    format!("auto-launch apply task failed: {err}"),
-                )
-            })?;
+                    format!("auto-launch apply task failed: {join_err}"),
+                )),
+            };
             match apply_res {
                 Ok(status) => updated_status = Some(status),
                 Err(err) => {
+                    let rollback = self.restore_prior_auto_launch_entry(&prior_entry).await;
                     self.refresh_auto_launch_snapshot().await;
                     self.publish();
-                    return Err(err);
+                    return Err(match rollback {
+                        Ok(()) => err,
+                        Err(rb_msg) => AppError::with_secrets(
+                            AppErrorKind::AutoLaunchFailed,
+                            format!(
+                                "auto-launch silent command update failed ({err}); prior registry entry rollback failed: {rb_msg}"
+                            ),
+                            &[&secret],
+                        ),
+                    });
                 }
             }
         }
 
         settings.silent_start_to_tray = enabled;
         if let Err(err) = self.save_settings_to_disk(settings.clone()).await {
-            let rollback = self.restore_prior_auto_launch_entry(&prior_entry).await;
+            let rollback = if rewrite_existing {
+                self.restore_prior_auto_launch_entry(&prior_entry).await
+            } else {
+                Ok(())
+            };
             self.refresh_auto_launch_snapshot().await;
             self.publish();
             return match rollback {
