@@ -733,13 +733,33 @@ Invoke-TestCase 'PackageScript: refuses unverified mihomo in -Offline mode and m
 }
 
 function Resolve-TestMakensis {
-    if ($MakensisPath -and (Test-Path -LiteralPath $MakensisPath -PathType Leaf)) { return [System.IO.Path]::GetFullPath($MakensisPath) }
-    $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    foreach ($p in @((Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'), (Join-Path $env:ProgramFiles 'NSIS\makensis.exe'))) {
-        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return [System.IO.Path]::GetFullPath($p) }
+    $pkgPath = Join-Path $RepoRoot 'scripts\package.ps1'
+    $pkgTokens = $null; $pkgErrors = $null
+    $pkgAst = [System.Management.Automation.Language.Parser]::ParseFile($pkgPath, [ref]$pkgTokens, [ref]$pkgErrors)
+    if ($pkgErrors.Count -gt 0) { throw "package.ps1 failed to parse: $($pkgErrors[0].Message)" }
+    $wantedFns = @('Get-MakensisVersion', 'Assert-MakensisMinVersion', 'Resolve-Makensis')
+    $foundFns = @{}
+    foreach ($fnAst in $pkgAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        if ($wantedFns -contains $fnAst.Name) {
+            Invoke-Expression $fnAst.Extent.Text
+            $foundFns[$fnAst.Name] = $true
+        }
     }
-    return $null
+    foreach ($fnName in $wantedFns) {
+        if (-not $foundFns.ContainsKey($fnName)) { throw "Required resolver function $fnName missing in $pkgPath" }
+    }
+
+    $NsVersion = [string]$script:CorePins.nsis.version
+    $NsZipSha256 = ([string]$script:CorePins.nsis.zipSha256).ToLowerInvariant()
+    $NsZipUrls = @($script:CorePins.nsis.zipUrls | ForEach-Object { [string]$_ })
+    $stageRoot = Join-Path $script:TempRoot 'makensis-tool'
+    New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+    $resolved = Resolve-Makensis -ExplicitPath $MakensisPath -StageRoot $stageRoot -OfflineMode $false -LocalZipPath '' -MinVersion $NsVersion
+    if ([string]::IsNullOrWhiteSpace($resolved) -or -not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+        throw "makensis.exe resolver returned no usable executable: '$resolved'"
+    }
+    [void](Assert-MakensisMinVersion -Path $resolved -MinVersion $NsVersion)
+    return [System.IO.Path]::GetFullPath($resolved)
 }
 
 function Test-PinnedCoreDir([string]$Dir) {
@@ -764,8 +784,31 @@ function Resolve-TestCoreDir {
     return $null
 }
 
-$resolvedMakensis = Resolve-TestMakensis
+$resolvedMakensis = try {
+    Resolve-TestMakensis
+} catch {
+    if (Test-Path -LiteralPath $script:TempRoot) { Remove-Item -LiteralPath $script:TempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    throw
+}
 $resolvedCore = Resolve-TestCoreDir
+
+Invoke-TestCase 'MakensisResolver: resolves pinned makensis >= min version and rejects invalid explicit path without skipping' {
+    Assert-True ($null -ne $resolvedMakensis -and (Test-Path -LiteralPath $resolvedMakensis -PathType Leaf)) "resolved makensis exists: $resolvedMakensis"
+    $verRaw = (& $resolvedMakensis /VERSION 2>&1 | Out-String)
+    $verMatch = [regex]::Match($verRaw, '\d+\.\d+(?:\.\d+){0,2}')
+    Assert-True $verMatch.Success "makensis /VERSION output parseable: $verRaw"
+    Assert-True ([version]$verMatch.Value -ge [version]([string]$script:CorePins.nsis.version)) "resolved makensis version $($verMatch.Value) >= $($script:CorePins.nsis.version)"
+
+    $savedMakensisParam = $MakensisPath
+    try {
+        $MakensisPath = Join-Path $script:TempRoot ('explicit-missing-makensis-' + [guid]::NewGuid().ToString('N') + '.exe')
+        $explicitThrew = $false
+        try { $null = Resolve-TestMakensis } catch { $explicitThrew = ($_.Exception.Message -match 'Specified makensis\.exe not found') }
+        Assert-True $explicitThrew 'nonexistent explicit MakensisPath throws validation error rather than falling back or returning null'
+    } finally {
+        $MakensisPath = $savedMakensisParam
+    }
+}
 
 Invoke-TestCase 'PackageScript: Get-AppVersion uses multiline section-scoped regex and package.ps1 builds native service setup via manifest-path' {
     $pkgRaw = Get-Content -LiteralPath $packageScript -Raw -Encoding UTF8
