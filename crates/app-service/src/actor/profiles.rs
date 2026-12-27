@@ -554,6 +554,7 @@ impl ActorState {
                 | AppCommand::ToggleSystemProxy
                 | AppCommand::FetchConnections
                 | AppCommand::FetchRules
+                | AppCommand::FetchProviders
                 | AppCommand::SetConnectionsPageVisible { .. }
                 | AppCommand::SetWindowVisible { .. }
                 | AppCommand::SetConnectionsVisibility { .. }

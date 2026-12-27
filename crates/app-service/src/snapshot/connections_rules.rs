@@ -17,6 +17,13 @@ pub struct BusySnapshot {
     pub testing_nodes: BTreeSet<String>,
     pub testing_groups: BTreeSet<String>,
     pub selecting_groups: BTreeSet<String>,
+    pub fetching_providers: bool,
+    pub refreshing_proxy_providers: BTreeSet<String>,
+    pub refreshing_rule_providers: BTreeSet<String>,
+    pub healthcheck_proxy_providers: BTreeSet<String>,
+    pub refresh_all_proxy_providers: bool,
+    pub refresh_all_rule_providers: bool,
+    pub healthcheck_all_proxy_providers: bool,
     pub dropped_events: u64,
 }
 

@@ -367,6 +367,9 @@ pub(crate) fn error_kind_code(kind: AppErrorKind) -> &'static str {
         AppErrorKind::ServiceUnavailable => "ServiceUnavailable",
         AppErrorKind::ServiceNotInstalled => "ServiceNotInstalled",
         AppErrorKind::ServiceReconnectFailed => "ServiceReconnectFailed",
+        AppErrorKind::ProviderOperationFailed => "ProviderOperationFailed",
+        AppErrorKind::ProviderCapabilityUnsupported => "ProviderCapabilityUnsupported",
+        AppErrorKind::ProviderStaleGeneration => "ProviderStaleGeneration",
     }
 }
 

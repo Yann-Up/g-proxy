@@ -1,4 +1,4 @@
-mod harness;
+pub(crate) mod harness;
 mod host_switch;
 mod imports;
 mod lifecycle;

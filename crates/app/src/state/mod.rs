@@ -44,6 +44,23 @@ pub(crate) enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuleViewTab {
+    Rules,
+    Providers,
+}
+
+impl RuleViewTab {
+    pub(crate) const ALL: [Self; 2] = [Self::Rules, Self::Providers];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Rules => "分流规则",
+            Self::Providers => "规则集合",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeDelayFilter {
     All,

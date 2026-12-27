@@ -616,6 +616,17 @@ impl ActorState {
                 *self.snapshot.streams.get_mut(kind) = self.streams_rt.summary(kind);
                 res.map(|summary| CommandOutcome::StreamStateChanged { kind, summary })
             }
+            BgOutcome::Providers {
+                gen_at_start,
+                host_at_start,
+                payload,
+            } => self.complete_provider_bg(
+                &env.command,
+                gen_at_start,
+                host_at_start,
+                payload,
+                op_seq,
+            ),
         };
 
         self.clear_busy_for(&env.command, env.selection_seq);

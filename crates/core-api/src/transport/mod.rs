@@ -58,4 +58,9 @@ pub trait Transport: Clone + Send + Sync + 'static {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<(), ApiError>> + Send;
+    fn rule_providers(
+        &self,
+    ) -> impl Future<Output = Result<crate::types::RuleProvidersResponse, ApiError>> + Send;
+    fn update_rule_provider(&self, name: &str)
+    -> impl Future<Output = Result<(), ApiError>> + Send;
 }

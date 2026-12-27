@@ -125,6 +125,7 @@ impl ActorState {
     }
 
     pub(crate) fn clear_busy_for(&mut self, command: &AppCommand, selection_seq: Option<u64>) {
+        apply_provider_busy(command, &mut self.snapshot.busy, false);
         if let Some(pid) = command.profile_id() {
             self.snapshot.busy.refreshing_profiles.remove(&pid);
         }

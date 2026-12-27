@@ -180,6 +180,70 @@ impl CoreBackend for SupervisorCoreBackend {
         })
     }
 
+    fn proxy_providers<'a>(&'a self) -> BoxFut<'a, Result<ProxyProvidersResponse, AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport.proxy_providers().await.map_err(|e| {
+                AppError::from_api(AppErrorKind::CoreQueryFailed, &e, &self.controller_secret)
+            })
+        })
+    }
+
+    fn rule_providers<'a>(&'a self) -> BoxFut<'a, Result<RuleProvidersResponse, AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport.rule_providers().await.map_err(|e| {
+                if matches!(e.status(), Some(405 | 501)) {
+                    map_local_provider_error(
+                        e,
+                        &self.controller_secret,
+                        "规则集合查询不被当前内核支持",
+                    )
+                } else {
+                    AppError::from_api(AppErrorKind::CoreQueryFailed, &e, &self.controller_secret)
+                }
+            })
+        })
+    }
+
+    fn update_proxy_provider<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport.update_proxy_provider(name).await.map_err(|e| {
+                map_local_provider_error(e, &self.controller_secret, "代理集合刷新不被当前内核支持")
+            })
+        })
+    }
+
+    fn update_rule_provider<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport.update_rule_provider(name).await.map_err(|e| {
+                map_local_provider_error(
+                    e,
+                    &self.controller_secret,
+                    "规则集合刷新不被当前内核或服务接口支持",
+                )
+            })
+        })
+    }
+
+    fn proxy_provider_healthcheck<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let transport = self.transport()?;
+            transport
+                .proxy_provider_healthcheck(name)
+                .await
+                .map_err(|e| {
+                    map_local_provider_error(
+                        e,
+                        &self.controller_secret,
+                        "代理集合健康检查不被当前内核支持",
+                    )
+                })
+        })
+    }
+
     fn close_connection<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), AppError>> {
         Box::pin(async move {
             let transport = self.transport()?;
