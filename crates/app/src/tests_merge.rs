@@ -926,3 +926,175 @@ fn merge_ui_labels_accessibility_and_thread_boundaries_hold_in_sources() {
         );
     }
 }
+
+#[test]
+fn external_conflict_and_external_created_reducers_show_choices_not_success() {
+    let t = target();
+    let mut s = MergeEditorSession::new(t.clone(), "测试".to_owned());
+    s.apply_load(doc_for(t.clone(), "a: 1\n", Some("sha1")), 1);
+    s.note_user_edit();
+    let op = s.begin_op(MergeBusyOp::SaveApply);
+
+    let err = AppError::new(
+        AppErrorKind::MergeExternalModified,
+        "merge file changed on disk before save completed",
+    );
+    assert!(!s.apply_action_error(&t, &err, "保存 Merge 失败", op.wrapping_add(1)));
+    assert!(
+        s.is_mutation_busy(),
+        "stale conflict response must not clear busy"
+    );
+
+    assert!(s.apply_action_error(&t, &err, "保存 Merge 失败", op));
+    assert!(s.external_change_detected);
+    assert!(s.dirty, "external conflict never clears dirty draft");
+    assert!(s.busy_op.is_none());
+    assert!(
+        s.error.is_none(),
+        "external conflict shows choice banner rather than red save error"
+    );
+    assert!(
+        s.status_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("外部字节已保留")
+    );
+    assert!(!s.preview_matches_editor);
+
+    let mut clean = MergeEditorSession::new(t.clone(), "测试".to_owned());
+    let external_text = "append-rules:\n  - DOMAIN-SUFFIX,external-new.example,DIRECT\n";
+    let ext_doc = MergeDocument {
+        target: t.clone(),
+        path: PathBuf::from("C:/fixture/merge.yaml"),
+        directory: PathBuf::from("C:/fixture"),
+        exists: true,
+        content: external_text.to_owned(),
+        content_sha256: Some("sha-ext".to_owned()),
+    };
+    assert_eq!(
+        clean.apply_external_created_reload(&t, ext_doc.clone()),
+        Some(Some(external_text.to_owned()))
+    );
+    assert!(!clean.dirty && !clean.external_change_detected);
+    assert_eq!(clean.disk_sha256.as_deref(), Some("sha-ext"));
+
+    let mut dirty = MergeEditorSession::new(t.clone(), "测试".to_owned());
+    dirty.note_user_edit();
+    assert_eq!(dirty.apply_external_created_reload(&t, ext_doc), Some(None));
+    assert!(dirty.dirty && dirty.external_change_detected);
+    assert_eq!(
+        dirty.apply_external_created_reload(
+            &MergeTarget::Global,
+            doc_for(MergeTarget::Global, "", None)
+        ),
+        None
+    );
+}
+
+#[test]
+fn conditional_backend_race_and_deferred_create_race_preserve_external_bytes() {
+    let runtime = AppRuntime::new(2).expect("create runtime");
+    let handle = runtime.handle();
+    let home = temp_dir("merge-ui-r1-race");
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
+
+    let app_paths = AppPaths::new(&home);
+    let pid = "profile-race".to_owned();
+    let pid_deferred = "profile-deferred-race".to_owned();
+    seed_local_profile(&app_paths, &pid, "竞态订阅");
+    seed_local_profile(&app_paths, &pid_deferred, "延迟创建订阅");
+    let merge_path = app_paths.merge_yaml(&pid).unwrap();
+    let deferred_path = app_paths.merge_yaml(&pid_deferred).unwrap();
+
+    let shell = Arc::new(MockConfigShell::default());
+    let options = actor_options_for(&home, shell);
+
+    handle.tokio_handle().block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let actor = AppActor::spawn(&handle, options).expect("spawn actor");
+            let target = MergeTarget::Profile { profile_id: pid.clone() };
+
+            let initial = actor.read_merge(target.clone()).await.unwrap();
+            assert!(!initial.exists && initial.content_sha256.is_none());
+            let first_text = "append-rules:\n  - DOMAIN-SUFFIX,initial-race.example,DIRECT\n";
+            let first = actor
+                .save_merge_expected(target.clone(), first_text, false, None)
+                .await
+                .expect("expected-absent initial editor save creates file");
+            assert_eq!(fs::read_to_string(&merge_path).unwrap(), first_text);
+
+            let mut session = MergeEditorSession::new(target.clone(), "竞态".to_owned());
+            let loaded_doc = actor.read_merge(target.clone()).await.unwrap();
+            let op_load = session.op_seq;
+            assert_eq!(session.apply_load(loaded_doc, op_load).as_deref(), Some(first_text));
+            assert_eq!(first.content_sha256, session.disk_sha256);
+
+            session.note_user_edit();
+            let ui_draft = "append-rules:\n  - DOMAIN-SUFFIX,ui-draft-race.example,DIRECT\n# DraftSecretXYZ999\n";
+            let external_race_text = "append-rules:\n  - DOMAIN-SUFFIX,external-between-pre-and-save.example,DIRECT\n# ExternalRaceTokenXYZ999\n";
+
+            let external_tmp = merge_path.with_file_name("external-editor-write.tmp");
+            fs::write(&external_tmp, external_race_text.as_bytes()).unwrap();
+            fs::rename(&external_tmp, &merge_path).unwrap();
+
+            let op_save = session.begin_op(MergeBusyOp::SaveOnly);
+            let result = actor
+                .save_merge_expected(
+                    target.clone(),
+                    ui_draft,
+                    false,
+                    session.disk_sha256.clone(),
+                )
+                .await;
+            let err = result.expect_err("external write between load and backend save must block overwrite");
+            assert_eq!(err.kind, AppErrorKind::MergeExternalModified);
+            assert!(!err.message.contains("DraftSecretXYZ999") && !err.message.contains("ExternalRaceTokenXYZ999"));
+
+            assert!(session.apply_action_error(&target, &err, "保存 Merge 失败", op_save));
+            assert!(session.external_change_detected && session.dirty);
+            assert!(session.error.is_none(), "UI must surface external-change choices rather than save error/success");
+            assert_eq!(fs::read(&merge_path).unwrap(), external_race_text.as_bytes());
+
+            let deferred_target = MergeTarget::Profile { profile_id: pid_deferred.clone() };
+            let opened = actor.open_merge_in_editor(deferred_target.clone()).await.unwrap();
+            assert!(opened.editor_deferred && !opened.exists);
+
+            let external_created = "prepend-rules:\n  - DOMAIN-SUFFIX,external-created-wins.example,DIRECT\n";
+            fs::write(&deferred_path, external_created.as_bytes()).unwrap();
+
+            let create_result = actor.create_merge_if_absent(deferred_target.clone(), "").await;
+            assert!(matches!(create_result, Err(e) if e.kind == AppErrorKind::MergeExternalModified));
+
+            let doc_after_race = actor.read_merge(deferred_target.clone()).await.unwrap();
+            assert_eq!(doc_after_race.content, external_created);
+            assert_eq!(fs::read_to_string(&deferred_path).unwrap(), external_created);
+
+            let mut clean_session = MergeEditorSession::new(deferred_target.clone(), "延迟创建".to_owned());
+            assert_eq!(
+                clean_session.apply_external_created_reload(&deferred_target, doc_after_race.clone()),
+                Some(Some(external_created.to_owned()))
+            );
+            let mut dirty_session = MergeEditorSession::new(deferred_target.clone(), "延迟创建".to_owned());
+            dirty_session.note_user_edit();
+            assert_eq!(dirty_session.apply_external_created_reload(&deferred_target, doc_after_race), Some(None));
+            assert!(dirty_session.dirty && dirty_session.external_change_detected);
+            assert_eq!(fs::read_to_string(&deferred_path).unwrap(), external_created);
+
+            let force_text = "append-rules: []\n# explicit-force\n";
+            let forced = actor
+                .save_merge_with_apply(target.clone(), force_text, false)
+                .await
+                .expect("explicit user force overwrite remains intentional and allowed");
+            assert!(!forced.applied_to_core);
+            assert_eq!(fs::read_to_string(&merge_path).unwrap(), force_text);
+
+            let _ = actor.force_shutdown().await;
+        })
+        .await
+        .expect("conditional race test timed out");
+    });
+
+    drop(runtime);
+    let _ = fs::remove_dir_all(&home);
+}

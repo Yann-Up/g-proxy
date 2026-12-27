@@ -203,6 +203,9 @@ impl MergeEditorSession {
         if !self.accepts_op(target, op_seq) {
             return false;
         }
+        if err.kind == AppErrorKind::MergeExternalModified {
+            return self.mark_external_change(target, op_seq);
+        }
         self.loading = false;
         self.busy_op = None;
         let safe_message = sanitize_user_message(err.message.clone());
@@ -254,10 +257,41 @@ impl MergeEditorSession {
         self.external_change_detected = true;
         self.error = None;
         self.status_note = Some(
-            "检测到磁盘 merge 文件已被外部修改。为避免覆盖外部更改，本次未写入；请选择重载、读取磁盘或强制覆盖"
+            "磁盘 Merge 已被外部修改：后端未写入任何内容，外部字节已保留；请选择重载磁盘、放弃草稿读取磁盘或确认强制覆盖"
                 .to_owned(),
         );
         true
+    }
+
+    pub(crate) fn apply_external_created_reload(
+        &mut self,
+        target: &MergeTarget,
+        doc: MergeDocument,
+    ) -> Option<Option<String>> {
+        if &self.target != target || doc.target != *target {
+            return None;
+        }
+        self.exists = doc.exists;
+        self.path = Some(doc.path);
+        self.disk_sha256 = doc.content_sha256;
+        self.error = None;
+        if self.dirty {
+            self.external_change_detected = true;
+            self.status_note = Some(
+                "目标 Merge 文件刚被外部创建且原字节已保留；当前编辑器有未保存草稿，已锁定直接保存，请选择重载、读取磁盘或强制覆盖"
+                    .to_owned(),
+            );
+            Some(None)
+        } else {
+            self.dirty = false;
+            self.external_change_detected = false;
+            self.preview_matches_editor = false;
+            self.status_note = Some(
+                "目标 Merge 文件已被外部创建（未写入空文件覆盖）；已载入磁盘外部内容，外部保存后可重载应用"
+                    .to_owned(),
+            );
+            Some(Some(doc.content))
+        }
     }
 
     pub(crate) fn finish_disk_check(
@@ -382,6 +416,8 @@ pub(crate) fn merge_error_summary(kind: AppErrorKind, message: &str) -> String {
     let safe = sanitize_user_message(message.to_owned());
     if kind == AppErrorKind::CoreConfigRejected {
         format!("Merge 配置被拒绝：{safe}")
+    } else if kind == AppErrorKind::MergeExternalModified {
+        format!("磁盘 Merge 已被外部修改：{safe}")
     } else {
         safe
     }

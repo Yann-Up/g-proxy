@@ -5,7 +5,7 @@ use std::str::FromStr;
 use core_api::LogLevel;
 use serde::{Deserialize, Serialize};
 
-use crate::merge::{MergeOpenMode, MergeTarget};
+use crate::merge::{MergeOpenMode, MergeTarget, MergeWriteCondition};
 use crate::snapshot::StreamKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -257,6 +257,7 @@ pub enum AppCommand {
         target: MergeTarget,
         content: String,
         apply: bool,
+        condition: MergeWriteCondition,
     },
     ReloadMerge {
         target: MergeTarget,
@@ -505,12 +506,14 @@ impl fmt::Debug for AppCommand {
                         target,
                         content,
                         apply,
+                        condition,
                     } => f
                         .debug_struct("SaveMerge")
                         .field("target", target)
                         .field("content_bytes", &content.len())
                         .field("content", &"<redacted>")
                         .field("apply", apply)
+                        .field("condition", condition)
                         .finish(),
                     Self::ReloadMerge { target } => f
                         .debug_struct("ReloadMerge")

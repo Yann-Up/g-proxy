@@ -818,3 +818,192 @@ fn adversarial_url_punctuation_never_leaks_suffixes_in_rule_previews() {
         "<redacted>"
     );
 }
+
+fn tmp_files_left(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect()
+}
+
+#[test]
+fn conditional_hash_write_blocks_external_atomic_and_raw_writes_at_guard() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = crate::AppPaths::new(temp.path().join("home"));
+    let target = MergeTarget::Global;
+    let path = target.merge_path(&paths).unwrap();
+    let initial = "append-rules:\n  - DOMAIN-SUFFIX,initial.example,DIRECT\n";
+    write_merge_file_atomic(&paths, &target, initial).unwrap();
+    let initial_sha = sha256_hex(initial.as_bytes());
+    let draft_secret = "DraftSecretPasswordShoulNotLeak";
+    let our_draft =
+        format!("append-rules:\n  - \"DOMAIN-SUFFIX,ours.example,DIRECT,{draft_secret}\"\n");
+
+    let external_atomic =
+        "append-rules:\n  - DOMAIN-SUFFIX,external-atomic.example,DIRECT\n# ExtSecretA11\n";
+    let path_for_atomic_hook = path.clone();
+    let external_atomic_owned = external_atomic.to_owned();
+    let err = write_merge_file_conditional_with_hook(
+        &paths,
+        &target,
+        &our_draft,
+        MergeWriteCondition::ExpectedSha256(initial_sha.clone()),
+        move || {
+            let tmp_ext = path_for_atomic_hook.with_file_name("external-editor-save.tmp");
+            std::fs::write(&tmp_ext, external_atomic_owned.as_bytes())?;
+            std::fs::rename(&tmp_ext, &path_for_atomic_hook)?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        is_merge_external_conflict(&err),
+        "expected external conflict: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external_atomic);
+    assert_eq!(
+        read_merge_file(&paths, &target).unwrap().as_deref(),
+        Some(external_atomic)
+    );
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(
+            !text.contains(draft_secret),
+            "error leaked draft secret: {text}"
+        );
+        assert!(
+            !text.contains("ExtSecretA11"),
+            "error leaked external secret: {text}"
+        );
+        assert!(
+            !text.contains(external_atomic),
+            "error echoed external bytes"
+        );
+    }
+    assert!(tmp_files_left(path.parent().unwrap()).is_empty());
+
+    let external_raw = "append-rules:\r\n  - DOMAIN-SUFFIX,external-raw.example,DIRECT\r\n";
+    let path_for_raw = path.clone();
+    let external_raw_owned = external_raw.to_owned();
+    let current_sha = sha256_hex(external_atomic.as_bytes());
+    let err2 = write_merge_file_conditional_with_hook(
+        &paths,
+        &target,
+        &our_draft,
+        MergeWriteCondition::ExpectedSha256(current_sha),
+        move || {
+            std::fs::write(&path_for_raw, external_raw_owned.as_bytes())?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(is_merge_external_conflict(&err2));
+    assert_eq!(std::fs::read(&path).unwrap(), external_raw.as_bytes());
+    assert!(tmp_files_left(path.parent().unwrap()).is_empty());
+
+    let current_raw_sha = sha256_hex(external_raw.as_bytes());
+    write_merge_file_conditional(
+        &paths,
+        &target,
+        "append-rules:\n  - DOMAIN-SUFFIX,valid.example,DIRECT\n",
+        MergeWriteCondition::ExpectedSha256(current_raw_sha),
+    )
+    .unwrap();
+    assert_eq!(
+        read_merge_file(&paths, &target).unwrap().as_deref(),
+        Some("append-rules:\n  - DOMAIN-SUFFIX,valid.example,DIRECT\n")
+    );
+
+    let missing_err = write_merge_file_conditional(
+        &paths,
+        &MergeTarget::Profile {
+            profile_id: "missing-hash".to_owned(),
+        },
+        "append-rules: []\n",
+        MergeWriteCondition::ExpectedSha256("nonexistent".to_owned()),
+    )
+    .unwrap_err();
+    assert!(is_merge_external_conflict(&missing_err));
+    assert!(
+        read_merge_file(
+            &paths,
+            &MergeTarget::Profile {
+                profile_id: "missing-hash".to_owned()
+            }
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    write_merge_file_conditional(
+        &paths,
+        &target,
+        "append-rules: []\n# force\n",
+        MergeWriteCondition::Unconditional,
+    )
+    .unwrap();
+    assert_eq!(
+        read_merge_file(&paths, &target).unwrap().as_deref(),
+        Some("append-rules: []\n# force\n")
+    );
+}
+
+#[test]
+fn expected_absent_create_never_clobbers_file_created_between_check_and_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = crate::AppPaths::new(temp.path().join("home"));
+    let target = MergeTarget::Global;
+    let path = target.merge_path(&paths).unwrap();
+
+    assert_eq!(read_merge_file(&paths, &target).unwrap(), None);
+    let external_bytes =
+        b"# external-created\r\nappend-rules:\r\n  - DOMAIN-SUFFIX,winner.example,DIRECT\r\n"
+            .to_vec();
+    let path_for_hook = path.clone();
+    let external_for_hook = external_bytes.clone();
+    let err = write_merge_file_conditional_with_hook(
+        &paths,
+        &target,
+        "",
+        MergeWriteCondition::ExpectedAbsent,
+        move || {
+            std::fs::write(&path_for_hook, &external_for_hook)?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        is_merge_external_conflict(&err),
+        "expected create-new conflict: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        external_bytes,
+        "external bytes must survive byte-for-byte"
+    );
+    assert!(tmp_files_left(path.parent().unwrap()).is_empty());
+
+    let other_target = MergeTarget::Profile {
+        profile_id: "create-absent".to_owned(),
+    };
+    write_merge_file_conditional(
+        &paths,
+        &other_target,
+        "append-rules: []\n",
+        MergeWriteCondition::ExpectedAbsent,
+    )
+    .unwrap();
+    let second = write_merge_file_conditional(
+        &paths,
+        &other_target,
+        "",
+        MergeWriteCondition::ExpectedAbsent,
+    )
+    .unwrap_err();
+    assert!(is_merge_external_conflict(&second));
+    assert_eq!(
+        read_merge_file(&paths, &other_target).unwrap().as_deref(),
+        Some("append-rules: []\n")
+    );
+}

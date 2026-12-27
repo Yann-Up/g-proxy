@@ -1,5 +1,5 @@
 use gpui_kit::*;
-use gpui_proxy_app_service::{MAX_MERGE_YAML_BYTES, NotificationLevel};
+use gpui_proxy_app_service::{AppErrorKind, MAX_MERGE_YAML_BYTES, NotificationLevel};
 
 use crate::state::AppView;
 use crate::state::merge::{MergeBusyOp, merge_error_summary};
@@ -108,11 +108,11 @@ impl AppView {
                 s.confirm_discard_close = false;
                 s.status_note = Some(
                     if force_overwrite {
-                        "正在按确认覆盖磁盘 Merge…"
+                        "正在按确认无条件覆盖磁盘 Merge…"
                     } else if apply {
-                        "正在保存并热重载 Merge（写入前先核对磁盘哈希）…"
+                        "正在由后端原子条件保存并热重载 Merge…"
                     } else {
-                        "正在保存 Merge（不热重载，写入前先核对磁盘哈希）…"
+                        "正在由后端原子条件保存 Merge（不热重载）…"
                     }
                     .to_owned(),
                 );
@@ -130,58 +130,44 @@ impl AppView {
 
         let actor = self.actor.clone();
         cx.spawn(async move |this, cx| {
-            if !force_overwrite {
-                let disk_check = actor.read_merge(target.clone()).await;
-                match disk_check {
-                    Ok(doc) if doc.content_sha256 == expected_sha => {}
-                    Ok(_) => {
-                        let _ = this.update(cx, |this, cx| {
-                            let marked = match &mut this.merge.active {
-                                Some(MergeActiveDialog::Editor(s)) => {
-                                    s.mark_external_change(&target, op_seq)
-                                }
-                                _ => false,
-                            };
-                            if marked {
-                                this.apply_status(
-                                    "磁盘 Merge 已被外部修改，本次未覆盖保存；请在弹窗内选择处理方式"
-                                        .to_owned(),
-                                    NotificationLevel::Warning,
-                                    cx,
-                                );
-                                cx.notify();
-                            }
-                        });
-                        return;
-                    }
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| {
-                            finish_merge_action_error(this, &target, op_seq, &err, "保存前检查磁盘状态失败", cx);
-                        });
-                        return;
-                    }
-                }
-            }
-
-            let result = actor
-                .save_merge_with_apply(target.clone(), content, apply)
-                .await;
+            let result = if force_overwrite {
+                actor
+                    .save_merge_with_apply(target.clone(), content, apply)
+                    .await
+            } else {
+                actor
+                    .save_merge_expected(target.clone(), content, apply, expected_sha)
+                    .await
+            };
             let _ = this.update(cx, |this, cx| match result {
                 Ok(saved) => {
                     let current_core_gen = this.snapshot.core.core_generation.clone();
                     let outcome = match &mut this.merge.active {
-                        Some(MergeActiveDialog::Editor(s)) => s.apply_save_ok(
-                            saved,
-                            edit_seq,
-                            apply,
-                            &current_core_gen,
-                            op_seq,
-                        ),
+                        Some(MergeActiveDialog::Editor(s)) => {
+                            s.apply_save_ok(saved, edit_seq, apply, &current_core_gen, op_seq)
+                        }
                         _ => None,
                     };
                     if let Some((message, level)) = outcome {
                         this.sync_merge_preview_input(cx);
                         this.apply_status(message, level, cx);
+                        cx.notify();
+                    }
+                }
+                Err(err) if err.kind == AppErrorKind::MergeExternalModified => {
+                    let marked = match &mut this.merge.active {
+                        Some(MergeActiveDialog::Editor(s)) => {
+                            s.apply_action_error(&target, &err, "保存 Merge 失败", op_seq)
+                        }
+                        _ => false,
+                    };
+                    if marked {
+                        this.apply_status(
+                            "磁盘 Merge 已被外部修改，本次未写入；请在弹窗内选择重载或覆盖"
+                                .to_owned(),
+                            NotificationLevel::Warning,
+                            cx,
+                        );
                         cx.notify();
                     }
                 }

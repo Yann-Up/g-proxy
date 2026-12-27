@@ -502,8 +502,9 @@ impl ActorState {
                 target,
                 content,
                 apply,
+                condition,
             } => self
-                .save_merge_inner(target, content, *apply, op_seq)
+                .save_merge_inner(target, content, *apply, condition.clone(), op_seq)
                 .await
                 .map(|result| CommandOutcome::MergeSaved(Box::new(result))),
             AppCommand::ReloadMerge { target } => self

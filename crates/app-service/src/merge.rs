@@ -4,7 +4,9 @@ use core_manager::ConfigError;
 
 use crate::redact::redact_text;
 
-pub use core_manager::merge::{ConfigNotice, MAX_MERGE_YAML_BYTES, MergeTarget};
+pub use core_manager::merge::{
+    ConfigNotice, MAX_MERGE_YAML_BYTES, MergeTarget, MergeWriteCondition,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeOpenMode {
