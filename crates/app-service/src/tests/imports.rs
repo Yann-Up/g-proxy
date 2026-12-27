@@ -64,7 +64,7 @@ async fn app_actor_import_local_yaml_file_active_inactive_and_errors_redacted() 
     let runtime = rt();
     let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let yaml_file = dir.path().join("DroppedProfile.SecretDir.yaml");
     std::fs::write(
         &yaml_file,
@@ -314,7 +314,7 @@ async fn app_actor_edit_subscription_persists_without_implicit_fetch_or_core_rel
         .unwrap_err();
     assert_eq!(not_found.kind, AppErrorKind::ProfileNotFound);
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_tempdir();
     let local_yaml = dir.path().join("local-edit.yaml");
     std::fs::write(&local_yaml, proxies_yaml("LocalYaml")).unwrap();
     let local_import = handle

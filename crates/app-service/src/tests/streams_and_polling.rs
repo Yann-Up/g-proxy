@@ -535,33 +535,31 @@ fn visibility_gates_connection_polling_and_bounds_and_close() {
 fn in_flight_query_and_close_results_are_generation_safe() {
     run_rt(|rt| async move {
         let env = RealtimeTestEnv::new(true);
-        env.core.shared.lock().unwrap().conn_delay_ms = 250;
+        let conn_gate = ConnGate::new();
+        env.core.shared.lock().unwrap().conn_gate = Some(conn_gate.clone());
         let handle = env.spawn_with(&rt, |_| {}).await;
         let old_gen = env.core.gen_uuid();
 
         let h2 = handle.clone();
         let fetch = tokio::spawn(async move { h2.refresh_connections().await });
-        wait_for("connection query started", Duration::from_secs(1), || {
-            env.core.shared.lock().unwrap().conn_calls >= 1
-        })
-        .await;
+        conn_gate.wait_started().await;
         let gen_during_query = Uuid::new_v4();
         env.core.set_running(gen_during_query, true);
+        conn_gate.release();
         let result = fetch.await.unwrap().unwrap();
         assert_eq!(
             result.core_generation.as_deref(),
             Some(old_gen.to_string().as_str())
         );
 
-        env.core.shared.lock().unwrap().close_delay_ms = 200;
+        let close_gate = ConnGate::new();
+        env.core.shared.lock().unwrap().close_gate = Some(close_gate.clone());
         let h3 = handle.clone();
         let close_task = tokio::spawn(async move { h3.close_connection("conn-0000").await });
-        wait_for("connection close started", Duration::from_secs(2), || {
-            !env.core.shared.lock().unwrap().closed_ids.is_empty()
-        })
-        .await;
+        close_gate.wait_started().await;
         let newest_gen = Uuid::new_v4();
         env.core.set_running(newest_gen, true);
+        close_gate.release();
         let close_res = close_task.await.unwrap().unwrap();
         assert!(!close_res.applied_to_current);
         assert_eq!(close_res.core_generation, gen_during_query.to_string());

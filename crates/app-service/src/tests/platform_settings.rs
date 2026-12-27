@@ -425,7 +425,7 @@ mod actor_boundary_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actor_handle_exposes_auto_launch_refresh_and_core_resource_inspection() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = test_tempdir();
         let paths = AppPaths::new(temp.path().join("home"));
         let mut settings = AppSettings::default();
         let custom_core = temp.path().join("custom-core-bin.exe");

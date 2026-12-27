@@ -470,32 +470,42 @@ fn duplicate_queued_profile_refreshes_coalesce_and_never_run_concurrently() {
         let pid = added.profile_id;
         let base_hits = sub_server.hits();
 
-        env.core.shared.lock().unwrap().close_delay_ms = 300;
+        let close_gate = ConnGate::new();
+        env.core.shared.lock().unwrap().close_gate = Some(close_gate.clone());
         let h_slow = handle.clone();
         let slow_cmd = tokio::spawn(async move { h_slow.close_all_connections().await });
-        wait_for(
-            "slow close_all command started on actor",
-            Duration::from_secs(2),
-            || env.core.shared.lock().unwrap().close_all_calls >= 1,
-        )
-        .await;
+        close_gate.wait_started().await;
 
-        let h_a = handle.clone();
-        let pid_a = pid.clone();
-        let task_a = tokio::spawn(async move { h_a.refresh_subscription(&pid_a).await });
-        let h_b = handle.clone();
-        let pid_b = pid.clone();
-        let task_b = tokio::spawn(async move { h_b.refresh_subscription(&pid_b).await });
+        let sub_a = handle
+            .submit_with(
+                AppCommand::RefreshSubscription {
+                    profile_id: pid.clone(),
+                },
+                true,
+            )
+            .await;
+        let sub_b = handle
+            .submit_with(
+                AppCommand::RefreshSubscription {
+                    profile_id: pid.clone(),
+                },
+                true,
+            )
+            .await;
         let raw = handle.try_submit(AppCommand::RefreshSubscription {
             profile_id: pid.clone(),
         });
+        close_gate.release();
+
         let raw_completion = tokio::time::timeout(Duration::from_secs(5), raw)
             .await
             .unwrap();
-
-        let (ra, rb) = tokio::join!(task_a, task_b);
-        let ra = ra.unwrap().unwrap();
-        let rb = rb.unwrap().unwrap();
+        let refresh_from_outcome = |out: Result<CommandOutcome, AppError>| match out {
+            Ok(CommandOutcome::SubscriptionRefreshed(result)) => result,
+            other => panic!("expected SubscriptionRefreshed outcome, got {other:?}"),
+        };
+        let ra = refresh_from_outcome(sub_a.await.result);
+        let rb = refresh_from_outcome(sub_b.await.result);
         assert_eq!(ra.source_revision, rb.source_revision);
         assert_eq!(
             sub_server.hits(),
@@ -773,7 +783,7 @@ fn manual_refresh_deleted_during_download_is_not_resurrected() {
         let profile_dir = env.paths.profile_dir(&pid).unwrap();
         assert!(profile_dir.exists());
 
-        sub_server.set_delay(1000);
+        sub_server.hold_responses();
         let base_hits = sub_server.hits();
         let h_refresh = handle.clone();
         let pid_r = pid.clone();
@@ -795,6 +805,7 @@ fn manual_refresh_deleted_during_download_is_not_resurrected() {
             !profile_dir.exists(),
             "delete removed profile directory before late download finished"
         );
+        sub_server.release_responses();
 
         let err = tokio::time::timeout(Duration::from_secs(6), refresh_task)
             .await

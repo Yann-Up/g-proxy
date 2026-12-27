@@ -69,7 +69,7 @@ mod actor_publish_perf_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn publish_reuses_arc_tables_without_whole_table_clones() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = test_tempdir();
         let paths = AppPaths::new(temp.path().join("home"));
         SettingsStore::from_paths(paths.clone())
             .save(&AppSettings::default())
@@ -213,7 +213,7 @@ mod actor_publish_perf_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ui_state_cache_serves_checks_without_disk_reads_until_explicit_reload() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = test_tempdir();
         let paths = AppPaths::new(temp.path().join("home"));
         SettingsStore::from_paths(paths.clone())
             .save(&AppSettings::default())
@@ -272,7 +272,7 @@ mod actor_publish_perf_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_ui_state_reload_poisons_host_guard_until_valid_reload() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = test_tempdir();
         let paths = AppPaths::new(temp.path().join("home"));
         SettingsStore::from_paths(paths.clone())
             .save(&AppSettings::default())
@@ -735,32 +735,35 @@ fn queued_background_task_revalidates_host_guard_on_promotion() {
         let inflight_url = sub_server.url("inflight-add");
         let queued_url = sub_server.url("queued-add");
 
-        sub_server.set_delay(600);
+        sub_server.hold_responses();
         let h1 = handle.clone();
         let first = tokio::spawn(async move {
             h1.add_subscription(inflight_url, Some("InFlight".to_string()), false)
                 .await
         });
         wait_for(
-            "first non-activating add request reached delayed server",
+            "first non-activating add request reached gated server",
             Duration::from_secs(3),
             || sub_server.hits() > base_hits,
         )
         .await;
 
-        inject_unresolved_switch_for_test(&env.paths, &handle).await;
-
-        // Slot 0 is still busy with first in-flight download -> second add is queued in bg_pending.
-        let h2 = handle.clone();
-        let second = tokio::spawn(async move {
-            h2.add_subscription(queued_url, Some("Queued".to_string()), false)
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let sub2 = handle
+            .submit(AppCommand::AddSubscription {
+                url: queued_url,
+                name: Some("Queued".to_string()),
+                activate: false,
+            })
+            .await;
+        handle.execute(AppCommand::ClearLogs).await.unwrap();
+        let second = tokio::spawn(async move { sub2.await.result });
         assert!(
             !second.is_finished(),
             "second add should still be queued behind slot before first finishes"
         );
+
+        inject_unresolved_switch_for_test(&env.paths, &handle).await;
+        sub_server.release_responses();
 
         let first_res = tokio::time::timeout(Duration::from_secs(4), first)
             .await
