@@ -34,8 +34,8 @@ pub fn is_process_path_rule(rule: &str) -> bool {
     lower == "process-path" || lower.starts_with("process-path-")
 }
 
-fn skip_ascii_ws(bytes: &[u8], mut p: usize) -> usize {
-    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+fn skip_hspace(bytes: &[u8], mut p: usize) -> usize {
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
         p += 1;
     }
     p
@@ -51,9 +51,77 @@ fn key_prefix_boundary(text: &str, start: usize) -> bool {
         .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_' && ch != '-')
 }
 
-fn redact_process_path_payloads(text: &str) -> String {
+pub(crate) fn redact_process_path_payloads(text: &str) -> String {
     let keyed = redact_process_key_values(text);
     redact_process_rule_payloads(&keyed)
+}
+
+fn line_end_from(bytes: &[u8], from: usize) -> usize {
+    let mut k = from;
+    while k < bytes.len() {
+        if matches!(bytes[k], b'\n' | b'\r') {
+            return k;
+        }
+        k += 1;
+    }
+    bytes.len()
+}
+
+fn enclosing_quote_state(text: &str, pos: usize) -> Option<u8> {
+    let line_start = text[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+    let bytes = text.as_bytes();
+    let mut state: Option<u8> = None;
+    let mut k = line_start;
+    while k < pos {
+        if bytes[k] == b'\\' {
+            k = (k + 2).min(pos);
+            continue;
+        }
+        if bytes[k] == b'"' && state != Some(b'\'') {
+            state = if state.is_some() { None } else { Some(b'"') };
+        } else if bytes[k] == b'\'' && state != Some(b'"') {
+            state = if state.is_some() { None } else { Some(b'\'') };
+        }
+        k += 1;
+    }
+    state
+}
+
+fn find_unescaped_quote(bytes: &[u8], from: usize, q: u8, limit: usize) -> usize {
+    let mut k = from;
+    while k < limit {
+        if bytes[k] == b'\\' {
+            k = (k + 2).min(limit);
+            continue;
+        }
+        if bytes[k] == q {
+            if q == b'\'' && bytes.get(k + 1) == Some(&b'\'') && k + 1 < limit {
+                k += 2;
+                continue;
+            }
+            return k;
+        }
+        k += 1;
+    }
+    limit
+}
+
+fn scalar_end(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let limit = line_end_from(bytes, from);
+    match enclosing_quote_state(text, from) {
+        Some(q) => find_unescaped_quote(bytes, from, q, limit),
+        None => limit,
+    }
+}
+
+fn safe_policy_suffix(suffix: &str) -> bool {
+    let trimmed = suffix.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 48
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn redact_process_key_values(text: &str) -> String {
@@ -75,53 +143,28 @@ fn redact_process_key_values(text: &str) -> String {
             continue;
         };
 
-        let mut p = skip_ascii_ws(bytes, i + key_len);
+        let mut p = skip_hspace(bytes, i + key_len);
         if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
-            p = skip_ascii_ws(bytes, p + 1);
+            p = skip_hspace(bytes, p + 1);
         } else if bytes.get(p) == Some(&b'\\') && matches!(bytes.get(p + 1), Some(b'"' | b'\'')) {
-            p = skip_ascii_ws(bytes, p + 2);
+            p = skip_hspace(bytes, p + 2);
         }
         if !matches!(bytes.get(p), Some(b':' | b'=')) {
             i += key_len;
             continue;
         }
-        p = skip_ascii_ws(bytes, p + 1);
+        p = skip_hspace(bytes, p + 1);
 
-        let (vstart, vend, next_i) = if let Some(&q @ (b'"' | b'\'')) = bytes.get(p) {
+        let (vstart, mut vend) = if let Some(&q @ (b'"' | b'\'')) = bytes.get(p) {
             let vstart = p + 1;
-            let mut k = vstart;
-            let mut close = bytes.len();
-            while k < bytes.len() {
-                if bytes[k] == b'\\' {
-                    k = (k + 2).min(bytes.len());
-                    continue;
-                }
-                if bytes[k] == q {
-                    close = k;
-                    break;
-                }
-                k += 1;
-            }
-            let next_i = if close < bytes.len() {
-                close + 1
-            } else {
-                close
-            };
-            (vstart, close, next_i)
+            let limit = line_end_from(bytes, vstart);
+            (vstart, find_unescaped_quote(bytes, vstart, q, limit))
         } else {
-            let vstart = p;
-            let mut vend = vstart;
-            for (offset, ch) in text[vstart..].char_indices() {
-                if ch.is_whitespace()
-                    || ch.is_control()
-                    || matches!(ch, ',' | ';' | '}' | ']' | '"' | '\'')
-                {
-                    break;
-                }
-                vend = vstart + offset + ch.len_utf8();
-            }
-            (vstart, vend, vend.max(vstart + 1).min(bytes.len()))
+            (p, scalar_end(text, p))
         };
+        while vend > vstart && matches!(bytes[vend - 1], b'}' | b']') {
+            vend -= 1;
+        }
 
         if vend <= vstart || !text.is_char_boundary(vstart) || !text.is_char_boundary(vend) {
             i += key_len;
@@ -130,7 +173,7 @@ fn redact_process_key_values(text: &str) -> String {
         out.push_str(&text[cursor..vstart]);
         out.push_str(service_ipc::redact::REDACTED_PLACEHOLDER);
         cursor = vend;
-        i = next_i.max(i + 1);
+        i = vend.max(i + 1);
     }
     if cursor == 0 {
         return text.to_string();
@@ -147,23 +190,22 @@ fn redact_process_rule_payloads(text: &str) -> String {
     let mut i = 0;
     while i + NEEDLE.len() < bytes.len() {
         if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) && key_prefix_boundary(text, i) {
-            let mut p = skip_ascii_ws(bytes, i + NEEDLE.len());
+            let mut p = i + NEEDLE.len();
+            if bytes[p..].len() >= 9 && bytes[p..p + 9].eq_ignore_ascii_case(b"-wildcard") {
+                p += 9;
+            }
+            p = skip_hspace(bytes, p);
             if bytes.get(p) == Some(&b',') {
-                p += 1;
-                let vstart = p;
-                let mut token_end = vstart;
-                for (offset, ch) in text[vstart..].char_indices() {
-                    if ch.is_whitespace()
-                        || ch.is_control()
-                        || matches!(ch, '"' | '\'' | '`' | '<' | '>')
+                let vstart = skip_hspace(bytes, p + 1);
+                let limit = scalar_end(text, vstart);
+                let vend = match text[vstart..limit].rfind(',') {
+                    Some(rel)
+                        if vstart + rel > vstart
+                            && safe_policy_suffix(&text[vstart + rel + 1..limit]) =>
                     {
-                        break;
+                        vstart + rel
                     }
-                    token_end = vstart + offset + ch.len_utf8();
-                }
-                let vend = match text[vstart..token_end].rfind(',') {
-                    Some(rel) if vstart + rel > vstart => vstart + rel,
-                    _ => token_end,
+                    _ => limit,
                 };
                 if vend > vstart {
                     out.push_str(&text[cursor..vstart]);

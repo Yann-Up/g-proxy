@@ -47,7 +47,7 @@ async fn local_and_service_app_actor_export_redacted_bounded_bundles() {
     let merge_path = paths.merge_yaml(&pid).unwrap();
     fs::write(
         &merge_path,
-        "prepend-proxy-groups:\n  - name: MergeOnlyGroup\n    type: select\n    proxies: [DIRECT]\nsecret: MergeSecretShouldNotLeak77\ncustom-api-token: MergeTokenShouldNotLeak88\n",
+        "prepend-proxy-groups:\n  - name: MergeOnlyGroup\n    type: select\n    proxies: [DIRECT]\nprepend-rules:\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp\\ExportRule.exe,Proxy\nsecret: MergeSecretShouldNotLeak77\ncustom-api-token: MergeTokenShouldNotLeak88\n",
     )
     .unwrap();
     let mut opts = super::harness::base_options(&paths, &local, &service, &world);
@@ -73,8 +73,10 @@ async fn local_and_service_app_actor_export_redacted_bounded_bundles() {
     });
     if let Some(last) = log_specs.last_mut() {
         last.payload = format!(
-            "Authorization: Bearer {CTRL_SECRET} password=PlainPwSecret {CTRL_SECRET} trailing-https://u:p@example.com/a/b?q=qsSecret"
+            "Authorization: Bearer {CTRL_SECRET} password=PlainPwSecret {CTRL_SECRET} trailing-https://u:p@example.com/a/b?q=qsSecret msg=\"processPath=C:\\Program Files\\PrivateApp\\MsgPath.exe\""
         );
+        log_specs[600].payload =
+            r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\RulePath.exe,Proxy".to_owned();
     }
     handle.test_seed_diagnostic_logs(log_specs).await;
 
@@ -121,6 +123,10 @@ async fn local_and_service_app_actor_export_redacted_bounded_bundles() {
         "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
         "/a/b",
         "qsSecret",
+        "ExportRule",
+        "MsgPath",
+        "RulePath",
+        "PrivateApp",
         home_text.as_str(),
     ];
     if user_name.len() >= 4 {

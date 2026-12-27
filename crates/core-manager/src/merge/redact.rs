@@ -42,6 +42,8 @@ fn sensitive_key(key: &str) -> bool {
             | "username"
             | "authentication"
             | "auth-token"
+            | "process-path"
+            | "processpath"
     ) || [
         "-password",
         "-passwd",
@@ -135,6 +137,15 @@ fn redact_rule_set_url_rule(value: &str) -> Option<Value> {
 }
 
 fn redact_scalar_string(value: &str) -> Option<Value> {
+    if value
+        .split(',')
+        .next()
+        .is_some_and(crate::logs::is_process_path_rule)
+    {
+        return Some(Value::String(crate::logs::redact_process_path_payloads(
+            value,
+        )));
+    }
     if !value.contains("://") {
         if uuid::Uuid::parse_str(value).is_ok() {
             return Some(Value::String(REDACTED_PLACEHOLDER.to_string()));

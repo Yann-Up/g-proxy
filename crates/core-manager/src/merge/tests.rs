@@ -1037,3 +1037,48 @@ proxies:
     }
     assert!(redacted.contains("NodeKeep"));
 }
+
+#[test]
+fn effective_config_redacts_process_path_rules_and_process_path_keys_with_spaces() {
+    let yaml = r#"
+processPath: C:\Program Files\PrivateApp\from-camel.exe
+process_path: C:\Program Files\PrivateApp\from-snake.exe
+process-path: C:\Program Files\PrivateApp\from-dash.exe
+rules:
+  - PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe,Proxy
+  - PROCESS-PATH,C:\Program Files\PrivateApp\no-policy.exe
+  - 'PROCESS-PATH,C:\Program Files\PrivateApp\quoted.exe,Proxy'
+  - PROCESS-NAME,keep-process-name.exe,Proxy
+"#;
+    let redacted = redact_effective_config_yaml(yaml).unwrap();
+    for bad in [
+        "PrivateApp",
+        "payload.exe",
+        "Program Files",
+        "from-camel",
+        "from-snake",
+        "from-dash",
+        "no-policy",
+        "quoted",
+    ] {
+        assert!(!redacted.contains(bad), "{bad} leaked in {redacted}");
+    }
+    assert!(redacted.contains("keep-process-name.exe"), "{redacted}");
+    assert!(redacted.contains("<redacted>"));
+
+    let diag = crate::logs::redact_diagnostic_text(&redacted, &[], None, 65_536);
+    for bad in ["PrivateApp", "payload.exe", "Program Files"] {
+        assert!(
+            !diag.contains(bad),
+            "diagnostic pass leaked {bad} in {diag}"
+        );
+    }
+
+    let value = crate::parse_yaml_value_bounded(&redacted, &ParseLimits::default()).unwrap();
+    let rules = value.get("rules").and_then(|v| v.as_sequence()).unwrap();
+    let rule_texts: Vec<&str> = rules.iter().filter_map(|r| r.as_str()).collect();
+    assert!(
+        rule_texts.iter().any(|r| r.contains(",<redacted>,Proxy")),
+        "{rule_texts:?}"
+    );
+}
