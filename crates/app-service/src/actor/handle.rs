@@ -270,6 +270,44 @@ impl AppActorHandle {
         .await
     }
 
+    pub async fn import_local_yaml_file(
+        &self,
+        path: impl Into<PathBuf>,
+        name: Option<String>,
+        activate: bool,
+    ) -> Result<SubscriptionResult, AppError> {
+        self.execute_typed(
+            AppCommand::ImportLocalYamlFile {
+                path: path.into(),
+                name,
+                activate,
+            },
+            |out| match out {
+                CommandOutcome::LocalYamlFileImported(result) => Some(result),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn edit_subscription(
+        &self,
+        profile_id: &str,
+        patch: ProfileEditPatch,
+    ) -> Result<ProfileSummary, AppError> {
+        self.execute_typed(
+            AppCommand::EditSubscription {
+                profile_id: profile_id.to_string(),
+                patch,
+            },
+            |out| match out {
+                CommandOutcome::ProfileUpdated(summary) => Some(summary),
+                _ => None,
+            },
+        )
+        .await
+    }
+
     pub async fn refresh_subscription(
         &self,
         profile_id: &str,

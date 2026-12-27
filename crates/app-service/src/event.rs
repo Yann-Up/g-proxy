@@ -143,6 +143,7 @@ pub enum CommandOutcome {
     StartupRecovered(RecoveryReport),
     SubscriptionAdded(SubscriptionResult),
     LocalLinksImported(SubscriptionResult),
+    LocalYamlFileImported(SubscriptionResult),
     SubscriptionRefreshed(SubscriptionResult),
     SubscriptionActivated(SubscriptionResult),
     SubscriptionDeleted {

@@ -1,5 +1,6 @@
 mod harness;
 mod host_switch;
+mod imports;
 mod lifecycle;
 mod merge;
 mod platform_settings;

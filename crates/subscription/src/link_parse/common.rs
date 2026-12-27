@@ -281,6 +281,27 @@ pub(crate) fn parse_ss_userinfo(raw: &str) -> Result<(String, String), String> {
     parse_method_password(raw, true)
 }
 
+pub(crate) fn percent_decode_credential(raw: &str, field: &str) -> Result<String, String> {
+    let decoded = percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| format!("{field} percent-decoding is not valid UTF-8"))?;
+    if decoded.chars().any(char::is_control) || decoded.len() > 1024 {
+        return Err(format!("{field} contains invalid characters"));
+    }
+    Ok(decoded.into_owned())
+}
+
+pub(crate) fn validate_root_path(url: &Url, label: &str) -> Result<(), String> {
+    if !url.has_host() {
+        return Err(format!("{label} share link is missing a host"));
+    }
+    let path = url.path();
+    if !path.is_empty() && path != "/" {
+        return Err(format!("{label} share link must not contain a URL path"));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_ws_opts(path: Option<&str>, host: Option<&str>) -> Mapping {
     let mut ws = Mapping::new();
     let path_value = path.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("/");

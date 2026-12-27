@@ -7,14 +7,37 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::error::StoreError;
+use crate::error::{StoreError, SubscriptionError};
 use crate::link_parse::SkippedEntry;
 use crate::metadata::{SubscriptionMetadata, UserInfo};
 use crate::normalize::{NormalizedSubscription, SourceFormat};
 use core_manager::atomic_write::{BackedJsonStore, BackedLoad, atomic_write_bytes};
 use core_manager::paths::{AppPaths, validate_id};
+use url::Url;
 
 pub const PROFILES_VERSION: u32 = 1;
+pub const MAX_PROFILE_NAME_CHARS: usize = 128;
+pub const MAX_USER_AGENT_BYTES: usize = 256;
+pub const MAX_SUBSCRIPTION_URL_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionUpdatePolicy {
+    #[default]
+    Auto,
+    Direct,
+    Proxy,
+}
+
+impl SubscriptionUpdatePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::Proxy => "proxy",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -43,6 +66,10 @@ pub struct ProfileEntry {
     pub last_updated_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userinfo: Option<UserInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub update_policy: SubscriptionUpdatePolicy,
 }
 
 impl Default for ProfileEntry {
@@ -59,6 +86,8 @@ impl Default for ProfileEntry {
             header_interval_hours: None,
             last_updated_at: None,
             userinfo: None,
+            user_agent: None,
+            update_policy: SubscriptionUpdatePolicy::default(),
         }
     }
 }
@@ -77,6 +106,31 @@ impl fmt::Debug for ProfileEntry {
             .field("header_interval_hours", &self.header_interval_hours)
             .field("last_updated_at", &self.last_updated_at)
             .field("userinfo", &self.userinfo)
+            .field("has_custom_user_agent", &self.user_agent.is_some())
+            .field("update_policy", &self.update_policy)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProfileEditPatch {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub user_agent: Option<String>,
+    pub update_policy: Option<SubscriptionUpdatePolicy>,
+}
+
+impl fmt::Debug for ProfileEditPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProfileEditPatch")
+            .field("name", &self.name)
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("has_url_change", &self.url.is_some())
+            .field(
+                "user_agent",
+                &self.user_agent.as_ref().map(|_| "<redacted-or-clear>"),
+            )
+            .field("update_policy", &self.update_policy)
             .finish()
     }
 }
@@ -517,9 +571,60 @@ impl ProfileStore {
         }
     }
 
-    fn mutate_profiles<T, F>(&self, mutate: F) -> Result<T, StoreError>
+    pub fn edit_profile(
+        &self,
+        profile_id: &str,
+        patch: &ProfileEditPatch,
+    ) -> Result<ProfileEntry, SubscriptionError> {
+        validate_id(profile_id, "profile")?;
+        let name = match patch.name.as_deref() {
+            Some(raw) => Some(validate_profile_name(raw)?),
+            None => None,
+        };
+        let url = match patch.url.as_deref() {
+            Some(raw) => Some(validate_subscription_url(raw)?),
+            None => None,
+        };
+        let user_agent = match patch.user_agent.as_deref() {
+            Some(raw) => Some(validate_user_agent(raw)?),
+            None => None,
+        };
+        let update_policy = patch.update_policy;
+
+        self.mutate_profiles(|file| {
+            let entry = file
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| StoreError::ProfileNotFound {
+                    profile_id: profile_id.to_string(),
+                })
+                .map_err(SubscriptionError::Store)?;
+            if let Some(new_url) = url {
+                if entry.kind != ProfileKind::Remote {
+                    return Err(SubscriptionError::InvalidProfileEdit(
+                        "URL can only be changed on a remote subscription profile",
+                    ));
+                }
+                entry.url = Some(new_url);
+            }
+            if let Some(new_name) = name {
+                entry.name = new_name;
+            }
+            if let Some(ua) = user_agent {
+                entry.user_agent = ua;
+            }
+            if let Some(policy) = update_policy {
+                entry.update_policy = policy;
+            }
+            Ok(entry.clone())
+        })
+    }
+
+    fn mutate_profiles<T, E, F>(&self, mutate: F) -> Result<T, E>
     where
-        F: FnOnce(&mut ProfilesFile) -> Result<T, StoreError>,
+        E: From<StoreError>,
+        F: FnOnce(&mut ProfilesFile) -> Result<T, E>,
     {
         let _guard = self.json.lock();
         let mut current = self.load_profiles_locked()?;
@@ -528,6 +633,68 @@ impl ProfileStore {
         self.json.save_before_backup_locked(&current, &before)?;
         Ok(result)
     }
+}
+
+pub fn validate_profile_name(raw: &str) -> Result<String, SubscriptionError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_PROFILE_NAME_CHARS {
+        return Err(SubscriptionError::InvalidProfileEdit(
+            "profile name must be 1..=128 characters after trimming",
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(SubscriptionError::InvalidProfileEdit(
+            "profile name must not contain control characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_subscription_url(raw: &str) -> Result<String, SubscriptionError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SUBSCRIPTION_URL_BYTES {
+        return Err(SubscriptionError::InvalidProfileEdit(
+            "subscription URL must be 1..=4096 bytes",
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '"' | '`' | '<' | '>'))
+    {
+        return Err(SubscriptionError::InvalidProfileEdit(
+            "subscription URL contains forbidden characters",
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| SubscriptionError::InvalidProfileEdit("subscription URL is not valid"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(SubscriptionError::InvalidProfileEdit(
+            "subscription URL scheme must be http or https (file:// and other schemes are rejected)",
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(SubscriptionError::InvalidProfileEdit(
+            "subscription URL must have a host and must not embed credentials",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_user_agent(raw: &str) -> Result<Option<String>, SubscriptionError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_USER_AGENT_BYTES || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        return Err(SubscriptionError::InvalidProfileEdit(
+            "custom User-Agent must be 1..=256 printable ASCII characters",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn now_unix_seconds() -> i64 {

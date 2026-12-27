@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -7,9 +7,12 @@ use uuid::Uuid;
 use crate::download::{DownloadedSubscription, SubscriptionDownloader};
 use crate::error::{DownloadError, StoreError, SubscriptionError};
 use crate::link_parse::SkippedEntry;
+use crate::local_import::{DEFAULT_MAX_LOCAL_PROXIES, read_local_yaml_subscription};
 use crate::metadata::SubscriptionMetadata;
 use crate::normalize::{ParseLimits, SourceFormat, parse_subscription};
-use crate::profile::{ProfileKind, ProfileStore};
+use crate::profile::{
+    ProfileEditPatch, ProfileEntry, ProfileKind, ProfileStore, SubscriptionUpdatePolicy,
+};
 
 #[derive(Clone)]
 pub struct RemoteFetchRequest<'a> {
@@ -64,6 +67,7 @@ pub struct ProfileService {
     downloader: SubscriptionDownloader,
     proxy_downloader: Option<SubscriptionDownloader>,
     parse_limits: ParseLimits,
+    max_local_proxies: usize,
 }
 
 impl ProfileService {
@@ -73,6 +77,7 @@ impl ProfileService {
             downloader,
             proxy_downloader: None,
             parse_limits: ParseLimits::default(),
+            max_local_proxies: DEFAULT_MAX_LOCAL_PROXIES,
         }
     }
 
@@ -86,6 +91,11 @@ impl ProfileService {
         self
     }
 
+    pub fn with_max_local_proxies(mut self, max_local_proxies: usize) -> Self {
+        self.max_local_proxies = max_local_proxies;
+        self
+    }
+
     pub fn store(&self) -> &ProfileStore {
         &self.store
     }
@@ -94,6 +104,14 @@ impl ProfileService {
         &self,
         profile_id: &str,
     ) -> Result<(String, String), SubscriptionError> {
+        let (name, url, _, _) = self.remote_request_spec(profile_id)?;
+        Ok((name, url))
+    }
+
+    pub fn remote_request_spec(
+        &self,
+        profile_id: &str,
+    ) -> Result<(String, String, Option<String>, SubscriptionUpdatePolicy), SubscriptionError> {
         core_manager::paths::validate_id(profile_id, "profile")?;
         let entry =
             self.store
@@ -106,7 +124,7 @@ impl ProfileService {
                 profile_id: profile_id.to_string(),
             }
         })?;
-        Ok((entry.name, url))
+        Ok((entry.name, url, entry.user_agent, entry.update_policy))
     }
 
     pub async fn download_remote(
@@ -114,20 +132,53 @@ impl ProfileService {
         request: &RemoteFetchRequest<'_>,
         cancel: Option<&CancellationToken>,
     ) -> Result<DownloadedSubscription, SubscriptionError> {
+        self.download_remote_with_policy(request, None, SubscriptionUpdatePolicy::Auto, cancel)
+            .await
+    }
+
+    pub async fn download_remote_with_policy(
+        &self,
+        request: &RemoteFetchRequest<'_>,
+        user_agent: Option<&str>,
+        policy: SubscriptionUpdatePolicy,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<DownloadedSubscription, SubscriptionError> {
         tracing::debug!(
             has_existing_profile = request.profile_id.is_some(),
+            update_policy = policy.as_str(),
             "starting subscription download"
         );
-        self.downloader
-            .download_with_fallback(request.url, self.proxy_downloader.as_ref(), cancel)
-            .await
-            .map_err(|err| {
-                tracing::debug!(
-                    error_kind = download_error_kind(&err),
-                    "subscription download failed"
-                );
-                SubscriptionError::Download(err)
-            })
+        let ua = user_agent.map(str::trim).filter(|s| !s.is_empty());
+        let result = async {
+            let direct = self.downloader.with_user_agent(ua)?;
+            let proxy = self
+                .proxy_downloader
+                .as_ref()
+                .map(|d| d.with_user_agent(ua))
+                .transpose()?;
+            match policy {
+                SubscriptionUpdatePolicy::Auto => {
+                    direct
+                        .download_with_fallback(request.url, proxy.as_ref(), cancel)
+                        .await
+                }
+                SubscriptionUpdatePolicy::Direct => {
+                    direct.download_with_cancel(request.url, cancel).await
+                }
+                SubscriptionUpdatePolicy::Proxy => {
+                    let proxy = proxy.ok_or(DownloadError::ProxyUnavailable)?;
+                    proxy.download_with_cancel(request.url, cancel).await
+                }
+            }
+        }
+        .await;
+        result.map_err(|err| {
+            tracing::debug!(
+                error_kind = download_error_kind(&err),
+                "subscription download failed"
+            );
+            SubscriptionError::Download(err)
+        })
     }
 
     pub async fn refresh_remote(
@@ -144,14 +195,68 @@ impl ProfileService {
         profile_id: &str,
         cancel: Option<&CancellationToken>,
     ) -> Result<ProfileFetchOutcome, SubscriptionError> {
-        let (name_hint, url) = self.remote_request_parts(profile_id)?;
+        let (name_hint, url, user_agent, policy) = self.remote_request_spec(profile_id)?;
         tracing::debug!(profile_id = %profile_id, "refreshing stored remote profile");
         let request = RemoteFetchRequest {
             profile_id: Some(profile_id),
             name_hint: &name_hint,
             url: &url,
         };
-        self.refresh_remote(&request, cancel).await
+        let downloaded = self
+            .download_remote_with_policy(&request, user_agent.as_deref(), policy, cancel)
+            .await?;
+        self.persist_downloaded(&request, downloaded)
+    }
+
+    pub fn edit_profile(
+        &self,
+        profile_id: &str,
+        patch: &ProfileEditPatch,
+    ) -> Result<ProfileEntry, SubscriptionError> {
+        self.store.edit_profile(profile_id, patch)
+    }
+
+    pub fn import_local_yaml_file(
+        &self,
+        path: &Path,
+        name: Option<&str>,
+    ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        let normalized =
+            read_local_yaml_subscription(path, &self.parse_limits, self.max_local_proxies)?;
+        let resolved_name = match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => crate::profile::validate_profile_name(explicit)?,
+            None => path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| crate::profile::validate_profile_name(s).ok())
+                .unwrap_or_else(|| "本地 YAML".to_string()),
+        };
+        let profile_id = Uuid::new_v4().to_string();
+        let stored = self.store.save_source_revision(
+            &profile_id,
+            &resolved_name,
+            ProfileKind::Local,
+            None,
+            &normalized,
+            &SubscriptionMetadata::default(),
+        )?;
+        let active_revision = self
+            .store
+            .find_profile(&profile_id)?
+            .and_then(|p| p.active_revision);
+        Ok(ProfileFetchOutcome {
+            profile_id: stored.profile_id,
+            source_revision: stored.source_revision,
+            revision_path: stored.path,
+            active_revision,
+            content_sha256: stored.content_sha256,
+            format: stored.format,
+            imported_count: stored.imported_count,
+            skipped: stored.skipped,
+            metadata: SubscriptionMetadata::default(),
+        })
     }
 
     pub fn import_local_links(
@@ -256,6 +361,7 @@ fn download_error_kind(err: &DownloadError) -> &'static str {
         DownloadError::UnsupportedScheme { .. } => "unsupported_scheme",
         DownloadError::HttpStatus { .. } => "http_status",
         DownloadError::Timeout { .. } => "timeout",
+        DownloadError::ProxyUnavailable => "proxy_unavailable",
         DownloadError::TooManyRedirects { .. } => "too_many_redirects",
         DownloadError::Redirect { .. } => "redirect",
         DownloadError::BodyTooLarge { .. } => "body_too_large",

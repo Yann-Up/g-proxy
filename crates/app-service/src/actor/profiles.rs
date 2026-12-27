@@ -1,4 +1,14 @@
 use super::*;
+use subscription::profile::SubscriptionUpdatePolicy;
+
+pub(crate) struct PreparedSubscriptionRefresh {
+    pub(crate) service: ProfileService,
+    pub(crate) profile_id: String,
+    pub(crate) name_hint: String,
+    pub(crate) url: String,
+    pub(crate) user_agent: Option<String>,
+    pub(crate) update_policy: SubscriptionUpdatePolicy,
+}
 
 pub fn resolve_profile_revision_sync(
     store: &ProfileStore,
@@ -157,7 +167,7 @@ impl ActorState {
     pub(crate) async fn prepare_manual_refresh(
         &mut self,
         profile_id: &str,
-    ) -> Result<(ProfileService, String, String, String), AppError> {
+    ) -> Result<PreparedSubscriptionRefresh, AppError> {
         if self.host.host_switch.is_some()
             || self.persisted_host_switch_present()
             || self.host.host_ownership_unconfirmed
@@ -171,21 +181,30 @@ impl ActorState {
         let service = self.profile_service()?;
         let pid = profile_id.to_string();
         let pid_for_lookup = pid.clone();
-        let (service, name_hint, url) = tokio::task::spawn_blocking(move || {
-            let parts = service.remote_request_parts(&pid_for_lookup);
-            parts.map(|(name, url)| (service, name, url))
-        })
-        .await
-        .map_err(|err| {
-            AppError::new(
-                AppErrorKind::StorageFailed,
-                format!("profile lookup task failed: {err}"),
-            )
-        })?
-        .map_err(|e| AppError::from_subscription(&e, &[&secret]))?;
+        let (service, name_hint, url, user_agent, update_policy) =
+            tokio::task::spawn_blocking(move || {
+                service
+                    .remote_request_spec(&pid_for_lookup)
+                    .map(|(name, url, ua, policy)| (service, name, url, ua, policy))
+            })
+            .await
+            .map_err(|err| {
+                AppError::new(
+                    AppErrorKind::StorageFailed,
+                    format!("profile lookup task failed: {err}"),
+                )
+            })?
+            .map_err(|e| AppError::from_subscription(&e, &[&secret]))?;
         self.snapshot.busy.refreshing_profiles.insert(pid.clone());
         self.publish();
-        Ok((service, pid, name_hint, url))
+        Ok(PreparedSubscriptionRefresh {
+            service,
+            profile_id: pid,
+            name_hint,
+            url,
+            user_agent,
+            update_policy,
+        })
     }
 
     pub(crate) async fn run_auto_refresh_tick(&mut self) {
@@ -283,31 +302,35 @@ impl ActorState {
         };
 
         let pid_for_lookup = profile_id.clone();
-        let (service, name_hint, url) = match tokio::task::spawn_blocking(move || {
-            let parts = service.remote_request_parts(&pid_for_lookup);
-            parts.map(|(n, u)| (service, n, u))
-        })
-        .await
-        .map_err(|err| {
-            AppError::new(
-                AppErrorKind::StorageFailed,
-                format!("auto refresh lookup task failed: {err}"),
-            )
-        }) {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(e)) => {
-                let err =
-                    AppError::from_subscription(&e, &[&self.storage.settings.controller_secret]);
-                self.record_auto_refresh_failure(&profile_id, tick, &err);
-                self.publish();
-                return;
-            }
-            Err(err) => {
-                self.record_auto_refresh_failure(&profile_id, tick, &err);
-                self.publish();
-                return;
-            }
-        };
+        let (service, name_hint, url, user_agent, update_policy) =
+            match tokio::task::spawn_blocking(move || {
+                service
+                    .remote_request_spec(&pid_for_lookup)
+                    .map(|(name, url, ua, policy)| (service, name, url, ua, policy))
+            })
+            .await
+            .map_err(|err| {
+                AppError::new(
+                    AppErrorKind::StorageFailed,
+                    format!("auto refresh lookup task failed: {err}"),
+                )
+            }) {
+                Ok(Ok(parts)) => parts,
+                Ok(Err(e)) => {
+                    let err = AppError::from_subscription(
+                        &e,
+                        &[&self.storage.settings.controller_secret],
+                    );
+                    self.record_auto_refresh_failure(&profile_id, tick, &err);
+                    self.publish();
+                    return;
+                }
+                Err(err) => {
+                    self.record_auto_refresh_failure(&profile_id, tick, &err);
+                    self.publish();
+                    return;
+                }
+            };
 
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
@@ -322,7 +345,12 @@ impl ActorState {
                 name_hint: &task_name,
                 url: &task_url,
             };
-            let fetch = service.download_remote(&req, Some(&task_cancel));
+            let fetch = service.download_remote_with_policy(
+                &req,
+                user_agent.as_deref(),
+                update_policy,
+                Some(&task_cancel),
+            );
             tokio::pin!(fetch);
             let res = tokio::select! {
                 biased;

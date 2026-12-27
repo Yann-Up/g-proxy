@@ -147,11 +147,11 @@ fn vless_reality_ws_grpc_and_explicit_skips() {
     let grpc = "vless://33333333-2222-3333-4444-555555555555@grpc.example.com:443?type=grpc&security=tls&serviceName=my-grpc#VlessGrpc";
     let bad_transport = "vless://uuid@h.example.com:443?type=xhttp&security=tls#Skip1";
     let bad_reality = "vless://uuid@h.example.com:443?type=tcp&security=reality#Skip2";
-    let hy2 = "hysteria2://supersecretpass@hy.example.com:443?sni=hy.example.com#Hy2";
-    let batch = parse_share_links(&[reality, ws, grpc, bad_transport, bad_reality, hy2].join("\n"));
+    let wg = "wireguard://supersecretpass@hy.example.com:443#WgSkip";
+    let batch = parse_share_links(&[reality, ws, grpc, bad_transport, bad_reality, wg].join("\n"));
     assert_eq!(batch.imported_count(), 3);
     assert_eq!(batch.skipped_count(), 3);
-    assert_eq!(batch.skipped[2].scheme.as_deref(), Some("hysteria2"));
+    assert_eq!(batch.skipped[2].scheme.as_deref(), Some("wireguard"));
     assert!(!batch.skipped[2].reason.contains("supersecretpass"));
 
     let r = &batch.proxies[0];
@@ -397,7 +397,7 @@ fn share_link_batch_debug_and_assert_failure_are_redacted() {
             .as_bytes(),
     );
     let text = format!(
-        "ss://{}@h.example.com:8388#ss1\ntrojan://{trojan_marker}@t.example.com:443#t1\nvmess://{b64}\nvless://{vless_uuid}@v.example.com:443#v1\nhy2://unsupported-link-marker@hy.example:443#skip1\n",
+        "ss://{}@h.example.com:8388#ss1\ntrojan://{trojan_marker}@t.example.com:443#t1\nvmess://{b64}\nvless://{vless_uuid}@v.example.com:443#v1\nwireguard://unsupported-link-marker@hy.example:51820#skip1\n",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("aes-256-gcm:{ss_marker}"))
     );
     let batch = parse_share_links(&text);
@@ -561,4 +561,250 @@ fn trojan_and_vless_colon_userinfo_and_case_insensitive_schemes() {
     let vmess = format!("VmEsS://{vmess_payload}");
     let vb = parse_share_links(&vmess);
     assert_eq!(vb.imported_count(), 1, "skipped: {:?}", vb.skipped);
+}
+
+#[test]
+fn hysteria2_and_hy2_parse_credentials_ipv6_tls_obfs_and_bandwidth() {
+    let text = [
+        "hysteria2://pw%40secret@[2001:db8::1]:8443?sni=sni.example.com&insecure=1&obfs=salamander&obfs-password=obfsPw&alpn=h3,h2&up=100%20Mbps&down=50.5mbps#%E9%AB%98%E9%80%9F%E8%8A%82%E7%82%B9",
+        "hy2://:token%3Ainner@example.org#Second",
+        "HY2://plainPass@1.2.3.4",
+        "hysteria2://pa:ss:word@colon.example:443?obfs=salamander&obfs-password=obfs%20pw",
+    ]
+    .join("\n");
+    let batch = parse_share_links(&text);
+    assert_eq!(batch.imported_count(), 4, "skipped: {:?}", batch.skipped);
+    assert_eq!(batch.skipped_count(), 0);
+
+    let p0 = &batch.proxies[0];
+    assert_eq!(str_field(p0, "type"), "hysteria2");
+    assert_eq!(str_field(p0, "name"), "高速节点");
+    assert_eq!(str_field(p0, "password"), "pw@secret");
+    assert_eq!(str_field(p0, "server"), "2001:db8::1");
+    assert_eq!(port_field(p0), 8443);
+    assert_eq!(str_field(p0, "sni"), "sni.example.com");
+    assert_eq!(
+        p0.get("skip-cert-verify").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(str_field(p0, "obfs"), "salamander");
+    assert_eq!(str_field(p0, "obfs-password"), "obfsPw");
+    assert_eq!(
+        str_field(p0, "up"),
+        "100 Mbps",
+        "decoded bandwidth string expected"
+    );
+    assert_eq!(str_field(p0, "down"), "50.5mbps");
+    let alpn: Vec<&str> = p0
+        .get("alpn")
+        .and_then(Value::as_sequence)
+        .expect("alpn sequence")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(alpn, ["h3", "h2"]);
+
+    let p1 = &batch.proxies[1];
+    assert_eq!(str_field(p1, "password"), "token:inner");
+    assert_eq!(port_field(p1), 443);
+    assert_eq!(str_field(p1, "server"), "example.org");
+    assert_eq!(str_field(p1, "name"), "Second");
+
+    let p2 = &batch.proxies[2];
+    assert_eq!(str_field(p2, "password"), "plainPass");
+    assert_eq!(port_field(p2), 443);
+    assert_eq!(str_field(p2, "name"), "1.2.3.4:443");
+    assert!(p2.get("skip-cert-verify").is_none());
+
+    let p3 = &batch.proxies[3];
+    assert_eq!(str_field(p3, "password"), "pa:ss:word");
+    assert_eq!(str_field(p3, "obfs-password"), "obfs pw");
+}
+
+#[test]
+fn tuic_parses_credentials_aliases_and_validates_modes() {
+    let text = [
+        "tuic://00000000-1111-2222-3333-444444444444:p%40ss%3Aword@tuic.example.com:8443?sni=tuic-sni.example.com&alpn=h3,h2&congestion_control=bbr&udp_relay_mode=quic&insecure=true#TUIC%20Node",
+        "tuic://u2:p2@[2001:db8::2]:443?congestion-controller=cubic&udp-relay-mode=native#Kebab",
+        "TUIC://u3:p3@3.3.3.3#Defaults",
+    ]
+    .join("\n");
+    let batch = parse_share_links(&text);
+    assert_eq!(batch.imported_count(), 3, "skipped: {:?}", batch.skipped);
+    assert_eq!(batch.skipped_count(), 0);
+
+    let p0 = &batch.proxies[0];
+    assert_eq!(str_field(p0, "type"), "tuic");
+    assert_eq!(
+        str_field(p0, "uuid"),
+        "00000000-1111-2222-3333-444444444444"
+    );
+    assert_eq!(str_field(p0, "password"), "p@ss:word");
+    assert_eq!(port_field(p0), 8443);
+    assert_eq!(str_field(p0, "sni"), "tuic-sni.example.com");
+    assert_eq!(str_field(p0, "congestion-controller"), "bbr");
+    assert_eq!(str_field(p0, "udp-relay-mode"), "quic");
+    assert_eq!(
+        p0.get("skip-cert-verify").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(str_field(p0, "name"), "TUIC Node");
+    assert_eq!(
+        p0.get("alpn").and_then(Value::as_sequence).map(Vec::len),
+        Some(2)
+    );
+
+    let p1 = &batch.proxies[1];
+    assert_eq!(str_field(p1, "server"), "2001:db8::2");
+    assert_eq!(str_field(p1, "congestion-controller"), "cubic");
+    assert_eq!(str_field(p1, "udp-relay-mode"), "native");
+
+    let p2 = &batch.proxies[2];
+    assert_eq!(str_field(p2, "uuid"), "u3");
+    assert_eq!(port_field(p2), 443);
+    assert!(p2.get("congestion-controller").is_none());
+    assert!(p2.get("udp-relay-mode").is_none());
+}
+
+#[test]
+fn socks5_parses_credentials_defaults_and_udp_flag() {
+    let text = [
+        "socks5://user%40name:p%3Ass%23word@127.0.0.1:10808?udp=0#Socks5%20Local",
+        "socks5://[2001:db8::3]:1081#V6Socks",
+        "socks5://alice@proxy.example.com",
+    ]
+    .join("\n");
+    let batch = parse_share_links(&text);
+    assert_eq!(batch.imported_count(), 3, "skipped: {:?}", batch.skipped);
+    assert_eq!(batch.skipped_count(), 0);
+
+    let p0 = &batch.proxies[0];
+    assert_eq!(str_field(p0, "type"), "socks5");
+    assert_eq!(str_field(p0, "username"), "user@name");
+    assert_eq!(str_field(p0, "password"), "p:ss#word");
+    assert_eq!(str_field(p0, "server"), "127.0.0.1");
+    assert_eq!(port_field(p0), 10808);
+    assert_eq!(p0.get("udp").and_then(Value::as_bool), Some(false));
+    assert_eq!(str_field(p0, "name"), "Socks5 Local");
+
+    let p1 = &batch.proxies[1];
+    assert_eq!(str_field(p1, "server"), "2001:db8::3");
+    assert_eq!(port_field(p1), 1081);
+    assert_eq!(p1.get("udp").and_then(Value::as_bool), Some(true));
+    assert!(p1.get("username").is_none());
+
+    let p2 = &batch.proxies[2];
+    assert_eq!(str_field(p2, "username"), "alice");
+    assert_eq!(port_field(p2), 1080);
+}
+
+#[test]
+fn new_protocols_skip_unsupported_parameters_without_silent_loss_or_secret_leak() {
+    let lines = [
+        ("hysteria2://pwSecret@h1:443?mport=20000-30000", "mport"),
+        ("hysteria2://pwSecret@h1:443?foo=SuperSecretToken", "foo"),
+        ("hysteria2://pwSecret@h1:443?obfs=http", "obfs"),
+        (
+            "hysteria2://pwSecret@h1:443?obfs=salamander",
+            "obfs-password",
+        ),
+        (
+            "hysteria2://pwSecret@h1:443?obfs-password=OnlyPwSecret",
+            "obfs-password",
+        ),
+        (
+            "hysteria2://pwSecret@h1:443?insecure=1&Insecure=0",
+            "insecure",
+        ),
+        ("hysteria2://example.com:443", "password"),
+        ("hy2://pwSecret@h1:0", "0"),
+        ("hy2://pwSecret@h1:443/extra/path", "path"),
+        ("tuic://uuid1:p1@h2:443?token=LegacyTokenSecret", "token"),
+        ("tuic://uuid1:p1@h2:443?congestion_control=reno", "reno"),
+        ("tuic://uuid1:p1@h2:443?udp_relay_mode=bogus", "bogus"),
+        (
+            "tuic://uuid1:p1@h2:443?congestion_control=bbr&congestion-controller=cubic",
+            "conflicting",
+        ),
+        ("tuic://uuid1:pSecretOnly@h2:0", "0"),
+        ("tuic://uuid1:p1@h2:443?peer=a.example&p2=x", "p2"),
+        ("socks5://:passOnlySecret@h3:1080", "username"),
+        ("socks5://user:passSecret@h3:1080?udp=maybe", "boolean"),
+        (
+            "socks5://user:passSecret@h3:1080?plugin=PluginSecret",
+            "plugin",
+        ),
+        ("socks5://user:passSecret@h3", ""),
+        (
+            "wireguard://privateKeySecret@wg.example.com:51820#wg",
+            "wireguard",
+        ),
+        ("tuic://%FF:p1@h2:443", "UTF-8"),
+    ];
+
+    let mut skipped_expected = 0usize;
+    let mut text = String::new();
+    for (line, needle) in &lines {
+        if line == &"socks5://user:passSecret@h3" {
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+        skipped_expected += 1;
+        let batch = parse_share_links(line);
+        assert_eq!(batch.imported_count(), 0, "must skip {line}: {batch:?}");
+        assert_eq!(batch.skipped_count(), 1);
+        let reason = &batch.skipped[0].reason;
+        if !needle.is_empty() {
+            assert!(
+                reason.contains(needle),
+                "reason '{reason}' for {line} should mention {needle}"
+            );
+        }
+        for forbidden in [
+            "pwSecret",
+            "SuperSecretToken",
+            "OnlyPwSecret",
+            "LegacyTokenSecret",
+            "pSecretOnly",
+            "passOnlySecret",
+            "passSecret",
+            "PluginSecret",
+            "privateKeySecret",
+        ] {
+            assert!(
+                !reason.contains(forbidden),
+                "skip reason leaked credential '{forbidden}': {reason}"
+            );
+            assert!(!format!("{batch:?}").contains(forbidden));
+        }
+    }
+    assert_eq!(skipped_expected, 20);
+
+    let anon = parse_share_links("socks5://user:passSecret@h3");
+    assert_eq!(anon.imported_count(), 1);
+    assert_eq!(port_field(&anon.proxies[0]), 1080);
+
+    let preview =
+        preview_share_links("wireguard://key@host:51820#wg\nhysteria2://goodpw@h2:443#ok");
+    assert_eq!(preview.items.len(), 1);
+    assert_eq!(preview.skipped.len(), 1);
+    assert_eq!(preview.skipped[0].scheme, "wireguard");
+    assert!(preview.skipped[0].reason.contains("wireguard"));
+}
+
+#[test]
+fn parse_subscription_accepts_new_share_links_end_to_end() {
+    use crate::normalize::{ParseLimits, SourceFormat, parse_subscription};
+    let text = "hy2://pass1@hy2.example.com:443?sni=hy2.example.com#HY2\n\
+                tuic://u1:p1@tuic.example.com:443?congestion_control=bbr#TUIC\n\
+                socks5://user1:pass2@socks.example.com:1080#SOCKS\n\
+                hysteria2://p2@bad.example.com:443?unsupportedParam=1#SKIP\n";
+    let normalized = parse_subscription(text.as_bytes(), &ParseLimits::default())
+        .expect("new protocols normalize");
+    assert_eq!(normalized.format(), SourceFormat::ShareLinks);
+    assert_eq!(normalized.imported_count(), 3);
+    assert_eq!(normalized.skipped_count(), 1);
+    assert_eq!(normalized.skipped()[0].scheme.as_deref(), Some("hysteria2"));
+    assert!(!normalized.skipped()[0].reason.contains("1#SKIP"));
 }

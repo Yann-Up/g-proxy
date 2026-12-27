@@ -306,10 +306,12 @@ impl ActorState {
                 let text = match outcome {
                     CommandOutcome::SubscriptionAdded(r)
                     | CommandOutcome::LocalLinksImported(r)
+                    | CommandOutcome::LocalYamlFileImported(r)
                     | CommandOutcome::SubscriptionRefreshed(r) => {
                         let verb = match command {
                             AppCommand::AddSubscription { .. } => "订阅添加成功",
                             AppCommand::ImportLocalLinks { .. } => "本地节点导入成功",
+                            AppCommand::ImportLocalYamlFile { .. } => "本地 YAML 导入成功",
                             _ => "订阅已刷新",
                         };
                         Some(format!(
@@ -332,6 +334,11 @@ impl ActorState {
                         Some(format!("已切换为 {} 模式", mode.as_str()))
                     }
                     CommandOutcome::SettingsUpdated => Some("设置已保存".to_string()),
+                    CommandOutcome::ProfileUpdated(_)
+                        if matches!(command, AppCommand::EditSubscription { .. }) =>
+                    {
+                        Some("订阅设置已更新".to_string())
+                    }
                     CommandOutcome::SystemProxyChanged { enabled } => Some(
                         if *enabled {
                             "系统代理已开启"

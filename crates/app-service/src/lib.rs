@@ -91,6 +91,21 @@
 //!   Statuses (`StreamConnectionStatus::{Connecting, Connected, Reconnecting, Closed, WaitingForCore}`)
 //!   are never faked: initial connect failure returns `Err(AppErrorKind::StreamFailed)` and records
 //!   `Closed { error }`. `AppSnapshot.streams` mirrors lightweight per-kind summaries.
+//! - Local YAML import & profile edit (M68 UI contract):
+//!   `AppCommand::ImportLocalYamlFile { path, name, activate }` /
+//!   `AppActorHandle::import_local_yaml_file(path, name, activate)` imports a user-selected local
+//!   `.yaml`/`.yml` regular file (no URL fetching, symlinks/directories rejected, bounded read +
+//!   depth/node/proxy-count/UTF-8 limits) and resolves to `CommandOutcome::LocalYamlFileImported`
+//!   (`SubscriptionResult`; `ProfileKind::Local`, `url` stays `None`). `name: None` uses the file
+//!   stem. `activate: true` applies the stored revision through the normal candidate transaction.
+//!   `AppCommand::EditSubscription { profile_id, patch }` / `edit_subscription(profile_id, patch)`
+//!   atomically persists `ProfileEditPatch { name, url, user_agent, update_policy }` (`None` leaves a
+//!   field unchanged) and resolves to `CommandOutcome::ProfileUpdated(ProfileSummary)`. URL must be
+//!   http/https without embedded credentials (`file://` rejected, URL only editable on `Remote`
+//!   profiles); `user_agent: Some("")` clears the custom UA back to default `mihomo`. Editing never
+//!   performs an implicit network download or core apply — call `refresh_subscription` afterwards
+//!   to pull the new URL. `SubscriptionUpdatePolicy` is `Auto` (default: direct then proxy fallback),
+//!   `Direct` (direct only) or `Proxy` (local core proxy only, fails `ProfileDownload` if unavailable).
 //! - Subscription scheduling: `SetSubscriptionAutoUpdate` / `set_subscription_auto_update` and
 //!   `SetSubscriptionInterval` / `set_subscription_interval` (persisted user override via
 //!   `ProfileStore::set_user_interval`, 1..=8760 hours) update per-profile fields. The scheduler
@@ -286,7 +301,7 @@ pub use snapshot::{
     TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
 };
 pub use subscription::metadata::UserInfo;
-pub use subscription::profile::ProfileKind;
+pub use subscription::profile::{ProfileEditPatch, ProfileKind, SubscriptionUpdatePolicy};
 
 #[derive(Debug)]
 pub enum UiEvent {

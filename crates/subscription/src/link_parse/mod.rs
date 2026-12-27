@@ -2,8 +2,11 @@ use std::collections::HashSet;
 
 use serde_norway::{Mapping, Value};
 
+mod hysteria2;
+mod socks5;
 mod ss;
 mod trojan;
+mod tuic;
 mod vless;
 mod vmess;
 
@@ -15,8 +18,11 @@ pub use crate::preview::{
 pub use common::decode_base64_flexible;
 pub use core_manager::error::SkippedEntry;
 
+use hysteria2::parse_hysteria2;
+use socks5::parse_socks5;
 use ss::parse_ss;
 use trojan::parse_trojan;
+use tuic::parse_tuic;
 use vless::parse_vless;
 use vmess::parse_vmess;
 
@@ -172,6 +178,13 @@ pub(crate) fn parse_single_link(line: &str) -> Result<Mapping, String> {
         Some("trojan") => parse_trojan(line),
         Some("vmess") => parse_vmess(line),
         Some("vless") => parse_vless(line),
+        Some("hysteria2") | Some("hy2") => parse_hysteria2(line),
+        Some("tuic") => parse_tuic(line),
+        Some("socks5") => parse_socks5(line),
+        Some("wireguard") => Err(
+            "unsupported share-link scheme 'wireguard' (wireguard import is not supported)"
+                .to_string(),
+        ),
         Some(other) => Err(format!("unsupported share-link scheme '{other}'")),
         None => Err("line is not a scheme:// share link".to_string()),
     }

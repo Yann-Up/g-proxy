@@ -1,3 +1,5 @@
+use std::io;
+
 pub use core_manager::error::{ParseError, StoreError};
 use thiserror::Error;
 
@@ -21,6 +23,8 @@ pub enum DownloadError {
     HttpStatus { status: u16 },
     #[error("subscription request timed out ({kind:?})")]
     Timeout { kind: TimeoutKind },
+    #[error("proxy update policy requested but the local core proxy is not available")]
+    ProxyUnavailable,
     #[error("subscription download exceeded the redirect limit of {limit}")]
     TooManyRedirects { limit: usize },
     #[error("subscription redirect error: {reason}")]
@@ -57,6 +61,32 @@ impl DownloadError {
 }
 
 #[derive(Debug, Error)]
+pub enum LocalImportError {
+    #[error("local profile import requires a local .yaml or .yml file path, not a URL")]
+    InvalidPath,
+    #[error("local profile file must have a .yaml or .yml extension")]
+    InvalidExtension,
+    #[error(
+        "local profile path is not an existing regular file (symlinks and directories are rejected)"
+    )]
+    NotRegularFile,
+    #[error("local profile file exceeds the {limit}-byte size limit")]
+    FileTooLarge { limit: usize },
+    #[error("local profile file could not be accessed ({kind:?})")]
+    OpenFailed { kind: io::ErrorKind },
+    #[error("local profile file could not be read ({kind:?})")]
+    ReadFailed { kind: io::ErrorKind },
+    #[error(
+        "local .yaml/.yml file must contain a mihomo YAML profile mapping, not share links or base64 text"
+    )]
+    NotYamlProfile,
+    #[error("local YAML profile has {count} proxies, exceeding the limit of {limit}")]
+    TooManyProxies { count: usize, limit: usize },
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+}
+
+#[derive(Debug, Error)]
 pub enum SubscriptionError {
     #[error(transparent)]
     Download(#[from] DownloadError),
@@ -64,6 +94,10 @@ pub enum SubscriptionError {
     Parse(#[from] ParseError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    LocalFile(#[from] LocalImportError),
+    #[error("invalid profile edit: {0}")]
+    InvalidProfileEdit(&'static str),
 }
 
 impl SubscriptionError {

@@ -104,6 +104,12 @@ impl AppError {
         let kind = match err {
             SubscriptionError::Download(_) => AppErrorKind::ProfileDownload,
             SubscriptionError::Parse(_) => AppErrorKind::ProfileParse,
+            SubscriptionError::LocalFile(subscription::LocalImportError::Parse(_)) => {
+                AppErrorKind::ProfileParse
+            }
+            SubscriptionError::LocalFile(_) | SubscriptionError::InvalidProfileEdit(_) => {
+                AppErrorKind::SettingsInvalid
+            }
             SubscriptionError::Store(StoreError::ProfileNotFound { .. }) => {
                 AppErrorKind::ProfileNotFound
             }

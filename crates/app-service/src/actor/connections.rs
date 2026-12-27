@@ -260,6 +260,45 @@ impl ActorState {
             .await
     }
 
+    pub(crate) async fn import_local_yaml_file_inner(
+        &mut self,
+        path: &Path,
+        name: Option<&str>,
+        activate: bool,
+        op_seq: u64,
+    ) -> Result<SubscriptionResult, AppError> {
+        if activate && self.host.host_ownership_unconfirmed {
+            return Err(AppError::new(
+                AppErrorKind::HostSwitchInProgress,
+                "service ownership is unconfirmed; cannot activate an imported local YAML profile",
+            ));
+        }
+        let service = self.profile_service()?;
+        let secret = self.storage.settings.controller_secret.clone();
+        let path_owned = path.to_path_buf();
+        let path_secret = path.to_string_lossy().into_owned();
+        let name_owned = name.map(str::to_string);
+        let fetch = run_blocking_io(move || {
+            service
+                .import_local_yaml_file(&path_owned, name_owned.as_deref())
+                .map_err(|e| AppError::from_subscription(&e, &[&secret, &path_secret]))
+        })
+        .await?;
+        if activate {
+            let applied = self
+                .apply_profile_revision_inner(&fetch.profile_id, &fetch.source_revision, op_seq)
+                .await;
+            if let Err(err) = applied {
+                self.refresh_profiles_snapshot().await.ok();
+                self.publish();
+                return Err(err);
+            }
+        }
+        let pid = fetch.profile_id.clone();
+        self.build_subscription_result(&pid, Some(fetch), activate)
+            .await
+    }
+
     pub(crate) async fn activate_subscription_inner(
         &mut self,
         profile_id: &str,

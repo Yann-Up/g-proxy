@@ -372,9 +372,14 @@ impl ActorState {
             }
             AppCommand::RefreshSubscription { profile_id } => {
                 match self.prepare_manual_refresh(profile_id).await {
-                    Ok((service, pid_owned, name_hint, url_owned)) => {
+                    Ok(prepared) => {
                         let secret = self.storage.settings.controller_secret.clone();
                         let task_c = task_cancel.clone();
+                        let pid_owned = prepared.profile_id;
+                        let name_hint = prepared.name_hint;
+                        let url_owned = prepared.url;
+                        let user_agent = prepared.user_agent;
+                        let update_policy = prepared.update_policy;
                         let name_for_done = name_hint.clone();
                         let url_for_done = url_owned.clone();
                         let join = tokio::spawn(async move {
@@ -384,7 +389,12 @@ impl ActorState {
                                     name_hint: &name_hint,
                                     url: &url_owned,
                                 };
-                                let fut = service.download_remote(&req, Some(&task_c));
+                                let fut = prepared.service.download_remote_with_policy(
+                                    &req,
+                                    user_agent.as_deref(),
+                                    update_policy,
+                                    Some(&task_c),
+                                );
                                 tokio::pin!(fut);
                                 tokio::select! {
                                     biased;
