@@ -8,6 +8,7 @@ use gpui_proxy_platform::hotkey::{
 };
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -499,5 +500,81 @@ async fn legacy_settings_without_hotkeys_load_and_cycle_mode_command_cycles() {
     assert_eq!(m2, ProxyMode::Direct);
     let m3 = handle.cycle_proxy_mode().await.unwrap();
     assert_eq!(m3, ProxyMode::Rule);
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_actor_rejects_sensitive_aliases_userinfo_and_unc_before_io() {
+    let env = make_env(original_proxy_snapshot(), false);
+    seed_local_profile(&env.paths, "prof-r1-sec");
+    let store = SettingsStore::from_paths(env.paths.clone());
+    store.load().unwrap();
+    let settings_before = fs::read(env.paths.settings_json()).unwrap();
+
+    let marker = "r1-actor-secret-marker-445566";
+    let hy2_yaml = format!(
+        "append-proxies:\n  - name: hy2\n    type: hysteria2\n    server: 127.0.0.1\n    port: 443\n    auth_str: {marker}\n"
+    );
+    fs::write(env.paths.global_merge_yaml(), &hy2_yaml).unwrap();
+    let export_dest = env.paths.root().join("r1-export-must-not-exist.json");
+    let handle = spawn_with_hotkeys(&env, MockHotkeyRuntime::default());
+    let export_err = handle.export_backup(&export_dest).await.unwrap_err();
+    assert_eq!(export_err.kind, AppErrorKind::CoreConfigRejected);
+    assert!(!export_dest.exists());
+    assert!(!export_err.message.contains(marker));
+    assert!(!format!("{export_err:?}").contains(marker));
+
+    fs::write(
+        env.paths.global_merge_yaml(),
+        "dns:\n  nameserver:\n    - 'HTTPS://user:pass@example.com/dns-query'\n",
+    )
+    .unwrap();
+    let export_err2 = handle.export_backup(&export_dest).await.unwrap_err();
+    assert_eq!(export_err2.kind, AppErrorKind::CoreConfigRejected);
+    assert!(!export_dest.exists());
+
+    let settings_for_file = store.load().unwrap();
+    for bad_content in [
+        format!("custom:\n  refresh_token: {marker}\n"),
+        "dns:\n  nameserver:\n    - 'hTtPs://u:import-pass-7788@example.com/dns'\n".to_string(),
+    ] {
+        let forged = BackupFile::new(
+            core_manager::backup::BackupPreferences::from_settings(&settings_for_file),
+            vec![MergeTemplateEntry {
+                target: MergeTarget::Global,
+                content: bad_content,
+            }],
+        );
+        let forged_path = env.paths.root().join("forged-import.json");
+        fs::write(&forged_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+        let imp_err = handle.import_backup(&forged_path).await.unwrap_err();
+        assert_eq!(imp_err.kind, AppErrorKind::CoreConfigRejected);
+        assert!(!imp_err.message.contains(marker));
+        assert!(!imp_err.message.contains("import-pass-7788"));
+        assert!(!format!("{imp_err:?}").contains("import-pass-7788"));
+        assert_eq!(
+            fs::read(env.paths.settings_json()).unwrap(),
+            settings_before
+        );
+    }
+
+    for unc in [
+        r"\nonexistent-m75-actor.invalid\backup-share\out.json",
+        r"\?\UNC\nonexistent-m75-actor.invalid\backup-share\out.json",
+        "//nonexistent-m75-actor.invalid/backup-share/out.json",
+    ] {
+        let path = PathBuf::from(unc);
+        let exp = handle.export_backup(path.clone()).await.unwrap_err();
+        let imp = handle.import_backup(path).await.unwrap_err();
+        for err in [exp, imp] {
+            assert_eq!(err.kind, AppErrorKind::SettingsInvalid);
+            assert!(!err.message.contains("nonexistent-m75-actor"));
+            assert!(!format!("{err:?}").contains("nonexistent-m75-actor"));
+        }
+    }
+    assert_eq!(
+        fs::read(env.paths.settings_json()).unwrap(),
+        settings_before
+    );
     let _ = handle.shutdown().await;
 }

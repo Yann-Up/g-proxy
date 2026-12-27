@@ -187,6 +187,7 @@ impl ActorState {
         &mut self,
         path: &Path,
     ) -> Result<BackupExportReport, AppError> {
+        core_backup::validate_local_backup_path_shape(path).map_err(map_backup_error)?;
         let store = self.storage.settings_store.clone();
         let profile_store = self.storage.profile_store.clone();
         let paths = self.storage.paths.clone();
@@ -221,6 +222,7 @@ impl ActorState {
         options: BackupImportOptions,
         op_seq: u64,
     ) -> Result<BackupImportReport, AppError> {
+        core_backup::validate_local_backup_path_shape(path).map_err(map_backup_error)?;
         let source = path.to_path_buf();
         let file: BackupFile =
             run_blocking_io(move || read_import_backup_file(&source).map_err(map_backup_error))

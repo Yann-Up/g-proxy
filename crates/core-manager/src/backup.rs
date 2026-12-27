@@ -1,12 +1,14 @@
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 
 use serde::{Deserialize, Serialize};
 use serde_norway::Value as YamlValue;
 
 use crate::hotkeys::GlobalHotkeys;
-use crate::merge::{MAX_MERGE_YAML_BYTES, MergeTarget, validate_merge_syntax};
+use crate::merge::{
+    MAX_MERGE_YAML_BYTES, MergeTarget, is_sensitive_merge_key, validate_merge_syntax,
+};
 use crate::paths::{AppPaths, validate_id};
 use crate::settings::{AppSettings, CoreSettingsSnapshot};
 use crate::transaction::write_new_immutable;
@@ -40,6 +42,7 @@ pub enum BackupError {
         index: usize,
     },
     DestinationExists,
+    NonLocalPath,
     InvalidSourceFile,
     Io {
         operation: &'static str,
@@ -73,6 +76,10 @@ impl BackupError {
                 format!("第 {} 个覆写模板的目标标识无效", index + 1)
             }
             Self::DestinationExists => "目标备份文件已存在，未覆盖任何内容".to_string(),
+            Self::NonLocalPath => {
+                "备份路径必须为本机磁盘绝对路径，不支持网络共享 UNC 或设备/verbatim 路径"
+                    .to_string()
+            }
             Self::InvalidSourceFile => {
                 "导入来源必须是本机普通文件（非目录或符号链接）且非空".to_string()
             }
@@ -378,40 +385,23 @@ pub fn build_export_file(
     Ok(file)
 }
 
-fn merge_key_is_sensitive(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "secret"
-            | "password"
-            | "passwd"
-            | "token"
-            | "access-token"
-            | "authorization"
-            | "proxy-authorization"
-            | "private-key"
-            | "private_key"
-            | "client-secret"
-            | "api-key"
-            | "apikey"
-            | "uuid"
-            | "psk"
-            | "cookie"
-            | "set-cookie"
-            | "subscription-url"
-            | "subscribe-url"
-    )
-}
-
 fn yaml_string_has_userinfo(text: &str) -> bool {
-    for prefix in ["http://", "https://", "socks5://", "socks5h://"] {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            if rest[..end].contains('@') {
-                return true;
-            }
-        }
+    let trimmed = text.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return false;
+    };
+    let scheme = &trimmed.as_bytes()[..scheme_end];
+    if scheme.is_empty()
+        || !scheme[0].is_ascii_alphabetic()
+        || !scheme
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
     }
-    false
+    let tail = &trimmed[scheme_end + 3..];
+    let authority_end = tail.find(['/', '?', '#', '\\']).unwrap_or(tail.len());
+    tail[..authority_end].contains('@')
 }
 
 fn merge_value_is_safe(value: &YamlValue, in_proxy_providers: bool) -> bool {
@@ -421,13 +411,15 @@ fn merge_value_is_safe(value: &YamlValue, in_proxy_providers: bool) -> bool {
                 let Some(key) = k.as_str() else {
                     return false;
                 };
-                if merge_key_is_sensitive(key) {
+                if is_sensitive_merge_key(key) {
                     return false;
                 }
-                if in_proxy_providers && key.eq_ignore_ascii_case("url") {
+                if in_proxy_providers
+                    && matches!(key.trim().to_ascii_lowercase().as_str(), "url" | "urls")
+                {
                     return false;
                 }
-                let child_in_providers = key == "proxy-providers";
+                let child_in_providers = key.trim().eq_ignore_ascii_case("proxy-providers");
                 if !merge_value_is_safe(v, child_in_providers || in_proxy_providers) {
                     return false;
                 }
@@ -468,16 +460,33 @@ pub fn export_backup_no_clobber(path: &Path, file: &BackupFile) -> Result<usize,
     Ok(bytes.len())
 }
 
-pub fn validate_export_destination(path: &Path) -> Result<(), BackupError> {
+pub fn has_unc_or_verbatim_prefix(path: &Path) -> bool {
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), Prefix::Disk(_))
+    {
+        return true;
+    }
+    let text = path.as_os_str().to_string_lossy();
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/')
+}
+
+pub fn validate_local_backup_path_shape(path: &Path) -> Result<(), BackupError> {
+    if has_unc_or_verbatim_prefix(path) {
+        return Err(BackupError::NonLocalPath);
+    }
     if path.as_os_str().is_empty()
         || path.file_name().is_none()
         || !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
     {
         return Err(BackupError::InvalidSourceFile);
     }
+    Ok(())
+}
+
+pub fn validate_export_destination(path: &Path) -> Result<(), BackupError> {
+    validate_local_backup_path_shape(path)?;
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || meta.is_dir())
     {
@@ -487,9 +496,7 @@ pub fn validate_export_destination(path: &Path) -> Result<(), BackupError> {
 }
 
 pub fn read_import_backup_file(path: &Path) -> Result<BackupFile, BackupError> {
-    if path.as_os_str().is_empty() || !path.is_absolute() || path.file_name().is_none() {
-        return Err(BackupError::InvalidSourceFile);
-    }
+    validate_local_backup_path_shape(path)?;
     let meta = fs::symlink_metadata(path).map_err(|e| BackupError::io("检查导入文件", e))?;
     if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(BackupError::InvalidSourceFile);
@@ -640,6 +647,178 @@ mod tests {
             read_import_backup_file(&dir.path().join("big.json")),
             Err(BackupError::TooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn all_sensitive_aliases_and_mixed_case_userinfo_rejected_on_export_and_import() {
+        let base = sample_file(&AppSettings::default());
+        let marker = "m75-super-private-marker-778899";
+        let keys = [
+            "password",
+            "passwd",
+            "pwd",
+            "secret",
+            "token",
+            "access-token",
+            "access_token",
+            "refresh-token",
+            "refresh_token",
+            "id-token",
+            "id_token",
+            "client-secret",
+            "client_secret",
+            "client-key",
+            "private-key",
+            "private_key",
+            "api-key",
+            "api_key",
+            "apikey",
+            "x-api-key",
+            "x_api_key",
+            "secret-key",
+            "secret_key",
+            "shared-secret",
+            "shared_secret",
+            "controller-secret",
+            "controller_secret",
+            "uuid",
+            "psk",
+            "authorization",
+            "proxy-authorization",
+            "auth",
+            "auth-str",
+            "auth_str",
+            "AUTH_STR",
+            "cookie",
+            "cookies",
+            "passphrase",
+            "private-key-passphrase",
+            "private_key_passphrase",
+            "credential",
+            "credentials",
+            "username",
+        ];
+        for key in keys {
+            let yaml = format!("custom-layer:\n  \"{key}\": \"{marker}\"\n");
+            assert!(
+                matches!(
+                    validate_merge_yaml_for_backup(&yaml, 0),
+                    Err(BackupError::UnsafeMergeContent { index: 0 })
+                ),
+                "key {key} was not rejected by validator"
+            );
+            let mut file = base.clone();
+            file.merge_templates[0].content = yaml;
+            let export_err = file.to_json_bytes().unwrap_err();
+            let forged = serde_json::to_vec(&file).unwrap();
+            let import_err = BackupFile::from_json_bytes(&forged).unwrap_err();
+            for err in [export_err, import_err] {
+                assert!(matches!(err, BackupError::UnsafeMergeContent { index: 0 }));
+                assert!(!err.to_string().contains(marker));
+                assert!(!err.user_message().contains(marker));
+                assert!(!format!("{err:?}").contains(marker));
+            }
+        }
+
+        let hy2 = format!(
+            "append-proxies:\n  - name: hy2\n    type: hysteria2\n    server: 127.0.0.1\n    port: 443\n    auth-str: {marker}\n"
+        );
+        assert!(matches!(
+            validate_merge_yaml_for_backup(&hy2, 0),
+            Err(BackupError::UnsafeMergeContent { .. })
+        ));
+
+        for uri in [
+            "HTTPS://alice:UriPassSecret99@example.com/dns-query",
+            "hTtPs://bob:UriPassSecret99@example.com/path",
+            "SOCKS5://user:UriPassSecret99@127.0.0.1:1080",
+            "socks5h://token-only@host:1080",
+            "Custom+Scheme.v1://u:p@example.org/x",
+        ] {
+            let yaml = format!("dns:\n  nameserver:\n    - '{uri}'\n");
+            let mut file = base.clone();
+            file.merge_templates[0].content = yaml;
+            let export_err = file.to_json_bytes().unwrap_err();
+            let forged = serde_json::to_vec(&file).unwrap();
+            let import_err = BackupFile::from_json_bytes(&forged).unwrap_err();
+            for err in [export_err, import_err] {
+                assert!(matches!(err, BackupError::UnsafeMergeContent { index: 0 }));
+                assert!(!err.to_string().contains("UriPassSecret99"));
+                assert!(!format!("{err:?}").contains("UriPassSecret99"));
+            }
+        }
+
+        assert!(!yaml_string_has_userinfo("HTTPS://doh.pub/dns-query"));
+        assert!(!yaml_string_has_userinfo(
+            "DOMAIN-SUFFIX,example.com,DIRECT"
+        ));
+        assert!(yaml_string_has_userinfo("  HtTpS://u:p@example.com/x  "));
+        assert!(
+            validate_merge_yaml_for_backup(
+                "dns:\n  nameserver:\n    - 'HTTPS://doh.pub/dns-query'\n",
+                0
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn unc_and_verbatim_paths_rejected_before_io_and_local_disk_allowed() {
+        let settings = AppSettings::default();
+        let file = sample_file(&settings);
+        let paths: Vec<PathBuf> = [
+            r"\\nonexistent-r1-share.invalid\backup-share\file.json",
+            r"\\?\UNC\nonexistent-r1-share.invalid\backup-share\file.json",
+            "//nonexistent-r1-share.invalid/backup-share/file.json",
+            "//?/UNC/nonexistent-r1-share.invalid/backup-share/file.json",
+            r"\\.\pipe\m75-backup-test",
+            r"\\?\C:\local-verbose\file.json",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+        for path in &paths {
+            assert!(
+                has_unc_or_verbatim_prefix(path),
+                "prefix not flagged for {path:?}"
+            );
+            for err in [
+                validate_local_backup_path_shape(path).unwrap_err(),
+                validate_export_destination(path).unwrap_err(),
+                read_import_backup_file(path).unwrap_err(),
+                export_backup_no_clobber(path, &file).unwrap_err(),
+            ] {
+                assert_eq!(err, BackupError::NonLocalPath);
+                assert!(!err.to_string().contains("nonexistent-r1-share"));
+                assert!(!format!("{err:?}").contains("nonexistent-r1-share"));
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(matches!(
+                Path::new(r"\\server\share\f.json").components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC { .. })
+            ));
+            assert!(matches!(
+                Path::new(r"\\?\UNC\server\share\f.json").components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimUNC { .. })
+            ));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_new = dir.path().join("new-local-backup.json");
+        assert!(!has_unc_or_verbatim_prefix(&local_new));
+        assert!(validate_local_backup_path_shape(&local_new).is_ok());
+        assert!(validate_export_destination(&local_new).is_ok());
+        assert!(
+            !local_new.exists(),
+            "pure destination validation must not create files"
+        );
+
+        #[cfg(windows)]
+        assert!(validate_local_backup_path_shape(Path::new(r"C:\plain-local\backup.json")).is_ok());
     }
 
     #[test]

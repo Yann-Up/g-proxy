@@ -16,8 +16,7 @@ use crate::state::AppView;
 use crate::state::busy::BusyOp;
 use crate::theme;
 
-pub(crate) const BACKUP_PATH_REJECTED_MSG: &str =
-    "文件路径无效：请选择本机文件位置（不支持 URL 或首尾带空白的路径）";
+pub(crate) const BACKUP_PATH_REJECTED_MSG: &str = "文件路径无效：仅支持本机磁盘绝对路径（不支持网络共享 UNC、设备/verbatim 路径、URL 或首尾带空白的路径）";
 
 pub(crate) type BackupPickFuture =
     Pin<Box<dyn Future<Output = Result<Option<PathBuf>, String>> + Send>>;
@@ -72,7 +71,7 @@ pub(crate) enum BackupPickSelection {
 }
 
 pub(crate) fn is_backup_path_candidate(path: &Path) -> bool {
-    if path.as_os_str().is_empty() || path.file_name().is_none() || !path.is_absolute() {
+    if gpui_proxy_app_service::validate_local_backup_path_shape(path).is_err() {
         return false;
     }
     let lossy = path.to_string_lossy();
@@ -406,7 +405,7 @@ impl AppView {
 mod tests {
     use super::{
         BACKUP_PATH_REJECTED_MSG, BackupPickSelection, backup_import_success_presentation,
-        resolve_backup_pick, should_sync_imported_inputs,
+        is_backup_path_candidate, resolve_backup_pick, should_sync_imported_inputs,
     };
     use gpui_proxy_app_service::{BackupImportReport, NotificationLevel};
     use std::path::PathBuf;
@@ -434,6 +433,31 @@ mod tests {
                 other => panic!("expected rejection, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn ui_rejects_unc_and_verbatim_paths_without_share_access() {
+        for raw in [
+            r"\\ui-pure-test-share.invalid\backup\f.json",
+            r"\\?\UNC\ui-pure-test-share.invalid\backup\f.json",
+            "//ui-pure-test-share.invalid/backup/f.json",
+            "//?/UNC/ui-pure-test-share.invalid/backup/f.json",
+            r"\\?\C:\verbatim\local.json",
+            r"\\.\pipe\backup-test",
+        ] {
+            let path = PathBuf::from(raw);
+            assert!(!is_backup_path_candidate(&path));
+            match resolve_backup_pick(Ok(Some(path))) {
+                BackupPickSelection::Rejected(message) => {
+                    assert_eq!(message, BACKUP_PATH_REJECTED_MSG);
+                    assert!(!message.contains("ui-pure-test-share"));
+                }
+                other => panic!("expected UNC rejection, got {other:?}"),
+            }
+        }
+        assert!(is_backup_path_candidate(&PathBuf::from(
+            r"C:\Users\fixture\ok.json"
+        )));
     }
 
     #[test]
