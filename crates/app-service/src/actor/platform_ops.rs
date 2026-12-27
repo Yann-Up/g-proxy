@@ -29,12 +29,30 @@ pub fn inspect_core_resources_sync(
         });
     }
 
+    let prov =
+        core_manager::geo::read_current_verified_geo_provenance(&user_core_dir).or_else(|| {
+            resolved_core.parent().and_then(|parent| {
+                if parent == user_core_dir {
+                    None
+                } else {
+                    core_manager::geo::read_current_verified_geo_provenance(parent)
+                }
+            })
+        });
+    let geo_commit_sha = prov.as_ref().map(|p| p.commit_sha.clone());
+    let geo_source_label = super::geo_update::source_label_zh(
+        prov.as_ref().map(|p| p.source_label.as_str()).unwrap_or(""),
+        geo_commit_sha.as_deref(),
+    );
     CoreResourceStatus {
         core_exists: core_is_file && core_bytes > 0,
         resolved_core,
         source_label: source_label.to_string(),
         core_bytes,
         geodata,
+        geo_commit_sha,
+        geo_source_label,
+        geo_service_host: false,
     }
 }
 
@@ -62,9 +80,11 @@ impl ActorState {
         let mut pending: VecDeque<Envelope> = VecDeque::new();
         let open_done_rx = self.streams_rt.open_done_receiver();
         let bg_done_rx = self.polling.bg_done_rx.clone();
+        let geo_done_rx = self.geo_update.done_rx.clone();
 
         loop {
             self.sync_service_polling();
+            self.reconcile_geo_update_guard();
             for _ in 0..32 {
                 match query_rx.try_recv() {
                     Ok(query) => self.handle_actor_query(query).await,
@@ -150,6 +170,12 @@ impl ActorState {
                     done = bg_done_rx.recv() => {
                         if let Ok(done) = done {
                             self.handle_bg_task_done(done).await;
+                        }
+                        continue;
+                    }
+                    done = geo_done_rx.recv() => {
+                        if let Ok(done) = done {
+                            self.handle_geo_update_done(done).await;
                         }
                         continue;
                     }

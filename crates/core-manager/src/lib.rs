@@ -7,6 +7,7 @@
 pub mod atomic_write;
 pub mod download;
 pub mod error;
+pub mod geo;
 pub mod job;
 pub mod logs;
 pub mod merge;

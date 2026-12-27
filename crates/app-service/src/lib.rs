@@ -314,6 +314,9 @@ mod streams;
 pub(crate) mod tests;
 
 pub use actor::{AppActor, AppActorHandle, AppActorOptions};
+pub use actor::{
+    GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage, GeoUpdateTicket,
+};
 pub use backend::AutoLaunchRestoreBackend;
 pub use backend::{ServiceClient, ServiceFut, ServiceUnitFut};
 pub use command::{AppCommand, CommandKind, ProxyMode, SettingsPatch};

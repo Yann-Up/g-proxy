@@ -14,6 +14,9 @@ pub struct CoreResourceStatus {
     pub source_label: String,
     pub core_bytes: u64,
     pub geodata: Vec<GeoResourceState>,
+    pub geo_commit_sha: Option<String>,
+    pub geo_source_label: String,
+    pub geo_service_host: bool,
 }
 
 pub async fn run_blocking_io<F, T>(op: F) -> Result<T, AppError>

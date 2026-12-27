@@ -65,6 +65,7 @@ mod convert;
 mod core;
 pub mod error;
 mod faults;
+pub mod geo_update;
 pub mod host;
 pub mod pipe;
 pub mod scm;

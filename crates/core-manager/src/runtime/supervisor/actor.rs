@@ -1,4 +1,5 @@
 use super::*;
+use crate::geo::{GeoBundleFailure, GeoLocalApplyRequest, GeoLocalBundleReport};
 use crate::supervisor::support::LoopEvent;
 use crate::supervisor::support::ensure_status_running_generation;
 use crate::supervisor::support::finish_without_commit_off;
@@ -26,6 +27,11 @@ pub(super) enum ActorCommand {
     Restart {
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<CoreStatus, SupervisorError>>,
+    },
+    ApplyGeoBundle {
+        request: GeoLocalApplyRequest,
+        cancel: CancellationToken,
+        reply: oneshot::Sender<Result<GeoLocalBundleReport, GeoBundleFailure>>,
     },
     Recover {
         cancel: CancellationToken,
@@ -255,6 +261,15 @@ impl SupervisorInner {
                 let result = stop_res.map(|_| status);
                 let _ = reply.send(result);
                 true
+            }
+            ActorCommand::ApplyGeoBundle {
+                request,
+                cancel,
+                reply,
+            } => {
+                let result = self.handle_apply_geo_bundle(request, cancel).await;
+                let _ = reply.send(result);
+                false
             }
             ActorCommand::SwitchNode { group, node, reply } => {
                 let result = self.do_switch_node(&group, &node).await;

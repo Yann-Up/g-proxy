@@ -1,10 +1,15 @@
 use crate::error::{AppError, AppErrorKind};
+use core_api::CancellationToken;
 use core_api::{
     ApiError, ApiErrorKind, ConnectionsResponse, LocalTransport, LogEntry, LogLevel, MemorySample,
     ProxiesResponse, ProxyProvidersResponse, RealtimeStream, RuleProvidersResponse, RulesResponse,
     ServiceTransport, StreamOptions, TrafficSample,
 };
 use core_manager::SupervisorError;
+use core_manager::geo::{
+    BundleRollbackOutcome, CoreRecoveryOutcome, GeoBundleFailure, GeoFailureStage,
+    GeoLocalApplyRequest, GeoLocalBundleReport,
+};
 use core_manager::supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreState, CoreSupervisor, DelayOutcome, SelectionOutcome,
     SupervisorOptions,
@@ -14,8 +19,8 @@ use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry};
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
 use service_ipc::{
-    ApplyConfigCommand, ApplyConfigResult, OperationStatusReport, ServiceStatus, StartCoreCommand,
-    StartCoreResult,
+    ApplyConfigCommand, ApplyConfigResult, ApplyGeoUpdateCommand, ApplyGeoUpdateResult,
+    GeoStatusResult, OperationStatusReport, ServiceStatus, StartCoreCommand, StartCoreResult,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -82,6 +87,21 @@ pub trait CoreBackend: Send + Sync {
     fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
     fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
     fn shutdown<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+
+    fn apply_geo_bundle<'a>(
+        &'a self,
+        request: GeoLocalApplyRequest,
+        cancel: CancellationToken,
+    ) -> BoxFut<'a, Result<GeoLocalBundleReport, GeoBundleFailure>> {
+        Box::pin(async move {
+            let _ = (request, cancel);
+            Err(GeoBundleFailure {
+                stage: GeoFailureStage::Unsupported,
+                rollback: BundleRollbackOutcome::Untouched,
+                recovery: CoreRecoveryOutcome::NotAttempted,
+            })
+        })
+    }
     fn switch_node<'a>(
         &'a self,
         group: &'a str,
@@ -282,6 +302,17 @@ pub trait ServiceClient: Send + Sync {
     fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult>;
     fn stop_core(&self) -> ServiceUnitFut<'_>;
     fn restart_core(&self) -> ServiceUnitFut<'_>;
+
+    fn geo_status(&self) -> ServiceFut<'_, GeoStatusResult> {
+        Box::pin(async move { Err(unavailable_transport_error()) })
+    }
+
+    fn apply_geo_update(&self, cmd: ApplyGeoUpdateCommand) -> ServiceFut<'_, ApplyGeoUpdateResult> {
+        Box::pin(async move {
+            let _ = cmd;
+            Err(unavailable_transport_error())
+        })
+    }
 
     fn close<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})

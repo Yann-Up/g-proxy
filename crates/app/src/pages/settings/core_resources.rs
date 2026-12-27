@@ -6,7 +6,10 @@ use gpui_kit::component::button::*;
 use gpui_kit::component::{Disableable as _, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_proxy_app_service::NotificationLevel;
+use gpui_proxy_app_service::{
+    AppError, GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage,
+    NotificationLevel, SubscriptionUpdatePolicy,
+};
 
 use crate::theme;
 
@@ -34,6 +37,79 @@ pub(crate) struct CoreResourceStatus {
     pub(crate) source_label: String,
     pub(crate) core_bytes: u64,
     pub(crate) geodata: Vec<GeoResourceState>,
+    pub(crate) geo_commit_sha: Option<String>,
+    pub(crate) geo_source_label: String,
+    pub(crate) geo_service_host: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct GeoUpdatePanelState {
+    pub(crate) seq: u64,
+    pub(crate) running: bool,
+    pub(crate) progress: Option<GeoUpdateProgress>,
+    pub(crate) status_message: Option<String>,
+    pub(crate) last_succeeded: Option<bool>,
+}
+
+impl GeoUpdatePanelState {
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.running = true;
+        self.last_succeeded = None;
+        let p = GeoUpdateProgress::bounded(
+            GeoUpdateStage::CheckingSource,
+            2,
+            "正在启动 Geo 数据检查与更新任务…",
+        );
+        self.status_message = Some(p.message.clone());
+        self.progress = Some(p);
+        self.seq
+    }
+
+    pub(crate) fn apply_progress(&mut self, seq: u64, p: GeoUpdateProgress) -> bool {
+        if seq != self.seq || !self.running {
+            return false;
+        }
+        self.status_message = Some(p.message.clone());
+        self.progress = Some(p);
+        true
+    }
+
+    pub(crate) fn apply_done(
+        &mut self,
+        seq: u64,
+        result: Result<GeoUpdateReport, AppError>,
+    ) -> Option<Result<GeoUpdateReport, AppError>> {
+        if seq != self.seq || !self.running {
+            return None;
+        }
+        self.running = false;
+        match &result {
+            Ok(report) => {
+                self.last_succeeded = Some(true);
+                self.progress = Some(GeoUpdateProgress {
+                    stage: if report.already_current {
+                        GeoUpdateStage::NoChange
+                    } else {
+                        GeoUpdateStage::Succeeded
+                    },
+                    percent: 100,
+                    message: report.message.clone(),
+                });
+                self.status_message = Some(report.message.clone());
+            }
+            Err(err) => {
+                self.last_succeeded = Some(false);
+                self.progress = Some(GeoUpdateProgress {
+                    stage: GeoUpdateStage::Failed,
+                    percent: self.progress.as_ref().map(|p| p.percent).unwrap_or(100),
+                    message: err.message.clone(),
+                });
+                self.status_message = Some(format!("Geo 更新未生效：{}", err.message));
+            }
+        }
+        Some(result)
+    }
 }
 
 pub(crate) fn pending_core_resource_status(
@@ -59,6 +135,9 @@ pub(crate) fn pending_core_resource_status(
                 bytes: 0,
             })
             .collect(),
+        geo_commit_sha: None,
+        geo_source_label: "正在后台检查 Geo 版本来源…".to_owned(),
+        geo_service_host: false,
     }
 }
 
@@ -92,11 +171,120 @@ impl AppView {
                                 bytes: geo.bytes,
                             })
                             .collect(),
+                        geo_commit_sha: status.geo_commit_sha,
+                        geo_source_label: status.geo_source_label,
+                        geo_service_host: status.geo_service_host,
                     };
                 }
                 cx.notify();
             });
         })
+        .detach();
+    }
+
+    pub(crate) fn set_geo_proxy_policy(
+        &mut self,
+        policy: SubscriptionUpdatePolicy,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.geo_panel.running {
+            return;
+        }
+        self.settings.geo_proxy_policy = policy;
+        cx.notify();
+    }
+
+    pub(crate) fn start_geo_update_async(&mut self, cx: &mut Context<Self>) {
+        if self.settings.geo_panel.running || self.busy.ops.contains(&BusyOp::GeoUpdate) {
+            return;
+        }
+        let policy = self.settings.geo_proxy_policy;
+        let seq = self.settings.geo_panel.begin();
+        self.busy.ops.insert(BusyOp::GeoUpdate);
+        self.apply_status(
+            "正在后台检查并安全更新 Geo 数据（不会阻塞界面）…".to_owned(),
+            NotificationLevel::Info,
+            cx,
+        );
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(
+            async move |this, cx| match actor.start_geo_update(policy).await {
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .settings
+                            .geo_panel
+                            .apply_done(seq, Err(AppError::new(err.kind, err.message.clone())))
+                            .is_some()
+                        {
+                            this.busy.ops.remove(&BusyOp::GeoUpdate);
+                            this.apply_status(
+                                format!("Geo 更新启动失败：{}", err.message),
+                                NotificationLevel::Warning,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    });
+                }
+                Ok(ticket) => {
+                    let events_rx = ticket.events_rx;
+                    while let Ok(event) = events_rx.recv().await {
+                        match event {
+                            GeoUpdateEvent::Progress(p) => {
+                                let cont = this
+                                    .update(cx, |this, _cx| {
+                                        this.settings.geo_panel.apply_progress(seq, p);
+                                        this.settings.geo_panel.running
+                                    })
+                                    .unwrap_or(false);
+                                if !cont {
+                                    break;
+                                }
+                            }
+                            GeoUpdateEvent::Done(result) => {
+                                let _ = this.update(cx, |this, cx| {
+                                    if this
+                                        .settings
+                                        .geo_panel
+                                        .apply_done(seq, result.clone())
+                                        .is_some()
+                                    {
+                                        this.busy.ops.remove(&BusyOp::GeoUpdate);
+                                        match &result {
+                                            Ok(report) => {
+                                                let level = if report.already_current {
+                                                    NotificationLevel::Info
+                                                } else {
+                                                    NotificationLevel::Success
+                                                };
+                                                this.apply_status(
+                                                    report.message.clone(),
+                                                    level,
+                                                    cx,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                this.apply_status(
+                                                    format!("Geo 更新未生效：{}", err.message),
+                                                    NotificationLevel::Error,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                        this.refresh_resource_status_async(cx);
+                                    }
+                                    cx.notify();
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+        )
         .detach();
     }
 
@@ -293,6 +481,8 @@ impl AppView {
         };
         let home_core_dir = self.lifecycle.app_home_dir.join("core");
         let logs_dir = self.lifecycle.app_home_dir.join("logs");
+        let geo_busy =
+            self.settings.geo_panel.running || self.busy.ops.contains(&BusyOp::GeoUpdate);
 
         card()
             .v_flex()
@@ -392,6 +582,92 @@ impl AppView {
                     )),
             )
             .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(rgb(theme::colors().muted_text))
+                    .child(geo_version_provenance_text(status)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::colors().muted_text))
+                            .child("Geo 下载方式"),
+                    )
+                    .child(geo_policy_button(
+                        "geo-policy-auto",
+                        "自动",
+                        "Geo 更新下载方式：自动（先直连，网络失败时尝试本地代理）",
+                        self.settings.geo_proxy_policy == SubscriptionUpdatePolicy::Auto,
+                        geo_busy,
+                        SubscriptionUpdatePolicy::Auto,
+                        cx,
+                    ))
+                    .child(geo_policy_button(
+                        "geo-policy-direct",
+                        "直连",
+                        "Geo 更新下载方式：仅直连（不经过代理）",
+                        self.settings.geo_proxy_policy == SubscriptionUpdatePolicy::Direct,
+                        geo_busy,
+                        SubscriptionUpdatePolicy::Direct,
+                        cx,
+                    ))
+                    .child(geo_policy_button(
+                        "geo-policy-proxy",
+                        "本地代理",
+                        "Geo 更新下载方式：仅经本地代理（绝不静默回退直连）",
+                        self.settings.geo_proxy_policy == SubscriptionUpdatePolicy::Proxy,
+                        geo_busy,
+                        SubscriptionUpdatePolicy::Proxy,
+                        cx,
+                    ))
+                    .child(
+                        Button::new("check-update-geo-data")
+                            .primary()
+                            .small()
+                            .h_9()
+                            .px_4()
+                            .label(if geo_busy {
+                                "Geo 更新中…"
+                            } else {
+                                "检查并更新 Geo 数据"
+                            })
+                            .loading(geo_busy)
+                            .disabled(geo_busy)
+                            .accessibility_label("检查并安全更新 GeoIP 与 GeoSite 数据")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_geo_update_async(cx);
+                            })),
+                    ),
+            )
+            .when_some(
+                self.settings.geo_panel.status_message.clone(),
+                |col, msg| {
+                    let (percent, color) = match &self.settings.geo_panel.progress {
+                        Some(p) if self.settings.geo_panel.running => (
+                            format!("{percent}% · ", percent = p.percent),
+                            theme::colors().cyan,
+                        ),
+                        _ if self.settings.geo_panel.last_succeeded == Some(false) => {
+                            (String::new(), theme::colors().danger)
+                        }
+                        _ => (String::new(), theme::colors().accent_bright),
+                    };
+                    col.child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(rgb(color))
+                            .child(format!("{percent}{msg}")),
+                    )
+                },
+            )
+            .child(
                 h_flex()
                     .gap_2()
                     .child(
@@ -446,4 +722,41 @@ impl AppView {
             ),
         }
     }
+}
+
+fn geo_policy_button(
+    id: &'static str,
+    label: &'static str,
+    a11y: &'static str,
+    selected: bool,
+    busy: bool,
+    policy: SubscriptionUpdatePolicy,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let btn = Button::new(id).small().h_9().label(label);
+    let btn = if selected {
+        btn.primary()
+    } else {
+        btn.secondary()
+    };
+    btn.disabled(busy)
+        .accessibility_label(a11y)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_geo_proxy_policy(policy, cx);
+        }))
+        .into_any_element()
+}
+
+fn geo_version_provenance_text(status: &CoreResourceStatus) -> String {
+    let commit_part = status
+        .geo_commit_sha
+        .as_deref()
+        .map(|sha| format!("当前 Geo commit：{} · ", &sha[..sha.len().min(12)]))
+        .unwrap_or_default();
+    let scope = if status.geo_service_host {
+        "（服务模式受保护目录）"
+    } else {
+        ""
+    };
+    format!("{commit_part}来源：{}{scope}", status.geo_source_label)
 }

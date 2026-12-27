@@ -3,6 +3,11 @@ use super::*;
 pub enum ActorQuery {
     RefreshAutoLaunch(oneshot::Sender<Result<AutoLaunchSnapshot, AppError>>),
     InspectCoreResources(oneshot::Sender<Result<CoreResourceStatus, AppError>>),
+    StartGeoUpdate {
+        policy: subscription::profile::SubscriptionUpdatePolicy,
+        events_tx: async_channel::Sender<GeoUpdateEvent>,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
     #[cfg(test)]
     TestProviderEnqueue(
         AppCommand,
@@ -14,6 +19,8 @@ pub enum ActorQuery {
     TestProviderSetHost(HostKind, oneshot::Sender<()>),
     #[cfg(test)]
     TestProviderSetHostSwitch(Option<HostSwitchRecord>, oneshot::Sender<()>),
+    #[cfg(test)]
+    TestGeoAdmissionFault(GeoAdmissionTestFault, oneshot::Sender<()>),
 }
 
 pub struct HandleInner {
