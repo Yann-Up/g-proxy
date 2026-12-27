@@ -7,63 +7,38 @@ gpui-proxy-service.exe and gpui-proxy-service-setup.exe, and the bundled service
 - Resolves Cargo.toml from the repository root via --manifest-path and runs cargo from the repo
   root so it works from any caller cwd; supports -BinaryPath / -ServiceBinaryPath /
   -ServiceSetupBinaryPath / -SkipBuild for prebuilt binaries.
-- Uses existing resources/core files when present; mihomo.exe must match the pinned SHA-256 from
-  scripts/fetch-core.ps1. Geo files must pass format validation (MaxMind DB metadata marker or
-  geosite protobuf framing) and official-source SHA-256 provenance (geo-provenance.json written
-  by fetch-core.ps1 from meta-rules-dat + .sha256sum) before core-manifest.json is written.
-  Missing or unverified resources are fetched through scripts/fetch-core.ps1 into a temporary
-  staging directory. Use -Offline to forbid all downloads.
-- Runs NSIS (makensis.exe) to produce a per-user current-user installer for $LOCALAPPDATA\Programs\gpui-proxy.
-  If makensis.exe is not installed, downloads the official portable NSIS 3.11 zip to a temp path,
-  verifies its pinned SHA-256 before extracting, and runs it without installing anything on the machine.
-- Bundles native gpui-proxy-service-setup.exe, gpui-proxy-service.exe (payload, verified via
-  service-manifest.json) and service-manifest.json beside gpui-proxy.exe, and emits native
-  gpui-proxy-service-setup.exe + gpui-proxy-service.exe in OutputDir as well.
-- Checks NSIS installer size against 45 MiB (47,185,920 bytes), verifies PE headers and NSIS
-  marker on the UI installer and PE headers + SHA-256 on native service binaries without executing
-  installers, and writes build-info.json + SHA256SUMS.txt for audit.
-- Never installs or uninstalls anything on the machine.
+- Validates -Version against [workspace.package] version in root Cargo.toml unless
+  -AllowVersionOverride is explicitly passed. Reads all mihomo, immutable Geo and portable NSIS
+  pins from packaging/core-pins.json (or -PinsPath) rather than regex-scraping fetch-core.ps1.
+- Uses existing resources/core files when present; mihomo.exe must match the pinned SHA-256 in
+  core-pins.json. Geo files must pass format validation, immutable pin SHA-256/size checks and
+  official pinned-source provenance (geo-provenance.json written by fetch-core.ps1). Missing or
+  unverified resources are fetched through scripts/fetch-core.ps1 into a temporary staging
+  directory. Use -Offline to forbid all downloads.
+- Runs NSIS >= 3.11 (makensis.exe) to produce a per-user current-user installer. If makensis.exe
+  is missing and -Offline is not set, downloads the pinned portable NSIS zip, verifies its pinned
+  SHA-256 and runs it without installing anything. Older makensis versions are rejected.
+- Supports optional Authenticode signing via -SignToolPath, -SignCertThumbprint, -TimestampUrl
+  and -RequireSigned: signs the three internal exes before manifest hashing, signs the NSIS
+  uninstaller via !uninstfinalize during compilation, signs the final installer after NSIS
+  compilation, and validates signatures in -VerifyOnly (or -RequireSigned).
+- Writes build-info.json, core-manifest.json, service-manifest.json and SHA256SUMS.txt covering
+  the installer, service setup, service payload and all three JSON manifests. Never installs,
+  uninstalls or signs with a real certificate in tests.
 
-.PARAMETER Configuration
-Release (default) or Debug cargo profile.
-
-.PARAMETER BinaryPath
-Use an existing gpui-proxy.exe binary instead of building with cargo.
-
-.PARAMETER ServiceBinaryPath
-Use an existing gpui-proxy-service.exe binary instead of building with cargo (or finding it in target).
-
-.PARAMETER ServiceSetupBinaryPath
-Use an existing native gpui-proxy-service-setup.exe binary instead of building with cargo.
-
-.PARAMETER SkipBuild
-Use target/<Configuration>/{gpui-proxy,gpui-proxy-service,gpui-proxy-service-setup}.exe (or explicit binary paths) without running cargo build.
-
-.PARAMETER CoreDir
-Directory containing existing core resources (default: <repo>\resources\core).
-
-.PARAMETER OutputDir
-Output directory for the installer and verification metadata (default: <repo>\target\package\<Configuration>).
-/target is gitignored.
-
-.PARAMETER Offline
-Forbid all network downloads; fail with an actionable error if any required file is missing or unverified.
-
-.PARAMETER VerifyOnly
-Release verification on an existing installer (see -InstallerPath): requires build-info.json beside the
-target with complete installer/serviceInstaller file and sha256 fields, matching target SHA-256 and a
-present, hash-matching native gpui-proxy-service-setup.exe sibling (or serviceInstallerSha256 match when
-verifying the service setup itself). Never passes without complete metadata.
-
-.PARAMETER PeSmokeOnly
-Explicit low-assurance standalone PE header check (MZ + PE signature) of -InstallerPath only, without
-metadata or sibling requirements. Prints PE_SMOKE_OK and never substitutes for release -VerifyOnly.
-
-.PARAMETER SelfTest
-After packaging and verification, run packaging/tests/test-packaging.ps1 in temporary directories.
-
-.PARAMETER NsZipPath
-Optional local copy of the pinned nsis-3.11.zip archive. Its SHA-256 is verified before extraction.
+.PARAMETER Version
+Explicit version; must equal root Cargo.toml [workspace.package] version unless -AllowVersionOverride.
+.PARAMETER AllowVersionOverride
+Explicitly permit -Version to differ from Cargo.toml workspace.package version.
+.PARAMETER RequireSigned
+During packaging require signing parameters and valid Authenticode signatures on outputs; during
+-VerifyOnly require a valid Authenticode signature on the verified target (and sibling setup).
+.PARAMETER SignToolPath
+Path to signtool.exe for optional Authenticode signing.
+.PARAMETER SignCertThumbprint
+Certificate thumbprint (40-hex SHA-1) passed to signtool /sha1.
+.PARAMETER TimestampUrl
+Optional RFC 3161 timestamp server URL passed to signtool /tr with /td sha256.
 #>
 [CmdletBinding()]
 param(
@@ -74,6 +49,7 @@ param(
     [string]$OutputDir = '',
     [string]$MakensisPath = '',
     [string]$Version = '',
+    [switch]$AllowVersionOverride,
     [switch]$Offline,
     [switch]$RefreshGeoData,
     [string]$LocalZipPath = '',
@@ -85,27 +61,23 @@ param(
     [switch]$SelfTest,
     [string]$NsZipPath = '',
     [string]$ServiceBinaryPath = '',
-    [string]$ServiceSetupBinaryPath = ''
+    [string]$ServiceSetupBinaryPath = '',
+    [string]$PinsPath = '',
+    [string]$SignToolPath = '',
+    [string]$SignCertThumbprint = '',
+    [string]$TimestampUrl = '',
+    [switch]$RequireSigned
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+. (Join-Path $PSScriptRoot 'lib\core-utils.ps1')
+
 $MaxInstallerBytes = 45 * 1024 * 1024
-$NsVersion = '3.11'
-$NsZipSha256 = 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1'
-$NsZipUrls = @(
-    'https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/nsis-3.11.zip/download',
-    'https://master.dl.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip?viasf=1',
-    'https://netix.dl.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip?viasf=1'
-)
 $CoreFileNames = @('mihomo.exe', 'geoip.metadb', 'geosite.dat', 'country.mmdb')
-
+$GeoFileNames = @('geoip.metadb', 'geosite.dat', 'country.mmdb')
 $RepoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
-
-function Get-Sha256Hex([string]$Path) {
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
 
 function Assert-PeExecutableHeader([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -160,110 +132,6 @@ function Test-ServiceSetupArtifact {
     }
 }
 
-function Test-GeoFileFormat([string]$Path, [string]$FileName) {
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $len = (Get-Item -LiteralPath $Path -Force).Length
-    if ($len -lt 4096) { return $false }
-    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-    try {
-        if ($FileName -eq 'geosite.dat') {
-            $head = New-Object byte[] 8
-            $read = $stream.Read($head, 0, 8)
-            if ($read -lt 2 -or $head[0] -ne 0x0A) { return $false }
-            [int64]$fieldLen = 0
-            [int]$shift = 0
-            for ($i = 1; $i -lt $read; $i++) {
-                [int64]$b = [int64]$head[$i]
-                $fieldLen = $fieldLen -bor (($b -band 0x7F) -shl $shift)
-                $shift += 7
-                if (($b -band 0x80) -eq 0) {
-                    return ($fieldLen -gt 0 -and ($fieldLen + $i + 1) -le $len)
-                }
-                if ($shift -gt 35) { return $false }
-            }
-            return $false
-        }
-        $tailCount = [int][Math]::Min([int64]262144, $len)
-        [void]$stream.Seek($len - $tailCount, [System.IO.SeekOrigin]::Begin)
-        $tail = New-Object byte[] $tailCount
-        $offset = 0
-        while ($offset -lt $tailCount) {
-            $n = $stream.Read($tail, $offset, $tailCount - $offset)
-            if ($n -le 0) { break }
-            $offset += $n
-        }
-        $marker = [byte[]]@(0xAB, 0xCD, 0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
-        for ($i = 0; $i -le ($offset - $marker.Length); $i++) {
-            $match = $true
-            for ($j = 0; $j -lt $marker.Length; $j++) {
-                if ($tail[$i + $j] -ne $marker[$j]) { $match = $false; break }
-            }
-            if ($match) { return $true }
-        }
-        return $false
-    } finally {
-        $stream.Dispose()
-    }
-}
-
-$GeoSourceBaseUrl = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
-$GeoFileNames = @('geoip.metadb', 'geosite.dat', 'country.mmdb')
-
-function Read-GeoProvenance([string]$Dir) {
-    try {
-        $p = Join-Path $Dir 'geo-provenance.json'
-        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $null }
-        $obj = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -eq $obj -or $obj -isnot [PSCustomObject]) { return $null }
-        $baseProp = $obj.PSObject.Properties['sourceBaseUrl']
-        $filesProp = $obj.PSObject.Properties['files']
-        if ($obj.schemaVersion -ne 1 -or $null -eq $baseProp -or $null -eq $filesProp -or $null -eq $filesProp.Value) { return $null }
-        if ([string]$baseProp.Value -ceq $GeoSourceBaseUrl) { return $obj }
-    } catch { }
-    return $null
-}
-
-function Test-GeoSourceVerified([string]$Name, [string]$Hash, [int64]$Size, $Provenance) {
-    try {
-        if ($null -eq $Provenance -or $null -eq $Provenance.files) { return $false }
-        $prop = $Provenance.files.PSObject.Properties[$Name]
-        if ($null -eq $prop -or $null -eq $prop.Value) { return $false }
-        $entry = $prop.Value
-        if ($null -eq $entry.PSObject.Properties['sha256'] -or $null -eq $entry.PSObject.Properties['size'] -or $null -eq $entry.PSObject.Properties['url']) {
-            return $false
-        }
-        $entryHash = ([string]$entry.sha256).ToLowerInvariant()
-        if ($entryHash -notmatch '^[0-9a-f]{64}$' -or $entryHash -ne $Hash.ToLowerInvariant()) { return $false }
-        [int64]$parsedSize = 0
-        if (-not [int64]::TryParse([string]$entry.size, [ref]$parsedSize)) { return $false }
-        if ($parsedSize -le 0 -or $parsedSize -ne $Size) { return $false }
-        $entryUrl = $entry.url
-        if ($entryUrl -isnot [string]) { return $false }
-        return ([string]$entryUrl).Equals("$GeoSourceBaseUrl/$Name", [StringComparison]::Ordinal)
-    } catch {
-        return $false
-    }
-}
-
-function Get-UnverifiedGeoFiles([string]$Dir) {
-    $prov = Read-GeoProvenance $Dir
-    $bad = @()
-    foreach ($name in $GeoFileNames) {
-        try {
-            $p = Join-Path $Dir $name
-            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $bad += $name; continue }
-            $hash = Get-Sha256Hex $p
-            $size = [int64](Get-Item -LiteralPath $p -Force).Length
-            if (-not (Test-GeoFileFormat -Path $p -FileName $name) -or -not (Test-GeoSourceVerified $name $hash $size $prov)) {
-                $bad += $name
-            }
-        } catch {
-            $bad += $name
-        }
-    }
-    return $bad
-}
-
 function Get-BuildInfoStringField($Obj, [string]$Name) {
     try {
         if ($null -eq $Obj -or $Obj -isnot [PSCustomObject]) { return '' }
@@ -272,6 +140,17 @@ function Get-BuildInfoStringField($Obj, [string]$Name) {
         return [string]$prop.Value
     } catch {
         return ''
+    }
+}
+
+function Test-BuildInfoBoolField($Obj, [string]$Name) {
+    try {
+        if ($null -eq $Obj -or $Obj -isnot [PSCustomObject]) { return $false }
+        $prop = $Obj.PSObject.Properties[$Name]
+        if ($null -eq $prop -or $prop.Value -isnot [bool]) { return $false }
+        return [bool]$prop.Value
+    } catch {
+        return $false
     }
 }
 
@@ -299,10 +178,18 @@ function Test-InstallerArtifact {
 
 function Get-AppVersion([string]$RepoRoot) {
     $cargoToml = Join-Path $RepoRoot 'Cargo.toml'
-    $text = Get-Content -LiteralPath $cargoToml -Raw
+    $text = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
     $m = [regex]::Match($text, '(?ms)^\[workspace\.package\][ \t]*\r?\n(?:(?!^[ \t]*\[)[^\r\n]*\r?\n)*?[ \t]*version[ \t]*=[ \t]*"([^"]+)"')
     if ($m.Success) { return $m.Groups[1].Value }
-    return '0.1.0'
+    throw "Could not find [workspace.package] version in $cargoToml"
+}
+
+function Assert-VersionMatchesCargo([string]$RequestedVersion, [string]$CargoVersion, [bool]$AllowOverride) {
+    if ([string]::IsNullOrWhiteSpace($RequestedVersion)) { return $CargoVersion }
+    if ($RequestedVersion -cne $CargoVersion -and -not $AllowOverride) {
+        throw "Version drift: -Version '$RequestedVersion' does not match Cargo.toml workspace.package version '$CargoVersion'. Pass -AllowVersionOverride to override explicitly."
+    }
+    return $RequestedVersion
 }
 
 function Get-ViVersion([string]$Version) {
@@ -316,25 +203,7 @@ function Get-ViVersion([string]$Version) {
 }
 
 function ConvertTo-NsDefineString([string]$Value) {
-    return $Value.Replace('$', '$$')
-}
-
-function Get-SanitizedBuildPath {
-    $kept = @()
-    foreach ($entry in ($env:PATH -split ';')) {
-        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
-        $linkPath = Join-Path $entry 'link.exe'
-        if (Test-Path -LiteralPath $linkPath -ErrorAction SilentlyContinue) {
-            try {
-                $company = (Get-Item -LiteralPath $linkPath -Force).VersionInfo.CompanyName
-                if ($company -notlike '*Microsoft*') { continue }
-            } catch {
-                continue
-            }
-        }
-        $kept += $entry
-    }
-    return ($kept -join ';')
+    return $Value.Replace('$', '$$').Replace('"', '$\"')
 }
 
 function Invoke-CargoBuild([string[]]$CargoExtraArgs, [string]$ManifestPath, [string]$TargetDir, [string]$Configuration, [string]$RepoRoot) {
@@ -408,7 +277,7 @@ function New-AppIcon([string]$RepoRoot, [string]$IcoPath) {
                 foreach ($p in $pngs) { $bw.Write($p) }
                 $bw.Flush()
             } finally { $bw.Dispose() }
-            [System.IO.File]::WriteAllBytes($IcoPath, $out.ToArray())
+            Write-BytesAtomicFile -DestinationPath $IcoPath -Bytes ($out.ToArray())
         } finally { $out.Dispose() }
         return $true
     } catch {
@@ -417,12 +286,31 @@ function New-AppIcon([string]$RepoRoot, [string]$IcoPath) {
     }
 }
 
+function Get-MakensisVersion([string]$Path) {
+    $raw = (& $Path /VERSION 2>&1 | Out-String).Trim()
+    $m = [regex]::Match($raw, '(\d+\.\d+(?:\.\d+){0,2})')
+    if (-not $m.Success) {
+        throw "Could not parse makensis version from '$Path /VERSION' output: '$raw'"
+    }
+    return [pscustomobject]@{ Raw = $raw; Version = [version]$m.Groups[1].Value }
+}
+
+function Assert-MakensisMinVersion([string]$Path, [string]$MinVersion) {
+    $info = Get-MakensisVersion -Path $Path
+    $min = [version]$MinVersion
+    if ($info.Version -lt $min) {
+        throw "makensis version $($info.Version) at $Path is below the required >= $MinVersion. Pass -MakensisPath to a newer makensis.exe or use pinned portable NSIS."
+    }
+    return $info.Raw
+}
+
 function Resolve-Makensis {
     param(
         [string]$ExplicitPath,
         [string]$StageRoot,
         [bool]$OfflineMode,
-        [string]$LocalZipPath
+        [string]$LocalZipPath,
+        [string]$MinVersion
     )
 
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
@@ -433,22 +321,36 @@ function Resolve-Makensis {
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
             throw "Specified makensis.exe not found: $candidate"
         }
-        return [System.IO.Path]::GetFullPath($candidate)
+        $candidate = [System.IO.Path]::GetFullPath($candidate)
+        [void](Assert-MakensisMinVersion -Path $candidate -MinVersion $MinVersion)
+        return $candidate
     }
 
     $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
-    if ($null -ne $cmd -and $cmd.Source) {
-        return $cmd.Source
+    if ($null -ne $cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+        try {
+            [void](Assert-MakensisMinVersion -Path $cmd.Source -MinVersion $MinVersion)
+            return $cmd.Source
+        } catch {
+            Write-Warning "PATH makensis.exe rejected ($($_.Exception.Message)); trying pinned portable NSIS."
+        }
     }
 
-    $wellKnown = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
-        (Join-Path $env:ProgramFiles 'NSIS\makensis.exe'),
-        (Join-Path $env:USERPROFILE 'scoop\apps\nsis\current\makensis.exe'),
-        (Join-Path $env:ProgramData 'chocolatey\bin\makensis.exe')
-    )
+    $wellKnown = @()
+    foreach ($pf in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if (-not [string]::IsNullOrWhiteSpace($pf)) { $wellKnown += (Join-Path $pf 'NSIS\makensis.exe') }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $wellKnown += (Join-Path $env:USERPROFILE 'scoop\apps\nsis\current\makensis.exe') }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) { $wellKnown += (Join-Path $env:ProgramData 'chocolatey\bin\makensis.exe') }
     foreach ($p in $wellKnown) {
-        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return [System.IO.Path]::GetFullPath($p) }
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+            try {
+                [void](Assert-MakensisMinVersion -Path $p -MinVersion $MinVersion)
+                return [System.IO.Path]::GetFullPath($p)
+            } catch {
+                Write-Warning "Installed makensis.exe at $p rejected ($($_.Exception.Message)); trying pinned portable NSIS."
+            }
+        }
     }
 
     $portableRoot = Join-Path $StageRoot 'nsis-tool'
@@ -463,10 +365,14 @@ function Resolve-Makensis {
         }
     } elseif (-not $OfflineMode) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $curlExe = Join-Path $env:SystemRoot 'System32\curl.exe'
-        if (-not (Test-Path -LiteralPath $curlExe -PathType Leaf)) {
+        $curlExe = $null
+        if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+            $sysCurl = Join-Path $env:SystemRoot 'System32\curl.exe'
+            if (Test-Path -LiteralPath $sysCurl -PathType Leaf) { $curlExe = $sysCurl }
+        }
+        if ($null -eq $curlExe) {
             $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
-            if ($null -ne $curlCmd) { $curlExe = $curlCmd.Source } else { $curlExe = $null }
+            if ($null -ne $curlCmd) { $curlExe = $curlCmd.Source }
         }
 
         $hashMatched = $false
@@ -476,7 +382,6 @@ function Resolve-Makensis {
             Write-Host "Downloading portable NSIS ${NsVersion}: $url"
             $downloaded = $false
             if ($null -ne $curlExe) {
-                # SourceForge serves an HTML mirror page to default Invoke-WebRequest UA; curl.exe gets the zip directly.
                 & $curlExe -fsSL --retry 2 --connect-timeout 20 --max-time 180 -o $zipPath $url
                 $downloaded = ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $zipPath -PathType Leaf))
             } else {
@@ -511,25 +416,89 @@ function Resolve-Makensis {
     if (-not (Test-Path -LiteralPath $portableExe -PathType Leaf)) {
         throw "Verified NSIS archive did not contain expected makensis.exe at $portableExe"
     }
-    return [System.IO.Path]::GetFullPath($portableExe)
+    $portableExe = [System.IO.Path]::GetFullPath($portableExe)
+    [void](Assert-MakensisMinVersion -Path $portableExe -MinVersion $MinVersion)
+    return $portableExe
 }
 
-if (-not $Version) { $Version = Get-AppVersion $RepoRoot }
-if (-not $OutputDir) {
-    $OutputDir = Join-Path $RepoRoot "target\package\$Configuration"
+$script:EffectiveSignTool = ''
+$script:EffectiveSignThumbprint = ''
+$script:EffectiveTimestampUrl = ''
+
+function Invoke-AuthenticodeSign([string]$TargetPath, [string]$Context) {
+    if (-not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) {
+        throw "Signing target does not exist ($Context): $TargetPath"
+    }
+    $signArgs = @('sign', '/fd', 'sha256', '/sha1', $script:EffectiveSignThumbprint)
+    if (-not [string]::IsNullOrWhiteSpace($script:EffectiveTimestampUrl)) {
+        $signArgs += @('/tr', $script:EffectiveTimestampUrl, '/td', 'sha256')
+    }
+    $signArgs += $TargetPath
+    $signOut = & $script:EffectiveSignTool @signArgs 2>&1 | Out-String
+    $signExit = $LASTEXITCODE
+    if (-not [string]::IsNullOrWhiteSpace($signOut)) { Write-Host $signOut.TrimEnd() }
+    if ($signExit -ne 0) {
+        throw "signtool failed ($Context) for $TargetPath with exit code $signExit."
+    }
+    Write-Host "Signed ${Context}: $TargetPath"
 }
+
+function Assert-AuthenticodeValid([string]$Path, [string]$ExpectedThumbprint = '') {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Authenticode target not found: $Path"
+    }
+    $sig = Get-AuthenticodeSignature -FilePath $Path
+    $statusName = if ($null -ne $sig) { [string]$sig.Status } else { 'Missing' }
+    if ($null -eq $sig -or $sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+        throw "Authenticode signature validation failed for $Path (status=$statusName)."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedThumbprint)) {
+        $actualThumb = if ($null -ne $sig.SignerCertificate) { [string]$sig.SignerCertificate.Thumbprint } else { '' }
+        if ($actualThumb -ine $ExpectedThumbprint) {
+            throw "Authenticode signer thumbprint mismatch for $Path (expected $ExpectedThumbprint, got $actualThumb)."
+        }
+    }
+}
+
+function Test-BuildArtifactSignaturePolicy($BuildInfo, [bool]$ParamRequireSigned, [string]$ParamThumbprint, [string[]]$Paths) {
+    $needSigned = $ParamRequireSigned -or (Test-BuildInfoBoolField $BuildInfo 'requireSigned') -or (Test-BuildInfoBoolField $BuildInfo 'signed')
+    if (-not $needSigned) { return }
+    $expectedThumb = $ParamThumbprint
+    if ([string]::IsNullOrWhiteSpace($expectedThumb)) {
+        $expectedThumb = Get-BuildInfoStringField $BuildInfo 'signCertThumbprint'
+    }
+    foreach ($p in $Paths) {
+        Assert-AuthenticodeValid -Path $p -ExpectedThumbprint $expectedThumb
+    }
+}
+
+$defaultPinsPath = Join-Path $RepoRoot 'packaging\core-pins.json'
+if ([string]::IsNullOrWhiteSpace($PinsPath)) { $PinsPath = $defaultPinsPath }
+
+if (-not $OutputDir) { $OutputDir = Join-Path $RepoRoot "target\package\$Configuration" }
 $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
-foreach ($pathParam in @('BinaryPath', 'ServiceBinaryPath', 'ServiceSetupBinaryPath', 'InstallerPath', 'NsZipPath', 'LocalZipPath', 'MakensisPath', 'CoreDir')) {
+foreach ($pathParam in @('BinaryPath', 'ServiceBinaryPath', 'ServiceSetupBinaryPath', 'InstallerPath', 'NsZipPath', 'LocalZipPath', 'MakensisPath', 'CoreDir', 'PinsPath')) {
     $val = Get-Variable -Name $pathParam -ValueOnly
     if (-not [string]::IsNullOrWhiteSpace($val)) {
         $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($val)
         Set-Variable -Name $pathParam -Value $resolved
     }
 }
-New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+$pinsPathExplicit = $PSBoundParameters.ContainsKey('PinsPath')
+$Pins = Read-CorePins -PinsPath $PinsPath
+$NsVersion = [string]$Pins.nsis.version
+$NsZipSha256 = ([string]$Pins.nsis.zipSha256).ToLowerInvariant()
+$NsZipUrls = @($Pins.nsis.zipUrls | ForEach-Object { [string]$_ })
+$GeoSourceBaseUrl = ([string]$Pins.geo.sourceBaseUrl).TrimEnd('/')
+$GeoReleaseTag = [string]$Pins.geo.releaseTag
+$pinnedExeSha256 = ([string]$Pins.mihomo.exeSha256).ToLowerInvariant()
+$mihomoVersion = [string]$Pins.mihomo.version
+
+$cargoVersion = Get-AppVersion $RepoRoot
 
 if ($VerifyOnly -or $PeSmokeOnly) {
     try {
+        $Version = Assert-VersionMatchesCargo -RequestedVersion $Version -CargoVersion $cargoVersion -AllowOverride ([bool]$AllowVersionOverride)
         if ($VerifyOnly -and $PeSmokeOnly) {
             throw "Specify either -VerifyOnly (release metadata/hash verification) or -PeSmokeOnly (low-assurance PE smoke), not both."
         }
@@ -583,6 +552,7 @@ if ($VerifyOnly -or $PeSmokeOnly) {
             if ($info.Sha256 -ne $expectedSvcSha.ToLowerInvariant()) {
                 throw "Service installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
             }
+            Test-BuildArtifactSignaturePolicy -BuildInfo $buildInfo -ParamRequireSigned ([bool]$RequireSigned) -ParamThumbprint $SignCertThumbprint -Paths @($info.Path)
         } else {
             $info = Test-InstallerArtifact -Path $targetInstaller -CheckSize:(-not $SkipSizeCheck)
             $metaInstallerFile = Get-BuildInfoStringField $buildInfo 'installerFile'
@@ -598,7 +568,7 @@ if ($VerifyOnly -or $PeSmokeOnly) {
             if ($info.Sha256 -ne $expectedInstallerSha.ToLowerInvariant()) {
                 throw "Installer SHA-256 does not match build-info.json in $(Split-Path -Parent $targetInstaller)."
             }
-            if ($metaSvcFile -eq '' -or $metaSvcFile -match '[\\/]' -or $metaSvcFile -eq '.' -or $metaSvcFile -eq '..' -or $metaSvcFile -notmatch '(?i)\.exe$') {
+            if (-not (Test-SafeLeafName $metaSvcFile) -or $metaSvcFile -notmatch '(?i)\.exe$') {
                 throw "build-info.json is missing a valid leaf serviceInstallerFile field."
             }
             if ($expectedSibSha -notmatch '^[0-9a-fA-F]{64}$') {
@@ -612,6 +582,7 @@ if ($VerifyOnly -or $PeSmokeOnly) {
             if ($sibInfo.Sha256 -ne $expectedSibSha.ToLowerInvariant()) {
                 throw "Bundled service installer $metaSvcFile SHA-256 does not match build-info.json."
             }
+            Test-BuildArtifactSignaturePolicy -BuildInfo $buildInfo -ParamRequireSigned ([bool]$RequireSigned) -ParamThumbprint $SignCertThumbprint -Paths @($info.Path, $sibInfo.Path)
         }
 
         [Console]::Out.WriteLine("PACKAGE_VERIFY_OK path=$($info.Path) bytes=$($info.Bytes) mib=$($info.MiB) maxBytes=$MaxInstallerBytes sha256=$($info.Sha256)")
@@ -622,9 +593,35 @@ if ($VerifyOnly -or $PeSmokeOnly) {
     }
 }
 
-$StageRoot = Join-Path $OutputDir ('.stage-' + [guid]::NewGuid().ToString('N'))
 $exitCode = 0
+$StageRoot = $null
 try {
+    $Version = Assert-VersionMatchesCargo -RequestedVersion $Version -CargoVersion $cargoVersion -AllowOverride ([bool]$AllowVersionOverride)
+    New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+
+    $hasSignInput = (-not [string]::IsNullOrWhiteSpace($SignToolPath)) -or (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) -or (-not [string]::IsNullOrWhiteSpace($TimestampUrl))
+    $signingEnabled = $false
+    $effectiveThumbprint = ''
+    if ($hasSignInput -or $RequireSigned) {
+        if ([string]::IsNullOrWhiteSpace($SignToolPath) -or [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
+            throw "Signing requires both -SignToolPath and -SignCertThumbprint (and -RequireSigned during packaging also requires signing parameters)."
+        }
+        $cleanThumb = $SignCertThumbprint.Replace(' ', '')
+        if ($cleanThumb -notmatch '^[0-9a-fA-F]{40}$') {
+            throw "SignCertThumbprint must be a 40-character hexadecimal SHA-1 thumbprint."
+        }
+        if (-not (Test-Path -LiteralPath $SignToolPath -PathType Leaf)) {
+            throw "SignToolPath not found: $SignToolPath"
+        }
+        $SignToolPath = [System.IO.Path]::GetFullPath($SignToolPath)
+        $effectiveThumbprint = $cleanThumb.ToLowerInvariant()
+        $signingEnabled = $true
+    }
+    $script:EffectiveSignTool = $SignToolPath
+    $script:EffectiveSignThumbprint = $effectiveThumbprint
+    $script:EffectiveTimestampUrl = $TimestampUrl
+
+    $StageRoot = Join-Path $OutputDir ('.stage-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $StageRoot | Out-Null
 
     $explicitBinaries = @(
@@ -645,14 +642,6 @@ try {
     if (-not (Test-Path -LiteralPath $fetchScript -PathType Leaf)) {
         throw "Required scripts/fetch-core.ps1 not found at $fetchScript"
     }
-    $fetchText = Get-Content -LiteralPath $fetchScript -Raw
-    $exePinMatch = [regex]::Match($fetchText, '\$ExpectedExeSha256\s*=\s*"([0-9a-fA-F]{64})"')
-    $verPinMatch = [regex]::Match($fetchText, '\$MihomoVersion\s*=\s*"([^"]+)"')
-    if (-not $exePinMatch.Success -or -not $verPinMatch.Success) {
-        throw "Could not read pinned mihomo version/SHA-256 from scripts/fetch-core.ps1."
-    }
-    $pinnedExeSha256 = $exePinMatch.Groups[1].Value.ToLowerInvariant()
-    $mihomoVersion = $verPinMatch.Groups[1].Value
 
     if (-not $CoreDir) { $CoreDir = Join-Path $RepoRoot 'resources\core' }
     $CoreDir = [System.IO.Path]::GetFullPath($CoreDir)
@@ -686,23 +675,27 @@ try {
         }
         $coreFetchArgs = @{ OutputDir = $stageCore; SkipGeoData = $true; TimeoutSec = $TimeoutSec }
         if (-not [string]::IsNullOrWhiteSpace($LocalZipPath)) { $coreFetchArgs.LocalZipPath = $LocalZipPath }
+        if ($pinsPathExplicit) { $coreFetchArgs.PinsPath = $PinsPath }
         & $fetchScript @coreFetchArgs
         if (-not (Test-Path -LiteralPath $stageMihomo -PathType Leaf) -or (Get-Sha256Hex $stageMihomo) -ne $pinnedExeSha256) {
             throw "mihomo.exe after fetch-core.ps1 does not match pinned SHA-256 $pinnedExeSha256."
         }
     }
 
-    $missingGeo = @(Get-UnverifiedGeoFiles -Dir $stageCore)
+    $missingGeo = @(Get-UnverifiedGeoFiles -Dir $stageCore -Pins $Pins)
     if ($missingGeo.Count -gt 0 -or $RefreshGeoData) {
         if ($Offline) {
-            $reason = if ($missingGeo.Count -gt 0) { "Missing Geo or format/provenance-unverified Geo resource(s) [$($missingGeo -join ', ')] in $CoreDir" } else { 'RefreshGeoData requested' }
+            $reason = if ($missingGeo.Count -gt 0) { "Missing Geo or pin/provenance-unverified Geo resource(s) [$($missingGeo -join ', ')] in $CoreDir" } else { 'RefreshGeoData requested' }
             throw "$reason and -Offline forbids downloading them via fetch-core.ps1."
         }
-        Write-Host "Fetching SHA-256- and format-verified Geo data from official meta-rules-dat via scripts/fetch-core.ps1..."
-        & $fetchScript -OutputDir $stageCore -TimeoutSec $TimeoutSec
-        $missingGeo = @(Get-UnverifiedGeoFiles -Dir $stageCore)
+        Write-Host "Fetching SHA-256-pinned and format-verified Geo data from immutable meta-rules-dat ref $GeoReleaseTag via scripts/fetch-core.ps1..."
+        $geoFetchArgs = @{ OutputDir = $stageCore; TimeoutSec = $TimeoutSec }
+        if ($RefreshGeoData) { $geoFetchArgs.Force = $true }
+        if ($pinsPathExplicit) { $geoFetchArgs.PinsPath = $PinsPath }
+        & $fetchScript @geoFetchArgs
+        $missingGeo = @(Get-UnverifiedGeoFiles -Dir $stageCore -Pins $Pins)
         if ($missingGeo.Count -gt 0) {
-            throw "Geo resource(s) [$($missingGeo -join ', ')] still fail format or source verification after fetch-core.ps1."
+            throw "Geo resource(s) [$($missingGeo -join ', ')] still fail immutable pin or source verification after fetch-core.ps1."
         }
     }
     foreach ($name in $CoreFileNames) {
@@ -730,12 +723,12 @@ try {
     $manifestObj = [ordered]@{
         schemaVersion = 1
         mihomoVersion = $mihomoVersion
+        geoReleaseTag = $GeoReleaseTag
         geoSourceBaseUrl = $GeoSourceBaseUrl
         files         = $manifestFiles
     }
     $manifestPath = Join-Path $StageRoot 'core-manifest.json'
-    $manifestJson = $manifestObj | ConvertTo-Json -Depth 5
-    [System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
+    Write-TextAtomicFile -DestinationPath $manifestPath -Text ($manifestObj | ConvertTo-Json -Depth 5)
 
     $stageAppDir = Join-Path $StageRoot 'app'
     New-Item -ItemType Directory -Force -Path $stageAppDir | Out-Null
@@ -788,6 +781,12 @@ try {
         Assert-PeExecutableHeader -Path $exePath | Out-Null
     }
 
+    if ($signingEnabled) {
+        Invoke-AuthenticodeSign -TargetPath $stageAppExe -Context 'internal gpui-proxy.exe'
+        Invoke-AuthenticodeSign -TargetPath $stageServiceExe -Context 'internal gpui-proxy-service.exe'
+        Invoke-AuthenticodeSign -TargetPath $stageServiceSetupExe -Context 'internal gpui-proxy-service-setup.exe'
+    }
+
     $svcCoreSha = $manifestFiles['mihomo.exe'].sha256
     if ($svcCoreSha -ne $pinnedExeSha256) {
         throw "Service core mihomo.exe hash $svcCoreSha does not match pinned core hash $pinnedExeSha256."
@@ -804,19 +803,19 @@ try {
             'mihomo.exe'            = [ordered]@{ sha256 = $svcCoreSha; size = [int64]$manifestFiles['mihomo.exe'].size }
         }
     }
-    [System.IO.File]::WriteAllText($serviceManifestPath, ($serviceManifestObj | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    Write-TextAtomicFile -DestinationPath $serviceManifestPath -Text ($serviceManifestObj | ConvertTo-Json -Depth 6)
 
     $iconPath = Join-Path $StageRoot 'gpui-proxy.ico'
     $hasIcon = New-AppIcon -RepoRoot $RepoRoot -IcoPath $iconPath
 
-    $makensis = Resolve-Makensis -ExplicitPath $MakensisPath -StageRoot $StageRoot -OfflineMode ([bool]$Offline) -LocalZipPath $NsZipPath
-    $nsVersionText = (& $makensis /VERSION 2>&1 | Out-String).Trim()
+    $makensis = Resolve-Makensis -ExplicitPath $MakensisPath -StageRoot $StageRoot -OfflineMode ([bool]$Offline) -LocalZipPath $NsZipPath -MinVersion $NsVersion
+    $nsVersionText = (Assert-MakensisMinVersion -Path $makensis -MinVersion $NsVersion)
     Write-Host "Using $makensis ($nsVersionText)"
 
     $serviceSetupName = 'gpui-proxy-service-setup.exe'
     $serviceSetupOut = Join-Path $OutputDir $serviceSetupName
-    Copy-Item -LiteralPath $stageServiceSetupExe -Destination $serviceSetupOut -Force
-    Copy-Item -LiteralPath $stageServiceExe -Destination (Join-Path $OutputDir 'gpui-proxy-service.exe') -Force
+    Copy-FileAtomic -SourcePath $stageServiceSetupExe -DestinationPath $serviceSetupOut
+    Copy-FileAtomic -SourcePath $stageServiceExe -DestinationPath (Join-Path $OutputDir 'gpui-proxy-service.exe')
     $serviceVerified = Test-ServiceSetupArtifact -Path $serviceSetupOut
 
     $installerName = "gpui-proxy-$Version-win-x64.exe"
@@ -840,6 +839,12 @@ try {
         OUT_FILE             = $outFile
     }
     if ($hasIcon) { $defines['ICON_PATH'] = $iconPath }
+    if ($signingEnabled) {
+        $defines['UNINST_SIGN_ENABLED'] = '1'
+        $defines['UNINST_SIGN_TOOL'] = $script:EffectiveSignTool
+        $defines['UNINST_SIGN_THUMBPRINT'] = $script:EffectiveSignThumbprint
+        $defines['UNINST_SIGN_TIMESTAMP'] = $script:EffectiveTimestampUrl
+    }
 
     $configLines = @()
     foreach ($k in $defines.Keys) {
@@ -856,7 +861,18 @@ try {
         throw "makensis failed with exit code $LASTEXITCODE (see $nsisLog)."
     }
 
+    if ($signingEnabled) {
+        Invoke-AuthenticodeSign -TargetPath $outFile -Context 'final installer'
+    }
+
     $verified = Test-InstallerArtifact -Path $outFile -CheckSize:(-not $SkipSizeCheck)
+
+    if ($RequireSigned) {
+        Assert-AuthenticodeValid -Path $outFile -ExpectedThumbprint $effectiveThumbprint
+        Assert-AuthenticodeValid -Path $serviceSetupOut -ExpectedThumbprint $effectiveThumbprint
+        Assert-AuthenticodeValid -Path $stageAppExe -ExpectedThumbprint $effectiveThumbprint
+        Assert-AuthenticodeValid -Path $stageServiceExe -ExpectedThumbprint $effectiveThumbprint
+    }
 
     $bundledHashes = [ordered]@{}
     $bundledHashes['gpui-proxy.exe'] = (Get-Sha256Hex $stageAppExe)
@@ -868,6 +884,7 @@ try {
         schemaVersion     = 1
         appVersion        = $Version
         mihomoVersion     = $mihomoVersion
+        geoReleaseTag     = $GeoReleaseTag
         configuration     = $Configuration
         nsisVersion       = $nsVersionText
         installerFile     = $installerName
@@ -876,6 +893,9 @@ try {
         maxInstallerBytes = $MaxInstallerBytes
         sizeLimitPassed   = ($verified.Bytes -le $MaxInstallerBytes)
         installerSha256   = $verified.Sha256
+        signed            = [bool]$signingEnabled
+        requireSigned     = [bool]$RequireSigned
+        signCertThumbprint = $(if ($signingEnabled) { $effectiveThumbprint } else { '' })
         bundledSha256     = $bundledHashes
         serviceInstallerFile   = $serviceSetupName
         serviceInstallerBytes  = $serviceVerified.Bytes
@@ -887,13 +907,18 @@ try {
         }
         generatedUtc      = [DateTime]::UtcNow.ToString('o')
     }
-    $buildInfoJson = $buildInfo | ConvertTo-Json -Depth 6
-    [System.IO.File]::WriteAllText((Join-Path $OutputDir 'build-info.json'), $buildInfoJson, (New-Object System.Text.UTF8Encoding($false)))
-    Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $OutputDir 'core-manifest.json') -Force
-    Copy-Item -LiteralPath $serviceManifestPath -Destination (Join-Path $OutputDir 'service-manifest.json') -Force
-    $servicePayloadOutHash = Get-Sha256Hex (Join-Path $OutputDir 'gpui-proxy-service.exe')
-    $sumsText = "$($verified.Sha256)  $installerName`r`n$($serviceVerified.Sha256)  $serviceSetupName`r`n$servicePayloadOutHash  gpui-proxy-service.exe`r`n"
-    [System.IO.File]::WriteAllText((Join-Path $OutputDir 'SHA256SUMS.txt'), $sumsText, [Text.Encoding]::ASCII)
+
+    Copy-FileAtomic -SourcePath $manifestPath -DestinationPath (Join-Path $OutputDir 'core-manifest.json')
+    Copy-FileAtomic -SourcePath $serviceManifestPath -DestinationPath (Join-Path $OutputDir 'service-manifest.json')
+    Write-TextAtomicFile -DestinationPath (Join-Path $OutputDir 'build-info.json') -Text ($buildInfo | ConvertTo-Json -Depth 6)
+
+    $sumNames = @($installerName, $serviceSetupName, 'gpui-proxy-service.exe', 'core-manifest.json', 'service-manifest.json', 'build-info.json')
+    $sumBuilder = New-Object System.Text.StringBuilder
+    foreach ($name in $sumNames) {
+        $hash = Get-Sha256Hex (Join-Path $OutputDir $name)
+        [void]$sumBuilder.Append("$hash  $name`r`n")
+    }
+    Write-BytesAtomicFile -DestinationPath (Join-Path $OutputDir 'SHA256SUMS.txt') -Bytes ([Text.Encoding]::ASCII.GetBytes($sumBuilder.ToString()))
 
     [Console]::Out.WriteLine("PACKAGE_BUILD_OK path=$($verified.Path) bytes=$($verified.Bytes) mib=$($verified.MiB) maxBytes=$MaxInstallerBytes sha256=$($verified.Sha256)")
 
@@ -901,7 +926,7 @@ try {
         $testScript = Join-Path $RepoRoot 'packaging\tests\test-packaging.ps1'
         $psHostExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if (-not (Test-Path -LiteralPath $psHostExe)) { $psHostExe = (Get-Command powershell.exe).Source }
-        & $psHostExe -NoProfile -ExecutionPolicy Bypass -File $testScript -RepoRoot $RepoRoot -BuiltInstallerPath $outFile -MakensisPath $makensis -CoreDir $stageCore
+        & $psHostExe -NoProfile -ExecutionPolicy Bypass -File $testScript -RepoRoot $RepoRoot -BuiltInstallerPath $outFile -MakensisPath $makensis -CoreDir $stageCore -ServiceSetupBinaryPath $serviceSetupOut
         if ($LASTEXITCODE -ne 0) {
             throw "Self-tests failed with exit code $LASTEXITCODE."
         }
@@ -910,7 +935,7 @@ try {
     [Console]::Error.WriteLine("PACKAGE_ERROR $($_.Exception.Message)")
     $exitCode = 1
 } finally {
-    if (Test-Path -LiteralPath $StageRoot) {
+    if ($StageRoot -and (Test-Path -LiteralPath $StageRoot)) {
         Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

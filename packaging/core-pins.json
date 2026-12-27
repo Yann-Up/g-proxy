@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "mihomo": {
+    "version": "v1.19.35",
+    "assetName": "mihomo-windows-amd64-compatible-v1.19.35.zip",
+    "zipUrl": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip",
+    "zipSha256": "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a",
+    "innerExeName": "mihomo-windows-amd64-compatible.exe",
+    "exeSha256": "c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27"
+  },
+  "geo": {
+    "releaseTag": "4f81db400b04d08fc61fe1c525f1cc432fc00fb7",
+    "releaseBranch": "release",
+    "sourceBaseUrl": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/4f81db400b04d08fc61fe1c525f1cc432fc00fb7",
+    "commitUrl": "https://github.com/MetaCubeX/meta-rules-dat/tree/4f81db400b04d08fc61fe1c525f1cc432fc00fb7",
+    "files": {
+      "geoip.metadb": {
+        "sha256": "b81c3e34f5eda4d2c079bb21393bee87e6375c92f090d910709660af250aa503",
+        "size": 8595934
+      },
+      "geosite.dat": {
+        "sha256": "1539862baf6ba6116a7021f47cc1966da4df3f8422f38fb7d17791e81b7a2cd6",
+        "size": 4398339
+      },
+      "country.mmdb": {
+        "sha256": "fded1433834a974a398e7c8f2841246df152badbbb69264e4c14b24b98a63a66",
+        "size": 7663924
+      }
+    }
+  },
+  "nsis": {
+    "version": "3.11",
+    "zipSha256": "c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1",
+    "zipUrls": [
+      "https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/nsis-3.11.zip/download",
+      "https://master.dl.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip?viasf=1",
+      "https://netix.dl.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip?viasf=1"
+    ]
+  }
+}

@@ -6,9 +6,9 @@ Automated safety and functionality tests for gpui-proxy packaging in temporary d
 Never installs or uninstalls on the host machine and never touches real HKCU uninstall/Run keys,
 real shortcuts, or real %APPDATA%/%LOCALAPPDATA% application folders. NSIS installers are compiled
 and verified non-executingly (PE headers, NSIS overlay marker, size limit, build metadata hashes).
-Executable helper scripts (sync-core.ps1, process-control.ps1 and service-setup.ps1) run against isolated
-temp paths, synthetic fixture processes and a file-backed mock SCM. service-setup.ps1 enforces temp-root
-gating in -TestMode so tests can never register/delete real services or touch ProgramFiles/ProgramData/UAC.
+Executable helper scripts (sync-core.ps1 and process-control.ps1) run against isolated temp paths and
+synthetic fixture processes. Legacy service-setup.ps1/.nsi tests run only while those files exist; native
+gpui-proxy-service-setup.exe contract tests are mandatory and never pass --elevate or touch real SCM/UAC.
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +17,9 @@ param(
     [string]$CoreDir = '',
     [string]$BinaryPath = '',
     [string]$BuiltInstallerPath = '',
-    [string]$ServiceBinaryPath = ''
+    [string]$ServiceBinaryPath = '',
+    [string]$ServiceSetupBinaryPath = '',
+    [string]$PinsPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +27,10 @@ Set-StrictMode -Version Latest
 
 if (-not $RepoRoot) { $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')) }
 $RepoRoot = [System.IO.Path]::GetFullPath($RepoRoot)
+. (Join-Path $RepoRoot 'scripts\lib\core-utils.ps1')
+if ([string]::IsNullOrWhiteSpace($PinsPath)) { $PinsPath = Join-Path $RepoRoot 'packaging\core-pins.json' }
+$script:CorePins = Read-CorePins -PinsPath $PinsPath
+$script:GeoSourceBaseUrl = ([string]$script:CorePins.geo.sourceBaseUrl).TrimEnd('/')
 
 $script:TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('gpui-proxy-pkg-tests-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $script:TempRoot | Out-Null
@@ -151,8 +157,8 @@ function New-StubPeExe([string]$Path, [int]$Seed = 1) {
     [System.IO.File]::WriteAllBytes($Path, $bytes)
 }
 
-function Write-TestGeoProvenance([string]$Dir) {
-    $base = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+function Write-TestGeoProvenance([string]$Dir, [string]$BaseUrl = '') {
+    $base = if ([string]::IsNullOrWhiteSpace($BaseUrl)) { $script:GeoSourceBaseUrl } else { $BaseUrl }
     $files = [ordered]@{}
     foreach ($name in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
         $p = Join-Path $Dir $name
@@ -736,14 +742,25 @@ function Resolve-TestMakensis {
     return $null
 }
 
+function Test-PinnedCoreDir([string]$Dir) {
+    if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    $m = Join-Path $Dir 'mihomo.exe'
+    if (-not (Test-Path -LiteralPath $m -PathType Leaf)) { return $false }
+    if ((Get-Sha256Hex $m) -ne ([string]$script:CorePins.mihomo.exeSha256).ToLowerInvariant()) { return $false }
+    return (@(Get-UnverifiedGeoFiles -Dir $Dir -Pins $script:CorePins).Count -eq 0)
+}
+
 function Resolve-TestCoreDir {
-    if ($CoreDir -and (Test-Path -LiteralPath (Join-Path $CoreDir 'mihomo.exe') -PathType Leaf)) { return [System.IO.Path]::GetFullPath($CoreDir) }
-    $repoCore = Join-Path $RepoRoot 'resources\core'
-    $allPresent = $true
-    foreach ($n in @('mihomo.exe', 'geoip.metadb', 'geosite.dat', 'country.mmdb')) {
-        if (-not (Test-Path -LiteralPath (Join-Path $repoCore $n) -PathType Leaf)) { $allPresent = $false }
+    foreach ($cand in @($CoreDir, (Join-Path $RepoRoot 'resources\core'))) {
+        if (Test-PinnedCoreDir $cand) { return [System.IO.Path]::GetFullPath($cand) }
     }
-    if ($allPresent) { return $repoCore }
+    $fetchScript = Join-Path $RepoRoot 'scripts\fetch-core.ps1'
+    if (Test-Path -LiteralPath $fetchScript -PathType Leaf) {
+        $cacheCore = Join-Path $script:TempRoot 'pinned-core-cache'
+        $r = Invoke-ChildScript $fetchScript @('-OutputDir', $cacheCore, '-PinsPath', $PinsPath) -TimeoutSec 300
+        if ($r.ExitCode -eq 0 -and (Test-PinnedCoreDir $cacheCore)) { return $cacheCore }
+        [Console]::Out.WriteLine("[INFO] Pinned core fetch into temp cache failed: $($r.StdErr)")
+    }
     return $null
 }
 
@@ -852,25 +869,19 @@ if ($resolvedCore) {
 
     Invoke-TestCase 'GeoProvenance: asset URL exact binding and malformed entries return false without throwing' {
         $pkgRaw = Get-Content -LiteralPath $packageScript -Raw -Encoding UTF8
-        $tokens = $null; $perr = $null
-        $ast = [System.Management.Automation.Language.Parser]::ParseInput($pkgRaw, [ref]$tokens, [ref]$perr)
-        foreach ($fnName in @('Read-GeoProvenance', 'Test-GeoSourceVerified')) {
-            $fnAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true) | Select-Object -First 1
-            Invoke-Expression $fnAst.Extent.Text
-        }
-        $base = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+        $base = $script:GeoSourceBaseUrl
         $GeoSourceBaseUrl = $base
         $h = 'a' * 64
         $goodEntry = [pscustomobject]@{ sha256 = $h; size = 12345; url = "$base/geoip.metadb" }
         $goodProv = [pscustomobject]@{ schemaVersion = 1; sourceBaseUrl = $base; files = [pscustomobject]@{ 'geoip.metadb' = $goodEntry } }
-        Assert-True (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $goodProv) 'valid exact provenance entry accepted'
+        Assert-True (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $goodProv $base) 'valid exact provenance entry accepted'
 
         $wrongAssetProv = [pscustomobject]@{ schemaVersion = 1; sourceBaseUrl = $base; files = [pscustomobject]@{ 'geoip.metadb' = [pscustomobject]@{ sha256 = $h; size = 12345; url = "$base/country.mmdb" } } }
-        Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $wrongAssetProv)) 'URL from same release for country.mmdb must NOT verify geoip.metadb'
+        Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $wrongAssetProv $base)) 'URL from same release for country.mmdb must NOT verify geoip.metadb'
 
         foreach ($badUrl in @("$base/geoip.metadb/", "$base/GEOIP.METADB", "$base/geoip.metadb?x=1", "$base/geoip.metadb-extra")) {
             $p = [pscustomobject]@{ files = [pscustomobject]@{ 'geoip.metadb' = [pscustomobject]@{ sha256 = $h; size = 12345; url = $badUrl } } }
-            Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $p)) "non-exact/case-different URL rejected: $badUrl"
+            Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $p $base)) "non-exact/case-different URL rejected: $badUrl"
         }
 
         foreach ($badSize in @('bad', '99999999999999999999999999', '-5', '0', '12345.5')) {
@@ -886,7 +897,7 @@ if ($resolvedCore) {
             Assert-True (-not $threw -and -not $res) 'structurally malformed provenance returns false without throwing'
         }
         $missingFieldProv = [pscustomobject]@{ files = [pscustomobject]@{ 'geoip.metadb' = [pscustomobject]@{ sha256 = $h; size = 12345 } } }
-        Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $missingFieldProv)) 'entry missing url returns false without throwing'
+        Assert-True (-not (Test-GeoSourceVerified 'geoip.metadb' $h 12345 $missingFieldProv $base)) 'entry missing url returns false without throwing'
 
         $provDir = Join-Path $script:TempRoot 'malformed-prov-file'
         New-Item -ItemType Directory -Force -Path $provDir | Out-Null
@@ -927,24 +938,51 @@ if ($resolvedCore) {
 if ($resolvedMakensis) {
     Invoke-TestCase 'GeoProvenance: online mode triggers fetch recovery on malformed provenance (deterministic offline-network fake fetch)' {
         $fakeRepo = Join-Path $script:TempRoot 'recovery-fake-repo'
-        New-Item -ItemType Directory -Force -Path (Join-Path $fakeRepo 'scripts'), (Join-Path $fakeRepo 'packaging\nsis') | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $fakeRepo 'scripts\lib'), (Join-Path $fakeRepo 'packaging\nsis') | Out-Null
         Copy-Item -LiteralPath $packageScript -Destination (Join-Path $fakeRepo 'scripts\package.ps1')
+        Copy-Item -LiteralPath (Join-Path $RepoRoot 'scripts\lib\core-utils.ps1') -Destination (Join-Path $fakeRepo 'scripts\lib\core-utils.ps1')
         Copy-Item -LiteralPath $nsiScriptPath -Destination (Join-Path $fakeRepo 'packaging\nsis\gpui-proxy.nsi')
         foreach ($rel in @('sync-core.ps1', 'process-control.ps1', 'service-uninstall.ps1')) {
             Copy-Item -LiteralPath (Join-Path $RepoRoot "packaging\$rel") -Destination (Join-Path $fakeRepo "packaging\$rel")
         }
         [IO.File]::WriteAllText((Join-Path $fakeRepo 'Cargo.toml'), "[workspace.package]`nversion = `"0.1.0`"`n")
 
+        $fixtureTag = '4444444444444444444444444444444444444444'
+        $fixtureBase = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$fixtureTag"
         $seedCore = Join-Path $script:TempRoot 'recovery-seed-core'
-        New-Item -ItemType Directory -Force -Path $seedCore | Out-Null
+        $goodGeoDir = Join-Path $fakeRepo 'good-geo'
+        New-Item -ItemType Directory -Force -Path $seedCore, $goodGeoDir | Out-Null
         $mihomoBytes = New-Object byte[] 8192
         $rng = New-Object System.Random(77); $rng.NextBytes($mihomoBytes)
         [IO.File]::WriteAllBytes((Join-Path $seedCore 'mihomo.exe'), $mihomoBytes)
         $mihomoSha = (Get-Sha256Hex (Join-Path $seedCore 'mihomo.exe'))
+
+        $geoPinFiles = [ordered]@{}
+        $idx = 0
         foreach ($n in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
-            [IO.File]::WriteAllBytes((Join-Path $seedCore $n), $mihomoBytes)
+            $buf = New-Object byte[] 8192
+            $rngG = New-Object System.Random(900 + $idx); $idx++
+            $rngG.NextBytes($buf)
+            $markerBytes = [byte[]]@(0xAB,0xCD,0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
+            if ($n -eq 'geosite.dat') { $buf[0] = 0x0A; $buf[1] = 100 } else { [Array]::Copy($markerBytes, 0, $buf, 8192 - 64, $markerBytes.Length) }
+            $gp = Join-Path $goodGeoDir $n
+            [IO.File]::WriteAllBytes($gp, $buf)
+            Copy-Item -LiteralPath $gp -Destination (Join-Path $seedCore $n) -Force
+            $geoPinFiles[$n] = [ordered]@{ sha256 = (Get-Sha256Hex $gp); size = [int64]$buf.Length }
         }
-        Write-TestGeoProvenance $seedCore
+        $pinsObj = [ordered]@{
+            schemaVersion = 1
+            mihomo = [ordered]@{
+                version = 'v1.19.35'; assetName = 'mihomo-windows-amd64-compatible-v1.19.35.zip'
+                zipUrl = 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip'
+                zipSha256 = ('a' * 64); innerExeName = 'mihomo-windows-amd64-compatible.exe'; exeSha256 = $mihomoSha
+            }
+            geo = [ordered]@{ releaseTag = $fixtureTag; sourceBaseUrl = $fixtureBase; files = $geoPinFiles }
+            nsis = [ordered]@{ version = '3.11'; zipSha256 = ('b' * 64); zipUrls = @('https://example.test/nsis.zip') }
+        }
+        [IO.File]::WriteAllText((Join-Path $fakeRepo 'packaging\core-pins.json'), ($pinsObj | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
+
+        Write-TestGeoProvenance $seedCore -BaseUrl $fixtureBase
         $provP = Join-Path $seedCore 'geo-provenance.json'
         $provObj = Get-Content -LiteralPath $provP -Raw | ConvertFrom-Json
         $provObj.files.'geoip.metadb'.size = 'bad'
@@ -952,22 +990,16 @@ if ($resolvedMakensis) {
 
         $marker = Join-Path $fakeRepo 'fake-fetch-invoked.txt'
         $fakeFetch = @"
-param([string]`$OutputDir = '', [switch]`$SkipGeoData, [int]`$TimeoutSec = 60)
-`$MihomoVersion = "v1.19.35"
-`$ExpectedExeSha256 = "$mihomoSha"
+param([string]`$OutputDir = '', [switch]`$SkipGeoData, [int]`$TimeoutSec = 60, [switch]`$Force, [string]`$PinsPath = '')
 if (`$SkipGeoData) { return }
-New-Item -ItemType Directory -Force -Path '$fakeRepo' | Out-Null
 [IO.File]::WriteAllText('$marker', "called")
-`$base = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
-`$markerBytes = [byte[]]@(0xAB,0xCD,0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
+`$base = '$fixtureBase'
+`$srcDir = '$goodGeoDir'
 `$files = [ordered]@{}
 foreach (`$n in @('geoip.metadb','geosite.dat','country.mmdb')) {
-    `$buf = New-Object byte[] 8192
-    (New-Object System.Random(99)).NextBytes(`$buf)
-    if (`$n -eq 'geosite.dat') { `$buf[0] = 0x0A; `$buf[1] = 100 } else { [Array]::Copy(`$markerBytes, 0, `$buf, 8192 - 64, `$markerBytes.Length) }
     `$target = Join-Path `$OutputDir `$n
-    [IO.File]::WriteAllBytes(`$target, `$buf)
-    `$files[`$n] = [ordered]@{ sha256 = (Get-FileHash -LiteralPath `$target -Algorithm SHA256).Hash.ToLowerInvariant(); size = [int64]`$buf.Length; url = "`$base/`$n" }
+    Copy-Item -LiteralPath (Join-Path `$srcDir `$n) -Destination `$target -Force
+    `$files[`$n] = [ordered]@{ sha256 = (Get-FileHash -LiteralPath `$target -Algorithm SHA256).Hash.ToLowerInvariant(); size = [int64](Get-Item -LiteralPath `$target).Length; url = "`$base/`$n"; verifiedBy = 'pinned-sha256' }
 }
 `$obj = [ordered]@{ schemaVersion = 1; sourceBaseUrl = `$base; files = `$files }
 [IO.File]::WriteAllText((Join-Path `$OutputDir 'geo-provenance.json'), (`$obj | ConvertTo-Json -Depth 5))
@@ -979,7 +1011,6 @@ foreach (`$n in @('geoip.metadb','geosite.dat','country.mmdb')) {
         $stubSetup = Join-Path $script:TempRoot 'recovery-setup\gpui-proxy-service-setup.exe'
         New-StubPeExe $stubApp 51; New-StubPeExe $stubSvc 52; New-StubPeExe $stubSetup 53
 
-        # Online mode (no -Offline): malformed size must enter fetch branch, not crash on cast.
         $onlineOut = Join-Path $script:TempRoot 'recovery-online-out'
         $ro = Invoke-ChildScript (Join-Path $fakeRepo 'scripts\package.ps1') @('-BinaryPath', $stubApp, '-ServiceBinaryPath', $stubSvc, '-ServiceSetupBinaryPath', $stubSetup, '-CoreDir', $seedCore, '-OutputDir', $onlineOut, '-MakensisPath', $resolvedMakensis, '-Version', '0.1.0') -TimeoutSec 180
         Assert-Equal 0 $ro.ExitCode "online recovery failed: $($ro.StdOut) $($ro.StdErr)"
@@ -987,7 +1018,6 @@ foreach (`$n in @('geoip.metadb','geosite.dat','country.mmdb')) {
         Assert-True (Test-Path -LiteralPath $marker) 'online recovery invoked fetch-core.ps1'
         Assert-True (Test-Path -LiteralPath (Join-Path $onlineOut 'core-manifest.json')) 'core-manifest.json written after recovered Geo verified'
 
-        # Offline mode on same malformed provenance refuses without invoking fetch.
         Remove-Item -LiteralPath $marker -Force
         $offOut = Join-Path $script:TempRoot 'recovery-offline-out'
         $rf = Invoke-ChildScript (Join-Path $fakeRepo 'scripts\package.ps1') @('-Offline', '-BinaryPath', $stubApp, '-ServiceBinaryPath', $stubSvc, '-ServiceSetupBinaryPath', $stubSetup, '-CoreDir', $seedCore, '-OutputDir', $offOut, '-MakensisPath', $resolvedMakensis, '-Version', '0.1.0') -TimeoutSec 120
@@ -995,6 +1025,7 @@ foreach (`$n in @('geoip.metadb','geosite.dat','country.mmdb')) {
     }
 }
 
+if (Test-Path -LiteralPath $serviceNsiScriptPath -PathType Leaf) {
 Invoke-TestCase 'NsisServiceScript: static elevated invariants, exact verbs and truthful failure exit' {
     $raw = Get-Content -LiteralPath $serviceNsiScriptPath -Raw -Encoding UTF8
     $codeLines = @($raw -split "`r?`n" | Where-Object { $_ -notmatch '^\s*(;|#)' })
@@ -1103,6 +1134,9 @@ if ($resolvedMakensis) {
     [Console]::Out.WriteLine('[SKIP] Compiled nsExec exit-code regression skipped (makensis not resolved)')
 }
 
+}
+
+if (Test-Path -LiteralPath $serviceSetupScript -PathType Leaf) {
 Invoke-TestCase 'ServiceScripts: static SCM/hash/ACL/elevation boundary invariants' {
     $setup = Get-Content -LiteralPath $serviceSetupScript -Raw -Encoding UTF8
     $uninstall = Get-Content -LiteralPath $serviceUninstallScript -Raw -Encoding UTF8
@@ -1131,6 +1165,8 @@ Invoke-TestCase 'ServiceScripts: static SCM/hash/ACL/elevation boundary invarian
     $qIdx2 = $uninstall.IndexOf("if (`$Action -eq 'QueryService')")
     $runasIdx2 = $uninstall.IndexOf('Start-Process -FilePath $full')
     Assert-True ($qIdx2 -ge 0 -and $runasIdx2 -gt $qIdx2 -and $uninstall.IndexOf('exit 3', $qIdx2) -lt $runasIdx2) 'QueryService read-only branch exits before any RunAs elevation'
+}
+
 }
 
 Invoke-TestCase 'ServiceScripts: helper classification tests without UAC or SCM changes' {
@@ -1325,6 +1361,7 @@ function Invoke-ServiceSetup($Fx, [string]$SvcAction, [string[]]$Extra = @(), [b
     return [pscustomobject]@{ ExitCode = $r.ExitCode; StdOut = $r.StdOut; StdErr = $r.StdErr; Json = $json; Mock = $mock }
 }
 
+if (Test-Path -LiteralPath $serviceSetupScript -PathType Leaf) {
 Invoke-TestCase 'ServiceSetup: fresh Install verifies fixed paths, quoted SCM, hashes, ACLs and settings' {
     $fx = New-ServiceTestFixture 'install-ok' 'v1'
     $r = Invoke-ServiceSetup $fx 'Install'
@@ -1596,6 +1633,8 @@ Invoke-TestCase 'ServiceSetup: fresh Install and Repair never trust unprotected 
     Assert-True ($rj.Json.message -match 'Reparse point' -or $rj.StdOut -match 'Reparse point') 'failure reason identifies reparse point rejection'
 }
 
+}
+
 if ($resolvedMakensis -and $resolvedCore) {
     $stubServiceExe = Join-Path $script:TempRoot 'stub-service-input\gpui-proxy-service.exe'
     $stubServiceSetupExe = Join-Path $script:TempRoot 'stub-service-setup-input\gpui-proxy-service-setup.exe'
@@ -1735,11 +1774,34 @@ if ($resolvedMakensis -and $resolvedCore) {
         }
         $rng.Dispose()
         Write-TestGeoProvenance $bigCore
+        $bigTag = '6666666666666666666666666666666666666666'
+        $bigBase = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$bigTag"
+        $bigProvObj = Get-Content -LiteralPath (Join-Path $bigCore 'geo-provenance.json') -Raw | ConvertFrom-Json
+        $bigProvObj.sourceBaseUrl = $bigBase
+        foreach ($prop in $bigProvObj.files.PSObject.Properties) { $prop.Value.url = "$bigBase/$($prop.Name)" }
+        [IO.File]::WriteAllText((Join-Path $bigCore 'geo-provenance.json'), ($bigProvObj | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+        $bigGeoPins = [ordered]@{}
+        foreach ($n in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
+            $gp = Join-Path $bigCore $n
+            $bigGeoPins[$n] = [ordered]@{ sha256 = (Get-Sha256Hex $gp); size = [int64](Get-Item -LiteralPath $gp).Length }
+        }
+        $bigPinsPath = Join-Path $script:TempRoot 'oversize-pins.json'
+        $bigPinsObj = [ordered]@{
+            schemaVersion = 1
+            mihomo = [ordered]@{
+                version = [string]$script:CorePins.mihomo.version; assetName = [string]$script:CorePins.mihomo.assetName
+                zipUrl = [string]$script:CorePins.mihomo.zipUrl; zipSha256 = [string]$script:CorePins.mihomo.zipSha256
+                innerExeName = [string]$script:CorePins.mihomo.innerExeName; exeSha256 = (Get-Sha256Hex (Join-Path $bigCore 'mihomo.exe'))
+            }
+            geo = [ordered]@{ releaseTag = $bigTag; sourceBaseUrl = $bigBase; files = $bigGeoPins }
+            nsis = $script:CorePins.nsis
+        }
+        [IO.File]::WriteAllText($bigPinsPath, ($bigPinsObj | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
         $outDir = Join-Path $script:TempRoot 'oversize-out'
         $testApp = Join-Path $script:TempRoot 'stub-app\gpui-proxy.exe'
         $r = Invoke-ChildScript $packageScript @(
             '-Offline', '-BinaryPath', $testApp, '-ServiceBinaryPath', $stubServiceExe, '-ServiceSetupBinaryPath', $stubServiceSetupExe,
-            '-CoreDir', $bigCore, '-OutputDir', $outDir,
+            '-CoreDir', $bigCore, '-OutputDir', $outDir, '-PinsPath', $bigPinsPath,
             '-MakensisPath', $resolvedMakensis
         ) -TimeoutSec 300
         Assert-True ($r.ExitCode -ne 0) 'oversized installer must fail build'
@@ -2244,6 +2306,628 @@ if ($resolvedMakensis) {
                 Assert-True (Test-Path -LiteralPath (Join-Path $externalTarget 'sentinel.txt')) 'external target still intact after normal dir removal'
             }
         }
+    }
+}
+
+function Invoke-NativeCapture {
+    param(
+        [string]$ExePath,
+        [string[]]$Arguments = @(),
+        [int]$TimeoutSec = 60,
+        [string]$WorkingDirectory = ''
+    )
+    $parts = foreach ($a in $Arguments) {
+        if ($a -eq '' -or $a -match '[\s"]') {
+            $escaped = $a.Replace('"', '\"')
+            if ($a.EndsWith('\')) { $escaped += '\' }
+            '"' + $escaped + '"'
+        } else { $a }
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.Arguments = ($parts -join ' ')
+    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            throw "Process timed out after $TimeoutSec s: $ExePath"
+        }
+        return [pscustomobject]@{ ExitCode = [int]$proc.ExitCode; StdOut = $outTask.Result; StdErr = $errTask.Result }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function New-SmallPinnedFixture {
+    param([string]$Name, [string]$Version = '0.1.0', [int]$Seed = 300)
+    $base = Join-Path $script:TempRoot $Name
+    $coreDir = Join-Path $base 'core'
+    $pinsPath = Join-Path $base 'core-pins.json'
+    New-Item -ItemType Directory -Force -Path $coreDir | Out-Null
+
+    $mBytes = New-Object byte[] 16384
+    (New-Object Random($Seed)).NextBytes($mBytes)
+    [IO.File]::WriteAllBytes((Join-Path $coreDir 'mihomo.exe'), $mBytes)
+    $mSha = Get-Sha256Hex (Join-Path $coreDir 'mihomo.exe')
+
+    $tag = '5555555555555555555555555555555555555555'
+    $gBase = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$tag"
+    $markerBytes = [byte[]]@(0xAB,0xCD,0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
+    $geoPins = [ordered]@{}
+    $provFiles = [ordered]@{}
+    $idx = 0
+    foreach ($n in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
+        $buf = New-Object byte[] 8192
+        (New-Object Random($Seed + 10 + $idx)).NextBytes($buf); $idx++
+        if ($n -eq 'geosite.dat') { $buf[0] = 0x0A; $buf[1] = 100 } else { [Array]::Copy($markerBytes, 0, $buf, 8192 - 64, $markerBytes.Length) }
+        $pFile = Join-Path $coreDir $n
+        [IO.File]::WriteAllBytes($pFile, $buf)
+        $sha = Get-Sha256Hex $pFile
+        $geoPins[$n] = [ordered]@{ sha256 = $sha; size = [int64]$buf.Length }
+        $provFiles[$n] = [ordered]@{ sha256 = $sha; size = [int64]$buf.Length; url = "$gBase/$n"; verifiedBy = 'pinned-sha256' }
+    }
+    $prov = [ordered]@{ schemaVersion = 1; sourceBaseUrl = $gBase; releaseTag = $tag; files = $provFiles }
+    [IO.File]::WriteAllText((Join-Path $coreDir 'geo-provenance.json'), ($prov | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+
+    $pinsObj = [ordered]@{
+        schemaVersion = 1
+        mihomo = [ordered]@{
+            version = 'v1.19.35'; assetName = 'mihomo-windows-amd64-compatible-v1.19.35.zip'
+            zipUrl = 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-windows-amd64-compatible-v1.19.35.zip'
+            zipSha256 = ('c' * 64); innerExeName = 'mihomo-windows-amd64-compatible.exe'; exeSha256 = $mSha
+        }
+        geo = [ordered]@{ releaseTag = $tag; sourceBaseUrl = $gBase; files = $geoPins }
+        nsis = [ordered]@{ version = '3.11'; zipSha256 = ('d' * 64); zipUrls = @('https://example.test/nsis.zip') }
+    }
+    [IO.File]::WriteAllText($pinsPath, ($pinsObj | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
+    $pins = Read-CorePins -PinsPath $pinsPath
+
+    $binDir = Join-Path $base 'bin'
+    $appExe = Join-Path $binDir 'gpui-proxy.exe'
+    $svcExe = Join-Path $binDir 'gpui-proxy-service.exe'
+    $setupExe = Join-Path $binDir 'gpui-proxy-service-setup.exe'
+    New-StubPeExe $appExe ($Seed + 1); New-StubPeExe $svcExe ($Seed + 2); New-StubPeExe $setupExe ($Seed + 3)
+
+    return [pscustomobject]@{
+        Base = $base; CoreDir = $coreDir; PinsPath = $pinsPath; Pins = $pins
+        AppExe = $appExe; SvcExe = $svcExe; SetupExe = $setupExe
+    }
+}
+
+function Invoke-SmallFixturePackage {
+    param($Fixture, [string]$OutDir, [string[]]$ExtraArgs = @(), [string]$RepoScript = '')
+    $pkg = if ($RepoScript) { $RepoScript } else { $packageScript }
+    $args = @(
+        '-Offline', '-BinaryPath', $Fixture.AppExe, '-ServiceBinaryPath', $Fixture.SvcExe,
+        '-ServiceSetupBinaryPath', $Fixture.SetupExe, '-CoreDir', $Fixture.CoreDir,
+        '-OutputDir', $OutDir, '-PinsPath', $Fixture.PinsPath, '-MakensisPath', $resolvedMakensis
+    ) + $ExtraArgs
+    return (Invoke-ChildScript $pkg $args -TimeoutSec 180)
+}
+
+Invoke-TestCase 'CorePins: schema, immutable commit ref and single-source pins in fetch/package scripts' {
+    $realPinsPath = Join-Path $RepoRoot 'packaging\core-pins.json'
+    $realPins = Read-CorePins -PinsPath $realPinsPath
+    Assert-Equal 'v1.19.35' ([string]$realPins.mihomo.version) 'mihomo version pinned'
+    Assert-True ($realPins.mihomo.exeSha256 -match '^[0-9a-f]{64}$') 'mihomo exe sha256 pinned'
+    Assert-Equal '3.11' ([string]$realPins.nsis.version) 'portable NSIS version pinned'
+    Assert-True ($realPins.nsis.zipSha256 -match '^[0-9a-f]{64}$') 'portable NSIS sha256 pinned'
+    Assert-True ($realPins.geo.releaseTag -match '^[0-9a-f]{40}$' -and $realPins.geo.releaseTag -cne 'latest') 'geo releaseTag is immutable commit SHA, not latest'
+    Assert-True (Test-ImmutableGeoBaseUrl ([string]$realPins.geo.sourceBaseUrl) ([string]$realPins.geo.releaseTag)) 'geo sourceBaseUrl immutable and contains commit ref'
+    Assert-True ($realPins.geo.sourceBaseUrl.Contains($realPins.geo.releaseTag)) 'geo base URL bound to releaseTag'
+    foreach ($n in @('geoip.metadb', 'geosite.dat', 'country.mmdb')) {
+        $e = $realPins.geo.files.PSObject.Properties[$n].Value
+        Assert-True ($null -ne $e -and $e.sha256 -match '^[0-9a-f]{64}$' -and [int64]$e.size -gt 0) "geo pin sha256+size for $n"
+    }
+
+    $fetchRaw = Get-Content -LiteralPath (Join-Path $RepoRoot 'scripts\fetch-core.ps1') -Raw -Encoding UTF8
+    $pkgRaw = Get-Content -LiteralPath $packageScript -Raw -Encoding UTF8
+    $fetchAstT = $null; $fetchAstE = $null
+    $fetchAst = [System.Management.Automation.Language.Parser]::ParseInput($fetchRaw, [ref]$fetchAstT, [ref]$fetchAstE)
+    $fetchCodeTokens = (@($fetchAstT | Where-Object { $_.Kind -notin @('Comment', 'EndOfInput') } | ForEach-Object { $_.Text }) -join ' ')
+    Assert-True ($fetchCodeTokens -notmatch 'releases/download/latest' -and $fetchCodeTokens -notmatch '\.sha256sum') 'fetch-core code never resolves mutable latest or live sha256sum'
+    Assert-True ($fetchRaw -match 'lib\\core-utils\.ps1') 'fetch-core dot-sources shared core-utils.ps1'
+    Assert-True ($pkgRaw -match 'lib\\core-utils\.ps1') 'package dot-sources shared core-utils.ps1'
+    Assert-True ($pkgRaw -notmatch 'ExpectedExeSha256' -and $pkgRaw -notmatch 'Test-GeoFileFormat') 'package has no regex-scraped fetch pins or duplicated Geo format function'
+    Assert-True ($pkgRaw -match 'core-pins\.json') 'package reads core-pins.json'
+
+    # Verify Invoke-RestMethod receives -Proxy via Get-ApiAssetUri and IWR path passes -Proxy
+    $pkgText2 = $fetchRaw
+    $tokens = $null; $perr = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($pkgText2, [ref]$tokens, [ref]$perr)
+    $fnAst = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ApiAssetUri' }, $true) | Select-Object -First 1
+    Assert-True ($null -ne $fnAst) 'Get-ApiAssetUri found'
+    $mockProxySeen = & {
+        param($fnText)
+        $Proxy = 'http://proxy.example.test:8080'
+        $script:ReleaseAssetCache = @{}
+        $script:SeenProxy = ''
+        function Invoke-RestMethod {
+            param($Uri, $TimeoutSec, $Headers, $Proxy)
+            $script:SeenProxy = $Proxy
+            return [pscustomobject]@{ assets = @([pscustomobject]@{ name = 'mihomo.zip'; url = 'https://api.github.com/repos/x/y/releases/assets/1' }) }
+        }
+        Invoke-Expression $fnText
+        $u = Get-ApiAssetUri 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo.zip'
+        Assert-Equal 'https://api.github.com/repos/x/y/releases/assets/1' $u 'API asset URL resolved from mocked release'
+        return $script:SeenProxy
+    } $fnAst.Extent.Text
+    Assert-Equal 'http://proxy.example.test:8080' $mockProxySeen 'Get-ApiAssetUri passes -Proxy to Invoke-RestMethod'
+    Assert-True ($fetchRaw -match '\$params\["Proxy"\]\s*=\s*\$Proxy') 'Invoke-DownloadOnce passes -Proxy to Invoke-WebRequest'
+
+    # Read-CorePins rejects mutable latest geo pins
+    $badPins = Join-Path $script:TempRoot 'bad-mutable-pins.json'
+    $badObj = Get-Content -LiteralPath $realPinsPath -Raw | ConvertFrom-Json
+    $badObj.geo.releaseTag = 'latest'
+    $badObj.geo.sourceBaseUrl = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+    [IO.File]::WriteAllText($badPins, ($badObj | ConvertTo-Json -Depth 8))
+    $threw = $false
+    try { $null = Read-CorePins -PinsPath $badPins } catch { $threw = $true }
+    Assert-True $threw 'Read-CorePins rejects mutable latest geo source'
+}
+
+Invoke-TestCase 'FetchCore: skips verified core/Geo offline and never corrupts targets on failed download' {
+    $fetchScript = Join-Path $RepoRoot 'scripts\fetch-core.ps1'
+    $fx = New-SmallPinnedFixture 'fetch-skip-fixture' '0.1.0' 401
+    # Unreachable local proxy guarantees failure if any network download is attempted.
+    $deadProxy = 'http://127.0.0.1:1'
+    $r1 = Invoke-ChildScript $fetchScript @('-OutputDir', $fx.CoreDir, '-PinsPath', $fx.PinsPath, '-Proxy', $deadProxy) -TimeoutSec 60
+    Assert-Equal 0 $r1.ExitCode "pre-verified fetch must skip all downloads: $($r1.StdOut) $($r1.StdErr)"
+    Assert-True ($r1.StdOut -match 'downloaded=0 skipped=3') "all 3 Geo files skipped, got $($r1.StdOut)"
+    $provPath = Join-Path $fx.CoreDir 'geo-provenance.json'
+    $mtime1 = (Get-Item -LiteralPath $provPath).LastWriteTimeUtc
+    Start-Sleep -Milliseconds 250
+    $r2 = Invoke-ChildScript $fetchScript @('-OutputDir', $fx.CoreDir, '-PinsPath', $fx.PinsPath, '-Proxy', $deadProxy) -TimeoutSec 60
+    Assert-Equal 0 $r2.ExitCode $r2.StdErr
+    Assert-Equal $mtime1 (Get-Item -LiteralPath $provPath).LastWriteTimeUtc 'provenance mtime unchanged on fully idempotent re-run'
+    Assert-Equal 0 (@(Get-ChildItem -LiteralPath $fx.CoreDir -Force | Where-Object { $_.Name -like '*.tmp' })).Count 'no leftover temp files in OutputDir'
+
+    # Tamper one Geo byte: fetch tries download (fails on dead proxy) and must leave existing target untouched.
+    $targetG = Join-Path $fx.CoreDir 'geosite.dat'
+    $beforeBytes = [IO.File]::ReadAllBytes($targetG)
+    [IO.File]::WriteAllBytes($targetG, ($beforeBytes + [byte]0x7F))
+    $tamperedSha = Get-Sha256Hex $targetG
+    $rf = Invoke-ChildScript $fetchScript @('-OutputDir', $fx.CoreDir, '-PinsPath', $fx.PinsPath, '-Proxy', $deadProxy, '-TimeoutSec', '5') -TimeoutSec 90
+    Assert-True ($rf.ExitCode -ne 0) 'fetch fails when tampered Geo cannot be re-downloaded'
+    Assert-Equal $tamperedSha (Get-Sha256Hex $targetG) 'existing Geo file untouched after failed re-download (atomic replace only after verification)'
+    Assert-Equal 0 (@(Get-ChildItem -LiteralPath $fx.CoreDir -Force | Where-Object { $_.Name -like '*.tmp' })).Count 'no partial temp artifacts left behind'
+}
+
+Invoke-TestCase 'PackageVersion: rejects -Version drift without AllowVersionOverride and leaves no output artifacts' {
+    $fx = New-SmallPinnedFixture 'version-drift-fixture' '0.1.0' 411
+    $outDir = Join-Path $fx.Base 'out-drift'
+    $r = Invoke-ChildScript $packageScript @(
+        '-Offline', '-BinaryPath', $fx.AppExe, '-ServiceBinaryPath', $fx.SvcExe, '-ServiceSetupBinaryPath', $fx.SetupExe,
+        '-CoreDir', $fx.CoreDir, '-PinsPath', $fx.PinsPath, '-OutputDir', $outDir, '-Version', '9.9.9'
+    ) -TimeoutSec 60
+    Assert-True ($r.ExitCode -ne 0 -and $r.StdErr -match 'Version drift') "expected version drift rejection, got exit=$($r.ExitCode) stderr=$($r.StdErr)"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $outDir 'build-info.json'))) 'no build-info.json on version drift'
+    Assert-Equal 0 (@(Get-ChildItem -LiteralPath $outDir -Filter '*.exe' -File -ErrorAction SilentlyContinue)).Count 'no exe emitted on version drift'
+}
+
+Invoke-TestCase 'PackagePins: offline packaging enforces immutable Geo SHA pins over forged provenance and mutable URLs' {
+    $fx = New-SmallPinnedFixture 'pin-enforce-fixture' '0.1.0' 421
+    # Forge provenance to match tampered content hash/size but pins stay original.
+    $gPath = Join-Path $fx.CoreDir 'geosite.dat'
+    $bytes = [IO.File]::ReadAllBytes($gPath)
+    $bytes[50] = ($bytes[50] -bxor 0xFF)
+    [IO.File]::WriteAllBytes($gPath, $bytes)
+    $badSha = Get-Sha256Hex $gPath
+    $provPath = Join-Path $fx.CoreDir 'geo-provenance.json'
+    $prov = Get-Content -LiteralPath $provPath -Raw | ConvertFrom-Json
+    $prov.files.'geosite.dat'.sha256 = $badSha
+    [IO.File]::WriteAllText($provPath, ($prov | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+
+    $outBad = Join-Path $fx.Base 'out-bad-pin'
+    $r = Invoke-ChildScript $packageScript @(
+        '-Offline', '-BinaryPath', $fx.AppExe, '-ServiceBinaryPath', $fx.SvcExe, '-ServiceSetupBinaryPath', $fx.SetupExe,
+        '-CoreDir', $fx.CoreDir, '-PinsPath', $fx.PinsPath, '-OutputDir', $outBad
+    ) -TimeoutSec 60
+    Assert-True ($r.ExitCode -ne 0 -and $r.StdErr -match 'Missing Geo|pin|provenance') "forged provenance with unpinned hash must fail offline: $($r.StdErr)"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $outBad 'core-manifest.json'))) 'core-manifest never written for pin-mismatch Geo'
+
+    # Restore original Geo via fresh fixture, then bind provenance to mutable latest URL.
+    $fx2 = New-SmallPinnedFixture 'pin-mutable-url-fixture' '0.1.0' 421
+    $p2 = Join-Path $fx2.CoreDir 'geo-provenance.json'
+    $o2 = Get-Content -LiteralPath $p2 -Raw | ConvertFrom-Json
+    $o2.sourceBaseUrl = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest'
+    foreach ($prop in $o2.files.PSObject.Properties) {
+        $prop.Value.url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$($prop.Name)"
+    }
+    [IO.File]::WriteAllText($p2, ($o2 | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
+    $outMut = Join-Path $fx2.Base 'out-mutable'
+    $rm = Invoke-ChildScript $packageScript @(
+        '-Offline', '-BinaryPath', $fx2.AppExe, '-ServiceBinaryPath', $fx2.SvcExe, '-ServiceSetupBinaryPath', $fx2.SetupExe,
+        '-CoreDir', $fx2.CoreDir, '-PinsPath', $fx2.PinsPath, '-OutputDir', $outMut
+    ) -TimeoutSec 60
+    Assert-True ($rm.ExitCode -ne 0 -and -not (Test-Path -LiteralPath (Join-Path $outMut 'core-manifest.json'))) 'mutable latest provenance URL rejected even with correct Geo bytes'
+}
+
+if ($resolvedMakensis) {
+    Invoke-TestCase 'PackageVersion: -AllowVersionOverride builds and passes VerifyOnly with override version' {
+        $fx = New-SmallPinnedFixture 'version-override-fixture' '0.1.0' 431
+        $outDir = Join-Path $fx.Base 'out-override'
+        $r = Invoke-SmallFixturePackage $fx $outDir @('-Version', '2.4.6', '-AllowVersionOverride')
+        Assert-Equal 0 $r.ExitCode "override build failed: $($r.StdOut) $($r.StdErr)"
+        $info = Get-Content -LiteralPath (Join-Path $outDir 'build-info.json') -Raw | ConvertFrom-Json
+        Assert-Equal '2.4.6' ([string]$info.appVersion) 'build-info appVersion uses override'
+        $svcM = Get-Content -LiteralPath (Join-Path $outDir 'service-manifest.json') -Raw | ConvertFrom-Json
+        Assert-Equal '2.4.6' ([string]$svcM.serviceVersion) 'service-manifest serviceVersion uses override'
+        Assert-Equal $true ([bool]$info.signed -eq $false) 'unsigned build has signed=false'
+        $v = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', (Join-Path $outDir 'gpui-proxy-2.4.6-win-x64.exe'), '-OutputDir', $outDir) -TimeoutSec 60
+        Assert-Equal 0 $v.ExitCode "override VerifyOnly failed: $($v.StdOut) $($v.StdErr)"
+        Assert-True ($v.StdOut -match 'PACKAGE_VERIFY_OK') 'override VerifyOnly marker printed'
+    }
+
+    Invoke-TestCase 'Makensis: package.ps1 rejects makensis older than 3.11 and accepts >=3.11 gate' {
+        $fakeDir = Join-Path $script:TempRoot 'fake-old-makensis'
+        New-Item -ItemType Directory -Force -Path $fakeDir | Out-Null
+        $verFile = Join-Path $fakeDir 'version.txt'
+        [IO.File]::WriteAllText($verFile, 'v3.08')
+        $fakeMk = Join-Path $fakeDir 'makensis.exe'
+        $mkCode = @"
+public static class FakeMkMain {
+    public static int Main(string[] args) {
+        if (args.Length > 0 && args[0] == "/VERSION") { System.Console.WriteLine(System.IO.File.ReadAllText(@"$verFile").Trim()); return 0; }
+        return 9;
+    }
+}
+"@
+        Add-Type -TypeDefinition $mkCode -OutputAssembly $fakeMk -OutputType ConsoleApplication -ErrorAction Stop
+
+        $fx = New-SmallPinnedFixture 'makensis-ver-fixture' '0.1.0' 441
+        $outOld = Join-Path $fx.Base 'out-old'
+        $rOld = Invoke-ChildScript $packageScript @(
+            '-Offline', '-BinaryPath', $fx.AppExe, '-ServiceBinaryPath', $fx.SvcExe, '-ServiceSetupBinaryPath', $fx.SetupExe,
+            '-CoreDir', $fx.CoreDir, '-PinsPath', $fx.PinsPath, '-OutputDir', $outOld, '-MakensisPath', $fakeMk
+        ) -TimeoutSec 90
+        Assert-True ($rOld.ExitCode -ne 0 -and $rOld.StdErr -match 'below the required >= 3.11') "makensis 3.08 must be rejected: $($rOld.StdErr)"
+
+        [IO.File]::WriteAllText($verFile, 'v3.11')
+        $rNew = Invoke-ChildScript $packageScript @(
+            '-Offline', '-BinaryPath', $fx.AppExe, '-ServiceBinaryPath', $fx.SvcExe, '-ServiceSetupBinaryPath', $fx.SetupExe,
+            '-CoreDir', $fx.CoreDir, '-PinsPath', $fx.PinsPath, '-OutputDir', $outOld, '-MakensisPath', $fakeMk
+        ) -TimeoutSec 90
+        Assert-True ($rNew.StdErr -notmatch 'below the required' -and $rNew.StdErr -match 'makensis failed with exit code 9') "makensis 3.11 passes version gate and fails later at fake compile: $($rNew.StdErr)"
+    }
+
+    Invoke-TestCase 'PackageSigning: signing order internal -> uninstfinalize -> installer, SHA256SUMS and VerifyOnly policy' {
+        $signDir = Join-Path $script:TempRoot 'fake-signtool'
+        New-Item -ItemType Directory -Force -Path $signDir | Out-Null
+        $fakeSign = Join-Path $signDir 'signtool.exe'
+        $signCode = @'
+using System;
+using System.IO;
+using System.Linq;
+public static class FakeSignMain {
+    public static int Main(string[] args) {
+        if (args.Length < 2 || args[0] != "sign") return 5;
+        if (Array.IndexOf(args, "/sha1") < 0 || Array.IndexOf(args, "/fd") < 0) return 6;
+        string log = Environment.GetEnvironmentVariable("WP17_FAKE_SIGN_LOG");
+        string target = args[args.Length - 1];
+        if (!File.Exists(target)) return 7;
+        if (!string.IsNullOrEmpty(log)) { File.AppendAllText(log, target + "\n"); }
+        return 0;
+    }
+}
+'@
+        Add-Type -TypeDefinition $signCode -OutputAssembly $fakeSign -OutputType ConsoleApplication -ErrorAction Stop
+
+        $thumb = '0123456789ABCDEF0123456789ABCDEF01234567'
+        $tsUrl = 'https://timestamp.example.test/rfc3161'
+        $fx = New-SmallPinnedFixture 'sign-order-fixture' '0.1.0' 451
+        $outDir = Join-Path $fx.Base 'out-signed-sim'
+        $logPath = Join-Path $fx.Base 'sign-order.log'
+
+        $oldEnv = $env:WP17_FAKE_SIGN_LOG
+        try {
+            $env:WP17_FAKE_SIGN_LOG = $logPath
+            $r = Invoke-SmallFixturePackage $fx $outDir @('-SignToolPath', $fakeSign, '-SignCertThumbprint', $thumb, '-TimestampUrl', $tsUrl)
+        } finally {
+            $env:WP17_FAKE_SIGN_LOG = $oldEnv
+        }
+        Assert-Equal 0 $r.ExitCode "simulated signing build failed: $($r.StdOut) $($r.StdErr)"
+        $lines = @(Get-Content -LiteralPath $logPath | Where-Object { $_.Trim() -ne '' })
+        Assert-Equal 5 $lines.Count "expected exactly 5 signing invocations, got $($lines.Count): $($lines -join '; ')"
+        Assert-True ($lines[0].EndsWith('gpui-proxy.exe') -and $lines[0].Contains('.stage-')) '1st signature is internal gpui-proxy.exe in staging'
+        Assert-True ($lines[1].EndsWith('gpui-proxy-service.exe') -and $lines[1].Contains('.stage-')) '2nd signature is internal gpui-proxy-service.exe in staging'
+        Assert-True ($lines[2].EndsWith('gpui-proxy-service-setup.exe') -and $lines[2].Contains('.stage-')) '3rd signature is internal gpui-proxy-service-setup.exe in staging'
+        Assert-True ($lines[3] -notlike '*\.stage-*') '4th signature is NSIS uninstfinalize uninstaller build temp file (outside package staging)'
+        $expectedFinal = Join-Path $outDir 'gpui-proxy-0.1.0-win-x64.exe'
+        Assert-Equal $expectedFinal $lines[4] '5th (last) signature is final installer after NSIS compile'
+
+        $infoPath = Join-Path $outDir 'build-info.json'
+        $info = Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json
+        Assert-Equal $true ([bool]$info.signed) 'build-info signed=true'
+        Assert-Equal $false ([bool]$info.requireSigned) 'build-info requireSigned=false when switch omitted'
+        Assert-Equal $thumb.ToLowerInvariant() ([string]$info.signCertThumbprint) 'build-info records signer thumbprint'
+        Assert-Equal $info.installerSha256 (Get-Sha256Hex $expectedFinal) 'installer hash recorded after signing'
+
+        $sumsRaw = Get-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Raw
+        $sumLines = @($sumsRaw -split "`r?`n" | Where-Object { $_ -ne '' })
+        Assert-Equal 6 $sumLines.Count 'SHA256SUMS.txt has 6 artifact entries'
+        $sumMap = @{}
+        foreach ($l in $sumLines) {
+            Assert-True ($l -match '^([0-9a-f]{64})  ([^/\\]+)$') "SHA256SUMS line format: $l"
+            $sumMap[$Matches[2]] = $Matches[1]
+        }
+        foreach ($name in @('gpui-proxy-0.1.0-win-x64.exe', 'gpui-proxy-service-setup.exe', 'gpui-proxy-service.exe', 'core-manifest.json', 'service-manifest.json', 'build-info.json')) {
+            Assert-True ($sumMap.ContainsKey($name)) "SHA256SUMS contains $name"
+            Assert-Equal (Get-Sha256Hex (Join-Path $outDir $name)) $sumMap[$name] "SHA256SUMS hash matches $name"
+        }
+
+        # VerifyOnly must verify Authenticode because metadata records signed=true; fake signer leaves no real signature.
+        $vFake = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $expectedFinal, '-OutputDir', $outDir) -TimeoutSec 60
+        Assert-True ($vFake.ExitCode -ne 0 -and $vFake.StdErr -match 'Authenticode signature validation failed') "VerifyOnly must reject fake signature on signed=true build: $($vFake.StdErr)"
+
+        # Also uninstfinalize without timestamp works via direct NSIS config compile (already covered above with timestamp path).
+        $outNoTs = Join-Path $fx.Base 'out-sign-no-ts'
+        try {
+            $env:WP17_FAKE_SIGN_LOG = Join-Path $fx.Base 'sign-no-ts.log'
+            $rNoTs = Invoke-SmallFixturePackage $fx $outNoTs @('-SignToolPath', $fakeSign, '-SignCertThumbprint', $thumb)
+        } finally {
+            $env:WP17_FAKE_SIGN_LOG = $oldEnv
+        }
+        Assert-Equal 0 $rNoTs.ExitCode "no-timestamp signing branch failed: $($rNoTs.StdOut) $($rNoTs.StdErr)"
+
+        # -RequireSigned rejects fake signer that cannot produce a real Authenticode signature.
+        $outReq = Join-Path $fx.Base 'out-require-signed-fake'
+        $rReq = Invoke-SmallFixturePackage $fx $outReq @('-SignToolPath', $fakeSign, '-SignCertThumbprint', $thumb, '-RequireSigned')
+        Assert-True ($rReq.ExitCode -ne 0 -and $rReq.StdErr -match 'Authenticode signature validation failed') "-RequireSigned must reject fake unsigned output: $($rReq.StdErr)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outReq 'build-info.json'))) 'failed -RequireSigned build writes no success build-info.json'
+    }
+}
+
+Invoke-TestCase 'VerifyOnly: -RequireSigned rejects unsigned installer with complete metadata' {
+    $vDir = Join-Path $script:TempRoot 'verify-require-signed-unsigned'
+    New-Item -ItemType Directory -Force -Path $vDir | Out-Null
+    $mainExe = Join-Path $vDir 'gpui-proxy-0.1.0-win-x64.exe'
+    $sibExe = Join-Path $vDir 'gpui-proxy-service-setup.exe'
+    New-StubPeExe $mainExe 71
+    $mBytes = [IO.File]::ReadAllBytes($mainExe) + [Text.Encoding]::ASCII.GetBytes('NullsoftInst')
+    [IO.File]::WriteAllBytes($mainExe, $mBytes)
+    New-StubPeExe $sibExe 72
+    $meta = [ordered]@{
+        installerFile = (Split-Path -Leaf $mainExe); installerSha256 = (Get-Sha256Hex $mainExe)
+        serviceInstallerFile = 'gpui-proxy-service-setup.exe'; serviceInstallerSha256 = (Get-Sha256Hex $sibExe)
+        signed = $false; requireSigned = $false
+    }
+    [IO.File]::WriteAllText((Join-Path $vDir 'build-info.json'), ($meta | ConvertTo-Json))
+    $rPlain = Invoke-ChildScript $packageScript @('-VerifyOnly', '-InstallerPath', $mainExe, '-OutputDir', $vDir) -TimeoutSec 60
+    Assert-Equal 0 $rPlain.ExitCode "unsigned metadata verify passes without RequireSigned: $($rPlain.StdErr)"
+    $rReq = Invoke-ChildScript $packageScript @('-VerifyOnly', '-RequireSigned', '-InstallerPath', $mainExe, '-OutputDir', $vDir) -TimeoutSec 60
+    Assert-True ($rReq.ExitCode -ne 0 -and $rReq.StdErr -match 'Authenticode') "-VerifyOnly -RequireSigned must fail on unsigned installer: $($rReq.StdErr)"
+}
+
+Invoke-TestCase 'PackageSigning: parameter validation fails closed before compiling' {
+    $fx = New-SmallPinnedFixture 'sign-param-fixture' '0.1.0' 461
+    $outBase = Join-Path $fx.Base 'out-param'
+    $cases = @(
+        @{ Extra = @('-RequireSigned'); Match = 'requires both' },
+        @{ Extra = @('-SignToolPath', $packageScript, '-SignCertThumbprint', 'zzzz'); Match = '40-character' },
+        @{ Extra = @('-SignToolPath', (Join-Path $fx.Base 'missing-signtool.exe'), '-SignCertThumbprint', ('a' * 40)); Match = 'SignToolPath not found' }
+    )
+    $i = 0
+    foreach ($c in $cases) {
+        $outDir = $outBase + "-$i"; $i++
+        $args = @('-Offline', '-BinaryPath', $fx.AppExe, '-ServiceBinaryPath', $fx.SvcExe, '-ServiceSetupBinaryPath', $fx.SetupExe, '-CoreDir', $fx.CoreDir, '-PinsPath', $fx.PinsPath, '-OutputDir', $outDir) + $c.Extra
+        $r = Invoke-ChildScript $packageScript $args -TimeoutSec 60
+        Assert-True ($r.ExitCode -ne 0 -and $r.StdErr -match $c.Match) "sign param case failed as expected ($($c.Match)): exit=$($r.ExitCode) stderr=$($r.StdErr)"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $outDir 'build-info.json'))) 'no build-info.json for rejected sign params'
+    }
+}
+
+Invoke-TestCase 'NsisBrandingAndSwitches: static GProxy external brand, internal IDs, bilingual LangStrings and silent UAC safety' {
+    $raw = [IO.File]::ReadAllText($nsiScriptPath, (New-Object Text.UTF8Encoding($false)))
+    $codeLines = @($raw -split "`r?`n" | Where-Object { $_ -notmatch '^\s*(;|#)' })
+    $code = $codeLines -join "`n"
+
+    Assert-True ($code.Contains('Name "GProxy"') -and $code.Contains('BrandingText "GProxy"')) 'installer Name and BrandingText are GProxy'
+    Assert-True ($code.Contains('"ProductName" "GProxy"') -and $code.Contains('"DisplayName" "GProxy"')) 'ProductName and Add/Remove DisplayName are GProxy'
+    Assert-True ($code.Contains('CreateShortcut "$SMPROGRAMS\GProxy.lnk"') -and $code.Contains('CreateShortcut "$DESKTOP\GProxy.lnk"')) 'GProxy shortcuts created'
+    Assert-True ($code.Contains('Delete "$SMPROGRAMS\gpui-proxy.lnk"') -and $code.Contains('Delete "$DESKTOP\gpui-proxy.lnk"')) 'legacy gpui-proxy shortcuts cleaned for compatibility'
+
+    # Internal technical identifiers strictly unchanged
+    Assert-True ($code.Contains('InstallDir "$LOCALAPPDATA\Programs\gpui-proxy"')) 'internal InstallDir unchanged'
+    Assert-True ($code.Contains('!define APP_KEY "Software\gpui-proxy"')) 'internal HKCU Software\gpui-proxy key unchanged'
+    Assert-True ($code.Contains('!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\gpui-proxy"')) 'internal Uninstall registry key unchanged'
+    Assert-True ($code.Contains('!define RUN_VALUE_NAME "gpui-proxy"')) 'internal Run value name unchanged'
+    Assert-True ($code.Contains('StrCpy $AppHome "$APPDATA\gpui-proxy"')) 'internal AppHome data directory unchanged'
+    Assert-True ($code.Contains('File "${APP_EXE_PATH}"') -and $code.Contains('"$INSTDIR\gpui-proxy.exe"')) 'internal executable filename unchanged'
+    Assert-True ($code.Contains('!define CLASH_KEY "Software\Classes\clash"')) 'clash:// handler key unchanged'
+
+    foreach ($sw in @('/KEEP_SERVICE', '/DELETE_DATA', '/REGISTER_CLASH', '/AUTOLAUNCH')) {
+        Assert-True ($code.Contains('"' + $sw + '"')) "silent switch documented/handled in NSIS: $sw"
+    }
+    Assert-True ($code.Contains('!include "FileFunc.nsh"') -and $code.Contains('${GetOptions}')) 'GetOptions from FileFunc used for switches'
+
+    Assert-True ($code.Contains('!insertmacro MUI_LANGUAGE "English"') -and $code.Contains('!insertmacro MUI_LANGUAGE "SimpChinese"')) 'English and Simplified Chinese language tables included'
+    $enCount = [regex]::Matches($code, 'LangString\s+\w+\s+\$\{LANG_ENGLISH\}').Count
+    $zhCount = [regex]::Matches($code, 'LangString\s+\w+\s+\$\{LANG_SIMPCHINESE\}').Count
+    Assert-True ($enCount -ge 10 -and $zhCount -ge 10 -and $enCount -eq $zhCount) "matched bilingual LangString counts (en=$enCount zh=$zhCount)"
+    Assert-True ($code.Contains('$(OptionsHeader)') -and $code.Contains('$(UnHeader)') -and $code.Contains('$(FinishRunText)')) 'LangStrings used in pages and finish page'
+
+    $unInitStart = $code.IndexOf('Function un.onInit')
+    $unInitEnd = $code.IndexOf('FunctionEnd', $unInitStart)
+    Assert-True ($unInitStart -ge 0 -and $unInitEnd -gt $unInitStart) 'un.onInit located'
+    $unInit = $code.Substring($unInitStart, $unInitEnd - $unInitStart)
+    $silIdx = $unInit.IndexOf('${If} ${Silent}')
+    $unChkIdx = $unInit.IndexOf('StrCpy $UnRemoveService ${BST_UNCHECKED}')
+    $keepIdx = $unInit.IndexOf('"/KEEP_SERVICE"')
+    Assert-True ($silIdx -ge 0 -and $unChkIdx -gt $silIdx -and $keepIdx -gt $unChkIdx) 'silent uninstall defaults UnRemoveService unchecked before switches (no UAC)'
+    Assert-True ($code.Contains('!uninstfinalize') -and $code.Contains('UNINST_SIGN_ENABLED') -and $code.Contains('"%1"')) 'NSIS !uninstfinalize signing hook configured with quoted %1'
+}
+
+if ($resolvedMakensis) {
+    Invoke-TestCase 'NsisSilentSwitches: compiled probes verify exact /S and switch combinations without touching registry' {
+        $probeDir = Join-Path $script:TempRoot 'nsis-switch-probes'
+        New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+        $nsiRaw = [IO.File]::ReadAllText($nsiScriptPath, (New-Object Text.UTF8Encoding($false)))
+        $mStart = $nsiRaw.IndexOf('!macro ParseFlagSwitch ')
+        $mEnd = $nsiRaw.IndexOf('!macroend', $mStart)
+        Assert-True ($mStart -ge 0 -and $mEnd -gt $mStart) 'ParseFlagSwitch macro located'
+        $macroLines = @($nsiRaw.Substring($mStart, $mEnd + 9 - $mStart) -split "`r?`n")
+
+        $unInitStart = $nsiRaw.IndexOf('Function un.onInit')
+        $unBodyStart = $nsiRaw.IndexOf('StrCpy $UnRemoveService ${BST_CHECKED}', $unInitStart)
+        $unInitEnd = $nsiRaw.IndexOf('FunctionEnd', $unInitStart)
+        Assert-True ($unBodyStart -gt $unInitStart -and $unInitEnd -gt $unBodyStart) 'un.onInit switch body located'
+        $unBodyLines = @($nsiRaw.Substring($unBodyStart, $unInitEnd - $unBodyStart).Trim() -split "`r?`n")
+
+        function Build-SwitchProbe([string]$Name, [string[]]$BodyLines, [string]$VarList) {
+            $exe = Join-Path $probeDir "$Name.exe"
+            $nsi = Join-Path $probeDir "$Name.nsi"
+            $res = Join-Path $probeDir "$Name.txt"
+            $lines = New-Object System.Collections.Generic.List[string]
+            foreach ($h in @('Unicode true', 'RequestExecutionLevel user', '!include "LogicLib.nsh"', '!include "FileFunc.nsh"', '!include "WinMessages.nsh"', ('OutFile "' + $exe + '"'), ('Var /GLOBAL ' + $VarList.Split(',')[0]))) {
+                $lines.Add($h)
+            }
+            $restVars = $VarList.Split(',') | Select-Object -Skip 1
+            foreach ($v in $restVars) { $lines.Add("Var /GLOBAL $v") }
+            foreach ($m in $macroLines) { $lines.Add($m) }
+            $lines.Add('Section "-Probe"')
+            foreach ($b in $BodyLines) { $lines.Add('  ' + $b) }
+            $lines.Add(('  FileOpen $0 "' + $res + '" w'))
+            $vals = $VarList.Split(',') | ForEach-Object { ('$' + $_) }
+            $joined = ($vals -join '|')
+            $lines.Add(('  FileWrite $0 "' + $joined + '"'))
+            $lines.Add('  FileClose $0')
+            $lines.Add('  ClearErrors')
+            $lines.Add('  SetErrorLevel 0')
+            $lines.Add('  Quit')
+            $lines.Add('SectionEnd')
+            [IO.File]::WriteAllLines($nsi, $lines.ToArray(), (New-Object Text.UTF8Encoding($true)))
+            $mkOut = Invoke-MakensisForProbe $resolvedMakensis $nsi
+            Assert-Equal 0 $mkOut.ExitCode "probe makensis failed for ${Name}: $($mkOut.Output)"
+            return [pscustomobject]@{ Exe = $exe; Res = $res }
+        }
+
+        function Run-SwitchProbe($Probe, [string]$ArgLine, [string]$Expected) {
+            if (Test-Path -LiteralPath $Probe.Res) { Remove-Item -LiteralPath $Probe.Res -Force }
+            if ($ArgLine -ne '') { $p = Start-Process -FilePath $Probe.Exe -ArgumentList $ArgLine -PassThru -WindowStyle Hidden }
+            else { $p = Start-Process -FilePath $Probe.Exe -PassThru -WindowStyle Hidden }
+            if (-not $p.WaitForExit(30000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw "switch probe timed out: $ArgLine" }
+            $p.Refresh()
+            Assert-Equal 0 $p.ExitCode "probe exit code ($ArgLine)"
+            Assert-True (Test-Path -LiteralPath $Probe.Res -PathType Leaf) "probe result file written ($ArgLine)"
+            $got = [IO.File]::ReadAllText($Probe.Res).Trim()
+            Assert-Equal $Expected $got "probe result for args '$ArgLine'"
+        }
+
+        $unInitBodyLines = @('StrCpy $UnDeleteUserData ${BST_UNCHECKED}') + $unBodyLines
+        $up = Build-SwitchProbe 'un-probe' $unInitBodyLines 'UnRemoveService,UnDeleteUserData'
+        Run-SwitchProbe $up '/S' '0|0'
+        Run-SwitchProbe $up '/S /KEEP_SERVICE' '0|0'
+        Run-SwitchProbe $up '/S /DELETE_DATA' '0|1'
+        Run-SwitchProbe $up '/S /DELETE_DATA /KEEP_SERVICE' '0|1'
+        Run-SwitchProbe $up '' '1|0'
+
+        $inBody = @('StrCpy $OptAutoLaunch ${BST_UNCHECKED}', 'StrCpy $OptRegisterClash ${BST_UNCHECKED}', 'StrCpy $OptUpgradeService ${BST_UNCHECKED}',
+            '!insertmacro ParseFlagSwitch "/AUTOLAUNCH" $OptAutoLaunch ${BST_CHECKED}',
+            '!insertmacro ParseFlagSwitch "/REGISTER_CLASH" $OptRegisterClash ${BST_CHECKED}')
+        $ip = Build-SwitchProbe 'in-probe' $inBody 'OptAutoLaunch,OptRegisterClash,OptUpgradeService'
+        Run-SwitchProbe $ip '/S' '0|0|0'
+        Run-SwitchProbe $ip '/S /AUTOLAUNCH /REGISTER_CLASH' '1|1|0'
+        Run-SwitchProbe $ip '/S /AUTOLAUNCH' '1|0|0'
+        Run-SwitchProbe $ip '/S /REGISTER_CLASH' '0|1|0'
+    }
+} else {
+    $script:Skipped++
+    [Console]::Out.WriteLine('[SKIP] NsisSilentSwitches compiled probes skipped (makensis not resolved)')
+}
+
+Invoke-TestCase 'DevWatch: no silent cargo install, prints manual command and reuses sanitized build PATH' {
+    $devScript = Join-Path $RepoRoot 'scripts\dev-watch.ps1'
+    $raw = Get-Content -LiteralPath $devScript -Raw -Encoding UTF8
+    $tokens = $null; $perr = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$perr)
+    Assert-Equal 0 $perr.Count 'dev-watch.ps1 parses cleanly'
+    $cmdAsts = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+    foreach ($c in $cmdAsts) {
+        $cmdText = $c.Extent.Text
+        $isCargoInstall = ($cmdText -match '^\s*(cargo|cargo\.exe)\b' -and $cmdText -match '^\s*(cargo|cargo\.exe)\s+install\b')
+        Assert-True (-not $isCargoInstall) "dev-watch must never invoke cargo install automatically: $cmdText"
+    }
+    Assert-True ($raw.Contains('cargo install cargo-watch --locked')) 'manual cargo-watch install command printed as guidance'
+    Assert-True ($raw.Contains('core-utils.ps1') -and $raw.Contains('Get-SanitizedBuildPath')) 'dev-watch dot-sources core-utils and uses Get-SanitizedBuildPath'
+
+    # Verify Get-SanitizedBuildPath strips directories containing non-Microsoft link.exe
+    $fakeLinkDir = Join-Path $script:TempRoot 'fake-git-link-dir'
+    New-Item -ItemType Directory -Force -Path $fakeLinkDir | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $fakeLinkDir 'link.exe'), [byte[]](1, 2, 3, 4))
+    $oldPath = $env:PATH
+    try {
+        $env:PATH = "$fakeLinkDir;$oldPath"
+        $san = Get-SanitizedBuildPath
+        Assert-True (-not $san.Contains($fakeLinkDir)) 'sanitized PATH removes non-MSVC link.exe directory'
+        Assert-True ($san.Length -gt 0) 'sanitized PATH retains remaining entries'
+    } finally {
+        $env:PATH = $oldPath
+    }
+}
+
+Invoke-TestCase 'NativeServiceSetup: mandatory CLI contract and non-elevated safety without UAC or host mutation' {
+    $nativeExe = $null
+    if ($ServiceSetupBinaryPath -and (Test-Path -LiteralPath $ServiceSetupBinaryPath -PathType Leaf)) {
+        $nativeExe = [System.IO.Path]::GetFullPath($ServiceSetupBinaryPath)
+    } elseif (${env:CARGO_BIN_EXE_gpui-proxy-service-setup} -and (Test-Path -LiteralPath ${env:CARGO_BIN_EXE_gpui-proxy-service-setup} -PathType Leaf)) {
+        $nativeExe = ${env:CARGO_BIN_EXE_gpui-proxy-service-setup}
+    } else {
+        foreach ($cand in @((Join-Path $RepoRoot 'target\release\gpui-proxy-service-setup.exe'), (Join-Path $RepoRoot 'target\debug\gpui-proxy-service-setup.exe'))) {
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $nativeExe = $cand; break }
+        }
+    }
+    if (-not $nativeExe) {
+        $cargoCmd = Get-Command cargo.exe -ErrorAction SilentlyContinue
+        if (-not $cargoCmd) { $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue }
+        Assert-True ($null -ne $cargoCmd) 'cargo found to build mandatory native service-setup test binary'
+        $cargoPath = if ($cargoCmd.Source) { $cargoCmd.Source } else { $cargoCmd.Path }
+        $oldPath = $env:PATH
+        try {
+            $env:PATH = Get-SanitizedBuildPath
+            $cmdLine = 'set GPUI_PROXY_TEST_CORE= && set GPUI_PROXY_TEST_CORE_PATH= && set GPUI_PROXY_CORE_PATH= && "' + $cargoPath + '" build -p gpui-proxy-service-setup --bin gpui-proxy-service-setup --locked --manifest-path "' + (Join-Path $RepoRoot 'Cargo.toml') + '"'
+            $rB = Invoke-NativeCapture -ExePath $env:ComSpec -Arguments @('/d', '/c', $cmdLine) -TimeoutSec 600 -WorkingDirectory $RepoRoot
+            Assert-Equal 0 $rB.ExitCode "native service-setup cargo build failed: $($rB.StdOut) $($rB.StdErr)"
+        } finally {
+            $env:PATH = $oldPath
+        }
+        $nativeExe = Join-Path $RepoRoot 'target\debug\gpui-proxy-service-setup.exe'
+    }
+    Assert-True (Test-Path -LiteralPath $nativeExe -PathType Leaf) "native gpui-proxy-service-setup.exe resolved/built: $nativeExe"
+
+    # Invalid flags and invalid value combinations are rejected with exit 64 before elevation or side effects.
+    $bad1 = Invoke-NativeCapture $nativeExe @('--definitely-invalid-switch') -TimeoutSec 60
+    Assert-Equal 64 $bad1.ExitCode "unknown switch exits 64: $($bad1.StdOut) $($bad1.StdErr)"
+    $bad2 = Invoke-NativeCapture $nativeExe @('--elevate=1') -TimeoutSec 60
+    Assert-Equal 64 $bad2.ExitCode '--elevate=value rejected with exit 64 without elevation'
+    $bad3 = Invoke-NativeCapture $nativeExe @('--install-service', '--stop-timeout-sec', '0') -TimeoutSec 60
+    Assert-Equal 64 $bad3.ExitCode 'out-of-range timeout rejected with exit 64'
+    $bad4 = Invoke-NativeCapture $nativeExe @('--install-service', '--result-path', 'relative-report.json') -TimeoutSec 60
+    Assert-Equal 64 $bad4.ExitCode 'relative --result-path rejected with exit 64'
+
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    $isAdmin = $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) {
+        $reportPath = Join-Path $script:TempRoot 'native-setup-non-elevated\result.json'
+        $rNe = Invoke-NativeCapture $nativeExe @('--install-service', '--result-path', $reportPath) -TimeoutSec 60
+        Assert-Equal 70 $rNe.ExitCode "non-elevated run without --elevate exits 70 and never self-elevates: $($rNe.StdOut) $($rNe.StdErr)"
+        Assert-True ($rNe.StdOut -match 'SERVICE_SETUP_RESULT ') 'stdout emits SERVICE_SETUP_RESULT JSON line'
+        Assert-True (Test-Path -LiteralPath $reportPath -PathType Leaf) '--result-path JSON file written on non-elevated report'
+        $repObj = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Equal 'not_elevated' ([string]$repObj.status) 'report status is not_elevated'
+        Assert-Equal $false ([bool]$repObj.serviceInstalled) 'nothing installed during non-elevated check'
+    } else {
+        [Console]::Out.WriteLine('[INFO] Test host is elevated; non-elevated exit-70 check skipped (exit-64 checks already verified).')
     }
 }
 
