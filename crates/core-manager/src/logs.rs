@@ -115,15 +115,6 @@ fn scalar_end(text: &str, from: usize) -> usize {
     }
 }
 
-fn safe_policy_suffix(suffix: &str) -> bool {
-    let trimmed = suffix.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= 48
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
 fn redact_process_key_values(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -197,16 +188,7 @@ fn redact_process_rule_payloads(text: &str) -> String {
             p = skip_hspace(bytes, p);
             if bytes.get(p) == Some(&b',') {
                 let vstart = skip_hspace(bytes, p + 1);
-                let limit = scalar_end(text, vstart);
-                let vend = match text[vstart..limit].rfind(',') {
-                    Some(rel)
-                        if vstart + rel > vstart
-                            && safe_policy_suffix(&text[vstart + rel + 1..limit]) =>
-                    {
-                        vstart + rel
-                    }
-                    _ => limit,
-                };
+                let vend = scalar_end(text, vstart);
                 if vend > vstart {
                     out.push_str(&text[cursor..vstart]);
                     out.push_str(service_ipc::redact::REDACTED_PLACEHOLDER);

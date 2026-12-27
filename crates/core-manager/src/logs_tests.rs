@@ -427,7 +427,8 @@ fn ordinary_redact_line_masks_process_path_rule_payloads_and_home_prefix() {
     {
         assert!(!out.contains(user), "home username {user} leaked in {out}");
     }
-    assert!(out.contains("PROCESS-PATH,<redacted>,Proxy"), "{out}");
+    assert!(out.contains("PROCESS-PATH,<redacted>"), "{out}");
+    assert!(!out.contains(",Proxy") && !out.contains("DIRECT"), "{out}");
     assert!(out.contains("<home>"), "{out}");
 
     let json_escaped = r#"{"processPath":"C:\\Users\\EscVictim\\Dir With No Spaces\\app.exe"}"#;
@@ -448,48 +449,25 @@ fn ordinary_redact_line_masks_process_path_rule_payloads_and_home_prefix() {
 #[test]
 fn space_containing_process_paths_never_leave_fragments_in_logs_or_diagnostics() {
     let cases = [
-        (
-            r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe,Proxy",
-            true,
-        ),
-        (
-            r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe",
-            false,
-        ),
-        (
-            r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\A,B.exe",
-            false,
-        ),
-        (
-            r#"msg="rule PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe,Proxy""#,
-            true,
-        ),
-        (
-            r#"msg="rule PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe""#,
-            false,
-        ),
-        (
-            r"processPath=C:\Program Files\PrivateApp\payload.exe",
-            false,
-        ),
-        (
-            r"process_path=C:\Program Files\PrivateApp\payload.exe",
-            false,
-        ),
-        (
-            r#"msg="processPath=C:\Program Files\PrivateApp\payload.exe""#,
-            false,
-        ),
-        (
-            r#"msg='process_path=C:\Program Files\PrivateApp\payload.exe'"#,
-            false,
-        ),
-        (
-            r"processPath=C:\Program Files\PrivateApp\payload.exe ambiguousTailWords",
-            false,
-        ),
+        r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe,Proxy",
+        r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe",
+        r"rule=PROCESS-PATH,C:\Program Files\PrivateApp\A,B.exe",
+        r#"msg="rule PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe,Proxy""#,
+        r#"msg="rule PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe""#,
+        r"processPath=C:\Program Files\PrivateApp\payload.exe",
+        r"process_path=C:\Program Files\PrivateApp\payload.exe",
+        r#"msg="processPath=C:\Program Files\PrivateApp\payload.exe""#,
+        r#"msg='process_path=C:\Program Files\PrivateApp\payload.exe'"#,
+        r"processPath=C:\Program Files\PrivateApp\payload.exe ambiguousTailWords",
+        r"PROCESS-PATH,C:\Program Files\PrivateApp,Secret",
+        r"PROCESS-PATH,C:\Program Files\PrivateApp,Release",
+        r"PROCESS-PATH,C:\Program Files\PrivateApp\part,Secret",
+        r"PROCESS-PATH,C:\Program Files\PrivateApp\part,Release",
+        r#"msg="PROCESS-PATH,C:\Program Files\PrivateApp,Secret""#,
+        r#"msg="PROCESS-PATH,C:\Program Files\PrivateApp,Release""#,
+        r"PROCESS-PATH-WILDCARD,C:\Program Files\PrivateApp\*,Secret,Proxy",
     ];
-    for (input, expect_policy_proxy) in cases {
+    for input in cases {
         let line = redact_line(input, &[]);
         let diag_line = redact_diagnostic_log_line(input, &[], None, 4096);
         let diag_text = redact_diagnostic_text(input, &[], None, 4096);
@@ -500,27 +478,66 @@ fn space_containing_process_paths_never_leave_fragments_in_logs_or_diagnostics()
                 "Program Files",
                 "Files\\",
                 "ambiguousTailWords",
+                ",Secret",
+                ",Release",
+                ",Proxy",
+                "Secret,",
             ] {
                 assert!(!out.contains(bad), "leaked {bad} from {input} in {out}");
             }
             assert!(out.contains("<redacted>"), "{out}");
-            if expect_policy_proxy {
-                assert!(out.contains(",Proxy"), "policy not preserved in {out}");
+            if input.starts_with("PROCESS-PATH") {
+                assert!(
+                    out.starts_with("PROCESS-PATH") && out.ends_with("<redacted>"),
+                    "payload after rule-type prefix not fully redacted in {out}"
+                );
+            }
+            if input.starts_with(r#"msg=""#) {
+                assert!(out.ends_with('"'), "outer msg quote not preserved: {out}");
+            }
+            if input.starts_with(r#"msg='"#) {
+                assert!(
+                    out.ends_with('\''),
+                    "outer msg single quote not preserved: {out}"
+                );
             }
         }
-        if input.starts_with(r#"msg="#) {
-            assert!(
-                line.ends_with('"') || line.ends_with('\'') || line.contains('"'),
-                "msg quote broken: {line}"
-            );
-        }
     }
+
+    assert_eq!(
+        redact_line(r"PROCESS-PATH,C:\Program Files\PrivateApp,Secret", &[]),
+        "PROCESS-PATH,<redacted>"
+    );
+    assert_eq!(
+        redact_line(
+            r#"msg="PROCESS-PATH,C:\Program Files\PrivateApp,Release""#,
+            &[]
+        ),
+        r#"msg="PROCESS-PATH,<redacted>""#
+    );
+    assert_eq!(
+        redact_line(
+            r"PROCESS-PATH,C:\Program Files\PrivateApp,Proxy,DIRECT",
+            &[]
+        ),
+        "PROCESS-PATH,<redacted>"
+    );
+    assert_eq!(
+        redact_line(r"PROCESS-NAME,C:\Program Files\KeepApp\name.exe,Proxy", &[]),
+        r"PROCESS-NAME,C:\Program Files\KeepApp\name.exe,Proxy"
+    );
 
     let multi_line = "processPath=C:\\Program Files\\PrivateApp\\first.exe\nPROCESS-PATH,C:\\Program Files\\PrivateApp\\second.exe,Proxy\nnext-key=keep-sentinel";
     let clean_line = redact_line(multi_line, &[]);
     let clean_diag = redact_diagnostic_text(multi_line, &[], None, 4096);
     for out in [&clean_line, &clean_diag] {
-        for bad in ["PrivateApp", "first.exe", "second.exe", "Program Files"] {
+        for bad in [
+            "PrivateApp",
+            "first.exe",
+            "second.exe",
+            "Program Files",
+            ",Proxy",
+        ] {
             assert!(!out.contains(bad), "leaked {bad} in {out}");
         }
         assert!(
@@ -532,7 +549,7 @@ fn space_containing_process_paths_never_leave_fragments_in_logs_or_diagnostics()
 
 #[test]
 fn diagnostic_text_redacts_unquoted_space_yaml_scalars_without_eating_next_key() {
-    let yaml = "rules:\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp\\payload.exe,Proxy\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp\\no-policy.exe\nnote: processPath=C:\\Program Files\\PrivateApp\\yaml-value.exe\nnext-key: keep-me";
+    let yaml = "rules:\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp\\payload.exe,Proxy\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp\\no-policy.exe\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp,Secret\n  - PROCESS-PATH,C:\\Program Files\\PrivateApp,Release\nnote: processPath=C:\\Program Files\\PrivateApp\\yaml-value.exe\nnext-key: keep-me";
     for out in [
         redact_diagnostic_text(yaml, &[], None, 16_384),
         redact_diagnostic_log_line(yaml, &[], None, 16_384),
@@ -543,11 +560,14 @@ fn diagnostic_text_redacts_unquoted_space_yaml_scalars_without_eating_next_key()
             "no-policy",
             "yaml-value",
             "Program Files",
+            ",Proxy",
+            ",Secret",
+            ",Release",
         ] {
             assert!(!out.contains(bad), "leaked {bad} in {out}");
         }
     }
     let pretty = redact_diagnostic_text(yaml, &[], None, 16_384);
     assert!(pretty.contains("next-key: keep-me"), "{pretty}");
-    assert!(pretty.contains(",Proxy"), "{pretty}");
+    assert!(pretty.contains("PROCESS-PATH,<redacted>"), "{pretty}");
 }

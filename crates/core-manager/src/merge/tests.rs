@@ -1048,6 +1048,10 @@ rules:
   - PROCESS-PATH,C:\Program Files\PrivateApp\payload.exe,Proxy
   - PROCESS-PATH,C:\Program Files\PrivateApp\no-policy.exe
   - 'PROCESS-PATH,C:\Program Files\PrivateApp\quoted.exe,Proxy'
+  - PROCESS-PATH,C:\Program Files\PrivateApp,Secret
+  - PROCESS-PATH,C:\Program Files\PrivateApp,Release
+  - PROCESS-PATH,C:\Program Files\PrivateApp\part,Secret
+  - PROCESS-PATH-WILDCARD,C:\Program Files\PrivateApp\*,DIRECT
   - PROCESS-NAME,keep-process-name.exe,Proxy
 "#;
     let redacted = redact_effective_config_yaml(yaml).unwrap();
@@ -1060,6 +1064,8 @@ rules:
         "from-dash",
         "no-policy",
         "quoted",
+        "Secret",
+        "Release",
     ] {
         assert!(!redacted.contains(bad), "{bad} leaked in {redacted}");
     }
@@ -1067,7 +1073,13 @@ rules:
     assert!(redacted.contains("<redacted>"));
 
     let diag = crate::logs::redact_diagnostic_text(&redacted, &[], None, 65_536);
-    for bad in ["PrivateApp", "payload.exe", "Program Files"] {
+    for bad in [
+        "PrivateApp",
+        "payload.exe",
+        "Program Files",
+        "Secret",
+        "Release",
+    ] {
         assert!(
             !diag.contains(bad),
             "diagnostic pass leaked {bad} in {diag}"
@@ -1077,8 +1089,20 @@ rules:
     let value = crate::parse_yaml_value_bounded(&redacted, &ParseLimits::default()).unwrap();
     let rules = value.get("rules").and_then(|v| v.as_sequence()).unwrap();
     let rule_texts: Vec<&str> = rules.iter().filter_map(|r| r.as_str()).collect();
+    let path_rules: Vec<&&str> = rule_texts
+        .iter()
+        .filter(|r| !r.starts_with("PROCESS-NAME"))
+        .collect();
+    assert_eq!(path_rules.len(), 7, "{rule_texts:?}");
+    for r in path_rules {
+        assert!(r.ends_with("<redacted>"), "{rule_texts:?}");
+        assert!(
+            !r.contains(",Proxy") && !r.contains(",DIRECT"),
+            "{rule_texts:?}"
+        );
+    }
     assert!(
-        rule_texts.iter().any(|r| r.contains(",<redacted>,Proxy")),
+        rule_texts.contains(&"PROCESS-NAME,keep-process-name.exe,Proxy"),
         "{rule_texts:?}"
     );
 }
