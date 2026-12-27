@@ -1,0 +1,324 @@
+use super::*;
+
+#[test]
+fn redacts_secrets_bearer_urls_and_passwords() {
+    let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let line = format!(
+        "connect via https://sub.example.com/token/path?token=abc123 failed secret={secret} Authorization: Bearer {secret} password=hunter2 token=tok999 Bearer abc.def.ghi"
+    );
+    let clean = redact_line(&line, &[secret]);
+    assert!(!clean.contains(secret), "secret leaked: {clean}");
+    assert!(!clean.contains("abc123"), "url query leaked: {clean}");
+    assert!(
+        !clean.contains("/token/path"),
+        "url credential path leaked: {clean}"
+    );
+    assert!(!clean.contains("hunter2"), "password leaked: {clean}");
+    assert!(!clean.contains("tok999"), "token leaked: {clean}");
+    assert!(
+        !clean.contains("abc.def.ghi"),
+        "bearer token leaked: {clean}"
+    );
+    assert!(clean.contains("https://sub.example.com/<redacted>"));
+}
+
+#[test]
+fn embedded_urls_quotes_and_credential_key_variants_redacted() {
+    let cases = [
+        (
+            "url=https://host/private?token=abc123",
+            &["abc123", "/private", "token=abc123"][..],
+        ),
+        (
+            "(https://sub.example.com/a%2Fb?token=xyz987)",
+            &["xyz987", "a%2Fb", "/a%2Fb"],
+        ),
+        (
+            "\"https://sub.example.com/secret-path?q=hidden42\",",
+            &["hidden42", "secret-path", "q=hidden42"],
+        ),
+        ("Password=HunterPass123", &["HunterPass123"]),
+        ("PASSWORD=UpperSecret987 next=1", &["UpperSecret987"]),
+        ("password=\"quoted pw 123\" tail", &["quoted pw 123"]),
+        (
+            "{\"password\":\"json-pass-77\",\"token\":\"json-tok-88\"}",
+            &["json-pass-77", "json-tok-88"],
+        ),
+        (
+            "Authorization: Bearer header.token.123",
+            &["header.token.123"],
+        ),
+        (
+            "proxy connect failed url='https://node.example/p?secret=insideurl' end",
+            &["insideurl"],
+        ),
+    ];
+    for (input, secrets) in cases {
+        let out = redact_line(input, &[]);
+        for s in secrets {
+            assert!(!out.contains(s), "leaked {s:?} from {input:?}: {out}");
+        }
+        assert!(
+            out.contains("<redacted>"),
+            "expected redaction marker in {out}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exact_bytes_in_ring_files_and_error_summaries_have_no_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut w1, r1) = tokio::io::duplex(262_144);
+    let (w2, r2) = tokio::io::duplex(1024);
+    let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut tasks = spawn_log_drain(
+        r1,
+        r2,
+        dir.path().to_path_buf(),
+        vec![secret.to_string()],
+        4096,
+        4,
+    );
+    let template = format!(
+        "url=https://sub.example.com/private/xyz?token=querysecret123 password=pwsecret456 Password=\"quoted secret 789\" \"Authorization\": \"Bearer tokensecret111\" rawsecret={secret}\n"
+    );
+    for i in 0..300 {
+        let line = format!("{i:04}: {template}");
+        tokio::io::AsyncWriteExt::write_all(&mut w1, line.as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(w1);
+    drop(w2);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut tasks.task)
+        .await
+        .expect("log drain and file writer must finish after pipes close")
+        .unwrap();
+
+    let summary = tasks.buffer.summary(200);
+    let mut file_blobs = Vec::new();
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let p = entry.unwrap().path();
+        if p.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("core.log")
+        {
+            file_blobs.push(String::from_utf8(fs::read(&p).unwrap()).unwrap());
+        }
+    }
+    assert!(!file_blobs.is_empty());
+    let combined_files = file_blobs.join("\n");
+    for bad in [
+        "querysecret123",
+        "pwsecret456",
+        "quoted secret 789",
+        "tokensecret111",
+        secret,
+        "/private/xyz",
+    ] {
+        assert!(
+            !summary.contains(bad),
+            "memory summary leaked {bad}: {summary}"
+        );
+        assert!(!combined_files.contains(bad), "rotated files leaked {bad}");
+    }
+    assert!(combined_files.contains("https://sub.example.com/<redacted>"));
+    assert!(summary.contains("<redacted>"));
+
+    // Error summary path uses the same redactor.
+    let err_summary = crate::supervisor::redact_for_error(&template, secret);
+    assert!(!err_summary.contains("querysecret123"));
+    assert!(!err_summary.contains("pwsecret456"));
+    assert!(!err_summary.contains(secret));
+}
+
+#[test]
+fn delegates_to_service_ipc_redactor_with_consistent_output() {
+    let cases = [
+        "trojan://trojanPassSecret@example.com:443?x=1 after",
+        r#"password="outer "inner secret words" trailingsecret" tailmarker"#,
+        r#"{"access_token":"at-secret","api_key":"ak-secret"}"#,
+        "socks5://u:socksSecret@127.0.0.1:1080 socks://u:socksSecret2@127.0.0.1:1081",
+        "wss://u:wssSecret@example.com/ws?token=tokSecret wss://example.com/<redacted>",
+        "wg://wireguardSecret@example.com:51820 http://u:httpSecret@example.com/p?q=1",
+    ];
+    for input in cases {
+        assert_eq!(
+            redact_line(input, &[]),
+            service_ipc::redact::redact_log_line(input, &[]),
+            "drift from shared redactor for {input}"
+        );
+        assert_eq!(
+            redact_line(input, &[]),
+            service_ipc::redact::redact_text(input, &[], service_ipc::redact::MAX_LOG_LINE_CHARS)
+        );
+    }
+}
+
+#[test]
+fn unicode_whitespace_and_non_matching_bearer_match_shared_redactor() {
+    let cases = [
+        "Bearer\u{00A0}UnicodeSpaceSecret",
+        "Bearer\u{2003}EmSpaceSecret password\u{00A0}=\u{2003}AfterNbspSecret tail",
+        "\"access_token\"\u{2003}:\u{00A0}\"TokenAfterUnicodeSpace\"",
+        "prefix notbearer suffix embearer_token bearer_nope",
+        "head notbearer keep Bearer\u{00A0}SecretInside\u{3000}tail-end",
+        "password\u{3000}=\u{00A0}IdeographicSpaceSecret after",
+    ];
+    for input in cases {
+        let clean = redact_line(input, &[]);
+        assert_eq!(clean, service_ipc::redact::redact_log_line(input, &[]));
+        assert_eq!(
+            clean,
+            service_ipc::redact::redact_text(input, &[], service_ipc::redact::MAX_LOG_LINE_CHARS)
+        );
+        for bad in [
+            "UnicodeSpaceSecret",
+            "EmSpaceSecret",
+            "AfterNbspSecret",
+            "TokenAfterUnicodeSpace",
+            "SecretInside",
+            "IdeographicSpaceSecret",
+        ] {
+            assert!(!clean.contains(bad), "leaked {bad} in {clean}");
+        }
+    }
+    assert_eq!(
+        redact_line("prefix notbearer suffix", &[]),
+        "prefix notbearer suffix"
+    );
+    let mixed = redact_line(
+        "head notbearer Bearer\u{2003}SecretA end1 embearer end2",
+        &[],
+    );
+    assert!(
+        mixed.starts_with("head notbearer Bearer") && mixed.ends_with("end1 embearer end2"),
+        "{mixed}"
+    );
+    assert!(!mixed.contains("SecretA"));
+}
+
+#[test]
+fn framer_caps_unbroken_lines() {
+    let mut framer = LineFramer::new();
+    let mut out = Vec::new();
+    framer.feed(&vec![b'x'; 50_000], &mut out);
+    assert_eq!(
+        out.len(),
+        0,
+        "no newline yet but framer buffered without emitting"
+    );
+    framer.feed(b"\nok\n", &mut out);
+    assert_eq!(out.len(), 2);
+    assert!(out[0].ends_with("[truncated]"));
+    assert!(out[0].starts_with(&"x".repeat(MAX_LINE_BYTES)));
+    assert_eq!(out[1], "ok");
+}
+
+#[test]
+fn rotation_bounds_total_file_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rot = RotatingFile::new(dir.path(), "core.log", 4096, 2).unwrap();
+    for i in 0..200 {
+        rot.write_line(&format!("line {i:04} {}", "a".repeat(100)))
+            .unwrap();
+    }
+    let mut total = 0u64;
+    let mut count = 0;
+    for e in fs::read_dir(dir.path()).unwrap() {
+        total += e.unwrap().metadata().unwrap().len();
+        count += 1;
+    }
+    assert_eq!(count, 3, "expected base + 2 backups, found {count} files");
+    assert!(total <= 3 * 5000, "total log volume not bounded: {total}");
+}
+
+#[tokio::test]
+async fn log_drain_bounds_memory_and_redacts_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx1, rx1) = tokio::io::duplex(65536);
+    let (tx2, rx2) = tokio::io::duplex(65536);
+    let tasks = spawn_log_drain(
+        rx1,
+        rx2,
+        dir.path().to_path_buf(),
+        vec!["s3cr3t-value".into()],
+        65536,
+        1,
+    );
+    let mut w1 = tx1;
+    for i in 0..1000 {
+        tokio::io::AsyncWriteExt::write_all(
+            &mut w1,
+            format!("line {i} password=s3cr3t-value\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    }
+    drop(w1);
+    drop(tx2);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(tasks.buffer.tail(2000).len(), MAX_MEMORY_LOG_LINES);
+    assert!(tasks.buffer.summary(200).contains("<redacted>"));
+    assert!(!tasks.buffer.summary(200).contains("s3cr3t-value"));
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_rotation_preserves_size_retries_next_write_and_bounds_disk() {
+    use crate::atomic_write::is_sharing_or_lock_violation;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rot = RotatingFile::new(dir.path(), "core.log", 4096, 1).unwrap();
+    let line = format!("{}\n", "a".repeat(900));
+    for _ in 0..4 {
+        rot.write_line(line.trim_end_matches('\n')).unwrap();
+    }
+    rot.flush().unwrap();
+    let base = dir.path().join("core.log");
+    let size_before = fs::metadata(&base).unwrap().len();
+    assert_eq!(size_before, rot.current_size);
+    assert!(size_before > 0 && size_before < 4096);
+
+    // Deny FILE_SHARE_DELETE while permitting read/write: rename of core.log fails with
+    // ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED while append remains possible.
+    use std::os::windows::fs::OpenOptionsExt;
+    let reader_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0x0000_0001 | 0x0000_0002)
+        .open(&base)
+        .unwrap();
+
+    let next_line = format!("{}\n", "b".repeat(900));
+    let next_line_no_nl = next_line.trim_end_matches('\n');
+    for _ in 0..2 {
+        let err = rot.write_line(next_line_no_nl).unwrap_err();
+        assert!(
+            is_sharing_or_lock_violation(&err) || err.kind() == io::ErrorKind::PermissionDenied,
+            "unexpected rotation error: {err:?}"
+        );
+        assert!(
+            rot.current_size >= size_before,
+            "failed rotation must not reset size counter: {}",
+            rot.current_size
+        );
+        assert_eq!(
+            fs::metadata(&base).unwrap().len(),
+            size_before,
+            "core.log grew while rotation was failing"
+        );
+        assert!(!dir.path().join("core.log.1").exists());
+    }
+
+    drop(reader_lock);
+    rot.write_line(next_line_no_nl).unwrap();
+    rot.flush().unwrap();
+    assert_eq!(
+        fs::metadata(dir.path().join("core.log.1")).unwrap().len(),
+        size_before
+    );
+    assert_eq!(fs::metadata(&base).unwrap().len(), next_line.len() as u64);
+}

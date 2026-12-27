@@ -12,15 +12,16 @@ pub mod logs;
 pub mod merge;
 pub mod paths;
 pub mod ports;
+pub mod runtime;
 pub mod settings;
 pub mod subscription;
-pub mod supervisor;
 pub mod transaction;
 pub mod yaml_bounds;
 
 pub use error::{ConfigError, ParseError, RuntimeError, SkippedEntry, StoreError, SupervisorError};
 pub use paths::{AppPaths, GPUI_PROXY_HOME_ENV};
 pub use ports::PortError;
+pub use runtime::supervisor;
 pub use settings::{AppSettings, CoreSettingsSnapshot, SettingsStore, generate_local_secret};
 pub use subscription::{ParseLimits, check_value_bounds, direct_only_template};
 pub use supervisor::{
