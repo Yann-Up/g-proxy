@@ -374,7 +374,7 @@ fn real_core_delete_active_while_stopped_restart_opt_in() {
 
 #[test]
 #[ignore = "opt-in real mihomo.exe test: run with --ignored and GPUI_PROXY_APP_ACTOR_REAL_CORE_TEST=1"]
-fn real_core_p2_live_views_streams_and_restart_rebind_opt_in() {
+fn real_core_live_views_streams_and_restart_rebind_opt_in() {
     if std::env::var(REAL_CORE_OPT_IN_ENV).ok().as_deref() != Some("1") {
         eprintln!("skipping: set {REAL_CORE_OPT_IN_ENV}=1 to opt into the real mihomo test");
         return;
@@ -413,7 +413,7 @@ fn real_core_p2_live_views_streams_and_restart_rebind_opt_in() {
                     let mut buf = [0u8; 2048];
                     let _ = stream.read(&mut buf).await;
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                    let body = b"real-core-p2-payload";
+                    let body = b"real-core-live-payload";
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -456,9 +456,9 @@ fn real_core_p2_live_views_streams_and_restart_rebind_opt_in() {
         });
 
         let handle = AppActor::spawn(&rt_handle_inner, options).unwrap();
-        let sub_url = format!("http://127.0.0.1:{sub_port}/sub?token=local-p2-token");
+        let sub_url = format!("http://127.0.0.1:{sub_port}/sub?token=local-live-token");
         handle
-            .add_subscription(sub_url, Some("P2RealSub".to_string()), true)
+            .add_subscription(sub_url, Some("RealViewSub".to_string()), true)
             .await
             .expect("activate local subscription on real core");
         assert!(handle.snapshot().core.is_running());
