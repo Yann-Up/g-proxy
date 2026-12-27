@@ -21,7 +21,7 @@ Windows 10/11 (`x86_64-pc-windows-msvc`) 原生代理客户端 `gpui-proxy`：Ru
 | `crates/service` | `gpui-proxy-service`（lib `service_host`） | P3 SYSTEM 服务（`gpui-proxy-service.exe`），托管受保护目录与 TUN 内核（不再内嵌安装器模块或二进制；普通依赖无 `reqwest`/`base64`/`subscription`，`reqwest` 仅 dev-dep 用于测试）；`build.rs` 无新增 build-dep，调用 SDK `rc.exe` 嵌入 PE `VS_VERSION_INFO`、图标与 `asInvoker` 清单 |
 | `crates/service-setup` | `gpui-proxy-service-setup`（lib `service_setup`） | 同步轻量原生提权安装器（`gpui-proxy-service-setup.exe`）；对 `platform`/`service-ipc` 使用 `default-features = false`，普通依赖仅限 `platform`/`service-ipc`/`serde`/`serde_json`/`uuid`/`windows-sys`，完整 normal+build 树无 `tokio`/`reqwest`/`rustls`/`serde_norway`；`tx_install`/`context`/`install_stages`/`verify`/`support`/`scm_ops` 等模块均保持 ~400 行以内；`report.rs` 为提权执行报告默认写受保护审计日志 `last-service-setup.json` |
 | `crates/service-ipc` | `gpui-proxy-service-ipc`（lib `service_ipc`） | UI ↔ Service 长度前缀 JSON 帧协议、幂等、严格反序列化与脱敏；共享 `ServiceConfigFile` DTO 与 `SERVICE_CONFIG_VERSION`；tokio 异步帧 I/O 由默认开启的 `async-io` feature 控制 |
-| `scripts/` `packaging/` | PowerShell / NSIS | 内核校验下载（`fetch-core.ps1`）、NSIS 打包校验（`package.ps1`）、隔离测试（`packaging/tests/test-packaging.ps1`） |
+| `scripts/` `packaging/` | PowerShell / NSIS | 唯一固定清单 `packaging/core-pins.json`（mihomo 版本/zip/exe SHA-256、meta-rules-dat `release` 分支不可变 commit `releaseTag`/commit 固定 URL 与各 Geo SHA-256+size、便携 NSIS 版本+zip SHA-256）；共享库 `scripts/lib/core-utils.ps1`（Geo 格式/不可变 pin/来源 provenance 校验、`Get-SanitizedBuildPath`、同目录临时文件 flush+原子替换）；内核下载 `fetch-core.ps1`（`-Proxy` 透传 `Invoke-WebRequest`/`Invoke-RestMethod`、跳过已校验 Geo、禁止 `latest`/在线 `.sha256sum`）；NSIS 打包 `package.ps1`（`-Version` 对齐根 `Cargo.toml` 除非显式 `-AllowVersionOverride`、makensis `>= 3.11`、可选 `SignToolPath`/`SignCertThumbprint`/`TimestampUrl`/`RequireSigned` 依次签 3 个内部 exe → `!uninstfinalize` Uninstall → 最终安装包并在 `-VerifyOnly` 验签、`SHA256SUMS.txt` 含 core/service/build-info 三个清单）；NSIS 静默开关 `/KEEP_SERVICE` `/DELETE_DATA` `/REGISTER_CLASH` `/AUTOLAUNCH`（`/S` 静默卸载默认保留服务、绝不弹 UAC），简体中文+英文 LangString，对外品牌 `GProxy` 而内部 exe/服务名/管道/注册表 `Software\gpui-proxy`/数据目录标识不变并清理旧快捷方式；`dev-watch.ps1` 不自动 `cargo install` 并复用 `Get-SanitizedBuildPath`；隔离测试 `packaging/tests/test-packaging.ps1` |
 
 ## 3. 架构与安全红线
 
@@ -67,13 +67,17 @@ cargo build --release --locked
 Get-ChildItem target\release -Filter *.exe -File
 # crates/app 并发测试偶发竞争时：
 cargo test -p gpui-proxy --locked -- --test-threads=1
-# 打包脚本隔离测试（仅写临时目录）：
+# 打包脚本隔离测试（仅写临时目录，可在无签名证书/无宿主安装条件下编译 NSIS 与测试假签名钩子）：
 powershell -NoProfile -ExecutionPolicy Bypass -File packaging/tests/test-packaging.ps1
+# 内核与 Geo 资源按 packaging/core-pins.json 固定版本与 SHA-256 拉取（不进 git）：
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-core.ps1
+# 已有离线安装产物时执行发布级元数据/哈希校验（-RequireSigned 额外强制 Authenticode 有效签名）：
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -InstallerPath <installer.exe>
 ```
 
 - **宿主机保护**：未经用户明确许可，禁止运行会修改真实宿主机环境的 `--ignored` 测试（如 `live_registry`、`live_sysproxy` 会写真实 HKCU 注册表和系统代理），禁止执行真实安装/卸载器。
 - **运行隔离现状**：`GPUI_PROXY_HOME` 仅切换数据目录，生产/debug 二进制始终持有真实单实例锁并使用真实平台后端；单元/集成测试通过 `cfg(test)` 内存后端与测试内核路径隔离。测试 `mihomo.exe` 按 `GPUI_PROXY_TEST_CORE` → `GPUI_PROXY_TEST_CORE_PATH`（向后兼容别名）→ 由 `CARGO_MANIFEST_DIR` 推导的 `<workspace>/resources/core/mihomo.exe` 顺序查找；`gpui-proxy-service.exe` 优先使用 Cargo 提供的 `CARGO_BIN_EXE_gpui-proxy-service` 或由测试 `current_exe()` 同级目录推导。
-- **内核资源**：`resources/core/` 中的二进制与 Geo 数据不进 git，须通过 `scripts/fetch-core.ps1` 做 SHA-256 校验获取。
+- **内核与发布供应链**：`resources/core/` 中的二进制与 Geo 数据不进 git，版本、不可变 ref 与 SHA-256 唯一真源是 `packaging/core-pins.json`（上游 meta-rules-dat 仅有每日覆盖的可变 `latest` tag，故固定到 `release` 分支 commit SHA 的 raw URL 与各 Geo 哈希；禁止改用 `latest` 或在线 `.sha256sum`）。`fetch-core.ps1`、`package.ps1`、`dev-watch.ps1` 共享 `scripts/lib/core-utils.ps1`；测试中绝不使用真实证书签名、不运行安装/卸载器、不触发 UAC。
 
 ## 5. 文档真源与按需查阅
 

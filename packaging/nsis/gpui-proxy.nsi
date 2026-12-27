@@ -1,4 +1,4 @@
-; gpui-proxy ordinary-user (P2) NSIS installer
+﻿; gpui-proxy ordinary-user (P2) NSIS installer
 ; Per-user only: RequestExecutionLevel user, %LOCALAPPDATA%\Programs\gpui-proxy, HKCU registry.
 ; Core + Geo resources are synced into %APPDATA%\gpui-proxy\core by packaging/sync-core.ps1
 ; with SHA-256 verification, atomic ReplaceFile/MoveFile commits and interrupted-run recovery.
@@ -16,6 +16,7 @@
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
 !include "WinMessages.nsh"
 
 !ifndef APP_VERSION
@@ -63,15 +64,15 @@
 !endif
 
 Unicode true
-Name "gpui-proxy"
-BrandingText "gpui-proxy"
+Name "GProxy"
+BrandingText "GProxy"
 VIProductVersion "${APP_VI_VERSION}"
 VIFileVersion "${APP_VI_VERSION}"
-VIAddVersionKey "ProductName" "gpui-proxy"
-VIAddVersionKey "FileDescription" "gpui-proxy"
+VIAddVersionKey "ProductName" "GProxy"
+VIAddVersionKey "FileDescription" "GProxy"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
-VIAddVersionKey "LegalCopyright" ""
+VIAddVersionKey "LegalCopyright" "MIT License"
 RequestExecutionLevel user
 ManifestDPIAware true
 SetCompressor /SOLID lzma
@@ -188,7 +189,23 @@ Var /GLOBAL UnServiceInstaller
 !macroend
 
 !define MUI_FINISHPAGE_RUN "$INSTDIR\gpui-proxy.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch gpui-proxy now"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FinishRunText)"
+
+!ifdef UNINST_SIGN_ENABLED
+  !if "${UNINST_SIGN_TIMESTAMP}" != ""
+    !uninstfinalize '"${UNINST_SIGN_TOOL}" sign /fd sha256 /sha1 "${UNINST_SIGN_THUMBPRINT}" /tr "${UNINST_SIGN_TIMESTAMP}" /td sha256 "%1"'
+  !else
+    !uninstfinalize '"${UNINST_SIGN_TOOL}" sign /fd sha256 /sha1 "${UNINST_SIGN_THUMBPRINT}" "%1"'
+  !endif
+!endif
+
+!macro ParseFlagSwitch SwitchName DestVar CheckedValue
+  ${GetOptions} $CMDLINE "${SwitchName}" $R0
+  ${IfNot} ${Errors}
+    StrCpy ${DestVar} "${CheckedValue}"
+  ${EndIf}
+  ClearErrors
+!macroend
 
 Page custom PageOptions PageOptionsLeave
 !insertmacro MUI_PAGE_DIRECTORY
@@ -200,6 +217,37 @@ UninstPage custom un.OptionsPage un.OptionsPageLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+LangString OptionsHeader ${LANG_ENGLISH} "GProxy options"
+LangString OptionsHeader ${LANG_SIMPCHINESE} "GProxy 安装选项"
+LangString OptionsSubheader ${LANG_ENGLISH} "Choose protocol, service and shortcut options. Bundled core files are verified and synced automatically."
+LangString OptionsSubheader ${LANG_SIMPCHINESE} "选择协议、服务与快捷方式选项。内置内核与 Geo 文件会自动校验并同步。"
+LangString OptAutoLaunchLabel ${LANG_ENGLISH} "Launch GProxy automatically when I sign in to Windows"
+LangString OptAutoLaunchLabel ${LANG_SIMPCHINESE} "登录 Windows 时自动启动 GProxy"
+LangString OptDesktopLabel ${LANG_ENGLISH} "Create a desktop shortcut"
+LangString OptDesktopLabel ${LANG_SIMPCHINESE} "创建桌面快捷方式"
+LangString OptClashLabel ${LANG_ENGLISH} "Register clash:// URL protocol handler for this user (optional)"
+LangString OptClashLabel ${LANG_SIMPCHINESE} "为当前用户注册 clash:// 协议处理程序（可选）"
+LangString OptServiceLabel ${LANG_ENGLISH} "Also install or upgrade the privileged TUN service after setup (needs UAC approval)"
+LangString OptServiceLabel ${LANG_SIMPCHINESE} "安装后同时安装或升级特权 TUN 服务（需要 UAC 管理员授权）"
+LangString OptCoreInfo ${LANG_ENGLISH} "Bundled mihomo and Geo resources are synced to:$\r$\n$AppCoreDir$\r$\nNormal UI setup updates only per-user files; an installed SYSTEM service is detected and left untouched unless you opt into service setup above."
+LangString OptCoreInfo ${LANG_SIMPCHINESE} "内置 mihomo 与 Geo 资源同步位置：$\r$\n$AppCoreDir$\r$\n常规界面安装仅更新当前用户文件；已安装的 SYSTEM 服务会被检测并保持不变，除非您在上方勾选服务安装。"
+LangString UnHeader ${LANG_ENGLISH} "Uninstall GProxy options"
+LangString UnHeader ${LANG_SIMPCHINESE} "卸载 GProxy 选项"
+LangString UnSubheader ${LANG_ENGLISH} "Choose service removal and whether to delete personal user data."
+LangString UnSubheader ${LANG_SIMPCHINESE} "选择是否移除特权服务以及是否删除个人用户数据。"
+LangString UnOptRunLabel ${LANG_ENGLISH} "Remove auto-launch entry for this installation"
+LangString UnOptRunLabel ${LANG_SIMPCHINESE} "移除本安装的开机自启项"
+LangString UnOptDataLabel ${LANG_ENGLISH} "Delete user data, profiles, subscriptions and logs"
+LangString UnOptDataLabel ${LANG_SIMPCHINESE} "删除用户数据、订阅配置与日志"
+LangString UnOptSvcLabel ${LANG_ENGLISH} "Also remove privileged TUN service (needs administrator approval)"
+LangString UnOptSvcLabel ${LANG_SIMPCHINESE} "同时移除特权 TUN 服务（需要管理员授权）"
+LangString UnInfoLabel ${LANG_ENGLISH} "User data location: $AppHome$\r$\nUser data is preserved unless its checkbox is checked. Service uninstall needs UAC approval."
+LangString UnInfoLabel ${LANG_SIMPCHINESE} "用户数据位置：$AppHome$\r$\n默认保留用户数据，勾选后才删除。卸载特权服务需要 UAC 授权。"
+LangString FinishRunText ${LANG_ENGLISH} "Launch GProxy now"
+LangString FinishRunText ${LANG_SIMPCHINESE} "立即启动 GProxy"
+
 OutFile "${OUT_FILE}"
 
 Function .onInit
@@ -231,6 +279,8 @@ Function .onInit
   ${If} $0 != ""
     StrCpy $OptAutoLaunch ${BST_CHECKED}
   ${EndIf}
+  !insertmacro ParseFlagSwitch "/AUTOLAUNCH" $OptAutoLaunch ${BST_CHECKED}
+  !insertmacro ParseFlagSwitch "/REGISTER_CLASH" $OptRegisterClash ${BST_CHECKED}
 FunctionEnd
 
 Function PageOptions
@@ -239,20 +289,20 @@ Function PageOptions
   ${If} $R0 == error
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "gpui-proxy options" "Choose protocol, service and shortcut options. Bundled core files are verified and synced automatically."
-  ${NSD_CreateCheckbox} 0 0 100% 12u "Launch gpui-proxy automatically when I sign in to Windows"
+  !insertmacro MUI_HEADER_TEXT "$(OptionsHeader)" "$(OptionsSubheader)"
+  ${NSD_CreateCheckbox} 0 0 100% 12u "$(OptAutoLaunchLabel)"
   Pop $CbAutoLaunch
   ${NSD_SetState} $CbAutoLaunch $OptAutoLaunch
-  ${NSD_CreateCheckbox} 0 16u 100% 12u "Create a desktop shortcut"
+  ${NSD_CreateCheckbox} 0 16u 100% 12u "$(OptDesktopLabel)"
   Pop $CbDesktop
   ${NSD_SetState} $CbDesktop $OptDesktop
-  ${NSD_CreateCheckbox} 0 32u 100% 12u "Register clash:// URL protocol handler for this user (optional)"
+  ${NSD_CreateCheckbox} 0 32u 100% 12u "$(OptClashLabel)"
   Pop $CbRegisterClash
   ${NSD_SetState} $CbRegisterClash $OptRegisterClash
-  ${NSD_CreateCheckbox} 0 48u 100% 12u "Also install or upgrade the privileged TUN service after setup (needs UAC approval)"
+  ${NSD_CreateCheckbox} 0 48u 100% 12u "$(OptServiceLabel)"
   Pop $CbUpgradeService
   ${NSD_SetState} $CbUpgradeService $OptUpgradeService
-  ${NSD_CreateLabel} 0 66u 100% 44u "Bundled mihomo and Geo resources are synced to:$\r$\n$AppCoreDir$\r$\nNormal UI setup updates only per-user files; an installed SYSTEM service is detected and left untouched unless you opt into service setup above."
+  ${NSD_CreateLabel} 0 66u 100% 44u "$(OptCoreInfo)"
   Pop $R1
   nsDialogs::Show
 FunctionEnd
@@ -377,11 +427,14 @@ Section "-Prepare" SecPrepare
 
   SetOutPath "$INSTDIR"
   CreateDirectory "$SMPROGRAMS"
-  CreateShortcut "$SMPROGRAMS\gpui-proxy.lnk" "$INSTDIR\gpui-proxy.exe" "" "$INSTDIR\gpui-proxy.exe" 0
+  CreateShortcut "$SMPROGRAMS\GProxy.lnk" "$INSTDIR\gpui-proxy.exe" "" "$INSTDIR\gpui-proxy.exe" 0
+  Delete "$SMPROGRAMS\gpui-proxy.lnk"
 
   ${If} $OptDesktop == ${BST_CHECKED}
-    CreateShortcut "$DESKTOP\gpui-proxy.lnk" "$INSTDIR\gpui-proxy.exe" "" "$INSTDIR\gpui-proxy.exe" 0
+    CreateShortcut "$DESKTOP\GProxy.lnk" "$INSTDIR\gpui-proxy.exe" "" "$INSTDIR\gpui-proxy.exe" 0
+    Delete "$DESKTOP\gpui-proxy.lnk"
   ${Else}
+    Delete "$DESKTOP\GProxy.lnk"
     Delete "$DESKTOP\gpui-proxy.lnk"
   ${EndIf}
 
@@ -414,11 +467,11 @@ Section "-Prepare" SecPrepare
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "gpui-proxy"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "GProxy"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "MihomoVersion" "${MIHOMO_VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "MihomoSha256" "${MIHOMO_SHA256}"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "gpui-proxy"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "GProxy"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$AppExePath"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -466,6 +519,11 @@ Function un.onInit
   StrCpy $UnRemoveAutoLaunch ${BST_CHECKED}
   StrCpy $UnDeleteUserData ${BST_UNCHECKED}
   StrCpy $UnRemoveService ${BST_CHECKED}
+  ${If} ${Silent}
+    StrCpy $UnRemoveService ${BST_UNCHECKED}
+  ${EndIf}
+  !insertmacro ParseFlagSwitch "/KEEP_SERVICE" $UnRemoveService ${BST_UNCHECKED}
+  !insertmacro ParseFlagSwitch "/DELETE_DATA" $UnDeleteUserData ${BST_CHECKED}
 FunctionEnd
 
 Function un.OptionsPage
@@ -474,17 +532,17 @@ Function un.OptionsPage
   ${If} $R0 == error
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "Uninstall options" "Choose service removal and whether to delete personal user data."
-  ${NSD_CreateCheckbox} 0 0 100% 12u "Remove auto-launch entry for this installation"
+  !insertmacro MUI_HEADER_TEXT "$(UnHeader)" "$(UnSubheader)"
+  ${NSD_CreateCheckbox} 0 0 100% 12u "$(UnOptRunLabel)"
   Pop $UnCbRemoveRun
   ${NSD_SetState} $UnCbRemoveRun $UnRemoveAutoLaunch
-  ${NSD_CreateCheckbox} 0 16u 100% 12u "Delete user data, profiles, subscriptions and logs"
+  ${NSD_CreateCheckbox} 0 16u 100% 12u "$(UnOptDataLabel)"
   Pop $UnCbDeleteData
   ${NSD_SetState} $UnCbDeleteData $UnDeleteUserData
-  ${NSD_CreateCheckbox} 0 32u 100% 12u "Also remove privileged TUN service (needs administrator approval)"
+  ${NSD_CreateCheckbox} 0 32u 100% 12u "$(UnOptSvcLabel)"
   Pop $UnCbRemoveService
   ${NSD_SetState} $UnCbRemoveService $UnRemoveService
-  ${NSD_CreateLabel} 0 50u 100% 32u "User data location: $AppHome$\r$\nUser data is preserved unless its checkbox is checked. Service uninstall needs UAC approval."
+  ${NSD_CreateLabel} 0 50u 100% 32u "$(UnInfoLabel)"
   Pop $R1
   nsDialogs::Show
 FunctionEnd
@@ -613,7 +671,9 @@ Section "Uninstall"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "${APP_KEY}"
 
+  Delete "$SMPROGRAMS\GProxy.lnk"
   Delete "$SMPROGRAMS\gpui-proxy.lnk"
+  Delete "$DESKTOP\GProxy.lnk"
   Delete "$DESKTOP\gpui-proxy.lnk"
 
   Delete "$INSTDIR\gpui-proxy.exe"

@@ -1,25 +1,46 @@
 $ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+. (Join-Path $PSScriptRoot "lib\core-utils.ps1")
 
 $root = Split-Path -Parent $PSScriptRoot
-Set-Location $root
+$oldPath = $env:PATH
 
-if (-not (Get-Command cargo-watch -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing cargo-watch..."
-    cargo install cargo-watch --locked
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
+Push-Location $root
+try {
+    $env:PATH = Get-SanitizedBuildPath
+
+    $watchCmd = Get-Command cargo-watch.exe -ErrorAction SilentlyContinue
+    if (-not $watchCmd) { $watchCmd = Get-Command cargo-watch -ErrorAction SilentlyContinue }
+    if (-not $watchCmd) {
+        $cargoCmd = Get-Command cargo.exe -ErrorAction SilentlyContinue
+        if ($cargoCmd -and $cargoCmd.Source) {
+            $cargoBinWatch = Join-Path (Split-Path -Parent $cargoCmd.Source) 'cargo-watch.exe'
+            if (Test-Path -LiteralPath $cargoBinWatch -PathType Leaf) { $watchCmd = Get-Item -LiteralPath $cargoBinWatch }
+        }
     }
+    if (-not $watchCmd) {
+        [Console]::Error.WriteLine("cargo-watch is not installed. Install it manually with: cargo install cargo-watch --locked")
+        exit 1
+    }
+
+    $env:GPUI_PROXY_THEME_PATH = Join-Path $root "crates\app\theme-colors.json"
+
+    $cargoCmd = Get-Command cargo.exe -ErrorAction SilentlyContinue
+    if (-not $cargoCmd) { throw "cargo.exe was not found on sanitized PATH." }
+
+    & $cargoCmd.Source watch `
+        --why `
+        --watch crates `
+        --watch Cargo.toml `
+        --watch Cargo.lock `
+        --watch rust-toolchain.toml `
+        --ignore "crates/app/theme-colors.json" `
+        --exec "run -p gpui-proxy --locked"
+    $code = $LASTEXITCODE
+} finally {
+    Pop-Location
+    $env:PATH = $oldPath
 }
 
-$env:GPUI_PROXY_THEME_PATH = Join-Path $root "crates\app\theme-colors.json"
-
-cargo watch `
-    --why `
-    --watch crates `
-    --watch Cargo.toml `
-    --watch Cargo.lock `
-    --watch rust-toolchain.toml `
-    --ignore "crates/app/theme-colors.json" `
-    --exec "run -p gpui-proxy --locked"
-
-exit $LASTEXITCODE
+exit $code

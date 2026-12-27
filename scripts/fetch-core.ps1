@@ -1,12 +1,23 @@
 <#
 .SYNOPSIS
 Downloads and SHA-256 verifies the pinned mihomo compatible-amd64 core and Geo data into resources/core.
+
+.DESCRIPTION
+All versions, immutable refs and SHA-256 hashes come from packaging/core-pins.json.
+Geo data is fetched from the immutable meta-rules-dat commit URL pinned in core-pins.json and is
+never resolved through mutable 'latest' tags or live .sha256sum files. Core, Geo and provenance
+files are committed via same-directory temporary files flushed to disk and atomically replaced.
+
 .PARAMETER PreferApiDownload
 Uses the official GitHub Releases API asset endpoint first (useful where github.com direct connections stall).
 .PARAMETER SkipGeoData
 Downloads only mihomo.exe, skipping geoip.metadb, geosite.dat, and country.mmdb.
 .PARAMETER LocalZipPath
 Verifies a local copy of the pinned mihomo zip instead of downloading it.
+.PARAMETER Proxy
+HTTP/HTTPS proxy URI passed to both Invoke-WebRequest downloads and GitHub Releases Invoke-RestMethod lookups.
+.PARAMETER PinsPath
+Optional override for packaging/core-pins.json (used by isolated fixture tests).
 #>
 [CmdletBinding()]
 param(
@@ -16,79 +27,43 @@ param(
     [string]$LocalZipPath = "",
     [string]$Proxy = "",
     [switch]$PreferApiDownload,
-    [int]$TimeoutSec = 900
+    [int]$TimeoutSec = 900,
+    [string]$PinsPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-# Pinned official mihomo compatible-amd64 release (non-v3 build; runs on CPUs without AVX2).
-$MihomoVersion = "v1.19.35"
-$AssetName = "mihomo-windows-amd64-compatible-$MihomoVersion.zip"
-$ZipUrl = "https://github.com/MetaCubeX/mihomo/releases/download/$MihomoVersion/$AssetName"
-# SHA-256 published by GitHub Releases API asset digest and verified against downloaded archive.
-$ExpectedZipSha256 = "ef7dd4dfd66a3c0f89325b6a69a946ca0962f5419c2e35df70d64647cde5dc6a"
-# SHA-256 of extracted mihomo-windows-amd64-compatible.exe from the verified archive.
-$ExpectedExeSha256 = "c9fd94ddd922bbf0151d046f3b3db4f4be02da9f8bfc32cf288acde0cd507f27"
+. (Join-Path $PSScriptRoot 'lib\core-utils.ps1')
 
-$GeoBaseUrl = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest"
-$GeoFiles = @("geoip.metadb", "geosite.dat", "country.mmdb")
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($PinsPath)) {
+    $PinsPath = Join-Path $RepoRoot 'packaging\core-pins.json'
+}
+$Pins = Read-CorePins -PinsPath $PinsPath
+
+$MihomoVersion = [string]$Pins.mihomo.version
+$AssetName = [string]$Pins.mihomo.assetName
+if ([string]::IsNullOrWhiteSpace($AssetName)) {
+    $AssetName = "mihomo-windows-amd64-compatible-$MihomoVersion.zip"
+}
+$ZipUrl = [string]$Pins.mihomo.zipUrl
+if ([string]::IsNullOrWhiteSpace($ZipUrl)) {
+    $ZipUrl = "https://github.com/MetaCubeX/mihomo/releases/download/$MihomoVersion/$AssetName"
+}
+$ExpectedZipSha256 = ([string]$Pins.mihomo.zipSha256).ToLowerInvariant()
+$ExpectedExeSha256 = ([string]$Pins.mihomo.exeSha256).ToLowerInvariant()
+$InnerExeName = [string]$Pins.mihomo.innerExeName
+if ([string]::IsNullOrWhiteSpace($InnerExeName)) { $InnerExeName = 'mihomo-windows-amd64-compatible.exe' }
+
+$GeoBaseUrl = ([string]$Pins.geo.sourceBaseUrl).TrimEnd('/')
+$GeoReleaseTag = [string]$Pins.geo.releaseTag
+$GeoFiles = @('geoip.metadb', 'geosite.dat', 'country.mmdb')
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-    $RepoRoot = Split-Path -Parent $PSScriptRoot
     $OutputDir = Join-Path $RepoRoot "resources\core"
 }
 $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
-
-function Get-Sha256Hex([string]$Path) {
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-
-function Test-GeoFileFormat([string]$Path, [string]$FileName) {
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $len = (Get-Item -LiteralPath $Path -Force).Length
-    if ($len -lt 4096) { return $false }
-    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-    try {
-        if ($FileName -eq 'geosite.dat') {
-            $head = New-Object byte[] 8
-            $read = $stream.Read($head, 0, 8)
-            if ($read -lt 2 -or $head[0] -ne 0x0A) { return $false }
-            [int64]$fieldLen = 0
-            [int]$shift = 0
-            for ($i = 1; $i -lt $read; $i++) {
-                [int64]$b = [int64]$head[$i]
-                $fieldLen = $fieldLen -bor (($b -band 0x7F) -shl $shift)
-                $shift += 7
-                if (($b -band 0x80) -eq 0) {
-                    return ($fieldLen -gt 0 -and ($fieldLen + $i + 1) -le $len)
-                }
-                if ($shift -gt 35) { return $false }
-            }
-            return $false
-        }
-        $tailCount = [int][Math]::Min([int64]262144, $len)
-        [void]$stream.Seek($len - $tailCount, [System.IO.SeekOrigin]::Begin)
-        $tail = New-Object byte[] $tailCount
-        $offset = 0
-        while ($offset -lt $tailCount) {
-            $n = $stream.Read($tail, $offset, $tailCount - $offset)
-            if ($n -le 0) { break }
-            $offset += $n
-        }
-        $marker = [byte[]]@(0xAB, 0xCD, 0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
-        for ($i = 0; $i -le ($offset - $marker.Length); $i++) {
-            $match = $true
-            for ($j = 0; $j -lt $marker.Length; $j++) {
-                if ($tail[$i + $j] -ne $marker[$j]) { $match = $false; break }
-            }
-            if ($match) { return $true }
-        }
-        return $false
-    } finally {
-        $stream.Dispose()
-    }
-}
 
 $script:ReleaseAssetCache = @{}
 
@@ -103,7 +78,15 @@ function Get-ApiAssetUri([string]$BrowserUrl) {
     $cacheKey = "$owner/$repo@$tag"
     if (-not $script:ReleaseAssetCache.ContainsKey($cacheKey)) {
         $apiRelease = "https://api.github.com/repos/$owner/$repo/releases/tags/$tag"
-        $release = Invoke-RestMethod -Uri $apiRelease -TimeoutSec 60 -Headers @{ 'User-Agent' = 'gpui-proxy-fetch-core' }
+        $apiParams = @{
+            Uri         = $apiRelease
+            TimeoutSec  = 60
+            Headers     = @{ 'User-Agent' = 'gpui-proxy-fetch-core' }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
+            $apiParams['Proxy'] = $Proxy
+        }
+        $release = Invoke-RestMethod @apiParams
         $map = @{}
         foreach ($asset in $release.assets) {
             $map[$asset.name] = $asset.url
@@ -146,31 +129,34 @@ function Invoke-DownloadApi([string]$Url, [string]$Destination) {
 }
 
 function Invoke-Download([string]$Url, [string]$Destination) {
-    if ($PreferApiDownload) {
+    if ($PreferApiDownload -and $Url -match '^https://github\.com/[^/]+/[^/]+/releases/download/') {
         Invoke-DownloadApi -Url $Url -Destination $Destination
         return
     }
 
-    # Primary browser download is capped at 90s per attempt so stalled github.com connections
-    # fall back promptly to the official Releases API endpoint.
     $directTimeout = [Math]::Min($TimeoutSec, 90)
     $origTimeout = $TimeoutSec
-    try {
-        Write-Host "Downloading: $Url"
-        $script:CurrentDownloadTimeout = $directTimeout
-        Invoke-DownloadOnce -Url $Url -Destination $Destination -Headers $null
-        return
-    } catch {
-        Write-Warning "Direct download failed: $($_.Exception.Message); trying GitHub Releases API asset endpoint..."
-    } finally {
-        $script:CurrentDownloadTimeout = $origTimeout
-    }
+    $canUseApi = ($Url -match '^https://github\.com/[^/]+/[^/]+/releases/download/')
+    if ($canUseApi) {
+        try {
+            Write-Host "Downloading: $Url"
+            $script:CurrentDownloadTimeout = $directTimeout
+            Invoke-DownloadOnce -Url $Url -Destination $Destination -Headers $null
+            return
+        } catch {
+            Write-Warning "Direct download failed: $($_.Exception.Message); trying GitHub Releases API asset endpoint..."
+        } finally {
+            $script:CurrentDownloadTimeout = $origTimeout
+        }
 
-    try {
-        Invoke-DownloadApi -Url $Url -Destination $Destination
-        return
-    } catch {
-        Write-Warning "API asset download failed: $($_.Exception.Message)"
+        try {
+            Invoke-DownloadApi -Url $Url -Destination $Destination
+            return
+        } catch {
+            Write-Warning "API asset download failed: $($_.Exception.Message)"
+        }
+    } else {
+        Write-Host "Downloading: $Url"
     }
 
     $maxRetries = 2
@@ -219,7 +205,7 @@ try {
 
         $extractDir = Join-Path $tempDir "extract"
         Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
-        $innerExe = Join-Path $extractDir "mihomo-windows-amd64-compatible.exe"
+        $innerExe = Join-Path $extractDir $InnerExeName
         if (-not (Test-Path -LiteralPath $innerExe)) {
             $candidate = Get-ChildItem -Path $extractDir -Filter "mihomo*.exe" -File -Recurse | Select-Object -First 1
             if ($null -eq $candidate) {
@@ -234,71 +220,80 @@ try {
             throw "Extracted mihomo.exe SHA-256 mismatch: expected $ExpectedExeSha256, got $actualExeHash."
         }
 
-        $stagedExe = Join-Path $OutputDir (".mihomo-" + [guid]::NewGuid().ToString("N") + ".tmp.exe")
-        Copy-Item -LiteralPath $innerExe -Destination $stagedExe -Force
-        [System.IO.File]::Copy($stagedExe, $coreTarget, $true)
-        Remove-Item -LiteralPath $stagedExe -Force -ErrorAction SilentlyContinue
+        Copy-FileAtomic -SourcePath $innerExe -DestinationPath $coreTarget
+        if ((Get-Sha256Hex $coreTarget) -ne $ExpectedExeSha256) {
+            throw "Post-commit mihomo.exe SHA-256 verification failed: $coreTarget"
+        }
         Write-Host "Installed verified core: $coreTarget"
+    } else {
+        Write-Host "Core mihomo.exe already matches pinned SHA-256; skipping core download."
     }
 
     if (-not $SkipGeoData) {
         $provenancePath = Join-Path $OutputDir 'geo-provenance.json'
-        $provenanceMap = @{}
-        if (Test-Path -LiteralPath $provenancePath -PathType Leaf) {
-            try {
-                $oldProv = Get-Content -LiteralPath $provenancePath -Raw -Encoding UTF8 | ConvertFrom-Json
-                if ($oldProv.sourceBaseUrl -eq $GeoBaseUrl -and $null -ne $oldProv.files) {
-                    foreach ($prop in $oldProv.files.PSObject.Properties) {
-                        $provenanceMap[$prop.Name] = $prop.Value
-                    }
-                }
-            } catch { }
-        }
+        $provFiles = [ordered]@{}
+        $skippedGeo = 0
+        $downloadedGeo = 0
         foreach ($fileName in $GeoFiles) {
             $target = Join-Path $OutputDir $fileName
             $assetUrl = "$GeoBaseUrl/$fileName"
-            $sumUrl = "$GeoBaseUrl/$fileName.sha256sum"
-            $tmpAsset = Join-Path $tempDir $fileName
-            $tmpSum = Join-Path $tempDir "$fileName.sha256sum"
+            $pinProp = $Pins.geo.files.PSObject.Properties[$fileName]
+            $expectedHash = ([string]$pinProp.Value.sha256).ToLowerInvariant()
 
-            Invoke-Download -Url $assetUrl -Destination $tmpAsset
-            Invoke-Download -Url $sumUrl -Destination $tmpSum
+            $alreadyVerified = $false
+            if (-not $Force -and (Test-Path -LiteralPath $target -PathType Leaf)) {
+                $alreadyVerified = Test-SingleGeoPinned -Dir $OutputDir -Name $fileName -Pins $Pins -RequireProvenance $false
+            }
 
-            $sumText = (Get-Content -LiteralPath $tmpSum -Raw).Trim()
-            $expectedHash = ($sumText -split '\s+')[0].ToLowerInvariant()
-            if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
-                throw "Invalid SHA-256 checksum file for $fileName"
+            if (-not $alreadyVerified) {
+                $tmpAsset = Join-Path $tempDir $fileName
+                Invoke-Download -Url $assetUrl -Destination $tmpAsset
+                $actualHash = Get-Sha256Hex $tmpAsset
+                $actualSize = [int64](Get-Item -LiteralPath $tmpAsset -Force).Length
+                Write-Host "Geo asset: $assetUrl (immutable tag/ref $GeoReleaseTag)"
+                Write-Host "  pinned SHA-256: $expectedHash"
+                Write-Host "  actual SHA-256: $actualHash"
+                if ($actualHash -ne $expectedHash) {
+                    throw "SHA-256 mismatch for ${fileName}: expected $expectedHash, got $actualHash. Refusing to install unpinned content."
+                }
+                if ($null -ne $pinProp.Value.size -and $actualSize -ne [int64]$pinProp.Value.size) {
+                    throw "Size mismatch for ${fileName}: expected $([int64]$pinProp.Value.size), got $actualSize."
+                }
+                if (-not (Test-GeoFileFormat -Path $tmpAsset -FileName $fileName)) {
+                    throw "Geo format validation failed for ${fileName} ($assetUrl); refusing to install malformed or non-Geo content."
+                }
+                Copy-FileAtomic -SourcePath $tmpAsset -DestinationPath $target
+                Remove-Item -LiteralPath $tmpAsset -Force -ErrorAction SilentlyContinue
+                if ((Get-Sha256Hex $target) -ne $expectedHash) {
+                    throw "Post-commit Geo SHA-256 verification failed for $fileName."
+                }
+                $downloadedGeo++
+            } else {
+                $skippedGeo++
+                Write-Host "Geo $fileName already verified against pinned SHA-256 and provenance; skipping download."
             }
-            $actualHash = Get-Sha256Hex $tmpAsset
-            Write-Host "Geo asset: $assetUrl"
-            Write-Host "  expected SHA-256: $expectedHash"
-            Write-Host "  actual   SHA-256: $actualHash"
-            if ($actualHash -ne $expectedHash) {
-                throw "SHA-256 mismatch for ${fileName}: expected $expectedHash, got $actualHash."
-            }
-            if (-not (Test-GeoFileFormat -Path $tmpAsset -FileName $fileName)) {
-                throw "Geo format validation failed for ${fileName} ($assetUrl); refusing to install malformed or non-Geo content."
-            }
-            Copy-Item -LiteralPath $tmpAsset -Destination $target -Force
-            $provenanceMap[$fileName] = [ordered]@{
-                sha256     = $actualHash
-                size       = [int64](Get-Item -LiteralPath $target).Length
+
+            $provFiles[$fileName] = [ordered]@{
+                sha256     = $expectedHash
+                size       = [int64](Get-Item -LiteralPath $target -Force).Length
                 url        = $assetUrl
-                verifiedBy = 'official-sha256sum'
+                verifiedBy = 'pinned-sha256'
             }
         }
-        $provFiles = [ordered]@{}
-        foreach ($name in $GeoFiles) {
-            if ($provenanceMap.ContainsKey($name)) { $provFiles[$name] = $provenanceMap[$name] }
-        }
+        $commitUrlProp = $Pins.geo.PSObject.Properties['commitUrl']
         $provObj = [ordered]@{
             schemaVersion = 1
             sourceBaseUrl = $GeoBaseUrl
+            releaseTag    = $GeoReleaseTag
+            commitUrl     = $(if ($null -ne $commitUrlProp) { [string]$commitUrlProp.Value } else { '' })
             files         = $provFiles
         }
-        $tmpProv = Join-Path $tempDir 'geo-provenance.json'
-        [System.IO.File]::WriteAllText($tmpProv, ($provObj | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
-        Copy-Item -LiteralPath $tmpProv -Destination $provenancePath -Force
+        $provText = ($provObj | ConvertTo-Json -Depth 5)
+        $oldProvText = if (Test-Path -LiteralPath $provenancePath -PathType Leaf) { [System.IO.File]::ReadAllText($provenancePath) } else { '' }
+        if ($oldProvText -ne $provText) {
+            Write-TextAtomicFile -DestinationPath $provenancePath -Text $provText
+        }
+        Write-Host "Geo verified summary: downloaded=$downloadedGeo skipped=$skippedGeo immutableTag=$GeoReleaseTag"
     }
 } finally {
     if (Test-Path -LiteralPath $tempDir) {
