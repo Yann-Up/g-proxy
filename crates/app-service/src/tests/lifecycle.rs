@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 mod actor_publish_perf_tests {
     use super::*;
-    use gpui_proxy_platform::sysproxy::{ProxyKey, RegistryValue};
+    use gpui_proxy_platform::sysproxy::{ProxyField, RegistryValue};
 
     struct NoopProxy;
 
@@ -36,7 +36,7 @@ mod actor_publish_perf_tests {
             Ok(ProxySnapshot::default())
         }
 
-        fn write_value(&mut self, _: ProxyKey, _: &Option<RegistryValue>) -> anyhow::Result<()> {
+        fn write_value(&mut self, _: ProxyField, _: &Option<RegistryValue>) -> anyhow::Result<()> {
             Ok(())
         }
 

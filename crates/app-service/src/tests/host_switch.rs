@@ -356,7 +356,7 @@ mod host_switch_guard_tests {
 
     use core_manager::AppPaths;
     use core_manager::settings::{AppSettings, SettingsStore};
-    use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+    use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
     use tokio::sync::watch;
 
     use crate::actor::{ActorState, initial_placeholder_snapshot};
@@ -373,7 +373,7 @@ mod host_switch_guard_tests {
 
         fn write_value(
             &mut self,
-            _key: ProxyKey,
+            _key: ProxyField,
             _value: &Option<RegistryValue>,
         ) -> anyhow::Result<()> {
             Ok(())
@@ -463,7 +463,7 @@ mod host_switch_guard_tests {
 
             fn write_value(
                 &mut self,
-                _: ProxyKey,
+                _: ProxyField,
                 _: &Option<RegistryValue>,
             ) -> anyhow::Result<()> {
                 self.writes.fetch_add(1, Ordering::SeqCst);
