@@ -690,3 +690,131 @@ whole: https://u:p@example.com/private/path?token=qs
         assert!(!redacted.contains(bad), "{bad} leaked in {redacted}");
     }
 }
+
+fn rule_preview_scalar(rule: &str) -> String {
+    let mut map = Mapping::new();
+    map.insert(
+        Value::String("rules".into()),
+        Value::Sequence(vec![Value::String(rule.to_string())]),
+    );
+    let semantic = serde_norway::to_string(&Value::Mapping(map)).unwrap();
+    let redacted = redact_effective_config_yaml(&semantic).unwrap();
+    let value = parse_yaml_value_bounded(&redacted, &ParseLimits::default()).unwrap();
+    value.get("rules").unwrap().as_sequence().unwrap()[0]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn adversarial_url_punctuation_never_leaks_suffixes_in_rule_previews() {
+    let cases = [
+        (
+            "RULE-SET,https://provider.example/private?token=one;two=SemicolonSecret,Proxy",
+            &["SemicolonSecret", "token=one", "/private"][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/a'b?token=ApostropheSecret'x,Proxy",
+            &["ApostropheSecret", "token=", "a'b"][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/a)b?token=ParenSecret,Proxy",
+            &["ParenSecret", ")b", "token="][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/{p}?token=BraceSecret},Proxy",
+            &["BraceSecret", "{p}", "token="][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/a}b)c?x=MixBraceParenSecret,Proxy",
+            &["MixBraceParenSecret", "a}b)c", "?x="][..],
+        ),
+        (
+            "RULE-SET,https://UserCommaPart,SecondUserPart:PassCommaSecret@provider.example:9443/p,Proxy",
+            &["UserCommaPart", "SecondUserPart", "PassCommaSecret"][..],
+        ),
+        (
+            "RULE-SET,https://UserSemiPart;two:SemiPass@provider.example/p?x=SemiQ,Proxy",
+            &["UserSemiPart", "SemiPass", "SemiQ"][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/p?q=QuerySecret#FragSecret,Proxy",
+            &["QuerySecret", "FragSecret", "#Frag"][..],
+        ),
+        (
+            "RULE-SET,https://[2001:db8::1]:8443/secret-path?q=Ipv6Secret#v6frag,Proxy",
+            &["Ipv6Secret", "secret-path", "v6frag"][..],
+        ),
+        (
+            "RULE-SET,http://192.0.2.55:8080/secret?x=Ipv4PortSecret,Proxy",
+            &["Ipv4PortSecret", "/secret?"][..],
+        ),
+        (
+            "RULE-SET,https://provider.example/path,WithComma?token=CommaPathSecret,Proxy",
+            &["CommaPathSecret", "WithComma?"][..],
+        ),
+    ];
+    for (rule, forbidden) in cases {
+        let out = rule_preview_scalar(rule);
+        assert!(
+            out.starts_with("RULE-SET,")
+                && (out.ends_with(",Proxy") || out.ends_with(",Proxy,no-resolve")),
+            "RULE-SET prefix/policy lost: {rule} -> {out}"
+        );
+        for needle in forbidden {
+            assert!(
+                !out.contains(needle),
+                "{needle} leaked in {out} from {rule}"
+            );
+        }
+    }
+
+    assert_eq!(
+        rule_preview_scalar(
+            "RULE-SET,https://provider.example/private?token=one;two=SemicolonSecret,Proxy"
+        ),
+        "RULE-SET,https://provider.example/<redacted>,Proxy"
+    );
+    assert_eq!(
+        rule_preview_scalar(
+            "RULE-SET,https://provider.example:9443/secret?x=PortSecret,PolicyGroup,no-resolve"
+        ),
+        "RULE-SET,https://provider.example:9443/<redacted>,PolicyGroup,no-resolve"
+    );
+    assert_eq!(
+        rule_preview_scalar("RULE-SET,https://[2001:db8::1]:8443/secret?q=Ipv6Secret,Proxy"),
+        "RULE-SET,https://[2001:db8::1]:8443/<redacted>,Proxy"
+    );
+
+    for standalone in [
+        "https://example.test/a)b?token=ParenSecret",
+        "https://example.test/a'b?token=ApostropheSecret",
+        "https://example.test/a{b}?token=BraceSecret",
+        "https://u,name:p;w@example.test:8443/a,b;c?token=UrlAllPunct",
+        "https://[2001:db8::2]:9443/x?token=Ipv6WholeSecret#fragSecret",
+    ] {
+        let out = rule_preview_scalar(standalone);
+        assert_eq!(out, rule_preview_scalar(standalone));
+        assert!(!out.contains("Secret") && !out.contains("token="), "{out}");
+        assert!(
+            !out.contains("Paren") && !out.contains("Brace") && !out.contains("Ipv6Whole"),
+            "{out}"
+        );
+        assert!(!out.contains("u,name") && !out.contains("p;w"), "{out}");
+    }
+
+    assert_eq!(
+        rule_preview_scalar("prefix https://example.test/a,b?token=EmbedCommaSecret suffix"),
+        "<redacted>"
+    );
+    assert_eq!(
+        rule_preview_scalar("RULE-SET,https://provider.example/p?token=NoPolicyCommaSecret"),
+        "<redacted>"
+    );
+    assert_eq!(
+        rule_preview_scalar(
+            "RULE-SET,https://provider.example/p,https://other.example/q?token=SecondUrlSecret"
+        ),
+        "<redacted>"
+    );
+}

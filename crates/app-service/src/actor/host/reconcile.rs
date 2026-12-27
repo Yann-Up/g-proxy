@@ -138,8 +138,11 @@ impl ActorState {
                                 format!("local start task failed: {e}"),
                             )
                         })?
-                        .map_err(|e| {
-                            AppError::from_supervisor(&e, &self.storage.settings.controller_secret)
+                        .map_err(|e: crate::backend::CandidateBackendError| {
+                            AppError::from_supervisor(
+                                &e.source,
+                                &self.storage.settings.controller_secret,
+                            )
                         });
                 }
                 _ = tokio::time::sleep(self.switch_poll_interval()) => {
@@ -239,7 +242,7 @@ impl ActorState {
                 .candidate_input(CandidateTarget::BootstrapDirect, snap, op_seq)
                 .await?;
             return local.start(input).await.map_err(|e| {
-                AppError::from_supervisor(&e, &self.storage.settings.controller_secret)
+                AppError::from_supervisor(&e.source, &self.storage.settings.controller_secret)
             });
         }
         Err(AppError::new(

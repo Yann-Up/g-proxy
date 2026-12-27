@@ -379,15 +379,15 @@ impl CoreBackend for MockCore {
     fn start<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        Box::pin(self.run_candidate(input, true))
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
+        Box::pin(async move { self.run_candidate(input, true).await.map_err(Into::into) })
     }
 
     fn apply<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        Box::pin(self.run_candidate(input, false))
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
+        Box::pin(async move { self.run_candidate(input, false).await.map_err(Into::into) })
     }
 
     fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
@@ -1488,7 +1488,7 @@ impl CoreBackend for RealtimeCoreMock {
     fn start<'a>(
         &'a self,
         _input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
         Box::pin(async move {
             self.set_running(Uuid::new_v4(), true);
             Ok(self.status())
@@ -1498,10 +1498,10 @@ impl CoreBackend for RealtimeCoreMock {
     fn apply<'a>(
         &'a self,
         _input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
         Box::pin(async move {
             if self.shared.lock().unwrap().apply_fail {
-                return Err(SupervisorError::Cancelled);
+                return Err(SupervisorError::Cancelled.into());
             }
             Ok(self.status())
         })
@@ -2151,7 +2151,7 @@ impl CoreBackend for MockLocalBackend {
     fn start<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
         Box::pin(async move {
             {
                 let mut l = self.shared.local.lock().unwrap();
@@ -2188,7 +2188,7 @@ impl CoreBackend for MockLocalBackend {
                 let mut w = self.shared.world.lock().unwrap();
                 if w.service_running {
                     w.double_core = true;
-                    return Err(SupervisorError::AlreadyRunning);
+                    return Err(SupervisorError::AlreadyRunning.into());
                 }
                 w.local_running = true;
             }
@@ -2206,13 +2206,18 @@ impl CoreBackend for MockLocalBackend {
                 l.status.pid = None;
                 l.status.desired_running = false;
                 self.shared.world.lock().unwrap().local_running = false;
-                return Err(SupervisorError::Config(
-                    core_manager::ConfigError::InvalidSettings("mock local start rejected"),
-                ));
+                return Err(
+                    SupervisorError::Config(core_manager::ConfigError::InvalidSettings(
+                        "mock local start rejected",
+                    ))
+                    .into(),
+                );
             }
             let settings = input.settings.clone();
             settings.validate().map_err(|_| {
-                SupervisorError::Config(core_manager::ConfigError::InvalidSettings("bad ports"))
+                CandidateBackendError::rejected(SupervisorError::Config(
+                    core_manager::ConfigError::InvalidSettings("bad ports"),
+                ))
             })?;
             let config_gen = Uuid::new_v4().to_string();
             let mut st = local_running_status(pid, Some(config_gen.clone()), &settings);
@@ -2231,7 +2236,7 @@ impl CoreBackend for MockLocalBackend {
     fn apply<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
         Box::pin(async move {
             let pid = {
                 let mut l = self.shared.local.lock().unwrap();
@@ -2389,6 +2394,12 @@ pub struct ServiceSim {
     pub leave_running_on_failed_start: bool,
     pub fail_stops: usize,
     pub status_failures: usize,
+    pub status_failures_after_apply: usize,
+    pub status_failures_after_start: usize,
+    pub apply_timeout_after_commit: bool,
+    pub apply_timeout_before_commit: bool,
+    pub apply_error_code: Option<ServiceErrorCode>,
+    pub start_timeout_once: bool,
     pub unreachable: bool,
     pub disconnect_on_failed_start: bool,
     pub start_delay_ms: u64,
@@ -2536,6 +2547,13 @@ impl ServiceClient for MockServiceClient {
                         "pipe unreachable",
                     ));
                 }
+                if s.start_timeout_once {
+                    s.start_timeout_once = false;
+                    return Err(service_api_err(
+                        ServiceErrorCode::Timeout,
+                        "simulated start timeout",
+                    ));
+                }
                 if let Some(existing) = s.journal.get(&cmd.operation_id).cloned() {
                     if let Some(prev) = &existing.start_cmd
                         && (prev.semantic_yaml != cmd.semantic_yaml
@@ -2644,6 +2662,10 @@ impl ServiceClient for MockServiceClient {
                 self.world.lock().unwrap().double_core = true;
             }
             let res = self.mark_service_running_locked(&mut s, &cmd, false);
+            if s.status_failures_after_start > 0 {
+                s.status_failures = s.status_failures_after_start;
+                s.status_failures_after_start = 0;
+            }
             if let Some(entry) = s.journal.get_mut(&cmd.operation_id) {
                 entry.state = OperationState::Committed;
                 entry.result = serde_json::to_value(ServiceResult::StartCore(res.clone())).ok();
@@ -2655,6 +2677,16 @@ impl ServiceClient for MockServiceClient {
     fn apply_config(&self, cmd: ApplyConfigCommand) -> ServiceFut<'_, ApplyConfigResult> {
         Box::pin(async move {
             let mut s = self.sim.lock().unwrap();
+            if let Some(code) = s.apply_error_code.take() {
+                return Err(service_api_err(code, "injected explicit apply rejection"));
+            }
+            if s.apply_timeout_before_commit {
+                s.apply_timeout_before_commit = false;
+                return Err(service_api_err(
+                    ServiceErrorCode::Timeout,
+                    "simulated apply timeout before commit",
+                ));
+            }
             if s.status.core_generation != Some(cmd.expected_core_generation) {
                 return Err(service_api_err(
                     ServiceErrorCode::CoreGenerationMismatch,
@@ -2678,6 +2710,17 @@ impl ServiceClient for MockServiceClient {
                 actual_controller_port: cmd.core_settings_snapshot.controller_port,
                 merge_hash: None,
             });
+            if s.status_failures_after_apply > 0 {
+                s.status_failures = s.status_failures_after_apply;
+                s.status_failures_after_apply = 0;
+            }
+            if s.apply_timeout_after_commit {
+                s.apply_timeout_after_commit = false;
+                return Err(service_api_err(
+                    ServiceErrorCode::Timeout,
+                    "simulated apply timeout after commit",
+                ));
+            }
             Ok(ApplyConfigResult {
                 core_generation: cmd.expected_core_generation,
                 config_generation: cfg,
@@ -2848,6 +2891,12 @@ pub fn fixture_env() -> FixtureTuple {
         leave_running_on_failed_start: false,
         fail_stops: 0,
         status_failures: 0,
+        status_failures_after_apply: 0,
+        status_failures_after_start: 0,
+        apply_timeout_after_commit: false,
+        apply_timeout_before_commit: false,
+        apply_error_code: None,
+        start_timeout_once: false,
         unreachable: false,
         disconnect_on_failed_start: false,
         start_delay_ms: 60,

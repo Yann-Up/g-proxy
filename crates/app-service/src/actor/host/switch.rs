@@ -8,7 +8,7 @@ pub struct ForwardContext {
 
 pub(crate) struct CandidateApplyFailure {
     pub error: AppError,
-    pub committed: bool,
+    pub commit: CandidateCommitState,
 }
 
 pub async fn forward_semantic_candidate_blocking(
@@ -343,7 +343,7 @@ impl ActorState {
                     AppErrorKind::HostSwitchInProgress,
                     "service core ownership is unconfirmed; refusing local candidate apply/start",
                 ),
-                committed: false,
+                commit: CandidateCommitState::Rejected,
             });
         }
         let core_ref = self
@@ -351,7 +351,7 @@ impl ActorState {
             .await
             .map_err(|error| CandidateApplyFailure {
                 error,
-                committed: false,
+                commit: CandidateCommitState::Rejected,
             })?;
         let events_rx = self.host.core_events_rx.clone();
         let (in_profile_id, in_source_rev, in_settings) = (
@@ -381,22 +381,31 @@ impl ActorState {
                     .await
                 {
                     Ok(()) => Ok(status),
-                    Err(error) => Err(CandidateApplyFailure {
-                        error,
-                        committed: true,
-                    }),
+                    Err(error) => {
+                        self.refresh_core_snapshot();
+                        Err(CandidateApplyFailure {
+                            error,
+                            commit: CandidateCommitState::Committed,
+                        })
+                    }
                 }
             }
             Err(e) => {
+                if e.commit != CandidateCommitState::Rejected
+                    && self.host.active_host == HostKind::Service
+                {
+                    let _ = self.fetch_service_status_once().await;
+                }
                 self.refresh_core_snapshot();
                 self.refresh_settings_snapshot();
                 if let Err(err) = self.refresh_profiles_snapshot().await {
                     tracing::warn!(error = %err, "profiles snapshot refresh after candidate failure failed");
                 }
-                let error = AppError::from_supervisor(&e, &self.storage.settings.controller_secret);
+                let error =
+                    AppError::from_supervisor(&e.source, &self.storage.settings.controller_secret);
                 Err(CandidateApplyFailure {
                     error,
-                    committed: false,
+                    commit: e.commit,
                 })
             }
         }

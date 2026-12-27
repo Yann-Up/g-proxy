@@ -314,9 +314,10 @@ mod service_yaml_offload_tests {
         bad.source_yaml = Some("tun: [unclosed\n".to_string());
 
         let err1 = backend.start(bad.clone()).await.unwrap_err();
+        assert_eq!(err1.commit, crate::backend::CandidateCommitState::Rejected);
         assert!(
             matches!(
-                err1,
+                err1.source,
                 SupervisorError::Config(ConfigError::InvalidSettings(
                     "invalid service semantic candidate"
                 ))
@@ -324,14 +325,15 @@ mod service_yaml_offload_tests {
             "start error mapping preserved: {err1:?}"
         );
         assert_eq!(
-            AppError::from_supervisor(&err1, "").kind,
+            AppError::from_supervisor(&err1.source, "").kind,
             AppErrorKind::CoreConfigRejected
         );
 
         let err2 = backend.apply(bad).await.unwrap_err();
+        assert_eq!(err2.commit, crate::backend::CandidateCommitState::Rejected);
         assert!(
             matches!(
-                err2,
+                err2.source,
                 SupervisorError::Config(ConfigError::InvalidSettings(
                     "invalid service semantic candidate"
                 ))
@@ -339,7 +341,7 @@ mod service_yaml_offload_tests {
             "apply error mapping preserved: {err2:?}"
         );
         assert_eq!(
-            AppError::from_supervisor(&err2, "").kind,
+            AppError::from_supervisor(&err2.source, "").kind,
             AppErrorKind::CoreConfigRejected
         );
         assert_eq!(
@@ -2204,7 +2206,7 @@ async fn service_core_backend_forwards_input_op_seq_and_fresh_generation() {
     }
     let err = CoreBackend::apply(&backend, input).await.unwrap_err();
     assert!(
-        matches!(err, SupervisorError::NotRunning),
+        matches!(err.source, SupervisorError::NotRunning),
         "missing service generation must return NotRunning, never Uuid::nil: {err:?}"
     );
     assert_eq!(sim.lock().unwrap().apply_count, 1);
@@ -2250,7 +2252,7 @@ async fn service_core_backend_maps_semantic_failures_and_missing_gen_without_nil
         .await
         .unwrap_err();
     assert_eq!(
-        AppError::from_supervisor(&start_err, "").kind,
+        AppError::from_supervisor(&start_err.source, "").kind,
         AppErrorKind::CoreConfigRejected,
         "start InvalidRequest must map to CoreConfigRejected: {start_err:?}"
     );
@@ -2281,7 +2283,7 @@ async fn service_core_backend_maps_semantic_failures_and_missing_gen_without_nil
         .unwrap_err();
     assert_eq!(*apply_client_calls.lock().unwrap(), 1);
     assert_eq!(
-        AppError::from_supervisor(&rejected_apply, "").kind,
+        AppError::from_supervisor(&rejected_apply.source, "").kind,
         AppErrorKind::CoreConfigRejected,
         "apply InvalidRequest must map to CoreConfigRejected: {rejected_apply:?}"
     );
@@ -2302,7 +2304,7 @@ async fn service_core_backend_maps_semantic_failures_and_missing_gen_without_nil
     let apply_err = CoreBackend::apply(&no_gen_backend, base_input.clone())
         .await
         .unwrap_err();
-    assert!(matches!(apply_err, SupervisorError::NotRunning));
+    assert!(matches!(apply_err.source, SupervisorError::NotRunning));
     assert_eq!(*apply_calls.lock().unwrap(), 0);
 
     let sel_err = CoreBackend::switch_node(&no_gen_backend, "Proxy", "A")
@@ -2322,11 +2324,11 @@ async fn service_core_backend_maps_semantic_failures_and_missing_gen_without_nil
         .await
         .unwrap_err();
     assert!(
-        matches!(sem_err, SupervisorError::Config(_)),
+        matches!(sem_err.source, SupervisorError::Config(_)),
         "semantic yaml build failure must be Config error: {sem_err:?}"
     );
     assert_eq!(
-        AppError::from_supervisor(&sem_err, "").kind,
+        AppError::from_supervisor(&sem_err.source, "").kind,
         AppErrorKind::CoreConfigRejected
     );
 }

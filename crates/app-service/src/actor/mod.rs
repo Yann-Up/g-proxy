@@ -1,9 +1,10 @@
 use self::ui_state::UiStateStore;
 use crate::RuntimeHandle;
 use crate::backend::{
-    AutoLaunchRestoreBackend, CoreBackend, DynProxyBackend, PlainAutoLaunchRestore, ServiceClient,
-    ServiceCoreBackend, SharedAutoLaunchBackend, SharedDeepLinkBackend, SupervisorCoreBackend,
-    core_status_from_service, service_client_from_transport, status_core_generation,
+    AutoLaunchRestoreBackend, CandidateCommitState, CoreBackend, DynProxyBackend,
+    PlainAutoLaunchRestore, ServiceClient, ServiceCoreBackend, SharedAutoLaunchBackend,
+    SharedDeepLinkBackend, SupervisorCoreBackend, core_status_from_service,
+    service_client_from_transport, status_core_generation,
 };
 use crate::command::{AppCommand, ProxyMode, SettingsPatch};
 use crate::error::{AppError, AppErrorKind};

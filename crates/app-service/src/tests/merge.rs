@@ -656,3 +656,313 @@ rules:
         "invalid external merge YAML must hit source-group fallback"
     );
 }
+
+use crate::backend::{CandidateCommitState, CoreBackend, ServiceCoreBackend};
+use core_manager::settings::AppSettings;
+use service_ipc::ServiceErrorCode;
+use std::time::Duration;
+
+struct ServiceMergeActorEnv {
+    _tmp: tempfile::TempDir,
+    paths: AppPaths,
+    handle: AppActorHandle,
+    pid: String,
+    sim: Arc<Mutex<ServiceSim>>,
+}
+
+async fn spawn_service_merge_actor() -> ServiceMergeActorEnv {
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    let (pid, _) = seed_profile(&paths);
+    let handle = spawn_opts(base_options(&paths, &local, &service, &world)).await;
+    handle.set_tun_enabled(true).await.unwrap();
+    assert_eq!(handle.snapshot().active_host, HostKind::Service);
+    assert!(handle.snapshot().core.is_running());
+    ServiceMergeActorEnv {
+        _tmp,
+        paths,
+        handle,
+        pid,
+        sim,
+    }
+}
+
+async fn save_service_baseline_merge(env: &ServiceMergeActorEnv) {
+    let target = MergeTarget::Profile {
+        profile_id: env.pid.clone(),
+    };
+    let base = env
+        .handle
+        .save_merge(
+            target,
+            "prepend-rules:\n  - DOMAIN-SUFFIX,svc-base.example,DIRECT\n",
+        )
+        .await
+        .unwrap();
+    assert!(base.applied_to_core);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_save_merge_apply_success_then_status_failure_keeps_merge_and_reconciles_gen() {
+    let env = spawn_service_merge_actor().await;
+    save_service_baseline_merge(&env).await;
+    let base_gen = env
+        .sim
+        .lock()
+        .unwrap()
+        .status
+        .active_config_generation
+        .unwrap();
+    let target = MergeTarget::Profile {
+        profile_id: env.pid.clone(),
+    };
+
+    env.sim.lock().unwrap().status_failures_after_apply = 1;
+    let next_merge = "prepend-rules:\n  - DOMAIN-SUFFIX,svc-committed.example,DIRECT\n";
+    let err = env.handle.save_merge(target, next_merge).await.unwrap_err();
+    assert_ne!(err.kind, AppErrorKind::CoreConfigRejected);
+
+    let sim_gen = env
+        .sim
+        .lock()
+        .unwrap()
+        .status
+        .active_config_generation
+        .unwrap();
+    assert_ne!(sim_gen, base_gen, "service committed a new generation");
+    assert_eq!(env.sim.lock().unwrap().status_failures, 0);
+    assert_eq!(
+        std::fs::read_to_string(env.paths.merge_yaml(&env.pid).unwrap()).unwrap(),
+        next_merge,
+        "committed service config keeps matching merge.yaml"
+    );
+    assert_eq!(
+        env.handle
+            .snapshot()
+            .core
+            .active_config_generation
+            .as_deref(),
+        Some(sim_gen.to_string().as_str()),
+        "published generation reconciled from real follow-up service status"
+    );
+
+    let _ = env.handle.force_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_save_merge_uncertain_apply_timeouts_preserve_merge_without_fabricating_gen() {
+    let env = spawn_service_merge_actor().await;
+    save_service_baseline_merge(&env).await;
+    let target = MergeTarget::Profile {
+        profile_id: env.pid.clone(),
+    };
+
+    env.sim.lock().unwrap().apply_timeout_after_commit = true;
+    let after_timeout_merge = "prepend-rules:\n  - DOMAIN-SUFFIX,after-timeout.example,DIRECT\n";
+    let err_after = env
+        .handle
+        .save_merge(target.clone(), after_timeout_merge)
+        .await
+        .unwrap_err();
+    assert_ne!(err_after.kind, AppErrorKind::CoreConfigRejected);
+    let sim_gen_after = env
+        .sim
+        .lock()
+        .unwrap()
+        .status
+        .active_config_generation
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(env.paths.merge_yaml(&env.pid).unwrap()).unwrap(),
+        after_timeout_merge,
+        "uncertain timeout that actually committed must NOT restore old merge bytes"
+    );
+    assert_eq!(
+        env.handle
+            .snapshot()
+            .core
+            .active_config_generation
+            .as_deref(),
+        Some(sim_gen_after.to_string().as_str()),
+        "snapshot reconciled to verified service generation after timeout"
+    );
+
+    let before_gen_uncommitted = sim_gen_after;
+    env.sim.lock().unwrap().apply_timeout_before_commit = true;
+    let before_timeout_merge = "prepend-rules:\n  - DOMAIN-SUFFIX,before-timeout.example,DIRECT\n";
+    let err_before = env
+        .handle
+        .save_merge(target, before_timeout_merge)
+        .await
+        .unwrap_err();
+    assert_ne!(err_before.kind, AppErrorKind::CoreConfigRejected);
+    assert_eq!(
+        env.sim.lock().unwrap().status.active_config_generation,
+        Some(before_gen_uncommitted)
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.paths.merge_yaml(&env.pid).unwrap()).unwrap(),
+        before_timeout_merge,
+        "unknown transport outcome must NOT be misclassified as definite rejection"
+    );
+    assert_eq!(
+        env.handle
+            .snapshot()
+            .core
+            .active_config_generation
+            .as_deref(),
+        Some(before_gen_uncommitted.to_string().as_str()),
+        "snapshot keeps verified previous service generation without fabricating commit"
+    );
+
+    let _ = env.handle.force_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_definite_apply_rejection_rolls_back_merge_via_save_merge() {
+    let env = spawn_service_merge_actor().await;
+    save_service_baseline_merge(&env).await;
+    let baseline_bytes = std::fs::read_to_string(env.paths.merge_yaml(&env.pid).unwrap()).unwrap();
+    let gen_before = env
+        .sim
+        .lock()
+        .unwrap()
+        .status
+        .active_config_generation
+        .unwrap();
+
+    env.sim.lock().unwrap().apply_error_code = Some(ServiceErrorCode::InvalidBody);
+    let rejected_text = "prepend-rules:\n  - DOMAIN-SUFFIX,svc-explicit-reject.example,DIRECT\n";
+    let err = env
+        .handle
+        .save_merge(
+            MergeTarget::Profile {
+                profile_id: env.pid.clone(),
+            },
+            rejected_text,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, AppErrorKind::CoreConfigRejected);
+    assert_eq!(
+        std::fs::read_to_string(env.paths.merge_yaml(&env.pid).unwrap()).unwrap(),
+        baseline_bytes
+    );
+    assert_eq!(
+        env.sim.lock().unwrap().status.active_config_generation,
+        Some(gen_before)
+    );
+
+    let _ = env.handle.force_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_backend_and_actor_start_paths_track_commit_state_and_refresh_uncertainty() {
+    use crate::streams::StreamsRuntime;
+
+    let (_tmp, paths, world, local, service, sim) = fixture_env();
+    seed_profile(&paths);
+    let initial = service_ipc::ServiceStatus {
+        state: service_ipc::ServiceCoreState::Stopped,
+        desired_running: false,
+        ..Default::default()
+    };
+    let backend = ServiceCoreBackend::new(
+        Arc::new(service.clone()),
+        initial.clone(),
+        "mixed".to_string(),
+        true,
+    );
+    let settings = AppSettings::default();
+    let make_input = || {
+        core_manager::supervisor::CandidateInput {
+        source_yaml: Some(
+            "proxies: []\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [DIRECT]}\nrules: [MATCH,Proxy]\n"
+                .to_string(),
+        ),
+        global_merge_yaml: None,
+        merge_yaml: None,
+        settings: settings.core_settings_snapshot(),
+        profile_id: None,
+        source_revision: None,
+        settings_revision: 1,
+        op_seq: 1,
+    }
+    };
+
+    sim.lock().unwrap().status_failures_after_start = 1;
+    let err_post_start = backend.start(make_input()).await.unwrap_err();
+    assert_eq!(err_post_start.commit, CandidateCommitState::Committed);
+    let committed_after_start = sim.lock().unwrap().status.active_config_generation.unwrap();
+    assert_eq!(
+        backend.cached().active_config_generation,
+        None,
+        "failed status refresh must not fabricate a generation in backend cache"
+    );
+    backend.refresh().await.unwrap();
+    assert_eq!(
+        backend.cached().active_config_generation,
+        Some(committed_after_start)
+    );
+
+    sim.lock().unwrap().start_timeout_once = true;
+    let sim_gen_before_start_timeout = sim.lock().unwrap().status.active_config_generation;
+    let err_start_timeout = backend.start(make_input()).await.unwrap_err();
+    assert_eq!(err_start_timeout.commit, CandidateCommitState::Uncertain);
+    assert_eq!(
+        sim.lock().unwrap().status.active_config_generation,
+        sim_gen_before_start_timeout
+    );
+
+    let mut opts = base_options(&paths, &local, &service, &world);
+    opts.auto_recover_on_start = false;
+    let (event_tx, _event_rx) = async_channel::bounded(64);
+    let (snapshot_tx, _snapshot_rx) =
+        tokio::sync::watch::channel(crate::actor::initial_placeholder_snapshot());
+    let (streams_rt, stream_bus) = StreamsRuntime::new(Duration::from_millis(100));
+    let mut state =
+        crate::actor::ActorState::init(opts, event_tx, snapshot_tx, streams_rt, stream_bus.notices)
+            .await
+            .unwrap();
+    let stopped_status = service_ipc::ServiceStatus {
+        state: service_ipc::ServiceCoreState::Stopped,
+        desired_running: false,
+        ..Default::default()
+    };
+    state
+        .install_service_backend(stopped_status.clone())
+        .unwrap();
+    sim.lock().unwrap().status = stopped_status;
+
+    sim.lock().unwrap().status_failures_after_start = 1;
+    let settings_snap = state
+        .load_settings_from_disk()
+        .await
+        .unwrap()
+        .core_settings_snapshot();
+    let actor_input = state
+        .candidate_input(
+            crate::actor::CandidateTarget::ActiveProfileOrBootstrap,
+            settings_snap,
+            100,
+        )
+        .await
+        .unwrap();
+    let failure = state
+        .apply_candidate_tracked(actor_input)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.commit,
+        CandidateCommitState::Committed,
+        "failure: {} ({:?})",
+        failure.error.message,
+        failure.error.kind
+    );
+    let real_sim_gen = sim.lock().unwrap().status.active_config_generation.unwrap();
+    assert_eq!(
+        state.snapshot.core.active_config_generation,
+        Some(real_sim_gen.to_string()),
+        "actor start branch reconciles snapshot generation from truthful status after refresh failure"
+    );
+    assert!(state.snapshot.core.is_running());
+}

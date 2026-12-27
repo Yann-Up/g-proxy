@@ -56,61 +56,87 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
-fn is_url_terminator(b: u8) -> bool {
-    b.is_ascii_whitespace()
-        || b.is_ascii_control()
-        || matches!(
-            b,
-            b',' | b';' | b'\'' | b'"' | b'`' | b'<' | b'>' | b')' | b'}'
-        )
+fn starts_with_url_scheme(value: &str) -> bool {
+    let Some(idx) = value.find("://") else {
+        return false;
+    };
+    let bytes = value.as_bytes();
+    !bytes[..idx].is_empty()
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[..idx].iter().all(|b| is_scheme_byte(*b))
 }
 
-fn redact_embedded_urls(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut cursor = 0usize;
-    let mut i = 0usize;
-    while i + 3 <= bytes.len() {
-        if bytes[i] == b':' && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
-            let mut start = i;
-            while start > cursor && is_scheme_byte(bytes[start - 1]) {
-                start -= 1;
-            }
-            if start < i
-                && bytes[start].is_ascii_alphabetic()
-                && (start == 0
-                    || !matches!(
-                        bytes[start - 1],
-                        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'+' | b'-' | b'.'
-                    ))
-            {
-                let mut end = i + 3;
-                while end < bytes.len() && !is_url_terminator(bytes[end]) {
-                    end += 1;
-                }
-                if end > i + 3 {
-                    out.push_str(&raw[cursor..start]);
-                    out.push_str(&service_ipc::redact::redact_url_summary(&raw[start..end]));
-                    cursor = end;
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        i += 1;
+fn redact_rule_set_url_rule(value: &str) -> Option<Value> {
+    let trimmed = value.trim();
+    let head = trimmed.get(..9)?;
+    if !head.eq_ignore_ascii_case("rule-set,") {
+        return None;
     }
-    out.push_str(&raw[cursor..]);
-    out
+    const NO_RESOLVE_SUFFIX: &str = ",no-resolve";
+    let (body, trailing) = match trimmed
+        .len()
+        .checked_sub(NO_RESOLVE_SUFFIX.len())
+        .and_then(|i| trimmed.get(i..).map(|s| (i, s)))
+    {
+        Some((i, tail)) if tail.eq_ignore_ascii_case(",no-resolve") => {
+            (&trimmed[..i], &trimmed[i..])
+        }
+        _ => (trimmed, ""),
+    };
+    let first_comma = body.find(',')?;
+    let last_comma = body.rfind(',')?;
+    if last_comma <= first_comma {
+        return None;
+    }
+    let prefix = &body[..first_comma];
+    let url_field = &body[first_comma + 1..last_comma];
+    let policy = &body[last_comma + 1..];
+    if url_field.is_empty()
+        || policy.is_empty()
+        || policy.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '?' | '#'
+                        | '&'
+                        | '='
+                        | ';'
+                        | '\''
+                        | '"'
+                        | '`'
+                        | '%'
+                        | '@'
+                        | '/'
+                        | '\\'
+                        | '<'
+                        | '>'
+                        | ':'
+                )
+        })
+    {
+        return None;
+    }
+    let summary = service_ipc::redact::redact_url_summary(url_field);
+    Some(Value::String(format!(
+        "{prefix},{summary},{policy}{trailing}"
+    )))
 }
 
 fn redact_scalar_string(value: &str) -> Option<Value> {
-    if value.contains("://") {
-        return Some(Value::String(redact_embedded_urls(value)));
+    if !value.contains("://") {
+        if uuid::Uuid::parse_str(value).is_ok() {
+            return Some(Value::String(REDACTED_PLACEHOLDER.to_string()));
+        }
+        return None;
     }
-    if uuid::Uuid::parse_str(value).is_ok() {
-        return Some(Value::String(REDACTED_PLACEHOLDER.to_string()));
+    if let Some(redacted_rule) = redact_rule_set_url_rule(value) {
+        return Some(redacted_rule);
     }
-    None
+    let trimmed = value.trim();
+    if starts_with_url_scheme(trimmed) {
+        return Some(redact_url_string(trimmed));
+    }
+    Some(Value::String(REDACTED_PLACEHOLDER.to_string()))
 }
 
 fn redact_config_value(value: &mut Value) {

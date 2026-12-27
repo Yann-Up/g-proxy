@@ -359,7 +359,7 @@ impl ActorState {
                 }
             };
             if let Err(failure) = self.apply_candidate_tracked(input).await {
-                if failure.committed {
+                if failure.commit != CandidateCommitState::Rejected {
                     self.refresh_core_snapshot();
                     return Err(failure.error);
                 }

@@ -190,11 +190,14 @@
 //!   validates first, atomically writes `merge.yaml` via same-directory flush+rename, and hot-applies
 //!   to the running core only when `target` affects it (`Global` always; `Profile` only when active).
 //!   Static validation failure returns `Err(AppErrorKind::CoreConfigRejected)` with no file write.
-//!   Pre-commit failures (candidate input construction or backend/kernel apply rejection before
-//!   commit) preserve active LKG and roll `merge.yaml` back to its previous bytes. If the backend
-//!   already committed and only post-commit settings/profile reconciliation fails, `merge.yaml` is
-//!   KEPT in sync with the committed active generation and the reconciliation error is still
-//!   returned honestly. Saving a non-active profile merge or saving while stopped returns
+//!   Definite pre-commit rejection (`Rejected`, including candidate input construction failure or
+//!   explicit service/kernel rejection before commit) preserves active LKG and rolls `merge.yaml`
+//!   back to its previous bytes. `Committed` (backend confirmed `apply_config`/`start_core` or local
+//!   commit, then status/reconciliation failed) and `Uncertain` (timeout/transport/5xx outcome
+//!   unknown) BOTH keep the new `merge.yaml` and return the error honestly. On service failures the
+//!   actor also performs a bounded status re-read so `snapshot.core` reflects verified service
+//!   state (or keeps the last known verified generation when status is unreachable — never a
+//!   fabricated one). Saving a non-active profile merge or saving while stopped returns
 //!   `applied_to_core == false` after a successful atomic write.
 //! - After external editing, `reload_merge(target)` re-reads the on-disk file from `spawn_blocking`,
 //!   revalidates and hot-applies when relevant and running. On invalid disk content it fails with

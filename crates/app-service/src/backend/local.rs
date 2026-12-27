@@ -87,15 +87,25 @@ impl CoreBackend for SupervisorCoreBackend {
     fn start<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        Box::pin(self.supervisor.start(input))
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
+        Box::pin(async move {
+            self.supervisor
+                .start(input)
+                .await
+                .map_err(CandidateBackendError::rejected)
+        })
     }
 
     fn apply<'a>(
         &'a self,
         input: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
-        Box::pin(self.supervisor.apply(input))
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
+        Box::pin(async move {
+            self.supervisor
+                .apply(input)
+                .await
+                .map_err(CandidateBackendError::rejected)
+        })
     }
 
     fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
