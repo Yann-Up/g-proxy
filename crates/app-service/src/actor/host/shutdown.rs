@@ -34,6 +34,7 @@ impl ActorState {
     }
 
     pub(crate) fn install_service_backend(&mut self, st: ServiceStatus) -> Result<(), AppError> {
+        self.bump_service_poll_epoch();
         let client = self.ensure_service_client()?;
         let tun_stack = tun_stack_setting(&self.storage.settings);
         let keep_running = self.service_keep_running_on_exit();
@@ -71,6 +72,7 @@ impl ActorState {
     }
 
     pub(crate) fn install_local_backend_arc(&mut self, backend: Arc<dyn CoreBackend>) {
+        self.bump_service_poll_epoch();
         self.host.core_events_rx = Some(backend.events());
         self.host.local_core = Some(backend.clone());
         self.host.core = Some(backend);
@@ -86,6 +88,7 @@ impl ActorState {
             .service_status_timeout
             .max(Duration::from_millis(100));
         let result = tokio::time::timeout(timeout_dur, client.status()).await;
+        self.bump_service_poll_epoch();
         match result {
             Ok(Ok(st)) => {
                 self.record_service_status_success(&st);
@@ -107,19 +110,18 @@ impl ActorState {
             self.schedule_next_service_poll();
             return;
         }
-        if self
+        if !self
             .host
             .active_service_poll
             .as_ref()
-            .is_some_and(|p| p.id != finished.id)
+            .is_some_and(|p| p.id == finished.id && p.epoch == finished.epoch)
         {
             return;
         }
-        if self.host.active_service_poll.is_some() {
-            self.host.active_service_poll = None;
-        }
+        self.host.active_service_poll = None;
         self.retry_cleared_host_switch_disk().await;
-        self.apply_service_poll_outcome(finished.outcome).await;
+        self.apply_service_poll_outcome(finished.epoch, finished.outcome)
+            .await;
         self.schedule_next_service_poll();
         self.sync_service_polling();
     }
@@ -374,6 +376,7 @@ impl ActorState {
         self.host.cleared_host_switch_operation_id = None;
         self.persist_host_switch_disk(Some(&record)).await?;
         self.host.host_switch = Some(record.clone());
+        self.bump_service_poll_epoch();
         self.snapshot.host_switch = Some(record.clone());
         self.notify_phase_observed(HostSwitchPhase::Prepared);
         self.host.host_ownership_unconfirmed = true;

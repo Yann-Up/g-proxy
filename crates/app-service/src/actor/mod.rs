@@ -211,6 +211,7 @@ pub(crate) struct HostRuntime {
     pub(crate) next_service_poll_at: Option<TokioInstant>,
     pub(crate) active_service_poll: Option<ActiveServicePoll>,
     pub(crate) next_service_poll_seq: u64,
+    pub(crate) service_poll_epoch: u64,
     pub(crate) shutdown_saved_streams: Option<([bool; 3], Option<LogLevel>)>,
 }
 
@@ -472,6 +473,7 @@ impl ActorState {
                 next_service_poll_at: Some(TokioInstant::now() + initial_service_poll_interval),
                 active_service_poll: None,
                 next_service_poll_seq: 0,
+                service_poll_epoch: 0,
                 shutdown_saved_streams: None,
             },
             selection: ProxySelectionState {

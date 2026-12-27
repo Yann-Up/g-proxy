@@ -472,9 +472,11 @@ impl ActorState {
 
     pub(crate) async fn apply_service_poll_outcome(
         &mut self,
+        epoch: u64,
         outcome: Option<Result<ServiceStatus, AppError>>,
     ) {
-        if !self.should_poll_service()
+        if epoch != self.host.service_poll_epoch
+            || !self.should_poll_service()
             || self.host.host_switch.is_some()
             || self.persisted_host_switch_present()
         {

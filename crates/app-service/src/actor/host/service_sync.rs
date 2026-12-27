@@ -2,6 +2,7 @@ use super::*;
 
 pub struct ActiveServicePoll {
     pub id: u64,
+    pub epoch: u64,
     pub cancel: CancellationToken,
     pub join: JoinHandle<()>,
     pub result_rx: oneshot::Receiver<Result<ServiceStatus, AppError>>,
@@ -9,6 +10,7 @@ pub struct ActiveServicePoll {
 
 pub struct ServicePollFinished {
     pub id: u64,
+    pub epoch: u64,
     pub outcome: Option<Result<ServiceStatus, AppError>>,
 }
 
@@ -16,12 +18,14 @@ pub async fn next_service_poll_output(slot: &mut Option<ActiveServicePoll>) -> S
     let Some(poll) = slot.as_mut() else {
         return ServicePollFinished {
             id: 0,
+            epoch: 0,
             outcome: None,
         };
     };
     let id = poll.id;
+    let epoch = poll.epoch;
     let outcome = (&mut poll.result_rx).await.ok();
-    ServicePollFinished { id, outcome }
+    ServicePollFinished { id, epoch, outcome }
 }
 
 pub fn from_service_core_snapshot(
@@ -53,6 +57,10 @@ pub fn is_service_tun_running(st: &ServiceStatus) -> bool {
 }
 
 impl ActorState {
+    pub(crate) fn bump_service_poll_epoch(&mut self) {
+        self.host.service_poll_epoch = self.host.service_poll_epoch.saturating_add(1);
+    }
+
     pub(crate) async fn retry_cleared_host_switch_disk(&mut self) {
         let Some(cleared_id) = self.host.cleared_host_switch_operation_id.clone() else {
             return;
@@ -73,6 +81,7 @@ impl ActorState {
             .map(|r| r.operation_id.clone());
         let persist_res = self.persist_host_switch_disk(None).await;
         self.host.host_switch = None;
+        self.bump_service_poll_epoch();
         self.snapshot.host_switch = None;
         self.snapshot.tun.switching = false;
         match &persist_res {
@@ -211,6 +220,7 @@ impl ActorState {
             .max(Duration::from_millis(100));
         self.host.next_service_poll_seq = self.host.next_service_poll_seq.saturating_add(1);
         let id = self.host.next_service_poll_seq;
+        let epoch = self.host.service_poll_epoch;
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let (tx, result_rx) = oneshot::channel();
@@ -236,6 +246,7 @@ impl ActorState {
         });
         self.host.active_service_poll = Some(ActiveServicePoll {
             id,
+            epoch,
             cancel,
             join,
             result_rx,

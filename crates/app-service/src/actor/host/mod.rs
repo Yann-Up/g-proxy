@@ -2,6 +2,8 @@ use super::*;
 use core_manager::settings::CoreSettingsSnapshot as LocalCoreSettingsSnapshot;
 use gpui_proxy_platform::privilege::ServiceState as ScmServiceState;
 
+#[cfg(test)]
+mod poll_tests;
 mod reconcile;
 mod service_sync;
 mod shutdown;

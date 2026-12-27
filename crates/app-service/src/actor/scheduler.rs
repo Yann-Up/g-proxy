@@ -444,25 +444,29 @@ impl ActorState {
                 Ok(res) => Some(res),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    let id = self
+                    let (id, epoch) = self
                         .host
                         .active_service_poll
                         .as_ref()
-                        .map(|p| p.id)
-                        .unwrap_or(0);
-                    self.complete_service_poll_from(ServicePollFinished { id, outcome: None })
-                        .await;
+                        .map(|p| (p.id, p.epoch))
+                        .unwrap_or((0, 0));
+                    self.complete_service_poll_from(ServicePollFinished {
+                        id,
+                        epoch,
+                        outcome: None,
+                    })
+                    .await;
                     return;
                 }
             },
         };
-        let id = self
+        let (id, epoch) = self
             .host
             .active_service_poll
             .as_ref()
-            .map(|p| p.id)
-            .unwrap_or(0);
-        self.complete_service_poll_from(ServicePollFinished { id, outcome })
+            .map(|p| (p.id, p.epoch))
+            .unwrap_or((0, 0));
+        self.complete_service_poll_from(ServicePollFinished { id, epoch, outcome })
             .await;
     }
 
