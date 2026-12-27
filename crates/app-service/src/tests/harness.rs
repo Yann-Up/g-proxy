@@ -61,7 +61,7 @@ use service_ipc::StartCoreResult;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -703,8 +703,18 @@ pub struct TestEnv {
     pub proxy: MemoryProxyHandle,
 }
 
+pub fn test_tempdir() -> tempfile::TempDir {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root above crates/app-service");
+    let root = workspace_root.join("target").join("app-service-test-tmp");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new().tempdir_in(root).unwrap()
+}
+
 pub fn make_env(initial: ProxySnapshot, core_running: bool) -> TestEnv {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let paths = AppPaths::new(temp.path().join("home"));
     let settings = AppSettings::default();
     SettingsStore::from_paths(paths.clone())
@@ -1297,6 +1307,7 @@ pub struct RealtimeCoreShared {
     pub rules: RulesResponse,
     pub conn_calls: usize,
     pub conn_gate: Option<Arc<ConnGate>>,
+    pub close_gate: Option<Arc<ConnGate>>,
     pub rule_calls: usize,
     pub delay_calls: usize,
     pub closed_ids: Vec<String>,
@@ -1369,6 +1380,7 @@ impl RealtimeCoreMock {
                 rules: sample_rules(5),
                 conn_calls: 0,
                 conn_gate: None,
+                close_gate: None,
                 rule_calls: 0,
                 delay_calls: 0,
                 closed_ids: Vec::new(),
@@ -1628,12 +1640,15 @@ impl CoreBackend for RealtimeCoreMock {
     fn close_connection<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), AppError>> {
         let id_owned = id.to_string();
         Box::pin(async move {
-            let delay = {
+            let (delay, gate) = {
                 let mut g = self.shared.lock().unwrap();
                 g.closed_ids.push(id_owned);
-                g.close_delay_ms
+                (g.close_delay_ms, g.close_gate.take())
             };
-            if delay > 0 {
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            } else if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             if self.shared.lock().unwrap().fail_close {
@@ -1648,12 +1663,15 @@ impl CoreBackend for RealtimeCoreMock {
 
     fn close_all_connections<'a>(&'a self) -> BoxFut<'a, Result<(), AppError>> {
         Box::pin(async move {
-            let (delay, fail) = {
+            let (delay, fail, gate) = {
                 let mut g = self.shared.lock().unwrap();
                 g.close_all_calls += 1;
-                (g.close_delay_ms, g.fail_close)
+                (g.close_delay_ms, g.fail_close, g.close_gate.take())
             };
-            if delay > 0 {
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            } else if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             if fail {
@@ -1687,6 +1705,8 @@ pub struct SubHttpState {
     pub max_in_flight: usize,
     pub delay_ms: u64,
     pub fail_status: Option<u16>,
+    pub response_gate_tx: Option<tokio::sync::watch::Sender<bool>>,
+    pub response_gate_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 pub struct SubHttpServer {
@@ -1705,6 +1725,8 @@ impl SubHttpServer {
             max_in_flight: 0,
             delay_ms: 0,
             fail_status: None,
+            response_gate_tx: None,
+            response_gate_rx: None,
         }));
         let st = Arc::clone(&state);
         let task = spawn_http_loop(listener, move |mut stream| {
@@ -1719,12 +1741,17 @@ impl SubHttpServer {
                 if n == 0 {
                     return;
                 }
-                let (hit_idx, delay_ms, fail_status) = {
+                let (hit_idx, delay_ms, fail_status, mut gate_rx) = {
                     let mut g = s.lock().unwrap();
                     g.hits += 1;
                     g.in_flight += 1;
                     g.max_in_flight = g.max_in_flight.max(g.in_flight);
-                    (g.hits, g.delay_ms, g.fail_status)
+                    (
+                        g.hits,
+                        g.delay_ms,
+                        g.fail_status,
+                        g.response_gate_rx.clone(),
+                    )
                 };
                 struct Guard(Arc<Mutex<SubHttpState>>);
                 impl Drop for Guard {
@@ -1737,6 +1764,13 @@ impl SubHttpServer {
 
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if let Some(rx) = &mut gate_rx {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
                 }
                 let (status, body) = match fail_status {
                     Some(code) => (code, "upstream subscription failure".to_string()),
@@ -1774,6 +1808,20 @@ impl SubHttpServer {
 
     pub fn set_delay(&self, ms: u64) {
         self.state.lock().unwrap().delay_ms = ms;
+    }
+
+    pub fn hold_responses(&self) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut g = self.state.lock().unwrap();
+        g.response_gate_tx = Some(tx);
+        g.response_gate_rx = Some(rx);
+    }
+
+    pub fn release_responses(&self) {
+        let mut g = self.state.lock().unwrap();
+        if let Some(tx) = g.response_gate_tx.take() {
+            let _ = tx.send(true);
+        }
     }
 }
 
@@ -1814,7 +1862,7 @@ pub const REALTIME_TEST_SECRET: &str =
 
 impl RealtimeTestEnv {
     pub fn new(core_running: bool) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = test_tempdir();
         let paths = AppPaths::new(temp.path().join("home"));
         let settings = AppSettings {
             controller_secret: REALTIME_TEST_SECRET.to_string(),
@@ -1901,7 +1949,7 @@ pub fn backdate_last_updated(paths: &AppPaths, profile_id: &str, unix_secs: i64)
     }
     let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
     bytes.push(b'\n');
-    std::fs::write(&path, bytes).unwrap();
+    core_manager::atomic_write::atomic_write_bytes(&path, &bytes).unwrap();
 }
 
 pub async fn inject_unresolved_switch_for_test(paths: &AppPaths, handle: &crate::AppActorHandle) {
@@ -1919,9 +1967,9 @@ pub async fn inject_unresolved_switch_for_test(paths: &AppPaths, handle: &crate:
         "host_switch".to_string(),
         serde_json::to_value(&record).unwrap(),
     );
-    std::fs::write(
+    core_manager::atomic_write::atomic_write_bytes(
         &state_path,
-        serde_json::to_vec_pretty(&Value::Object(map)).unwrap(),
+        &serde_json::to_vec_pretty(&Value::Object(map)).unwrap(),
     )
     .unwrap();
     let err = handle.set_tun_enabled(true).await.unwrap_err();
@@ -2002,6 +2050,7 @@ pub struct LocalSim {
     pub stop_failure_state: StopFailureKind,
     pub proxy_fail_on_failed_start: Option<u64>,
     pub start_delay_ms: u64,
+    pub start_gate: Option<Arc<MockOpGate>>,
     pub last_inputs: Vec<CandidateInput>,
 }
 
@@ -2199,6 +2248,11 @@ impl CoreBackend for MockLocalBackend {
                 let _ = core_gen;
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 let _ = (mixed, ctrl);
+            }
+            let start_gate = self.shared.local.lock().unwrap().start_gate.take();
+            if let Some(gate) = start_gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
             }
             {
                 let mut w = self.shared.world.lock().unwrap();
@@ -2860,9 +2914,12 @@ pub type FixtureTuple = (
 );
 
 pub fn fixture_env() -> FixtureTuple {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = AppPaths::new(tmp.path().join("ui-home"));
     std::fs::create_dir_all(paths.root()).unwrap();
+    SettingsStore::from_paths(paths.clone())
+        .save(&AppSettings::default())
+        .unwrap();
     let world = Arc::new(Mutex::new(World {
         local_running: false,
         service_running: false,
@@ -2886,6 +2943,7 @@ pub fn fixture_env() -> FixtureTuple {
             stop_failure_state: StopFailureKind::Crashed,
             proxy_fail_on_failed_start: None,
             start_delay_ms: 30,
+            start_gate: None,
             last_inputs: Vec::new(),
         })),
         paths: paths.clone(),
@@ -3025,7 +3083,10 @@ pub fn ui_state_json(paths: &AppPaths) -> Value {
 
 pub fn set_tun_setting_file(paths: &AppPaths, key: &str, value: Value) {
     let store = SettingsStore::from_paths(paths.clone());
-    let mut settings = store.load().unwrap();
+    let mut settings = match std::fs::read(paths.settings_json()) {
+        Ok(bytes) => serde_json::from_slice::<AppSettings>(&bytes).unwrap(),
+        Err(_) => AppSettings::default(),
+    };
     match key {
         "tun_enabled" => settings.tun_enabled = value.as_bool().unwrap(),
         "service_keep_running_on_ui_exit" => {
@@ -3089,9 +3150,9 @@ pub fn write_host_switch_file(paths: &AppPaths, record: &HostSwitchRecord) {
         "next_op_seq": 50,
         "host_switch": record,
     });
-    std::fs::write(
-        paths.root().join("ui-state.json"),
-        serde_json::to_vec_pretty(&value).unwrap(),
+    core_manager::atomic_write::atomic_write_bytes(
+        &paths.root().join("ui-state.json"),
+        &serde_json::to_vec_pretty(&value).unwrap(),
     )
     .unwrap();
 }
@@ -3124,9 +3185,9 @@ pub fn attach_host_switch_preserving_ui_state(paths: &AppPaths, record: &HostSwi
         "host_switch".to_string(),
         serde_json::to_value(record).unwrap(),
     );
-    std::fs::write(
+    core_manager::atomic_write::atomic_write_bytes(
         &path,
-        serde_json::to_vec_pretty(&Value::Object(map)).unwrap(),
+        &serde_json::to_vec_pretty(&Value::Object(map)).unwrap(),
     )
     .unwrap();
 }
@@ -3224,5 +3285,9 @@ pub fn make_remote_due_profile(paths: &AppPaths, pid: &str) {
             p["last_updated_at"] = json!(1i64);
         }
     }
-    std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    core_manager::atomic_write::atomic_write_bytes(
+        &path,
+        &serde_json::to_vec_pretty(&value).unwrap(),
+    )
+    .unwrap();
 }

@@ -565,7 +565,7 @@ fn preferred_groups_use_bounded_merge_reads_with_source_fallback() {
     };
     use core_manager::settings::AppSettings;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_tempdir();
     let paths = AppPaths::new(temp.path().join("home"));
     let store = ProfileStore::new(paths.root().to_path_buf());
     let pid = "profile-pref-bounded".to_string();

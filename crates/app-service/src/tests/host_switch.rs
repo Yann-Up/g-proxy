@@ -241,7 +241,12 @@ mod service_yaml_offload_tests {
             ticks_at_gen_done >= 5,
             "expected concurrent Tokio timer ticks during service start YAML merge; got {ticks_at_gen_done}"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_for(
+            "concurrent timer ticks while service start awaits gated client",
+            Duration::from_secs(3),
+            || env.ticks.load(Ordering::SeqCst) > ticks_at_gen_done,
+        )
+        .await;
         assert!(
             env.ticks.load(Ordering::SeqCst) > ticks_at_gen_done,
             "concurrent runtime tasks continue while service start awaits client"
@@ -272,7 +277,12 @@ mod service_yaml_offload_tests {
             ticks_at_gen_done >= 5,
             "expected concurrent Tokio timer ticks during service apply YAML merge; got {ticks_at_gen_done}"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_for(
+            "concurrent timer ticks while service apply awaits gated client",
+            Duration::from_secs(3),
+            || env.ticks.load(Ordering::SeqCst) > ticks_at_gen_done,
+        )
+        .await;
         assert!(
             env.ticks.load(Ordering::SeqCst) > ticks_at_gen_done,
             "concurrent runtime tasks continue while service apply awaits client"
@@ -390,7 +400,7 @@ mod host_switch_guard_tests {
 
     #[tokio::test]
     async fn invalid_persisted_operation_id_returns_storage_failed_without_logging_raw_id() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tests::harness::test_tempdir();
         let paths = AppPaths::new(temp.path().join("home"));
         SettingsStore::from_paths(paths.clone())
             .save(&AppSettings::default())
@@ -512,7 +522,7 @@ mod host_switch_guard_tests {
             }
         }
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::tests::harness::test_tempdir();
         let paths = AppPaths::new(temp.path().join("home"));
         let settings = AppSettings {
             system_proxy_enabled: true,
@@ -1494,7 +1504,7 @@ async fn failed_local_active_restore_enters_safe_stopped_and_clears_via_explicit
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uninstalled_service_reports_install_requirement_and_never_starts_switch() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = AppPaths::new(tmp.path().join("ui-home"));
     std::fs::create_dir_all(paths.root()).unwrap();
     let (_tmp, _aux_path, world, local, service, _sim) = fixture_env();
@@ -1717,8 +1727,19 @@ async fn safe_stopped_fails_closed_for_crashed_and_transitional_live_pid_states(
         StopFailureKind::Restarting,
     ] {
         let (_tmp, paths, world, local, service, _sim) = fixture_env();
+        let gate = MockOpGate::new();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut opts = base_options(&paths, &local, &service, &world);
         opts.host_switch_timeout = Duration::from_millis(150);
+        let observer_gate = gate.clone();
+        let observer_armed = armed.clone();
+        opts.host_switch_phase_observer = Some(Arc::new(move |phase| {
+            if phase == HostSwitchPhase::TargetStarted
+                && observer_armed.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                observer_gate.release();
+            }
+        }));
         let handle = spawn_opts(opts).await;
         handle.start_core().await.unwrap();
         handle.set_tun_enabled(true).await.unwrap();
@@ -1730,9 +1751,11 @@ async fn safe_stopped_fails_closed_for_crashed_and_transitional_live_pid_states(
             l.fail_restarts = 1;
             l.fail_stops = u64::MAX;
             l.stop_failure_state = kind;
+            l.start_gate = Some(gate);
         }
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
         let err = handle.set_tun_enabled(false).await.unwrap_err();
-        assert!(err.message.contains("compensation"));
+        assert!(err.message.contains("compensation"), "{kind:?}: {err:?}");
         let snap = handle.snapshot();
         assert!(
             snap.host_switch.is_some(),
@@ -1740,7 +1763,9 @@ async fn safe_stopped_fails_closed_for_crashed_and_transitional_live_pid_states(
         );
         assert_eq!(
             ui_state_json(&paths)["host_switch"]["phase"],
-            json!("TargetStarted")
+            json!("TargetStarted"),
+            "{kind:?}: err={err:?} snap_switch={:?}",
+            snap.host_switch
         );
         assert!(
             snap.tun.enabled,
@@ -2343,7 +2368,7 @@ async fn service_core_backend_maps_semantic_failures_and_missing_gen_without_nil
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supervisor_core_backend_transport_errors_core_not_running_without_core() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = test_tempdir();
     let paths = AppPaths::new(tmp.path().join("home"));
     std::fs::create_dir_all(paths.root()).unwrap();
     let settings = SettingsStore::from_paths(paths.clone()).load().unwrap();
@@ -2429,14 +2454,12 @@ async fn local_to_service_unreachable_comp_keeps_ownership_unconfirmed_for_refre
     let mut opts = base_options(&paths, &local, &service, &world);
     opts.host_switch_timeout = Duration::from_millis(250);
     opts.service_status_timeout = Duration::from_millis(100);
-    opts.service_poll_interval = Duration::from_millis(40);
     opts.auto_refresh_initial_delay = Duration::from_millis(40);
     opts.auto_refresh_tick_interval = Duration::from_millis(40);
     opts.download_options.allow_private_addresses = true;
     let handle = spawn_opts(opts).await;
 
     handle.start_core().await.unwrap();
-    make_remote_due_profile(&paths, &pid);
     {
         let mut s = sim.lock().unwrap();
         s.fail_starts = 1;
@@ -2451,10 +2474,15 @@ async fn local_to_service_unreachable_comp_keeps_ownership_unconfirmed_for_refre
     assert_eq!(snap.active_host, HostKind::Local);
     assert_eq!(local.local.lock().unwrap().status.state, CoreState::Stopped);
     assert!(local.local.lock().unwrap().status.pid.is_none());
+    make_remote_due_profile(&paths, &pid);
 
     let start_calls = local.local.lock().unwrap().start_calls;
     let refresh_err = handle.refresh_subscription(&pid).await.unwrap_err();
-    assert_eq!(refresh_err.kind, AppErrorKind::HostSwitchInProgress);
+    assert_eq!(
+        refresh_err.kind,
+        AppErrorKind::HostSwitchInProgress,
+        "{refresh_err:?}"
+    );
     assert_eq!(local.local.lock().unwrap().start_calls, start_calls);
     assert_condition_holds_for(
         "neither manual nor auto refresh may start local core while ownership unconfirmed",
@@ -2494,7 +2522,6 @@ async fn service_to_local_unreachable_comp_keeps_ownership_unconfirmed_for_refre
     let mut opts = base_options(&paths, &local, &service, &world);
     opts.host_switch_timeout = Duration::from_millis(250);
     opts.service_status_timeout = Duration::from_millis(100);
-    opts.service_poll_interval = Duration::from_millis(40);
     opts.auto_refresh_initial_delay = Duration::from_millis(40);
     opts.auto_refresh_tick_interval = Duration::from_millis(40);
     opts.download_options.allow_private_addresses = true;
@@ -2502,7 +2529,6 @@ async fn service_to_local_unreachable_comp_keeps_ownership_unconfirmed_for_refre
 
     handle.set_tun_enabled(true).await.unwrap();
     assert_eq!(handle.snapshot().active_host, HostKind::Service);
-    make_remote_due_profile(&paths, &pid);
     sim.lock().unwrap().unreachable = true;
 
     let err = handle.set_tun_enabled(false).await.unwrap_err();
@@ -2510,10 +2536,15 @@ async fn service_to_local_unreachable_comp_keeps_ownership_unconfirmed_for_refre
     assert!(handle.snapshot().host_switch.is_none());
     assert_eq!(local.local.lock().unwrap().status.state, CoreState::Stopped);
     assert!(local.local.lock().unwrap().status.pid.is_none());
+    make_remote_due_profile(&paths, &pid);
 
     let start_calls = local.local.lock().unwrap().start_calls;
     let refresh_err = handle.refresh_subscription(&pid).await.unwrap_err();
-    assert_eq!(refresh_err.kind, AppErrorKind::HostSwitchInProgress);
+    assert_eq!(
+        refresh_err.kind,
+        AppErrorKind::HostSwitchInProgress,
+        "{refresh_err:?}"
+    );
     assert_eq!(local.local.lock().unwrap().start_calls, start_calls);
     assert_condition_holds_for(
         "service-to-local rollback with unreachable service must block refresh local starts",
