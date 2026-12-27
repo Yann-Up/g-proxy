@@ -21,6 +21,7 @@ use core_manager::supervisor::CoreRuntimeEvent;
 use core_manager::supervisor::CoreRuntimeEventKind;
 use core_manager::supervisor::CoreState;
 use gpui_proxy_platform::autolaunch::AutoLaunchBackend;
+use gpui_proxy_platform::autolaunch::RegistryValueKind;
 use gpui_proxy_platform::autolaunch::RunValueEntry;
 use gpui_proxy_platform::sysproxy::ProxyBackend;
 use gpui_proxy_platform::sysproxy::ProxySnapshot;
@@ -336,12 +337,13 @@ mod snapshot_redaction_tests {
 mod actor_boundary_tests {
     use super::*;
     use core_manager::settings::SettingsStore;
+    use gpui_proxy_platform::autolaunch::RegistryValueKind;
     use gpui_proxy_platform::autolaunch::format_autolaunch_command;
     use gpui_proxy_platform::privilege::{
         PrivilegedServiceManager, ServiceError, ServiceStartType, ServiceStatusInfo, StartOutcome,
         StopOutcome,
     };
-    use gpui_proxy_platform::sysproxy::{ProxyKey, RegistryValue};
+    use gpui_proxy_platform::sysproxy::{ProxyField, RegistryValue};
 
     struct NoopProxy;
 
@@ -350,7 +352,7 @@ mod actor_boundary_tests {
             Ok(ProxySnapshot::default())
         }
 
-        fn write_value(&mut self, _: ProxyKey, _: &Option<RegistryValue>) -> anyhow::Result<()> {
+        fn write_value(&mut self, _: ProxyField, _: &Option<RegistryValue>) -> anyhow::Result<()> {
             Ok(())
         }
 
@@ -371,7 +373,7 @@ mod actor_boundary_tests {
 
         fn write_sz_entry(&mut self, _: &str, data: &str) -> anyhow::Result<()> {
             *self.entry.lock().unwrap() = Some(RunValueEntry {
-                reg_type: 1,
+                kind: RegistryValueKind::Sz,
                 data: data.to_string(),
             });
             Ok(())
@@ -436,7 +438,7 @@ mod actor_boundary_tests {
         let expected_cmd = format_autolaunch_command(&exe_path).unwrap();
         let auto = MemAutoLaunch {
             entry: Arc::new(std::sync::Mutex::new(Some(RunValueEntry {
-                reg_type: 1,
+                kind: RegistryValueKind::Sz,
                 data: expected_cmd.clone(),
             }))),
         };
@@ -923,7 +925,7 @@ fn auto_launch_settings_failure_restores_exact_prior_entry_type_and_data() {
         assert!(!handle.snapshot().settings.auto_launch);
 
         let stale_sz = RunValueEntry {
-            reg_type: 1,
+            kind: RegistryValueKind::Sz,
             data: r#""C:\Old App\gpui-proxy-old.exe""#.to_string(),
         };
         env.auto_launch
@@ -943,7 +945,7 @@ fn auto_launch_settings_failure_restores_exact_prior_entry_type_and_data() {
         assert!(!handle.snapshot().settings.auto_launch);
 
         let non_sz = RunValueEntry {
-            reg_type: 2,
+            kind: RegistryValueKind::ExpandSz,
             data: r"%LOCALAPPDATA%\old-proxy.exe".to_string(),
         };
         env.auto_launch

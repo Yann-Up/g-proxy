@@ -1,14 +1,12 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use gpui_proxy_app_service::{AppSnapshot, RunValueEntry};
-use gpui_proxy_platform::autolaunch::AutoLaunchBackend;
+use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RegistryValueKind};
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::privilege::ElevationError;
-use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
 
 use crate::tun::elevation::{ElevationLauncher, ServiceElevationRequest};
-
-const REG_SZ: u32 = 1;
 
 #[derive(Default)]
 pub(crate) struct MemoryAutoLaunchBackend {
@@ -24,7 +22,7 @@ impl AutoLaunchBackend for MemoryAutoLaunchBackend {
         self.entries.insert(
             value_name.to_owned(),
             RunValueEntry {
-                reg_type: REG_SZ,
+                kind: RegistryValueKind::Sz,
                 data: data.to_owned(),
             },
         );
@@ -60,7 +58,7 @@ impl DeepLinkBackend for MemoryDeepLinkBackend {
         self.values.insert(
             (subkey.to_owned(), value_name.to_owned()),
             DeepLinkValue {
-                reg_type: REG_SZ,
+                kind: RegistryValueKind::Sz,
                 data: data.to_owned(),
             },
         );
@@ -94,11 +92,15 @@ impl ProxyBackend for MemoryProxyBackend {
         Ok(self.snapshot.clone())
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
+    fn write_value(
+        &mut self,
+        key: ProxyField,
+        value: &Option<RegistryValue>,
+    ) -> anyhow::Result<()> {
         match key {
-            ProxyKey::ProxyEnable => self.snapshot.proxy_enable = value.clone(),
-            ProxyKey::ProxyServer => self.snapshot.proxy_server = value.clone(),
-            ProxyKey::ProxyOverride => self.snapshot.proxy_override = value.clone(),
+            ProxyField::Enable => self.snapshot.proxy_enable = value.clone(),
+            ProxyField::Server => self.snapshot.proxy_server = value.clone(),
+            ProxyField::Bypass => self.snapshot.proxy_override = value.clone(),
         }
         Ok(())
     }

@@ -7,7 +7,11 @@ impl ProxyBackend for DynProxyBackend {
         self.0.read_snapshot()
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
+    fn write_value(
+        &mut self,
+        key: ProxyField,
+        value: &Option<RegistryValue>,
+    ) -> anyhow::Result<()> {
         self.0.write_value(key, value)
     }
 

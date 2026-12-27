@@ -36,11 +36,12 @@ use core_manager::supervisor::SupervisorOptions;
 use core_manager::transaction::CommittedMetadata as LocalCommitted;
 use core_manager::transaction::RuntimeStore;
 use gpui_proxy_platform::autolaunch::AutoLaunchBackend;
+use gpui_proxy_platform::autolaunch::RegistryValueKind;
 use gpui_proxy_platform::autolaunch::RunValueEntry;
 use gpui_proxy_platform::deeplink::DeepLinkBackend;
 use gpui_proxy_platform::deeplink::DeepLinkValue;
 use gpui_proxy_platform::sysproxy::ProxyBackend;
-use gpui_proxy_platform::sysproxy::ProxyKey;
+use gpui_proxy_platform::sysproxy::ProxyField;
 use gpui_proxy_platform::sysproxy::ProxySnapshot;
 use gpui_proxy_platform::sysproxy::RegistryValue;
 use serde_json::Value;
@@ -150,7 +151,7 @@ pub struct MemoryProxyHandle {
 
 pub struct MemoryProxyState {
     pub snapshot: ProxySnapshot,
-    pub writes: Vec<ProxyKey>,
+    pub writes: Vec<ProxyField>,
     pub fail_refresh: bool,
 }
 
@@ -173,7 +174,7 @@ impl MemoryProxyHandle {
         self.state.lock().unwrap().snapshot = snap;
     }
 
-    pub fn writes(&self) -> Vec<ProxyKey> {
+    pub fn writes(&self) -> Vec<ProxyField> {
         self.state.lock().unwrap().writes.clone()
     }
 }
@@ -183,7 +184,11 @@ impl ProxyBackend for MemoryProxyHandle {
         Ok(self.snapshot())
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
+    fn write_value(
+        &mut self,
+        key: ProxyField,
+        value: &Option<RegistryValue>,
+    ) -> anyhow::Result<()> {
         let mut guard = self.state.lock().unwrap();
         guard.snapshot.set(key, value.clone());
         guard.writes.push(key);
@@ -1140,7 +1145,11 @@ impl ProxyBackend for MemSysproxy {
         Ok(self.current.lock().unwrap().clone())
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
+    fn write_value(
+        &mut self,
+        key: ProxyField,
+        value: &Option<RegistryValue>,
+    ) -> anyhow::Result<()> {
         self.current.lock().unwrap().set(key, value.clone());
         Ok(())
     }
@@ -1187,7 +1196,7 @@ impl AutoLaunchBackend for MockAutoLaunch {
         g.entries.insert(
             value_name.to_string(),
             RunValueEntry {
-                reg_type: 1,
+                kind: RegistryValueKind::Sz,
                 data: data.to_string(),
             },
         );
@@ -1239,7 +1248,7 @@ impl DeepLinkBackend for MockDeepLink {
         g.values.insert(
             (subkey.to_string(), value_name.to_string()),
             DeepLinkValue {
-                reg_type: 1,
+                kind: RegistryValueKind::Sz,
                 data: data.to_string(),
             },
         );
@@ -2751,7 +2760,11 @@ impl ProxyBackend for InMemorySysproxy {
         Ok(self.world.lock().unwrap().proxy.clone())
     }
 
-    fn write_value(&mut self, key: ProxyKey, value: &Option<RegistryValue>) -> anyhow::Result<()> {
+    fn write_value(
+        &mut self,
+        key: ProxyField,
+        value: &Option<RegistryValue>,
+    ) -> anyhow::Result<()> {
         let mut w = self.world.lock().unwrap();
         if w.fail_proxy_writes_remaining > 0 {
             w.fail_proxy_writes_remaining -= 1;

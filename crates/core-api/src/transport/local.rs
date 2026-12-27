@@ -8,6 +8,10 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::Transport;
+use super::limits::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MAX_CONNECTIONS, MAX_ERROR_MESSAGE_CHARS,
+    MAX_PROVIDER_PROXIES, MAX_PROXY_PROVIDERS, MAX_RULES,
+};
 use crate::error::{ApiError, ApiErrorKind, bounded_summary, json_decode_detail, redact_text};
 use crate::http1::{self, HttpClientError};
 use crate::rest;
@@ -16,16 +20,8 @@ use crate::types::{
     RuntimeConfigs, VersionInfo,
 };
 
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_JSON_BODY_BYTES: usize = 5 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
-const MAX_ERROR_MESSAGE_CHARS: usize = 256;
-const MAX_CONNECTIONS: usize = 16_384;
-const MAX_RULES: usize = 65_536;
-const MAX_PROXY_PROVIDERS: usize = 4_096;
-const MAX_PROVIDER_PROXIES: usize = 65_536;
-
 #[derive(Clone)]
 pub struct LocalTransport {
     pub(crate) base_url: url::Url,
@@ -366,7 +362,7 @@ impl LocalTransport {
 }
 
 fn delay_http_timeout(timeout_ms: u32, base_timeout: Duration) -> Duration {
-    super::service::delay_ipc_timeout(timeout_ms, base_timeout)
+    super::limits::delay_ipc_timeout(timeout_ms, base_timeout)
 }
 
 fn parse_error_message(body: &[u8], secret: &str) -> Option<String> {
@@ -477,7 +473,7 @@ impl Transport for LocalTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::service::{MAX_IPC_REQUEST_TIMEOUT, delay_ipc_timeout};
+    use crate::transport::limits::{MAX_IPC_REQUEST_TIMEOUT, delay_ipc_timeout};
 
     #[test]
     fn local_and_service_delay_timeouts_share_cap_and_constants() {

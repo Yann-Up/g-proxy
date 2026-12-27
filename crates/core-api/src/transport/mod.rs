@@ -8,6 +8,7 @@ use crate::types::{
     VersionInfo,
 };
 
+pub(crate) mod limits;
 pub mod local;
 pub mod service;
 

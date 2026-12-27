@@ -11,7 +11,7 @@ use core_manager::supervisor::{
 use core_manager::{ConfigError, CoreStatus};
 use gpui_proxy_platform::autolaunch::{AutoLaunchBackend, RunValueEntry};
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
-use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyKey, ProxySnapshot, RegistryValue};
+use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, RegistryValue};
 use service_ipc::{
     ApplyConfigCommand, ApplyConfigResult, OperationStatusReport, ServiceStatus, StartCoreCommand,
     StartCoreResult,
