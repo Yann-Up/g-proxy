@@ -2,10 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use core_manager::atomic_write::atomic_write_bytes;
-use core_manager::geo::{
-    GeoCommitHooks, GeoError, GeoProvenance, commit_geo_bundle, read_verified_provenance,
-    restore_geo_bundle, sha256_hex, validate_geo_bytes, write_provenance_sidecar,
-};
+use core_manager::geo::{GeoFailureStage, GeoLocalApplyRequest, sha256_hex, validate_geo_bytes};
 use core_manager::supervisor::CoreState;
 use service_ipc::{ApplyGeoUpdateCommand, GeoUpdateFileSpec, ServiceCoreState};
 use subscription::geo_update::{
@@ -245,11 +242,32 @@ impl ActorState {
             cancel: cancel.clone(),
         });
 
-        let local_gen_at_start = self
-            .host
-            .core
-            .as_ref()
-            .and_then(|c| running_core_gen(&c.status()));
+        let local_gen_at_start = if host_at_start == HostKind::Local {
+            if self.snapshot.settings.apply_outcome_unknown {
+                return Err(AppError::new(
+                    AppErrorKind::SettingsInvalid,
+                    "内核设置应用结果尚未确认，请先完成设置对账后再更新 Geo 数据",
+                ));
+            }
+            let core = self.host.core.as_ref().ok_or_else(|| {
+                AppError::new(
+                    AppErrorKind::CoreNotFound,
+                    "本地内核后端未初始化，无法更新 Geo 数据",
+                )
+            })?;
+            match core.status().state {
+                CoreState::Running { core_generation } => Some(core_generation),
+                CoreState::Stopped => None,
+                _ => {
+                    return Err(AppError::new(
+                        AppErrorKind::CoreLifecycle,
+                        "内核正处于启动/重启/停止转换或异常状态，请稍后重试 Geo 更新",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let paths = self.storage.paths.clone();
         let core_backend = self.host.core.clone();
         let service_client = self.host.service_client.clone();
@@ -392,38 +410,6 @@ fn geo_err_to_app(err: GeoUpdateError) -> AppError {
     }
 }
 
-fn running_core_gen(status: &core_manager::CoreStatus) -> Option<String> {
-    match &status.state {
-        CoreState::Running { core_generation } => Some(core_generation.clone()),
-        _ => None,
-    }
-}
-
-fn on_disk_matches_bundle(dir: &Path, provenance: &GeoProvenance) -> bool {
-    provenance.files.iter().all(|expected| {
-        std::fs::read(dir.join(&expected.name))
-            .ok()
-            .is_some_and(|b| b.len() as u64 == expected.size && sha256_hex(&b) == expected.sha256)
-    })
-}
-
-struct LocalCommitHooks {
-    cancel: CancellationToken,
-}
-
-impl GeoCommitHooks for LocalCommitHooks {
-    fn before_rename(&self, index: usize) -> Result<(), GeoError> {
-        if index == 0 && self.cancel.is_cancelled() {
-            Err(GeoError::Io {
-                operation: "cancelled before geo commit",
-                kind: std::io::ErrorKind::Interrupted,
-            })
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_geo_update_job(
     host_kind: HostKind,
@@ -502,15 +488,7 @@ async fn run_geo_update_job(
 
     match host_kind {
         HostKind::Local => {
-            apply_local_job(
-                bundle,
-                local_gen_at_start,
-                core_backend,
-                paths,
-                events_tx,
-                cancel,
-            )
-            .await
+            apply_local_job(bundle, local_gen_at_start, core_backend, events_tx, cancel).await
         }
         HostKind::Service => {
             apply_service_job(bundle, service_client, paths, events_tx, cancel).await
@@ -522,7 +500,6 @@ async fn apply_local_job(
     bundle: DownloadedGeoBundle,
     local_gen_at_start: Option<String>,
     core_backend: Option<Arc<dyn CoreBackend>>,
-    paths: AppPaths,
     events_tx: &async_channel::Sender<GeoUpdateEvent>,
     cancel: &CancellationToken,
 ) -> Result<GeoUpdateReport, AppError> {
@@ -532,180 +509,45 @@ async fn apply_local_job(
             "本地内核后端未初始化，无法提交 Geo 更新",
         )
     })?;
-    let target_dir = paths.core_data_dir();
-    let commit_sha = bundle.provenance.commit_sha.clone();
-    let short = commit_sha[..12.min(commit_sha.len())].to_owned();
-    let via_proxy = bundle.via_proxy;
-    let cur_before = core.status();
-    let cur_gen_before = running_core_gen(&cur_before);
-    if cur_gen_before != local_gen_at_start {
-        return Err(AppError::new(
-            AppErrorKind::CoreLifecycle,
-            "下载期间内核运行代次已变化，已放弃应用本次 Geo 更新",
-        ));
-    }
-    let was_running = cur_gen_before.is_some();
-    if !was_running && !matches!(cur_before.state, CoreState::Stopped) {
-        return Err(AppError::new(
-            AppErrorKind::CoreLifecycle,
-            "内核正处于启动/停止/重启转换中，已放弃 Geo 提交，请稍后重试",
-        ));
-    }
-
-    let check_dir = target_dir.clone();
-    let check_prov = bundle.provenance.clone();
-    let hooks: Arc<dyn GeoCommitHooks> = Arc::new(LocalCommitHooks {
-        cancel: cancel.clone(),
-    });
-    let hooks_check = hooks.clone();
-    let already_current = tokio::task::spawn_blocking(move || {
-        if on_disk_matches_bundle(&check_dir, &check_prov) {
-            if read_verified_provenance(&check_dir).as_ref() != Some(&check_prov) {
-                write_provenance_sidecar(&check_dir, &check_prov, hooks_check.as_ref())
-                    .map_err(|e| AppError::new(AppErrorKind::StorageFailed, e.to_string()))?;
-            }
-            return Ok(true);
-        }
-        Ok(false)
-    })
-    .await
-    .map_err(|_| AppError::new(AppErrorKind::StorageFailed, "Geo 本地状态检查任务失败"))??;
-
-    if already_current {
-        return Ok(GeoUpdateReport {
-            commit_sha,
-            updated: false,
-            core_reloaded: false,
-            core_running: was_running,
-            already_current: true,
-            via_proxy,
-            message: format!("当前 Geo 数据已是最新版本（commit {short}），文件与内核均未改动"),
-        });
-    }
-
     if cancel.is_cancelled() {
         return Err(AppError::new(
             AppErrorKind::CoreLifecycle,
-            "Geo 数据更新在提交前被取消，未修改本地文件",
+            "Geo 数据更新在请求本地提交前已取消，未触碰内核生命周期",
         ));
     }
-
+    let via_proxy = bundle.via_proxy;
+    let req = GeoLocalApplyRequest::new(local_gen_at_start, bundle.files, bundle.provenance);
     send_stage(
         events_tx,
         GeoUpdateStage::Applying,
         85,
-        "正在停止内核静默并原子提交全部三个 Geo 文件…",
+        "正在由内核监督器串行执行停核、全量原子提交与条件重启…",
     );
-    if was_running {
-        core.stop().await.map_err(|e| {
-            AppError::new(
-                AppErrorKind::CoreLifecycle,
-                format!("Geo 更新前停止内核失败，未修改 Geo 文件：{e}"),
-            )
-        })?;
-    }
-
-    let commit_files = bundle.files;
-    let commit_prov = bundle.provenance;
-    let commit_dir = target_dir.clone();
-    let commit_hooks = hooks.clone();
-    let commit_out = tokio::task::spawn_blocking(move || {
-        commit_geo_bundle(
-            &commit_dir,
-            &commit_files,
-            &commit_prov,
-            commit_hooks.as_ref(),
-        )
-    })
-    .await
-    .map_err(|_| AppError::new(AppErrorKind::StorageFailed, "Geo 原子提交任务失败"))?;
-
-    let snapshot = match commit_out {
-        Ok(snap) => snap,
-        Err(commit_err) => {
-            let recovery = if was_running {
-                core.restart().await.is_ok()
-            } else {
-                true
-            };
-            let tail = if recovery {
-                "原 Geo 数据已回滚恢复"
-            } else {
-                "原 Geo 数据已回滚，但内核恢复重启失败，请检查内核状态"
-            };
-            return Err(AppError::new(
-                AppErrorKind::StorageFailed,
-                format!("Geo 文件原子提交失败（{commit_err}），{tail}"),
-            ));
-        }
-    };
-
-    if cancel.is_cancelled() {
-        let rb_dir = target_dir.clone();
-        let rb_hooks = hooks;
-        let _ = tokio::task::spawn_blocking(move || {
-            restore_geo_bundle(&rb_dir, &snapshot, rb_hooks.as_ref())
-        })
-        .await;
-        if was_running {
-            let _ = core.restart().await;
-        }
-        return Err(AppError::new(
-            AppErrorKind::CoreLifecycle,
-            "Geo 更新在提交期间被取消，已恢复原 Geo 文件且未应用新数据",
-        ));
-    }
-
-    if !was_running {
-        return Ok(GeoUpdateReport {
-            commit_sha,
-            updated: true,
-            core_reloaded: false,
-            core_running: false,
-            already_current: false,
+    match core.apply_geo_bundle(req, cancel.clone()).await {
+        Ok(report) => Ok(GeoUpdateReport {
+            commit_sha: report.commit_sha,
+            updated: report.updated,
+            core_reloaded: report.core_reloaded,
+            core_running: report.core_running,
+            already_current: report.already_current,
             via_proxy,
-            message: format!("Geo 数据已更新至 {short}（内核当前未运行，下次启动时生效）"),
-        });
-    }
-
-    send_stage(
-        events_tx,
-        GeoUpdateStage::ReloadingCore,
-        95,
-        "全部 Geo 文件已提交，正在重启内核热重载 Geo 数据…",
-    );
-    let reload_ok = match core.restart().await {
-        Ok(st) => matches!(st.state, CoreState::Running { .. }),
-        Err(_) => false,
-    };
-    if reload_ok {
-        let after = core.status();
-        if running_core_gen(&after).is_some() {
-            return Ok(GeoUpdateReport {
-                commit_sha,
-                updated: true,
-                core_reloaded: true,
-                core_running: true,
-                already_current: false,
-                via_proxy,
-                message: format!("Geo 数据已更新至 {short}，内核已重启并重载新 Geo 数据"),
-            });
+            message: report.message,
+        }),
+        Err(failure) => {
+            let kind = match failure.stage {
+                GeoFailureStage::Precondition
+                | GeoFailureStage::QuiesceStop
+                | GeoFailureStage::Reload
+                | GeoFailureStage::Cancelled
+                | GeoFailureStage::Unsupported => AppErrorKind::CoreLifecycle,
+                GeoFailureStage::Validation => AppErrorKind::CoreConfigRejected,
+                GeoFailureStage::Commit | GeoFailureStage::CommitTask => {
+                    AppErrorKind::StorageFailed
+                }
+            };
+            Err(AppError::new(kind, failure.user_message()))
         }
     }
-
-    let rb_dir = target_dir.clone();
-    let rb_hooks = hooks;
-    let rollback = tokio::task::spawn_blocking(move || {
-        restore_geo_bundle(&rb_dir, &snapshot, rb_hooks.as_ref())
-    })
-    .await;
-    let recovery = core.restart().await.is_ok();
-    let msg = if matches!(rollback, Ok(Ok(()))) && recovery {
-        "Geo 更新后内核重载未进入运行状态，已回滚原 Geo 版本并恢复旧内核".to_owned()
-    } else {
-        "Geo 更新后内核重载失败，且回滚或恢复重启未完全成功，请检查内核运行状态".to_owned()
-    };
-    Err(AppError::new(AppErrorKind::CoreLifecycle, msg))
 }
 
 async fn apply_service_job(

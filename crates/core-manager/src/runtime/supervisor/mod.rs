@@ -1,10 +1,13 @@
 mod actor;
 mod commit;
+mod geo_apply;
 mod hot_apply;
 mod spawn;
 mod support;
 mod types;
 
+#[cfg(all(test, windows, feature = "test-support"))]
+mod geo_apply_tests;
 #[cfg(all(test, windows, feature = "test-support"))]
 mod reliability_tests;
 #[cfg(test)]
@@ -44,6 +47,8 @@ pub use types::{
     CandidateInput, CoreRuntimeEvent, CoreRuntimeEventKind, CoreState, CoreStatus, DelayOutcome,
     ProfileReconcileHook, SelectionOutcome, SupervisorFaultHooks, SupervisorOptions,
 };
+
+pub use crate::geo::{GeoLocalApplyRequest, GeoLocalBundleReport};
 
 use actor::{ActorCommand, LifecycleTokens};
 

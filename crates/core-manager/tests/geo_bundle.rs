@@ -108,12 +108,13 @@ fn commit_and_snapshot_restore_roundtrip_preserves_verified_bundle() {
     fs::create_dir_all(&dir).unwrap();
     let v1 = make_bundle(1);
     let p1 = make_prov(&v1, &"1".repeat(40));
-    let _snap0 = commit_geo_bundle(&dir, &v1, &p1, &NoopGeoHooks).unwrap();
+    commit_geo_bundle(&dir, &v1, &p1, &NoopGeoHooks).unwrap();
     assert_eq!(read_verified_provenance(&dir), Some(p1.clone()));
 
     let v2 = make_bundle(2);
     let p2 = make_prov(&v2, &"2".repeat(40));
-    let snap1 = commit_geo_bundle(&dir, &v2, &p2, &NoopGeoHooks).unwrap();
+    let snap1 = core_manager::geo::GeoBundleSnapshot::capture(&dir).unwrap();
+    commit_geo_bundle(&dir, &v2, &p2, &NoopGeoHooks).unwrap();
     assert_eq!(read_verified_provenance(&dir), Some(p2));
     assert_no_tmp_files(&dir);
 
@@ -198,4 +199,100 @@ fn mismatched_provenance_and_tampered_disk_files_are_rejected() {
     fs::write(dir.join(GEO_FILE_NAMES[1]), &tampered).unwrap();
     assert!(read_verified_provenance(&dir).is_none());
     assert!(read_current_verified_geo_provenance(&dir).is_none());
+}
+
+#[test]
+fn geo_bundle_failure_messages_are_bounded_and_never_lie_about_restoration() {
+    use core_manager::geo::{
+        BundleRollbackOutcome, CoreRecoveryOutcome, GeoBundleFailure, GeoFailureStage,
+    };
+    let stages = [
+        GeoFailureStage::Precondition,
+        GeoFailureStage::Validation,
+        GeoFailureStage::QuiesceStop,
+        GeoFailureStage::Commit,
+        GeoFailureStage::Reload,
+        GeoFailureStage::Cancelled,
+        GeoFailureStage::CommitTask,
+        GeoFailureStage::Unsupported,
+    ];
+    let rollbacks = [
+        BundleRollbackOutcome::Untouched,
+        BundleRollbackOutcome::RestoredVerified,
+        BundleRollbackOutcome::RestoreFailed {
+            remaining_mismatches: 4,
+        },
+    ];
+    let recoveries = [
+        CoreRecoveryOutcome::NotAttempted,
+        CoreRecoveryOutcome::NotRequired,
+        CoreRecoveryOutcome::RestartVerified,
+        CoreRecoveryOutcome::RestartFailed,
+    ];
+    for stage in stages {
+        for rollback in rollbacks {
+            for recovery in recoveries {
+                let f = GeoBundleFailure {
+                    stage,
+                    rollback,
+                    recovery,
+                };
+                let msg = f.user_message();
+                assert!(msg.chars().count() <= 200, "unbounded message: {msg}");
+                assert!(
+                    !msg.contains("://") && !msg.contains("C:\\"),
+                    "leaked path/url: {msg}"
+                );
+                match rollback {
+                    BundleRollbackOutcome::RestoreFailed { .. } => {
+                        assert!(!msg.contains("已恢复原"), "false restored claim: {msg}");
+                        assert!(msg.contains("回滚未完成"), "{msg}");
+                    }
+                    BundleRollbackOutcome::RestoredVerified => {
+                        assert!(msg.contains("逐字节校验通过"), "{msg}");
+                    }
+                    BundleRollbackOutcome::Untouched => {
+                        assert!(msg.contains("未改动"), "{msg}");
+                        assert!(!msg.contains("已恢复原"), "{msg}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn commit_failure_exposes_structured_rollback_outcome() {
+    use core_manager::geo::{BundleRollbackOutcome, GeoCommitHooks};
+    struct BadRb;
+    impl GeoCommitHooks for BadRb {
+        fn before_rename(&self, i: usize) -> Result<(), core_manager::geo::GeoError> {
+            if i == 1 {
+                Err(core_manager::geo::GeoError::InvalidProvenance(
+                    "injected commit stop",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        fn before_rollback(&self) -> Result<(), core_manager::geo::GeoError> {
+            Err(core_manager::geo::GeoError::InvalidProvenance(
+                "injected rollback stop",
+            ))
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core");
+    let v1 = make_bundle(91);
+    let p1 = make_prov(&v1, &"9".repeat(40));
+    commit_geo_bundle(&dir, &v1, &p1, &NoopGeoHooks).unwrap();
+    let v2 = make_bundle(92);
+    let p2 = make_prov(&v2, &"8".repeat(40));
+    let cf = commit_geo_bundle(&dir, &v2, &p2, &BadRb).unwrap_err();
+    assert!(
+        matches!(cf.rollback, BundleRollbackOutcome::RestoreFailed { .. }),
+        "got {:?}",
+        cf.rollback
+    );
+    assert_eq!(std::fs::read(dir.join(GEO_FILE_NAMES[0])).unwrap(), v2[0].1);
 }

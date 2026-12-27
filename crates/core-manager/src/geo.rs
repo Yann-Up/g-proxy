@@ -3,9 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -347,12 +348,17 @@ pub trait GeoCommitHooks: Send + Sync {
     fn before_rename(&self, _index: usize) -> Result<(), GeoError> {
         Ok(())
     }
+
+    fn before_rollback(&self) -> Result<(), GeoError> {
+        Ok(())
+    }
 }
 
 pub struct NoopGeoHooks;
 
 impl GeoCommitHooks for NoopGeoHooks {}
 
+#[derive(Clone)]
 pub struct GeoBundleSnapshot {
     previous_files: Vec<Option<Vec<u8>>>,
     previous_provenance: Option<Vec<u8>>,
@@ -371,6 +377,139 @@ impl GeoBundleSnapshot {
             previous_provenance,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleRollbackOutcome {
+    /// Failure occurred before any target bundle file was replaced (or only staged temps failed).
+    Untouched,
+    /// All prior bundle files and provenance were restored (or left untouched) and byte-verified.
+    RestoredVerified,
+    /// Rollback did not restore the prior bundle; byte verification still finds mismatches.
+    RestoreFailed { remaining_mismatches: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreRecoveryOutcome {
+    /// Core was never quiesced by this operation; prior lifecycle state left untouched.
+    NotAttempted,
+    /// Core was not running at start and no restart was owed.
+    NotRequired,
+    /// Restart was executed and core verified Running afterwards.
+    RestartVerified,
+    /// Restart/recovery was attempted but failed or did not verify Running.
+    RestartFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoFailureStage {
+    Precondition,
+    Validation,
+    QuiesceStop,
+    Commit,
+    Reload,
+    Cancelled,
+    CommitTask,
+    Unsupported,
+}
+
+pub fn rollback_outcome_text_zh(rollback: BundleRollbackOutcome) -> String {
+    match rollback {
+        BundleRollbackOutcome::Untouched => "原 Geo 文件未改动".to_owned(),
+        BundleRollbackOutcome::RestoredVerified => "已恢复原 Geo 文件（逐字节校验通过）".to_owned(),
+        BundleRollbackOutcome::RestoreFailed {
+            remaining_mismatches,
+        } => {
+            format!("回滚未完成（仍有 {remaining_mismatches} 项与旧版本不一致）")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeoBundleFailure {
+    pub stage: GeoFailureStage,
+    pub rollback: BundleRollbackOutcome,
+    pub recovery: CoreRecoveryOutcome,
+}
+
+impl GeoBundleFailure {
+    /// Bounded, path/secret-free Chinese summary derived ONLY from structured outcome fields.
+    pub fn user_message(&self) -> String {
+        let stage_txt = match self.stage {
+            GeoFailureStage::Precondition => {
+                "Geo 更新已中止（提交前内核状态或代次已变化，已尊重当前用户停止/操作）"
+            }
+            GeoFailureStage::Validation => "Geo 更新失败（待提交数据校验未通过）",
+            GeoFailureStage::QuiesceStop => "Geo 更新失败（提交前停止内核未成功）",
+            GeoFailureStage::Commit => "Geo 更新失败（原子提交未完成）",
+            GeoFailureStage::Reload => "Geo 更新失败（提交后内核重载未成功）",
+            GeoFailureStage::Cancelled => "Geo 更新已取消",
+            GeoFailureStage::CommitTask => "Geo 更新失败（提交任务异常）",
+            GeoFailureStage::Unsupported => "Geo 更新失败（当前后端不支持本地原子更新）",
+        };
+        let rb_txt = rollback_outcome_text_zh(self.rollback);
+        let rec_txt = match self.recovery {
+            CoreRecoveryOutcome::NotAttempted => "",
+            CoreRecoveryOutcome::NotRequired => "，内核原本未运行（未执行重启）",
+            CoreRecoveryOutcome::RestartVerified => "，内核已重启并确认处于运行状态",
+            CoreRecoveryOutcome::RestartFailed => "；但内核恢复重启失败（未确认运行状态）",
+        };
+        format!("{stage_txt}：{rb_txt}{rec_txt}")
+    }
+}
+
+impl std::fmt::Display for GeoBundleFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.user_message())
+    }
+}
+
+impl std::error::Error for GeoBundleFailure {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeoCommitFailure {
+    pub cause: GeoError,
+    pub rollback: BundleRollbackOutcome,
+}
+
+impl std::fmt::Display for GeoCommitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}；{}",
+            self.cause,
+            rollback_outcome_text_zh(self.rollback)
+        )
+    }
+}
+
+impl std::error::Error for GeoCommitFailure {}
+
+pub fn validate_bundle_input(
+    files: &[(String, Vec<u8>); 3],
+    provenance: &GeoProvenance,
+) -> Result<(), GeoError> {
+    provenance.validate()?;
+    for (i, (name, bytes)) in files.iter().enumerate() {
+        if name != GEO_FILE_NAMES[i] {
+            return Err(GeoError::InvalidName(name.clone()));
+        }
+        validate_geo_bytes(name, bytes)?;
+        let expected = &provenance.files[i];
+        if expected.size != bytes.len() as u64 || expected.sha256 != sha256_hex(bytes) {
+            return Err(GeoError::HashMismatch { name: name.clone() });
+        }
+    }
+    Ok(())
+}
+
+pub fn on_disk_matches_bundle(dir: &Path, provenance: &GeoProvenance) -> bool {
+    provenance.files.iter().all(|expected| {
+        read_file_bounded(&dir.join(&expected.name), GEO_FILE_MAX_BYTES)
+            .ok()
+            .flatten()
+            .is_some_and(|b| b.len() as u64 == expected.size && sha256_hex(&b) == expected.sha256)
+    })
 }
 
 struct TempGuard {
@@ -496,6 +635,7 @@ pub fn restore_geo_bundle(
     snapshot: &GeoBundleSnapshot,
     hooks: &dyn GeoCommitHooks,
 ) -> Result<(), GeoError> {
+    hooks.before_rollback()?;
     restore_snapshot_inner(dir, snapshot, hooks, 3, true)?;
     verify_snapshot_restored(dir, snapshot)
 }
@@ -526,34 +666,90 @@ fn verify_snapshot_restored(dir: &Path, snapshot: &GeoBundleSnapshot) -> Result<
     Ok(())
 }
 
+fn count_snapshot_mismatches(dir: &Path, snapshot: &GeoBundleSnapshot) -> u8 {
+    let mut mismatches = 0u8;
+    for (i, name) in GEO_FILE_NAMES.iter().enumerate() {
+        let current = read_file_bounded(&dir.join(name), GEO_FILE_MAX_BYTES)
+            .ok()
+            .flatten();
+        let same = match (&current, &snapshot.previous_files[i]) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            mismatches = mismatches.saturating_add(1);
+        }
+    }
+    let prov = read_file_bounded(&dir.join(GEO_PROVENANCE_FILE), MAX_PROVENANCE_BYTES)
+        .ok()
+        .flatten();
+    let prov_same = match (&prov, &snapshot.previous_provenance) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    };
+    if !prov_same {
+        mismatches = mismatches.saturating_add(1);
+    }
+    mismatches
+}
+
+/// Byte-verified ground-truth classification of the on-disk bundle against `snapshot`.
+pub fn snapshot_rollback_status(dir: &Path, snapshot: &GeoBundleSnapshot) -> BundleRollbackOutcome {
+    if verify_snapshot_restored(dir, snapshot).is_ok() {
+        BundleRollbackOutcome::RestoredVerified
+    } else {
+        let mismatches = count_snapshot_mismatches(dir, snapshot).max(1);
+        BundleRollbackOutcome::RestoreFailed {
+            remaining_mismatches: mismatches,
+        }
+    }
+}
+
 pub fn commit_geo_bundle(
     dir: &Path,
     files: &[(String, Vec<u8>); 3],
     provenance: &GeoProvenance,
     hooks: &dyn GeoCommitHooks,
-) -> Result<GeoBundleSnapshot, GeoError> {
-    provenance.validate()?;
-    if let Ok(meta) = fs::symlink_metadata(dir)
-        && (meta.file_type().is_symlink() || !meta.is_dir())
-    {
-        return Err(GeoError::io(
-            "geo target dir is symlink or non-dir",
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid target dir"),
-        ));
-    }
-    for (i, (name, bytes)) in files.iter().enumerate() {
-        if name != GEO_FILE_NAMES[i] {
-            return Err(GeoError::InvalidName(name.clone()));
+) -> Result<(), GeoCommitFailure> {
+    let snapshot = GeoBundleSnapshot::capture(dir).map_err(|cause| GeoCommitFailure {
+        cause,
+        rollback: BundleRollbackOutcome::Untouched,
+    })?;
+    commit_geo_bundle_with_snapshot(dir, files, provenance, hooks, &snapshot)
+}
+
+pub fn commit_geo_bundle_with_snapshot(
+    dir: &Path,
+    files: &[(String, Vec<u8>); 3],
+    provenance: &GeoProvenance,
+    hooks: &dyn GeoCommitHooks,
+    snapshot: &GeoBundleSnapshot,
+) -> Result<(), GeoCommitFailure> {
+    if let Err(cause) = validate_bundle_input(files, provenance).and_then(|()| {
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(GeoError::io(
+                "geo target dir is symlink or non-dir",
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid target dir"),
+            ));
         }
-        validate_geo_bytes(name, bytes)?;
-        let expected = &provenance.files[i];
-        if expected.size != bytes.len() as u64 || expected.sha256 != sha256_hex(bytes) {
-            return Err(GeoError::HashMismatch { name: name.clone() });
-        }
+        Ok(())
+    }) {
+        return Err(GeoCommitFailure {
+            cause,
+            rollback: BundleRollbackOutcome::Untouched,
+        });
     }
 
-    let snapshot = GeoBundleSnapshot::capture(dir)?;
-    let prov_bytes = provenance.to_json_bytes()?;
+    let prov_bytes = provenance
+        .to_json_bytes()
+        .map_err(|cause| GeoCommitFailure {
+            cause,
+            rollback: BundleRollbackOutcome::Untouched,
+        })?;
     let mut staged: Vec<PathBuf> = Vec::with_capacity(3);
     let mut guards: Vec<TempGuard> = Vec::with_capacity(3);
     let mut prov_staged: Option<(PathBuf, TempGuard)> = None;
@@ -572,11 +768,14 @@ pub fn commit_geo_bundle(
         )?);
         Ok(())
     })();
-    if let Err(err) = stage_all {
+    if let Err(cause) = stage_all {
         for tmp in &staged {
             let _ = fs::remove_file(tmp);
         }
-        return Err(err);
+        return Err(GeoCommitFailure {
+            cause,
+            rollback: BundleRollbackOutcome::Untouched,
+        });
     }
 
     for i in 0..3 {
@@ -584,8 +783,8 @@ pub fn commit_geo_bundle(
             retry_on_sharing(|| fs::rename(&staged[i], dir.join(GEO_FILE_NAMES[i])))
                 .map_err(|e| GeoError::io("commit geo bundle rename", e))
         });
-        if let Err(err) = rename_result {
-            return Err(rollback_or_report(dir, &snapshot, hooks, i, err));
+        if let Err(cause) = rename_result {
+            return Err(rollback_or_report(dir, snapshot, hooks, i, cause));
         }
         guards[i].forget(&staged[i]);
     }
@@ -602,11 +801,11 @@ pub fn commit_geo_bundle(
         }
         res
     });
-    if let Err(err) = prov_result {
-        return Err(rollback_or_report(dir, &snapshot, hooks, 3, err));
+    if let Err(cause) = prov_result {
+        return Err(rollback_or_report(dir, snapshot, hooks, 3, cause));
     }
 
-    Ok(snapshot)
+    Ok(())
 }
 
 fn rollback_or_report(
@@ -615,18 +814,13 @@ fn rollback_or_report(
     hooks: &dyn GeoCommitHooks,
     committed_files: usize,
     cause: GeoError,
-) -> GeoError {
-    match restore_snapshot_inner(dir, snapshot, hooks, committed_files, false)
-        .and_then(|()| verify_snapshot_restored(dir, snapshot))
-    {
-        Ok(()) => cause,
-        Err(rb_err) => GeoError::Io {
-            operation: "rollback after geo commit failure",
-            kind: match rb_err {
-                GeoError::Io { kind, .. } => kind,
-                _ => io::ErrorKind::Other,
-            },
-        },
+) -> GeoCommitFailure {
+    let _ = hooks
+        .before_rollback()
+        .and_then(|()| restore_snapshot_inner(dir, snapshot, hooks, committed_files, true));
+    GeoCommitFailure {
+        cause,
+        rollback: snapshot_rollback_status(dir, snapshot),
     }
 }
 
@@ -637,4 +831,90 @@ pub fn write_provenance_sidecar(
 ) -> Result<(), GeoError> {
     let bytes = provenance.to_json_bytes()?;
     replace_one_atomic(&dir.join(GEO_PROVENANCE_FILE), &bytes, hooks)
+}
+
+/// Restores prior bundle bytes (running `before_rollback` hook first) and classifies rollback
+/// purely by byte-for-byte verification, then optionally runs a verified core recovery restart.
+/// `restart_fn` must return `true` only when restart succeeded AND core is verified Running.
+pub async fn rollback_bundle_and_recover_core<F, Fut>(
+    dir: &Path,
+    snapshot: &Arc<GeoBundleSnapshot>,
+    hooks: Arc<dyn GeoCommitHooks>,
+    restart_after: bool,
+    restart_fn: F,
+) -> (BundleRollbackOutcome, CoreRecoveryOutcome)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let rb_dir = dir.to_path_buf();
+    let rb_snapshot = snapshot.clone();
+    let rb_hooks = hooks;
+    let rollback = match tokio::task::spawn_blocking(move || {
+        let _ = restore_geo_bundle(&rb_dir, &rb_snapshot, rb_hooks.as_ref());
+        snapshot_rollback_status(&rb_dir, &rb_snapshot)
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => snapshot_rollback_status(dir, snapshot),
+    };
+    let recovery = if restart_after {
+        if restart_fn().await {
+            CoreRecoveryOutcome::RestartVerified
+        } else {
+            CoreRecoveryOutcome::RestartFailed
+        }
+    } else {
+        CoreRecoveryOutcome::NotRequired
+    };
+    (rollback, recovery)
+}
+
+pub struct GeoLocalApplyRequest {
+    pub expected_core_generation: Option<String>,
+    pub files: [(String, Vec<u8>); 3],
+    pub provenance: GeoProvenance,
+    pub hooks: Arc<dyn GeoCommitHooks>,
+}
+
+impl GeoLocalApplyRequest {
+    pub fn new(
+        expected_core_generation: Option<String>,
+        files: [(String, Vec<u8>); 3],
+        provenance: GeoProvenance,
+    ) -> Self {
+        Self {
+            expected_core_generation,
+            files,
+            provenance,
+            hooks: Arc::new(NoopGeoHooks),
+        }
+    }
+
+    pub fn with_hooks(mut self, hooks: Arc<dyn GeoCommitHooks>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+}
+
+impl std::fmt::Debug for GeoLocalApplyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeoLocalApplyRequest")
+            .field("expected_core_generation", &self.expected_core_generation)
+            .field("commit_sha", &self.provenance.commit_sha)
+            .field("files", &self.files.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeoLocalBundleReport {
+    pub commit_sha: String,
+    pub updated: bool,
+    pub core_reloaded: bool,
+    pub core_running: bool,
+    pub already_current: bool,
+    pub core_generation: Option<String>,
+    pub message: String,
 }

@@ -1,10 +1,15 @@
 use crate::error::{AppError, AppErrorKind};
+use core_api::CancellationToken;
 use core_api::{
     ApiError, ApiErrorKind, ConnectionsResponse, LocalTransport, LogEntry, LogLevel, MemorySample,
     ProxiesResponse, ProxyProvidersResponse, RealtimeStream, RuleProvidersResponse, RulesResponse,
     ServiceTransport, StreamOptions, TrafficSample,
 };
 use core_manager::SupervisorError;
+use core_manager::geo::{
+    BundleRollbackOutcome, CoreRecoveryOutcome, GeoBundleFailure, GeoFailureStage,
+    GeoLocalApplyRequest, GeoLocalBundleReport,
+};
 use core_manager::supervisor::{
     CandidateInput, CoreRuntimeEvent, CoreState, CoreSupervisor, DelayOutcome, SelectionOutcome,
     SupervisorOptions,
@@ -82,6 +87,21 @@ pub trait CoreBackend: Send + Sync {
     fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
     fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
     fn shutdown<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>>;
+
+    fn apply_geo_bundle<'a>(
+        &'a self,
+        request: GeoLocalApplyRequest,
+        cancel: CancellationToken,
+    ) -> BoxFut<'a, Result<GeoLocalBundleReport, GeoBundleFailure>> {
+        Box::pin(async move {
+            let _ = (request, cancel);
+            Err(GeoBundleFailure {
+                stage: GeoFailureStage::Unsupported,
+                rollback: BundleRollbackOutcome::Untouched,
+                recovery: CoreRecoveryOutcome::NotAttempted,
+            })
+        })
+    }
     fn switch_node<'a>(
         &'a self,
         group: &'a str,

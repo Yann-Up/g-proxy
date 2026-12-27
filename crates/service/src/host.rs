@@ -272,11 +272,16 @@ impl ServiceHost {
         let prov = crate::geo_update::provenance_for_apply(&cmd);
         let stop_f = || {
             let core = &self.inner.core;
-            async move { core.stop_core().await }
+            async move { core.stop_core().await.is_ok() }
         };
         let restart_f = || {
             let core = &self.inner.core;
-            async move { core.restart_core().await }
+            async move {
+                if core.restart_core().await.is_err() {
+                    return false;
+                }
+                matches!(core.status().state, ServiceCoreState::Running)
+            }
         };
         let summary = crate::geo_update::apply_verified_files_transaction(
             &self.inner.options.paths.core_home_dir,
@@ -289,8 +294,22 @@ impl ServiceHost {
                 restart_core: restart_f,
             },
             std::sync::Arc::new(core_manager::geo::NoopGeoHooks),
+            self.inner.service_cancel.clone(),
         )
-        .await?;
+        .await
+        .map_err(|failure| {
+            let code = match failure.stage {
+                core_manager::geo::GeoFailureStage::Precondition
+                | core_manager::geo::GeoFailureStage::Cancelled => {
+                    ServiceErrorCode::CoreGenerationMismatch
+                }
+                core_manager::geo::GeoFailureStage::Validation => ServiceErrorCode::InvalidRequest,
+                core_manager::geo::GeoFailureStage::QuiesceStop
+                | core_manager::geo::GeoFailureStage::Reload => ServiceErrorCode::CoreNotRunning,
+                _ => ServiceErrorCode::Internal,
+            };
+            ServiceError::new(code, failure.user_message())
+        })?;
         let after = self.status();
         let core_running = matches!(after.state, ServiceCoreState::Running);
         let result = ApplyGeoUpdateResult {

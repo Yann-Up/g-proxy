@@ -112,6 +112,14 @@ impl CoreBackend for SupervisorCoreBackend {
         Box::pin(self.supervisor.restart())
     }
 
+    fn apply_geo_bundle<'a>(
+        &'a self,
+        request: GeoLocalApplyRequest,
+        cancel: CancellationToken,
+    ) -> BoxFut<'a, Result<GeoLocalBundleReport, GeoBundleFailure>> {
+        Box::pin(async move { self.supervisor.apply_geo_bundle(request, cancel).await })
+    }
+
     fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, SupervisorError>> {
         Box::pin(self.supervisor.recover())
     }

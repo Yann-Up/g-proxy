@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use core_manager::geo::{
-    GEO_FILE_NAMES, GeoCommitHooks, GeoError, GeoFileDigest, GeoProvenance, NoopGeoHooks,
-    read_verified_provenance, validate_geo_bytes,
+    BundleRollbackOutcome, CoreRecoveryOutcome, GEO_FILE_NAMES, GeoCommitHooks, GeoError,
+    GeoFailureStage, GeoFileDigest, GeoProvenance, NoopGeoHooks, read_verified_provenance,
+    validate_geo_bytes,
 };
 use service_host::geo_update::{
     GeoQuiesceControl, apply_verified_files_transaction, geo_status_from_dir,
@@ -19,6 +20,7 @@ use service_ipc::{
     ApplyGeoUpdateCommand, ApplyGeoUpdateResult, GeoStatusResult, GeoUpdateFileSpec,
     ServiceCommand, ServiceErrorCode, ServiceRequest, ServiceResult,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn make_geo_bytes(name: &str, seed: u8) -> Vec<u8> {
@@ -186,6 +188,7 @@ async fn transaction_quiesces_core_and_commits_then_restarts_only_after_commit()
             restart_core: || async { panic!("must not restart stopped core") },
         },
         Arc::new(NoopGeoHooks),
+        CancellationToken::new(),
     )
     .await
     .unwrap();
@@ -206,28 +209,25 @@ async fn transaction_quiesces_core_and_commits_then_restarts_only_after_commit()
             was_running: true,
             stop_core: move || async move {
                 stop_ev.lock().unwrap().push("stop");
-                Ok(())
+                true
             },
             restart_core: move || {
                 let ev = restart_ev.clone();
                 let check_dir = dir_check.clone();
                 let expected = v2_expected.clone();
                 async move {
-                    // Files must already be fully committed when restart is invoked.
                     for (name, bytes) in &expected {
                         if fs::read(check_dir.join(name)).unwrap() != *bytes {
-                            return Err(service_ipc::ServiceError::new(
-                                ServiceErrorCode::Internal,
-                                "restart observed mixed bundle",
-                            ));
+                            return false;
                         }
                     }
                     ev.lock().unwrap().push("restart");
-                    Ok(())
+                    true
                 }
             },
         },
         Arc::new(NoopGeoHooks),
+        CancellationToken::new(),
     )
     .await
     .expect("new version should apply and reload");
@@ -260,32 +260,23 @@ async fn reload_failure_rolls_back_prior_bundle_and_recovers_core() {
             was_running: true,
             stop_core: move || async move {
                 sc.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                true
             },
             restart_core: move || {
                 let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
-                async move {
-                    if n == 1 {
-                        Err(service_ipc::ServiceError::new(
-                            ServiceErrorCode::CoreNotRunning,
-                            "injected reload failure",
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
+                async move { n != 1 }
             },
         },
         Arc::new(NoopGeoHooks),
+        CancellationToken::new(),
     )
     .await
     .unwrap_err();
 
-    assert!(
-        err.message.contains("已回滚"),
-        "unexpected msg: {}",
-        err.message
-    );
+    assert_eq!(err.stage, GeoFailureStage::Reload);
+    assert_eq!(err.rollback, BundleRollbackOutcome::RestoredVerified);
+    assert_eq!(err.recovery, CoreRecoveryOutcome::RestartVerified);
+    assert!(err.user_message().contains("逐字节校验通过"), "{err}");
     assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
     assert_eq!(restart_calls.load(Ordering::SeqCst), 2);
     assert_eq!(read_verified_provenance(&dir), Some(p1.clone()));
@@ -330,17 +321,20 @@ async fn partial_write_failure_rolls_back_and_recovers_previous_core() {
         v2,
         GeoQuiesceControl {
             was_running: true,
-            stop_core: || async { Ok(()) },
+            stop_core: || async { true },
             restart_core: move || {
                 r2.fetch_add(1, Ordering::SeqCst);
-                async { Ok(()) }
+                async { true }
             },
         },
         Arc::new(FailRename(2)),
+        CancellationToken::new(),
     )
     .await
     .unwrap_err();
-    assert!(err.message.contains("已回滚"));
+    assert_eq!(err.stage, GeoFailureStage::Commit);
+    assert_eq!(err.rollback, BundleRollbackOutcome::RestoredVerified);
+    assert_eq!(err.recovery, CoreRecoveryOutcome::RestartVerified);
     assert_eq!(
         restarts.load(Ordering::SeqCst),
         1,
@@ -356,6 +350,199 @@ async fn partial_write_failure_rolls_back_and_recovers_previous_core() {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .all(|n| !n.ends_with(".tmp"))
     );
+}
+
+struct FailCommitAndRollback;
+
+impl GeoCommitHooks for FailCommitAndRollback {
+    fn before_rename(&self, index: usize) -> Result<(), GeoError> {
+        if index == 1 {
+            return Err(GeoError::Io {
+                operation: "injected partial commit failure",
+                kind: std::io::ErrorKind::PermissionDenied,
+            });
+        }
+        Ok(())
+    }
+
+    fn before_rollback(&self) -> Result<(), GeoError> {
+        Err(GeoError::Io {
+            operation: "injected rollback failure",
+            kind: std::io::ErrorKind::PermissionDenied,
+        })
+    }
+}
+
+#[tokio::test]
+async fn service_rollback_failure_never_claims_restored_and_distinguishes_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core-home");
+    let v1 = make_bundle(61);
+    let p1 = make_prov(&v1, '7');
+    commit_v1(&dir, &v1, &p1);
+    let v2 = make_bundle(62);
+    let p2 = make_prov(&v2, '8');
+
+    let err = apply_verified_files_transaction(
+        &dir,
+        false,
+        p2,
+        v2.clone(),
+        GeoQuiesceControl {
+            was_running: true,
+            stop_core: || async { true },
+            restart_core: || async { true },
+        },
+        Arc::new(FailCommitAndRollback),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.stage, GeoFailureStage::Commit);
+    match err.rollback {
+        BundleRollbackOutcome::RestoreFailed {
+            remaining_mismatches,
+        } => {
+            assert!(remaining_mismatches >= 1);
+        }
+        other => panic!("expected RestoreFailed, got {other:?}"),
+    }
+    assert_eq!(err.recovery, CoreRecoveryOutcome::RestartVerified);
+    let msg = err.user_message();
+    assert!(
+        !msg.contains("已恢复原 Geo 文件"),
+        "false restored claim: {msg}"
+    );
+    assert!(msg.contains("回滚未完成"), "{msg}");
+    assert!(msg.contains("内核已重启"), "{msg}");
+    assert_eq!(fs::read(dir.join("geoip.metadb")).unwrap(), v2[0].1);
+
+    // Reload failure with BOTH rollback failure and recovery restart failure -> both surfaced distinctly.
+    let err2 = apply_verified_files_transaction(
+        &dir,
+        false,
+        make_prov(&v2, '9'),
+        v2.clone(),
+        GeoQuiesceControl {
+            was_running: true,
+            stop_core: || async { true },
+            restart_core: || async { false },
+        },
+        Arc::new(FailRollbackOnly),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err2.stage, GeoFailureStage::Reload);
+    assert!(matches!(
+        err2.rollback,
+        BundleRollbackOutcome::RestoreFailed { .. }
+    ));
+    assert_eq!(err2.recovery, CoreRecoveryOutcome::RestartFailed);
+    let msg2 = err2.user_message();
+    assert!(!msg2.contains("已恢复原 Geo 文件"), "{msg2}");
+    assert!(msg2.contains("回滚未完成"), "{msg2}");
+    assert!(msg2.contains("内核恢复重启失败"), "{msg2}");
+}
+
+struct FailRollbackOnly;
+impl GeoCommitHooks for FailRollbackOnly {
+    fn before_rollback(&self) -> Result<(), GeoError> {
+        Err(GeoError::Io {
+            operation: "injected rollback failure during reload failure",
+            kind: std::io::ErrorKind::PermissionDenied,
+        })
+    }
+}
+
+struct CancelMidCommitHook {
+    token: CancellationToken,
+}
+impl GeoCommitHooks for CancelMidCommitHook {
+    fn before_rename(&self, index: usize) -> Result<(), GeoError> {
+        if index == 2 {
+            self.token.cancel();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn service_cancellation_rollback_and_recovery_outcomes_are_structured() {
+    // Case A: cancel mid-commit -> files restored byte-verified, recovery restart fails.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("core-home");
+    let v1 = make_bundle(71);
+    let p1 = make_prov(&v1, 'c');
+    commit_v1(&dir, &v1, &p1);
+    let v2 = make_bundle(72);
+    let p2 = make_prov(&v2, 'd');
+    let token = CancellationToken::new();
+    let hook = Arc::new(CancelMidCommitHook {
+        token: token.clone(),
+    });
+    let err = apply_verified_files_transaction(
+        &dir,
+        false,
+        p2,
+        v2,
+        GeoQuiesceControl {
+            was_running: true,
+            stop_core: || async { true },
+            restart_core: || async { false },
+        },
+        hook,
+        token,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.stage, GeoFailureStage::Cancelled);
+    assert_eq!(err.rollback, BundleRollbackOutcome::RestoredVerified);
+    assert_eq!(err.recovery, CoreRecoveryOutcome::RestartFailed);
+    for (name, bytes) in &v1 {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), *bytes);
+    }
+    let msg = err.user_message();
+    assert!(
+        msg.contains("逐字节校验通过") && msg.contains("内核恢复重启失败"),
+        "{msg}"
+    );
+
+    // Case B: pre-cancelled token -> Cancelled + Untouched + NotAttempted, core never stopped.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dir2 = tmp2.path().join("core-home");
+    commit_v1(&dir2, &v1, &p1);
+    let token2 = CancellationToken::new();
+    token2.cancel();
+    let stop_calls = Arc::new(AtomicUsize::new(0));
+    let sc = stop_calls.clone();
+    let err2 = apply_verified_files_transaction(
+        &dir2,
+        false,
+        make_prov(&make_bundle(73), 'e'),
+        make_bundle(73),
+        GeoQuiesceControl {
+            was_running: true,
+            stop_core: move || async move {
+                sc.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            restart_core: || async { true },
+        },
+        Arc::new(NoopGeoHooks),
+        token2,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err2.stage, GeoFailureStage::Cancelled);
+    assert_eq!(err2.rollback, BundleRollbackOutcome::Untouched);
+    assert_eq!(err2.recovery, CoreRecoveryOutcome::NotAttempted);
+    assert_eq!(
+        stop_calls.load(Ordering::SeqCst),
+        0,
+        "pre-cancelled op must not quiesce core"
+    );
+    assert_eq!(read_verified_provenance(&dir2), Some(p1));
 }
 
 fn commit_v1(dir: &Path, bundle: &[(String, Vec<u8>); 3], prov: &GeoProvenance) {

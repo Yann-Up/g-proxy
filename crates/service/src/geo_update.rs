@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use core_manager::geo::{
-    GEO_FILE_MAX_BYTES, GEO_FILE_NAMES, GeoCommitHooks, GeoError, GeoProvenance, commit_geo_bundle,
-    read_current_verified_geo_provenance, read_verified_provenance, restore_geo_bundle, sha256_hex,
+    BundleRollbackOutcome, CoreRecoveryOutcome, GEO_FILE_MAX_BYTES, GEO_FILE_NAMES,
+    GeoBundleFailure, GeoBundleSnapshot, GeoCommitHooks, GeoError, GeoFailureStage, GeoProvenance,
+    commit_geo_bundle_with_snapshot, on_disk_matches_bundle, read_current_verified_geo_provenance,
+    read_verified_provenance, rollback_bundle_and_recover_core, sha256_hex, validate_bundle_input,
     validate_geo_bytes, write_provenance_sidecar,
 };
 use gpui_proxy_platform::privilege::{
@@ -18,6 +20,7 @@ use gpui_proxy_platform::privilege::{
 use service_ipc::{
     ApplyGeoUpdateCommand, GeoFileStatusEntry, GeoStatusResult, ServiceError, ServiceErrorCode,
 };
+use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::Foundation::GENERIC_READ;
 
 use crate::config::apply_runtime_acl;
@@ -151,6 +154,7 @@ pub fn provenance_for_apply(cmd: &ApplyGeoUpdateCommand) -> GeoProvenance {
 
 struct ServiceGeoHooks {
     enforce_acl: bool,
+    cancel: CancellationToken,
     extra: Arc<dyn GeoCommitHooks>,
 }
 
@@ -166,16 +170,18 @@ impl GeoCommitHooks for ServiceGeoHooks {
     }
 
     fn before_rename(&self, index: usize) -> Result<(), GeoError> {
+        if index == 0 && self.cancel.is_cancelled() {
+            return Err(GeoError::Io {
+                operation: "cancelled before protected geo commit",
+                kind: std::io::ErrorKind::Interrupted,
+            });
+        }
         self.extra.before_rename(index)
     }
-}
 
-fn on_disk_matches_provenance(dir: &Path, provenance: &GeoProvenance) -> bool {
-    provenance.files.iter().all(|expected| {
-        std::fs::read(dir.join(&expected.name))
-            .ok()
-            .is_some_and(|b| b.len() as u64 == expected.size && sha256_hex(&b) == expected.sha256)
-    })
+    fn before_rollback(&self) -> Result<(), GeoError> {
+        self.extra.before_rollback()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,15 +192,30 @@ pub struct GeoApplySummary {
     pub core_running: bool,
 }
 
-/// Commits an already re-verified bundle into `core_home` after quiescing the core, restarting it
-/// only after the full bundle commits. On reload failure restores the previous bundle and attempts
-/// recovery restart. `extra_hooks` enables deterministic test fault injection.
 pub struct GeoQuiesceControl<StopF, RestartF> {
     pub was_running: bool,
     pub stop_core: StopF,
     pub restart_core: RestartF,
 }
 
+async fn recovery_outcome<F, Fut>(needed: bool, restart_fn: F) -> CoreRecoveryOutcome
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if !needed {
+        CoreRecoveryOutcome::NotRequired
+    } else if restart_fn().await {
+        CoreRecoveryOutcome::RestartVerified
+    } else {
+        CoreRecoveryOutcome::RestartFailed
+    }
+}
+
+/// Commits an already re-verified bundle into `core_home` after quiescing the core, restarting it
+/// only after the full bundle commits. Returns structured rollback/recovery outcomes; restored is
+/// claimed ONLY when byte-verified against the prior snapshot. `restart_core` closure must return
+/// `true` only when restart succeeded AND core was verified Running.
 pub async fn apply_verified_files_transaction<StopF, StopFut, RestartF, RestartFut>(
     core_home: &Path,
     enforce_acl: bool,
@@ -202,12 +223,13 @@ pub async fn apply_verified_files_transaction<StopF, StopFut, RestartF, RestartF
     files: [(String, Vec<u8>); 3],
     control: GeoQuiesceControl<StopF, RestartF>,
     extra_hooks: Arc<dyn GeoCommitHooks>,
-) -> Result<GeoApplySummary, ServiceError>
+    cancel: CancellationToken,
+) -> Result<GeoApplySummary, GeoBundleFailure>
 where
     StopF: FnOnce() -> StopFut,
-    StopFut: Future<Output = Result<(), ServiceError>>,
+    StopFut: Future<Output = bool>,
     RestartF: Fn() -> RestartFut,
-    RestartFut: Future<Output = Result<(), ServiceError>>,
+    RestartFut: Future<Output = bool>,
 {
     let GeoQuiesceControl {
         was_running,
@@ -215,74 +237,140 @@ where
         restart_core,
     } = control;
     let commit_sha = provenance.commit_sha.clone();
-    let dir_for_check = core_home.to_path_buf();
-    let prov_for_check = provenance.clone();
-    let hooks_for_check = Arc::new(ServiceGeoHooks {
-        enforce_acl,
-        extra: extra_hooks.clone(),
-    });
-    let hooks_check2 = hooks_for_check.clone();
-    let already_same = tokio::task::spawn_blocking(move || {
-        if on_disk_matches_provenance(&dir_for_check, &prov_for_check) {
-            if read_verified_provenance(&dir_for_check).as_ref() != Some(&prov_for_check) {
-                write_provenance_sidecar(&dir_for_check, &prov_for_check, hooks_check2.as_ref())
-                    .map_err(|e| e.to_string())?;
-            }
-            return Ok(true);
-        }
-        Ok(false)
-    })
-    .await
-    .map_err(|_| ServiceError::new(ServiceErrorCode::Internal, "Geo 状态检查任务失败"))?
-    .map_err(|e: String| {
-        ServiceError::new(
-            ServiceErrorCode::Internal,
-            format!("写入 Geo provenance 失败：{e}"),
-        )
-    })?;
 
-    if already_same {
-        return Ok(GeoApplySummary {
-            commit_sha,
-            updated: false,
-            reloaded: false,
-            core_running: was_running,
+    if validate_bundle_input(&files, &provenance).is_err() {
+        return Err(GeoBundleFailure {
+            stage: GeoFailureStage::Validation,
+            rollback: BundleRollbackOutcome::Untouched,
+            recovery: CoreRecoveryOutcome::NotAttempted,
         });
     }
 
-    if was_running {
-        stop_core().await.map_err(|err| {
-            ServiceError::new(
-                err.code,
-                format!(
-                    "Geo 更新前停止内核以静默读取失败，未修改任何文件：{}",
-                    err.message
-                ),
-            )
-        })?;
+    let hooks = Arc::new(ServiceGeoHooks {
+        enforce_acl,
+        cancel: cancel.clone(),
+        extra: extra_hooks,
+    });
+    let dir_for_check = core_home.to_path_buf();
+    let prov_for_check = provenance.clone();
+    let hooks_check2 = hooks.clone();
+    let already_same = tokio::task::spawn_blocking(move || -> Result<bool, GeoError> {
+        if !on_disk_matches_bundle(&dir_for_check, &prov_for_check) {
+            return Ok(false);
+        }
+        if read_verified_provenance(&dir_for_check).as_ref() != Some(&prov_for_check) {
+            write_provenance_sidecar(&dir_for_check, &prov_for_check, hooks_check2.as_ref())?;
+        }
+        Ok(true)
+    })
+    .await;
+    match already_same {
+        Ok(Ok(true)) => {
+            return Ok(GeoApplySummary {
+                commit_sha,
+                updated: false,
+                reloaded: false,
+                core_running: was_running,
+            });
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(_)) | Err(_) => {
+            return Err(GeoBundleFailure {
+                stage: GeoFailureStage::Commit,
+                rollback: BundleRollbackOutcome::Untouched,
+                recovery: CoreRecoveryOutcome::NotAttempted,
+            });
+        }
     }
 
-    let commit_dir = core_home.to_path_buf();
-    let commit_hooks = hooks_for_check.clone();
-    let commit_res = tokio::task::spawn_blocking(move || {
-        commit_geo_bundle(&commit_dir, &files, &provenance, commit_hooks.as_ref())
-    })
-    .await
-    .map_err(|_| ServiceError::new(ServiceErrorCode::Internal, "Geo 原子提交任务异常终止"))?;
+    if cancel.is_cancelled() {
+        return Err(GeoBundleFailure {
+            stage: GeoFailureStage::Cancelled,
+            rollback: BundleRollbackOutcome::Untouched,
+            recovery: CoreRecoveryOutcome::NotAttempted,
+        });
+    }
 
-    let snapshot = match commit_res {
-        Ok(snap) => snap,
-        Err(commit_err) => {
-            let mut recovery_note = String::new();
-            if was_running && restart_core().await.is_err() {
-                recovery_note = "；内核恢复重启亦失败，请检查内核状态".to_owned();
+    if was_running && !stop_core().await {
+        let recovery = recovery_outcome(true, &restart_core).await;
+        return Err(GeoBundleFailure {
+            stage: GeoFailureStage::QuiesceStop,
+            rollback: BundleRollbackOutcome::Untouched,
+            recovery,
+        });
+    }
+
+    let snapshot: Arc<GeoBundleSnapshot> = {
+        let dir = core_home.to_path_buf();
+        match tokio::task::spawn_blocking(move || GeoBundleSnapshot::capture(&dir)).await {
+            Ok(Ok(snap)) => Arc::new(snap),
+            Ok(Err(_)) | Err(_) => {
+                let recovery = recovery_outcome(was_running, &restart_core).await;
+                return Err(GeoBundleFailure {
+                    stage: GeoFailureStage::Commit,
+                    rollback: BundleRollbackOutcome::Untouched,
+                    recovery,
+                });
             }
-            return Err(ServiceError::new(
-                ServiceErrorCode::Internal,
-                format!("Geo bundle 提交失败，已回滚原版本{recovery_note}：{commit_err}"),
-            ));
         }
     };
+
+    let commit_dir = core_home.to_path_buf();
+    let commit_hooks = hooks.clone();
+    let commit_prov = provenance.clone();
+    let commit_snap = snapshot.clone();
+    let commit_res = tokio::task::spawn_blocking(move || {
+        commit_geo_bundle_with_snapshot(
+            &commit_dir,
+            &files,
+            &commit_prov,
+            commit_hooks.as_ref(),
+            commit_snap.as_ref(),
+        )
+    })
+    .await;
+
+    match commit_res {
+        Ok(Ok(())) => {}
+        Ok(Err(cf)) => {
+            let recovery = recovery_outcome(was_running, &restart_core).await;
+            let stage = if cancel.is_cancelled() {
+                GeoFailureStage::Cancelled
+            } else {
+                GeoFailureStage::Commit
+            };
+            return Err(GeoBundleFailure {
+                stage,
+                rollback: cf.rollback,
+                recovery,
+            });
+        }
+        Err(_) => {
+            let (rollback, recovery) =
+                rollback_bundle_and_recover_core(core_home, &snapshot, hooks, was_running, || {
+                    restart_core()
+                })
+                .await;
+            return Err(GeoBundleFailure {
+                stage: GeoFailureStage::CommitTask,
+                rollback,
+                recovery,
+            });
+        }
+    }
+
+    if cancel.is_cancelled() {
+        let (rollback, recovery) =
+            rollback_bundle_and_recover_core(core_home, &snapshot, hooks, was_running, || {
+                restart_core()
+            })
+            .await;
+        return Err(GeoBundleFailure {
+            stage: GeoFailureStage::Cancelled,
+            rollback,
+            recovery,
+        });
+    }
 
     if !was_running {
         return Ok(GeoApplySummary {
@@ -293,39 +381,20 @@ where
         });
     }
 
-    match restart_core().await {
-        Ok(()) => Ok(GeoApplySummary {
+    if restart_core().await {
+        return Ok(GeoApplySummary {
             commit_sha,
             updated: true,
             reloaded: true,
             core_running: true,
-        }),
-        Err(reload_err) => {
-            let rb_dir = core_home.to_path_buf();
-            let rb_hooks = hooks_for_check;
-            let rollback = tokio::task::spawn_blocking(move || {
-                restore_geo_bundle(&rb_dir, &snapshot, rb_hooks.as_ref())
-            })
-            .await
-            .map_err(|_| ())
-            .and_then(|r| r.map_err(|_| ()));
-            let recovery = restart_core().await;
-            match (rollback, recovery) {
-                (Ok(()), Ok(())) => Err(ServiceError::new(
-                    ServiceErrorCode::Internal,
-                    format!(
-                        "Geo 更新后内核重载失败，已回滚原 Geo 版本并恢复内核运行：{}",
-                        reload_err.message
-                    ),
-                )),
-                _ => Err(ServiceError::new(
-                    ServiceErrorCode::Internal,
-                    format!(
-                        "Geo 更新后内核重载失败，且回滚或恢复重启未完全成功，请立即检查服务状态：{}",
-                        reload_err.message
-                    ),
-                )),
-            }
-        }
+        });
     }
+
+    let (rollback, recovery) =
+        rollback_bundle_and_recover_core(core_home, &snapshot, hooks, true, &restart_core).await;
+    Err(GeoBundleFailure {
+        stage: GeoFailureStage::Reload,
+        rollback,
+        recovery,
+    })
 }

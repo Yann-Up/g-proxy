@@ -2,8 +2,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use core_api::CancellationToken;
 use core_manager::CoreStatus;
-use core_manager::geo::{GEO_FILE_NAMES, read_verified_provenance, sha256_hex};
+use core_manager::geo::{
+    BundleRollbackOutcome, CoreRecoveryOutcome, GEO_FILE_NAMES, GeoBundleFailure,
+    GeoBundleSnapshot, GeoFailureStage, GeoLocalApplyRequest, GeoLocalBundleReport, NoopGeoHooks,
+    commit_geo_bundle, on_disk_matches_bundle, read_verified_provenance, restore_geo_bundle,
+    sha256_hex, snapshot_rollback_status, write_provenance_sidecar,
+};
 use core_manager::supervisor::{CandidateInput, DelayOutcome, SelectionOutcome};
 use service_ipc::{ApplyGeoUpdateCommand, ApplyGeoUpdateResult, ServiceErrorCode, ServiceStatus};
 use subscription::{GeoSourceEndpoints, SubscriptionUpdatePolicy};
@@ -213,8 +219,206 @@ fn install_geo_routes(
     (commit, files)
 }
 
-fn local_opts(env: &TestEnv, ep: GeoSourceEndpoints) -> crate::actor::AppActorOptions {
-    let core = env.core.clone();
+#[derive(Clone)]
+struct MockLocalGeoBackend {
+    inner: MockCore,
+    paths: core_manager::AppPaths,
+    apply_bundle_calls: std::sync::Arc<AtomicUsize>,
+    separate_stop_calls: std::sync::Arc<AtomicUsize>,
+    separate_restart_calls: std::sync::Arc<AtomicUsize>,
+    fail_next_reload: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    force_failure: std::sync::Arc<std::sync::Mutex<Option<GeoBundleFailure>>>,
+}
+
+impl MockLocalGeoBackend {
+    fn new(env: &TestEnv) -> Self {
+        Self {
+            inner: env.core.clone(),
+            paths: env.paths.clone(),
+            apply_bundle_calls: std::sync::Arc::new(AtomicUsize::new(0)),
+            separate_stop_calls: std::sync::Arc::new(AtomicUsize::new(0)),
+            separate_restart_calls: std::sync::Arc::new(AtomicUsize::new(0)),
+            fail_next_reload: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            force_failure: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+}
+
+impl CoreBackend for MockLocalGeoBackend {
+    fn status(&self) -> CoreStatus {
+        self.inner.status()
+    }
+    fn events(&self) -> async_channel::Receiver<core_manager::supervisor::CoreRuntimeEvent> {
+        self.inner.events()
+    }
+    fn start<'a>(
+        &'a self,
+        i: CandidateInput,
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
+        self.inner.start(i)
+    }
+    fn apply<'a>(
+        &'a self,
+        i: CandidateInput,
+    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
+        self.inner.apply(i)
+    }
+    fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, core_manager::SupervisorError>> {
+        self.separate_restart_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.restart()
+    }
+    fn apply_geo_bundle<'a>(
+        &'a self,
+        req: GeoLocalApplyRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFut<'a, Result<GeoLocalBundleReport, GeoBundleFailure>> {
+        Box::pin(async move {
+            self.apply_bundle_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(f) = self.force_failure.lock().unwrap().clone() {
+                return Err(f);
+            }
+            let cur = self.inner.status();
+            let cur_gen = match &cur.state {
+                core_manager::supervisor::CoreState::Running { core_generation } => {
+                    Some(core_generation.clone())
+                }
+                core_manager::supervisor::CoreState::Stopped => None,
+                _ => None,
+            };
+            if cur_gen != req.expected_core_generation {
+                return Err(GeoBundleFailure {
+                    stage: GeoFailureStage::Precondition,
+                    rollback: BundleRollbackOutcome::Untouched,
+                    recovery: CoreRecoveryOutcome::NotAttempted,
+                });
+            }
+            let dir = self.paths.core_data_dir();
+            let commit_sha = req.provenance.commit_sha.clone();
+            let short = commit_sha[..12].to_owned();
+            if on_disk_matches_bundle(&dir, &req.provenance) {
+                if read_verified_provenance(&dir).as_ref() != Some(&req.provenance) {
+                    let _ = write_provenance_sidecar(&dir, &req.provenance, &NoopGeoHooks);
+                }
+                return Ok(GeoLocalBundleReport {
+                    commit_sha,
+                    updated: false,
+                    core_reloaded: false,
+                    core_running: cur_gen.is_some(),
+                    already_current: true,
+                    core_generation: cur_gen,
+                    message: format!(
+                        "当前 Geo 数据已是最新版本（commit {short}），文件与内核均未改动"
+                    ),
+                });
+            }
+            let snapshot = GeoBundleSnapshot::capture(&dir).map_err(|_| GeoBundleFailure {
+                stage: GeoFailureStage::Commit,
+                rollback: BundleRollbackOutcome::Untouched,
+                recovery: CoreRecoveryOutcome::NotAttempted,
+            })?;
+            if let Err(cf) = commit_geo_bundle(&dir, &req.files, &req.provenance, &NoopGeoHooks) {
+                return Err(GeoBundleFailure {
+                    stage: GeoFailureStage::Commit,
+                    rollback: cf.rollback,
+                    recovery: CoreRecoveryOutcome::NotAttempted,
+                });
+            }
+            if req.expected_core_generation.is_none() {
+                self.inner.force_stopped();
+                return Ok(GeoLocalBundleReport {
+                    commit_sha,
+                    updated: true,
+                    core_reloaded: false,
+                    core_running: false,
+                    already_current: false,
+                    core_generation: None,
+                    message: format!("Geo 数据已更新至 {short}（内核当前未运行，下次启动时生效）"),
+                });
+            }
+            if self.fail_next_reload.swap(false, Ordering::SeqCst) {
+                self.inner.force_stopped();
+                let _ = restore_geo_bundle(&dir, &snapshot, &NoopGeoHooks);
+                let rb = snapshot_rollback_status(&dir, &snapshot);
+                let recovery_ok = self.inner.restart().await.is_ok();
+                let recovery = if recovery_ok {
+                    CoreRecoveryOutcome::RestartVerified
+                } else {
+                    CoreRecoveryOutcome::RestartFailed
+                };
+                return Err(GeoBundleFailure {
+                    stage: GeoFailureStage::Reload,
+                    rollback: rb,
+                    recovery,
+                });
+            }
+            let after = self.inner.restart().await.map_err(|_| GeoBundleFailure {
+                stage: GeoFailureStage::Reload,
+                rollback: BundleRollbackOutcome::RestoreFailed {
+                    remaining_mismatches: 1,
+                },
+                recovery: CoreRecoveryOutcome::RestartFailed,
+            })?;
+            let after_gen = match after.state {
+                core_manager::supervisor::CoreState::Running { core_generation } => {
+                    Some(core_generation)
+                }
+                _ => None,
+            };
+            Ok(GeoLocalBundleReport {
+                commit_sha,
+                updated: true,
+                core_reloaded: after_gen.is_some(),
+                core_running: after_gen.is_some(),
+                already_current: false,
+                core_generation: after_gen,
+                message: format!("Geo 数据已更新至 {short}，内核已重启并重载新 Geo 数据"),
+            })
+        })
+    }
+    fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, core_manager::SupervisorError>> {
+        self.inner.recover()
+    }
+    fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, core_manager::SupervisorError>> {
+        self.separate_stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.stop()
+    }
+    fn shutdown<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, core_manager::SupervisorError>> {
+        self.inner.shutdown()
+    }
+    fn switch_node<'a>(
+        &'a self,
+        g: &'a str,
+        n: &'a str,
+    ) -> BoxFut<'a, Result<SelectionOutcome, core_manager::SupervisorError>> {
+        self.inner.switch_node(g, n)
+    }
+    fn delay_test<'a>(
+        &'a self,
+        n: &'a str,
+        u: &'a str,
+        t: u32,
+    ) -> BoxFut<'a, Result<DelayOutcome, core_manager::SupervisorError>> {
+        self.inner.delay_test(n, u, t)
+    }
+    fn group_delay_test<'a>(
+        &'a self,
+        g: &'a str,
+        u: &'a str,
+        t: u32,
+    ) -> BoxFut<'a, Result<std::collections::BTreeMap<String, u32>, core_manager::SupervisorError>>
+    {
+        self.inner.group_delay_test(g, u, t)
+    }
+    fn proxies<'a>(&'a self) -> BoxFut<'a, Result<core_api::ProxiesResponse, AppError>> {
+        self.inner.proxies()
+    }
+}
+
+fn local_opts_with_core(
+    env: &TestEnv,
+    ep: GeoSourceEndpoints,
+    core: MockLocalGeoBackend,
+) -> crate::actor::AppActorOptions {
     let opts = crate::actor::AppActorOptions {
         paths: Some(env.paths.clone()),
         geo_source_endpoints: Some(ep),
@@ -228,6 +432,10 @@ fn local_opts(env: &TestEnv, ep: GeoSourceEndpoints) -> crate::actor::AppActorOp
         })
 }
 
+fn local_opts(env: &TestEnv, ep: GeoSourceEndpoints) -> crate::actor::AppActorOptions {
+    local_opts_with_core(env, ep, MockLocalGeoBackend::new(env))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_actor_download_commit_reload_and_noop_and_corrupt_preservation() {
     let server = spawn_geo_mock().await;
@@ -237,7 +445,9 @@ async fn local_actor_download_commit_reload_and_noop_and_corrupt_preservation() 
         gpui_proxy_platform::sysproxy::ProxySnapshot::default(),
         true,
     );
-    let opts = local_opts(&env, ep);
+    let backend = MockLocalGeoBackend::new(&env);
+    let backend_for_assert = backend.clone();
+    let opts = local_opts_with_core(&env, ep, backend);
     let handle = spawn_geo_actor(opts).await;
     let dir = env.paths.core_data_dir();
 
@@ -255,10 +465,23 @@ async fn local_actor_download_commit_reload_and_noop_and_corrupt_preservation() 
     let st: CoreResourceStatus = handle.inspect_core_resources().await.unwrap();
     assert_eq!(st.geo_commit_sha.as_deref(), Some(commit.as_str()));
 
-    let stop_after_first = env.core.shared.lock().unwrap().stop_calls;
     assert_eq!(
-        stop_after_first, 1,
-        "core must be quiesced once during first apply"
+        backend_for_assert.apply_bundle_calls.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        backend_for_assert
+            .separate_stop_calls
+            .load(Ordering::SeqCst),
+        0,
+        "AppActor must not run separate stop outside backend"
+    );
+    assert_eq!(
+        backend_for_assert
+            .separate_restart_calls
+            .load(Ordering::SeqCst),
+        0,
+        "AppActor must not run separate restart outside backend"
     );
     let gen_after_first = env.core.status().state;
 
@@ -267,14 +490,17 @@ async fn local_actor_download_commit_reload_and_noop_and_corrupt_preservation() 
         .await
         .unwrap();
     assert!(noop.already_current && !noop.updated && !noop.core_reloaded);
-    assert_eq!(env.core.shared.lock().unwrap().stop_calls, stop_after_first);
+    assert_eq!(
+        backend_for_assert.apply_bundle_calls.load(Ordering::SeqCst),
+        2
+    );
     assert_eq!(
         env.core.status().state,
         gen_after_first,
         "no-op must not restart core"
     );
 
-    // Corrupt download (sha mismatch) must leave bundle and core generation untouched.
+    // Corrupt download (sha mismatch) must leave bundle and core generation untouched and never reach backend apply.
     let mut bad = files[0].1.clone();
     bad[42] ^= 0xFF;
     server.routes.lock().unwrap().insert(
@@ -285,7 +511,6 @@ async fn local_actor_download_commit_reload_and_noop_and_corrupt_preservation() 
             body: bad,
         },
     );
-    // Force commit change so source check would consider it a different version if it could.
     let commit2 = "b".repeat(40);
     server.routes.lock().unwrap().insert(
         "/branches/release".to_owned(),
@@ -309,74 +534,106 @@ async fn local_actor_download_commit_reload_and_noop_and_corrupt_preservation() 
     assert_eq!(
         env.core.status().state,
         gen_after_first,
-        "corrupt download restarted core"
+        "corrupt download changed core state"
+    );
+    assert_eq!(
+        backend_for_assert.apply_bundle_calls.load(Ordering::SeqCst),
+        2
     );
     handle.shutdown().await.ok();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_actor_reload_failure_rolls_back_files_and_recovers_core() {
+async fn local_actor_reload_failure_surfaces_backend_structured_rollback_without_extra_restart() {
     let server = spawn_geo_mock().await;
-    let (_commit1, files1) = install_geo_routes(&server, 20, 'c');
+    let (_commit2, _files2) = install_geo_routes(&server, 33, 'd');
     let ep = GeoSourceEndpoints::for_loopback_test(&server.url_str()).unwrap();
     let env = make_env(
         gpui_proxy_platform::sysproxy::ProxySnapshot::default(),
         true,
     );
-    let core1 = env.core.clone();
-    let mut base_opts = local_opts(&env, ep.clone());
-    base_opts = base_opts.with_core_factory_for_test(move |_p, _s, _o| {
-        Ok(Box::new(core1.clone()) as Box<dyn CoreBackend>)
-    });
-    let handle1 = spawn_geo_actor(base_opts).await;
-    handle1
-        .update_geo_data(SubscriptionUpdatePolicy::Direct)
-        .await
-        .unwrap();
-    handle1.shutdown().await.ok();
+    let v1 = make_test_geo_bundle(20);
+    let p1 = make_test_geo_prov(&v1, 'c');
+    commit_geo_bundle(&env.paths.core_data_dir(), &v1, &p1, &NoopGeoHooks).unwrap();
 
-    // Second update to v2 with a mock core failing the first restart only.
-    let (commit2, files2) = install_geo_routes(&server, 33, 'd');
-    let inner = MockCore::new(Uuid::new_v4());
-    let wrapper = FlakyRestartCore {
-        inner: inner.clone(),
-        fail_restarts: std::sync::Arc::new(AtomicUsize::new(1)),
-        restart_calls: std::sync::Arc::new(AtomicUsize::new(0)),
-    };
-    let paths = env.paths.clone();
-    let proxy = env.proxy.clone();
-    let wrapper_in_factory = wrapper.clone();
-    let opts2 = crate::actor::AppActorOptions {
-        paths: Some(paths),
-        geo_source_endpoints: Some(ep),
-        ..crate::actor::AppActorOptions::default()
-    }
-    .with_sysproxy_backend(proxy)
-    .with_core_factory_for_test(move |_p, _s, _o| {
-        Ok(Box::new(wrapper_in_factory.clone()) as Box<dyn CoreBackend>)
-    });
-    let handle2 = spawn_geo_actor(opts2).await;
-    let err = handle2
+    let backend = MockLocalGeoBackend::new(&env);
+    backend.fail_next_reload.store(true, Ordering::SeqCst);
+    let backend_for_assert = backend.clone();
+    let opts = local_opts_with_core(&env, ep, backend);
+    let handle = spawn_geo_actor(opts).await;
+
+    let err = handle
         .update_geo_data(SubscriptionUpdatePolicy::Direct)
         .await
         .unwrap_err();
     assert!(
-        err.message.contains("已回滚"),
-        "unexpected error: {}",
+        err.message.contains("已恢复原 Geo 文件（逐字节校验通过）"),
+        "unexpected msg: {}",
         err.message
     );
-    assert_eq!(wrapper.restart_calls.load(Ordering::SeqCst), 2);
-    for (name, bytes) in &files1 {
+    assert_eq!(
+        backend_for_assert.apply_bundle_calls.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        backend_for_assert
+            .separate_stop_calls
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        backend_for_assert
+            .separate_restart_calls
+            .load(Ordering::SeqCst),
+        0,
+        "AppActor must never retry restart outside backend"
+    );
+    for (name, bytes) in &v1 {
         assert_eq!(
             std::fs::read(env.paths.core_data_dir().join(name)).unwrap(),
             *bytes
         );
     }
-    assert_ne!(commit2, "c".repeat(40));
-    let prov = read_verified_provenance(&env.paths.core_data_dir()).unwrap();
-    assert_eq!(prov.commit_sha, "c".repeat(40));
-    assert_eq!(files2.len(), 3);
-    handle2.shutdown().await.ok();
+    assert_eq!(
+        read_verified_provenance(&env.paths.core_data_dir()).unwrap(),
+        p1
+    );
+    handle.shutdown().await.ok();
+}
+
+fn make_test_geo_bundle(seed: u8) -> [(String, Vec<u8>); 3] {
+    let mut v: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in GEO_FILE_NAMES {
+        let mut b = vec![seed; 12 * 1024];
+        if name == "geosite.dat" {
+            b[0] = 0x0A;
+            b[1] = 0x20;
+        } else {
+            let m = b"\xab\xcd\xefMaxMind.com";
+            let n = b.len() - 256;
+            b[n..n + m.len()].copy_from_slice(m);
+        }
+        v.push((name.to_owned(), b));
+    }
+    v.try_into().unwrap()
+}
+
+fn make_test_geo_prov(
+    bundle: &[(String, Vec<u8>); 3],
+    ch: char,
+) -> core_manager::geo::GeoProvenance {
+    core_manager::geo::GeoProvenance {
+        schema_version: 1,
+        commit_sha: ch.to_string().repeat(40),
+        source_label: "github-meta-rules-dat".to_owned(),
+        release_id: Some(700),
+        asset_ids: vec![1000, 1001, 1002],
+        applied_at_unix: 1_800_000_000,
+        files: bundle
+            .iter()
+            .map(|(n, b)| core_manager::geo::GeoFileDigest::from_bytes(n, b))
+            .collect(),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -448,85 +705,6 @@ trait ServerUrlExt {
 impl ServerUrlExt for GeoMockHttp {
     fn url_str(&self) -> String {
         self.base_url.clone()
-    }
-}
-
-#[derive(Clone)]
-struct FlakyRestartCore {
-    inner: MockCore,
-    fail_restarts: std::sync::Arc<AtomicUsize>,
-    restart_calls: std::sync::Arc<AtomicUsize>,
-}
-
-impl CoreBackend for FlakyRestartCore {
-    fn status(&self) -> CoreStatus {
-        self.inner.status()
-    }
-    fn events(&self) -> async_channel::Receiver<core_manager::supervisor::CoreRuntimeEvent> {
-        self.inner.events()
-    }
-    fn start<'a>(
-        &'a self,
-        i: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
-        self.inner.start(i)
-    }
-    fn apply<'a>(
-        &'a self,
-        i: CandidateInput,
-    ) -> BoxFut<'a, Result<CoreStatus, CandidateBackendError>> {
-        self.inner.apply(i)
-    }
-    fn restart<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, core_manager::SupervisorError>> {
-        let n = self.restart_calls.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            if self.fail_restarts.load(Ordering::SeqCst) > 0 {
-                self.fail_restarts.fetch_sub(1, Ordering::SeqCst);
-                self.inner.force_stopped();
-                return Err(core_manager::SupervisorError::StartupFailed {
-                    attempts: 1,
-                    detail: "injected reload failure".to_owned(),
-                });
-            }
-            let _ = n;
-            self.inner.restart().await
-        })
-    }
-    fn recover<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, core_manager::SupervisorError>> {
-        self.inner.recover()
-    }
-    fn stop<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, core_manager::SupervisorError>> {
-        self.inner.stop()
-    }
-    fn shutdown<'a>(&'a self) -> BoxFut<'a, Result<CoreStatus, core_manager::SupervisorError>> {
-        self.inner.shutdown()
-    }
-    fn switch_node<'a>(
-        &'a self,
-        g: &'a str,
-        n: &'a str,
-    ) -> BoxFut<'a, Result<SelectionOutcome, core_manager::SupervisorError>> {
-        self.inner.switch_node(g, n)
-    }
-    fn delay_test<'a>(
-        &'a self,
-        n: &'a str,
-        u: &'a str,
-        t: u32,
-    ) -> BoxFut<'a, Result<DelayOutcome, core_manager::SupervisorError>> {
-        self.inner.delay_test(n, u, t)
-    }
-    fn group_delay_test<'a>(
-        &'a self,
-        g: &'a str,
-        u: &'a str,
-        t: u32,
-    ) -> BoxFut<'a, Result<std::collections::BTreeMap<String, u32>, core_manager::SupervisorError>>
-    {
-        self.inner.group_delay_test(g, u, t)
-    }
-    fn proxies<'a>(&'a self) -> BoxFut<'a, Result<core_api::ProxiesResponse, AppError>> {
-        self.inner.proxies()
     }
 }
 
@@ -720,4 +898,49 @@ async fn service_actor_stages_verified_files_calls_ipc_and_cleans_staging() {
 
 async fn spawn_geo_actor(opts: crate::actor::AppActorOptions) -> crate::AppActorHandle {
     crate::AppActor::spawn(&rt().handle(), opts).expect("spawn AppActor on shared runtime")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_actor_surfaces_rollback_and_recovery_failures_distinctly() {
+    let server = spawn_geo_mock().await;
+    install_geo_routes(&server, 80, '7');
+    let ep = GeoSourceEndpoints::for_loopback_test(&server.url_str()).unwrap();
+    let env = make_env(
+        gpui_proxy_platform::sysproxy::ProxySnapshot::default(),
+        true,
+    );
+    let backend = MockLocalGeoBackend::new(&env);
+    backend
+        .force_failure
+        .lock()
+        .unwrap()
+        .replace(GeoBundleFailure {
+            stage: GeoFailureStage::Reload,
+            rollback: BundleRollbackOutcome::RestoreFailed {
+                remaining_mismatches: 2,
+            },
+            recovery: CoreRecoveryOutcome::RestartFailed,
+        });
+    let opts = local_opts_with_core(&env, ep, backend);
+    let handle = spawn_geo_actor(opts).await;
+    let err = handle
+        .update_geo_data(SubscriptionUpdatePolicy::Direct)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("回滚未完成"), "{}", err.message);
+    assert!(err.message.contains("内核恢复重启失败"), "{}", err.message);
+    assert!(
+        !err.message.contains("已恢复原"),
+        "must never claim restored on failed rollback: {}",
+        err.message
+    );
+    assert!(
+        !dir_has_bundle(&env.paths.core_data_dir()),
+        "no new bundle committed when backend failed"
+    );
+    handle.shutdown().await.ok();
+}
+
+fn dir_has_bundle(dir: &std::path::Path) -> bool {
+    GEO_FILE_NAMES.iter().any(|n| dir.join(n).exists())
 }
