@@ -1,13 +1,6 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
 
-use gpui_proxy_app_service::{
-    ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusySnapshot,
-    ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot, DeepLinkSnapshot, HostKind,
-    ProfilesSnapshot, ProxiesSnapshot, ProxyMode, RulesSnapshot, RunValueEntry, ServiceSnapshot,
-    SettingsSnapshot, StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot, TunSnapshot,
-    VisibilitySnapshot,
-};
+use gpui_proxy_app_service::{AppSnapshot, RunValueEntry};
 use gpui_proxy_platform::autolaunch::AutoLaunchBackend;
 use gpui_proxy_platform::deeplink::{DeepLinkBackend, DeepLinkValue};
 use gpui_proxy_platform::privilege::ElevationError;
@@ -182,68 +175,6 @@ impl ElevationLauncher for ScriptedElevationLauncher {
     }
 }
 
-const DEFAULT_BYPASS_FOR_OPTIONS: &str = "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
-
 pub(crate) fn default_app_snapshot() -> AppSnapshot {
-    AppSnapshot {
-        revision: 0,
-        phase: ActorPhase::Starting,
-        unclean_exit_detected: false,
-        active_host: HostKind::Local,
-        tun: TunSnapshot::default(),
-        service: ServiceSnapshot::default(),
-        host_switch: None,
-        recoverable_error: None,
-        core: CoreStatusSnapshot {
-            state: CoreLifecycleState::Stopped,
-            core_generation: None,
-            last_core_generation: None,
-            active_config_generation: None,
-            desired_running: false,
-            pid: None,
-            mixed_port: None,
-            controller_port: None,
-            version: None,
-            last_error: None,
-        },
-        profiles: Arc::new(ProfilesSnapshot::default()),
-        proxies: Arc::new(ProxiesSnapshot::default()),
-        settings: SettingsSnapshot {
-            mixed_port: 7890,
-            controller_port: 19090,
-            actual_mixed_port: None,
-            actual_controller_port: None,
-            allow_lan: false,
-            mode: ProxyMode::Rule,
-            log_level: "info".to_string(),
-            system_proxy_enabled: false,
-            system_proxy_bypass: DEFAULT_BYPASS_FOR_OPTIONS.to_string(),
-            disable_system_proxy_on_core_failure: true,
-            test_url: "http://www.gstatic.com/generate_204".to_string(),
-            test_timeout_ms: 5000,
-            auto_update_subscriptions: true,
-            close_to_tray: true,
-            auto_launch: false,
-            custom_core_path: None,
-            tun_enabled: false,
-            tun_stack: "mixed".to_string(),
-        },
-        system_proxy: SystemProxySnapshot {
-            enabled: false,
-            ownership: SystemProxyOwnership::Unowned,
-            server: None,
-        },
-        busy: BusySnapshot::default(),
-        last_notification: None,
-        connections: Arc::new(ConnectionsSnapshot::default()),
-        rules: Arc::new(RulesSnapshot::default()),
-        visibility: VisibilitySnapshot::default(),
-        streams: StreamsSnapshot::default(),
-        auto_update: AutoUpdateSnapshot {
-            enabled: true,
-            ..AutoUpdateSnapshot::default()
-        },
-        auto_launch: AutoLaunchSnapshot::default(),
-        deep_link: DeepLinkSnapshot::default(),
-    }
+    AppSnapshot::default()
 }
