@@ -1,7 +1,8 @@
 use crate::error::{AppError, AppErrorKind};
 use core_api::{
     ApiError, ApiErrorKind, ConnectionsResponse, LocalTransport, LogEntry, LogLevel, MemorySample,
-    ProxiesResponse, RealtimeStream, RulesResponse, ServiceTransport, StreamOptions, TrafficSample,
+    ProxiesResponse, ProxyProvidersResponse, RealtimeStream, RuleProvidersResponse, RulesResponse,
+    ServiceTransport, StreamOptions, TrafficSample,
 };
 use core_manager::SupervisorError;
 use core_manager::supervisor::{
@@ -131,6 +132,24 @@ pub trait CoreBackend: Send + Sync {
             ))
         })
     }
+    fn proxy_providers<'a>(&'a self) -> BoxFut<'a, Result<ProxyProvidersResponse, AppError>> {
+        Box::pin(async { Err(provider_unavailable_error()) })
+    }
+    fn rule_providers<'a>(&'a self) -> BoxFut<'a, Result<RuleProvidersResponse, AppError>> {
+        Box::pin(async { Err(provider_unavailable_error()) })
+    }
+    fn update_proxy_provider<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async { Err(provider_unavailable_error()) })
+    }
+    fn update_rule_provider<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async { Err(provider_unavailable_error()) })
+    }
+    fn proxy_provider_healthcheck<'a>(
+        &'a self,
+        _name: &'a str,
+    ) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async { Err(provider_unavailable_error()) })
+    }
     fn realtime_transport(&self) -> Result<LocalTransport, AppError> {
         Err(AppError::new(
             AppErrorKind::CoreNotRunning,
@@ -200,6 +219,45 @@ impl RealtimeTransport {
             Self::Local(t) => t.logs_stream_with_options(level, opts).await,
             Self::Service(t) => t.logs_stream_with_options(level, opts).await,
         }
+    }
+}
+
+fn provider_unavailable_error() -> AppError {
+    AppError::new(
+        AppErrorKind::ProviderCapabilityUnsupported,
+        "provider operations are unavailable for this core backend",
+    )
+}
+
+pub(crate) fn map_local_provider_error(
+    err: ApiError,
+    secret: &str,
+    unsupported_msg: &str,
+) -> AppError {
+    if matches!(err.status(), Some(405 | 501)) {
+        return AppError::with_secrets(
+            AppErrorKind::ProviderCapabilityUnsupported,
+            unsupported_msg,
+            &[secret],
+        );
+    }
+    AppError::from_api(AppErrorKind::ProviderOperationFailed, &err, secret)
+}
+
+pub(crate) fn map_service_provider_error(err: ApiError, unsupported_msg: &str) -> AppError {
+    use service_ipc::ServiceErrorCode;
+    match err.service_code() {
+        Some(ServiceErrorCode::MethodDenied | ServiceErrorCode::RouteDenied) => {
+            AppError::with_secrets(
+                AppErrorKind::ProviderCapabilityUnsupported,
+                unsupported_msg,
+                &[],
+            )
+        }
+        Some(ServiceErrorCode::CoreNotRunning) => {
+            AppError::with_secrets(AppErrorKind::CoreNotRunning, err.to_string(), &[])
+        }
+        _ => AppError::from_service_api(AppErrorKind::ProviderOperationFailed, &err),
     }
 }
 
@@ -288,6 +346,41 @@ pub trait ServiceClient: Send + Sync {
         Box::pin(async move {
             let t = self.transport().ok_or_else(unavailable_transport_error)?;
             t.group_delay(group, test_url, timeout_ms).await
+        })
+    }
+
+    fn proxy_providers(&self) -> ServiceFut<'_, ProxyProvidersResponse> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.proxy_providers().await
+        })
+    }
+
+    fn rule_providers(&self) -> ServiceFut<'_, RuleProvidersResponse> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.rule_providers().await
+        })
+    }
+
+    fn update_proxy_provider<'a>(&'a self, name: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.update_proxy_provider(name).await
+        })
+    }
+
+    fn update_rule_provider<'a>(&'a self, name: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.update_rule_provider(name).await
+        })
+    }
+
+    fn proxy_provider_healthcheck<'a>(&'a self, name: &'a str) -> ServiceUnitFut<'a> {
+        Box::pin(async move {
+            let t = self.transport().ok_or_else(unavailable_transport_error)?;
+            t.proxy_provider_healthcheck(name).await
         })
     }
 }

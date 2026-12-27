@@ -442,6 +442,22 @@ pub struct ProxyProvidersResponse {
     pub providers: BTreeMap<String, ProxyProviderInfo>,
 }
 
+/// Subscription usage fields reported by mihomo `subscriptionInfo`. Missing keys stay `None`
+/// rather than being filled with fabricated zeroes; Go's default PascalCase keys are accepted
+/// alongside camelCase.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderSubscriptionInfo {
+    #[serde(default, alias = "Upload")]
+    pub upload: Option<i64>,
+    #[serde(default, alias = "Download")]
+    pub download: Option<i64>,
+    #[serde(default, alias = "Total")]
+    pub total: Option<i64>,
+    #[serde(default, alias = "Expire")]
+    pub expire: Option<i64>,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyProviderInfo {
@@ -454,6 +470,8 @@ pub struct ProxyProviderInfo {
     pub updated_at: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub proxies: Vec<ProxyInfo>,
+    #[serde(rename = "subscriptionInfo", default)]
+    pub subscription_info: Option<ProviderSubscriptionInfo>,
     #[serde(rename = "testUrl", default, deserialize_with = "optional_string")]
     pub test_url: Option<String>,
     #[serde(
@@ -474,6 +492,7 @@ impl fmt::Debug for ProxyProviderInfo {
             .field("vehicle_type", &self.vehicle_type)
             .field("updated_at", &self.updated_at)
             .field("proxies", &self.proxies)
+            .field("subscription_info", &self.subscription_info)
             .field(
                 "has_test_url",
                 &self.test_url.as_deref().is_some_and(|s| !s.is_empty()),
@@ -491,8 +510,63 @@ impl Default for ProxyProviderInfo {
             vehicle_type: String::new(),
             updated_at: String::new(),
             proxies: Vec::new(),
+            subscription_info: None,
             test_url: None,
             expected_status: None,
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleProvidersResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub providers: BTreeMap<String, RuleProviderInfo>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleProviderInfo {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    pub behavior: String,
+    pub format: String,
+    #[serde(rename = "vehicleType")]
+    pub vehicle_type: String,
+    #[serde(rename = "ruleCount")]
+    pub rule_count: u64,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl fmt::Debug for RuleProviderInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuleProviderInfo")
+            .field("name", &self.name)
+            .field("provider_type", &self.provider_type)
+            .field("behavior", &self.behavior)
+            .field("format", &self.format)
+            .field("vehicle_type", &self.vehicle_type)
+            .field("rule_count", &self.rule_count)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+impl Default for RuleProviderInfo {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            provider_type: String::new(),
+            behavior: String::new(),
+            format: String::new(),
+            vehicle_type: String::new(),
+            rule_count: 0,
+            updated_at: String::new(),
             extra: Map::new(),
         }
     }

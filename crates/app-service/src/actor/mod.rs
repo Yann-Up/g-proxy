@@ -23,12 +23,14 @@ use crate::redact::{redact_text, url_display, url_host_hint};
 use crate::snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, BusyOperation, BusySnapshot, ConnectionEntry,
     ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot, DEFAULT_AUTO_INTERVAL_HOURS,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_RULES, DeepLinkImportPrompt, DeepLinkRegistrationStatus,
-    LogSnapshot, MemorySnapshot, ProfileSummary, ProfilesSnapshot, ProxiesSnapshot,
-    ProxyGroupSnapshot, ProxyNodeSnapshot, RecoverableErrorSnapshot, RuleEntry, RulesSnapshot,
-    ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot, SettingsSnapshot,
-    StreamKind, StreamStateSummary, SystemProxyOwnership, SystemProxySnapshot, TrafficSnapshot,
-    VisibilitySnapshot,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PROVIDERS, DEFAULT_MAX_RULES, DeepLinkImportPrompt,
+    DeepLinkRegistrationStatus, LogSnapshot, MemorySnapshot, ProfileSummary, ProfilesSnapshot,
+    ProviderActionItemResult, ProviderActionReport, ProviderActionStatus, ProviderKind,
+    ProviderOperation, ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot,
+    ProxyGroupSnapshot, ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry,
+    RuleProviderEntry, RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement,
+    ServiceSnapshot, SettingsSnapshot, StreamKind, StreamStateSummary, SystemProxyOwnership,
+    SystemProxySnapshot, TrafficSnapshot, VisibilitySnapshot,
 };
 use crate::streams::{StreamNotice, StreamsRuntime};
 use core_api::{
@@ -84,6 +86,7 @@ mod merge;
 mod options;
 mod platform_ops;
 mod profiles;
+mod providers;
 mod proxies;
 mod queue;
 mod scheduler;
@@ -118,6 +121,9 @@ pub use self::profiles::{
     CandidateSources, CandidateTarget, apply_non_core_patch, latest_revision_on_disk,
     resolve_profile_revision_sync,
 };
+pub(crate) use self::providers::{
+    PROVIDER_BG_SLOT, apply_provider_busy, is_provider_command, provider_duplicate_key,
+};
 pub use self::proxies::{
     PreferredGroupOrderCache, compute_preferred_groups, is_expected_node_probe_failure,
     is_group_entry, make_node_snapshot,
@@ -126,8 +132,9 @@ pub use self::proxies::{
 pub use self::queue::CoalesceQueueTestResult;
 pub use self::queue::{
     ActiveBackgroundCommand, BgOutcome, BgTaskDone, CoalescedCompletion, Envelope, FollowerReply,
-    bg_slot_index, drain_bounded, next_core_event, prioritize_force_shutdown,
-    resolve_candidate_sources, run_with_core_events, send_envelope_completion, sleep_until_opt,
+    PreparedBg, ProviderBgPayload, bg_slot_index, drain_bounded, next_core_event,
+    prioritize_force_shutdown, resolve_candidate_sources, run_with_core_events,
+    send_envelope_completion, sleep_until_opt,
 };
 pub use self::scheduler::{ActiveAutoRefresh, next_auto_refresh_output};
 pub use self::settings::now_unix_seconds;
@@ -149,7 +156,7 @@ pub const DEFAULT_AUTO_REFRESH_INITIAL_DELAY: Duration = Duration::from_secs(10)
 
 pub const DEFAULT_LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 
-pub const MAX_BG_SLOTS: usize = 3;
+pub const MAX_BG_SLOTS: usize = 4;
 
 pub const SERVICE_DISCONNECT_ERROR_KINDS: [AppErrorKind; 4] = [
     AppErrorKind::ServiceUnavailable,
@@ -211,7 +218,7 @@ pub(crate) struct PollingAndScheduler {
     pub(crate) auto_refresh_backoff: HashMap<String, TokioInstant>,
     pub(crate) active_auto_refresh: Option<ActiveAutoRefresh>,
     pub(crate) next_bg_task_id: u64,
-    pub(crate) bg_slots: [Option<ActiveBackgroundCommand>; 3],
+    pub(crate) bg_slots: [Option<ActiveBackgroundCommand>; MAX_BG_SLOTS],
     pub(crate) bg_pending: VecDeque<Envelope>,
     pub(crate) bg_done_tx: async_channel::Sender<BgTaskDone>,
     pub(crate) bg_done_rx: async_channel::Receiver<BgTaskDone>,
@@ -235,6 +242,7 @@ pub(crate) struct ActorState {
     pub(crate) host: HostRuntime,
     pub(crate) selection: ProxySelectionState,
     pub(crate) polling: PollingAndScheduler,
+    pub(crate) provider_contexts: HashMap<String, providers::ProviderTaskContext>,
     pub(crate) platform: PlatformRuntime,
     pub(crate) snapshot: AppSnapshot,
     pub(crate) snapshot_tx: watch::Sender<AppSnapshot>,
@@ -462,7 +470,7 @@ impl ActorState {
                 auto_refresh_backoff: HashMap::new(),
                 active_auto_refresh: None,
                 next_bg_task_id: 0,
-                bg_slots: [None, None, None],
+                bg_slots: [None, None, None, None],
                 bg_pending: VecDeque::new(),
                 bg_done_tx,
                 bg_done_rx,
@@ -478,6 +486,7 @@ impl ActorState {
                 platform_exe_path,
                 pending_deep_link: None,
             },
+            provider_contexts: HashMap::new(),
             snapshot,
             snapshot_tx,
             event_tx,

@@ -213,6 +213,18 @@ impl ActorState {
         {
             self.snapshot.rules = Arc::new(RulesSnapshot::default());
         }
+        if self
+            .snapshot
+            .providers
+            .core_generation
+            .as_deref()
+            .is_some_and(|g| Some(g) != current_gen_str)
+        {
+            self.snapshot.providers = Arc::new(ProvidersSnapshot::default());
+        }
+        if self.cancel_stale_provider_tasks(current_gen_str) {
+            self.promote_bg_pending().await;
+        }
 
         let transport = running.as_ref().and_then(|_| {
             self.host
@@ -368,11 +380,6 @@ impl ActorState {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
 
-        enum PreparedBg {
-            Ready { join: JoinHandle<()> },
-            Done(Result<CommandOutcome, AppError>),
-        }
-
         let prepared: PreparedBg = match &env.command {
             AppCommand::AddSubscription {
                 url,
@@ -412,7 +419,10 @@ impl ActorState {
                             })
                             .await;
                     });
-                    PreparedBg::Ready { join }
+                    PreparedBg::Ready {
+                        join,
+                        core_generation: None,
+                    }
                 }
                 Err(err) => PreparedBg::Done(Err(err)),
             },
@@ -468,7 +478,10 @@ impl ActorState {
                                     })
                                     .await;
                             });
-                            PreparedBg::Ready { join }
+                            PreparedBg::Ready {
+                                join,
+                                core_generation: None,
+                            }
                         }
                         Err(err) => PreparedBg::Done(Err(err)),
                     }
@@ -528,7 +541,10 @@ impl ActorState {
                                 })
                                 .await;
                         });
-                        PreparedBg::Ready { join }
+                        PreparedBg::Ready {
+                            join,
+                            core_generation: None,
+                        }
                     }
                     Err(err) => PreparedBg::Done(Err(err)),
                 }
@@ -569,7 +585,10 @@ impl ActorState {
                                 })
                                 .await;
                         });
-                        PreparedBg::Ready { join }
+                        PreparedBg::Ready {
+                            join,
+                            core_generation: None,
+                        }
                     }
                     Err(err) => PreparedBg::Done(Err(err)),
                 }
@@ -610,7 +629,10 @@ impl ActorState {
                                 })
                                 .await;
                         });
-                        PreparedBg::Ready { join }
+                        PreparedBg::Ready {
+                            join,
+                            core_generation: None,
+                        }
                     }
                     Err(err) => PreparedBg::Done(Err(err)),
                 }
@@ -658,7 +680,10 @@ impl ActorState {
                                         })
                                         .await;
                                 });
-                                PreparedBg::Ready { join }
+                                PreparedBg::Ready {
+                                    join,
+                                    core_generation: None,
+                                }
                             }
                             Err(err) => PreparedBg::Done(Err(err)),
                         }
@@ -672,6 +697,15 @@ impl ActorState {
                     Err(err) => PreparedBg::Done(Err(err)),
                 }
             }
+            command if is_provider_command(command) => {
+                self.prepare_provider_background(
+                    command,
+                    task_id,
+                    done_tx.clone(),
+                    task_cancel.clone(),
+                )
+                .await
+            }
             _ => PreparedBg::Done(Err(AppError::new(
                 AppErrorKind::ActorClosed,
                 "command is not a background command",
@@ -682,13 +716,17 @@ impl ActorState {
             PreparedBg::Done(result) => {
                 self.finish_background_now(env, result);
             }
-            PreparedBg::Ready { join } => {
+            PreparedBg::Ready {
+                join,
+                core_generation,
+            } => {
                 self.polling.bg_slots[slot_idx] = Some(ActiveBackgroundCommand {
                     id: task_id,
                     env,
                     cancel,
                     join,
                     stream_info,
+                    core_generation,
                 });
             }
         }

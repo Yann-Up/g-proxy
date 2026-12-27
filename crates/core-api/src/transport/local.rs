@@ -10,14 +10,14 @@ use uuid::Uuid;
 use super::Transport;
 use super::limits::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MAX_CONNECTIONS, MAX_ERROR_MESSAGE_CHARS,
-    MAX_PROVIDER_PROXIES, MAX_PROXY_PROVIDERS, MAX_RULES,
+    MAX_PROVIDER_PROXIES, MAX_PROXY_PROVIDERS, MAX_RULE_PROVIDERS, MAX_RULES,
 };
 use crate::error::{ApiError, ApiErrorKind, bounded_summary, json_decode_detail, redact_text};
 use crate::http1::{self, HttpClientError};
 use crate::rest;
 use crate::types::{
-    ConnectionsResponse, DelayResponse, ProxiesResponse, ProxyProvidersResponse, RulesResponse,
-    RuntimeConfigs, VersionInfo,
+    ConnectionsResponse, DelayResponse, ProxiesResponse, ProxyProvidersResponse,
+    RuleProvidersResponse, RulesResponse, RuntimeConfigs, VersionInfo,
 };
 
 const MAX_JSON_BODY_BYTES: usize = 5 * 1024 * 1024;
@@ -316,6 +316,21 @@ impl LocalTransport {
         self.proxy_provider_healthcheck(name).await
     }
 
+    pub async fn rule_providers(&self) -> Result<RuleProvidersResponse, ApiError> {
+        let response: RuleProvidersResponse = self
+            .send_json("GET", &rest::rule_providers_path(), "", None, None)
+            .await?;
+        if response.providers.len() > MAX_RULE_PROVIDERS {
+            return Err(self.invalid_limit("rule providers", MAX_RULE_PROVIDERS));
+        }
+        Ok(response)
+    }
+
+    pub async fn update_rule_provider(&self, name: &str) -> Result<(), ApiError> {
+        let path = rest::rule_provider_path(name).map_err(|e| self.tagged(e))?;
+        self.send_status("PUT", &path, "", None).await
+    }
+
     pub async fn select_proxy(&self, group: &str, node: &str) -> Result<(), ApiError> {
         let path = rest::select_proxy_path(group).map_err(|e| self.tagged(e))?;
         self.send_status("PUT", &path, "", Some(&serde_json::json!({ "name": node })))
@@ -467,6 +482,19 @@ impl Transport for LocalTransport {
         name: &str,
     ) -> impl Future<Output = Result<(), ApiError>> + Send {
         LocalTransport::proxy_provider_healthcheck(self, name)
+    }
+
+    fn rule_providers(
+        &self,
+    ) -> impl Future<Output = Result<RuleProvidersResponse, ApiError>> + Send {
+        LocalTransport::rule_providers(self)
+    }
+
+    fn update_rule_provider(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send {
+        LocalTransport::update_rule_provider(self, name)
     }
 }
 

@@ -87,6 +87,14 @@ pub fn proxy_provider_healthcheck_path(name: &str) -> Result<String, ApiError> {
     ))
 }
 
+pub fn rule_providers_path() -> String {
+    "/providers/rules".to_string()
+}
+
+pub fn rule_provider_path(name: &str) -> Result<String, ApiError> {
+    Ok(format!("/providers/rules/{}", validated_segment(name)?))
+}
+
 pub fn traffic_path() -> String {
     "/traffic".to_string()
 }
@@ -276,6 +284,14 @@ mod tests {
             "prov / + 香港"
         );
         assert!(proxy_provider_healthcheck_path("..").is_err());
+        assert_eq!(rule_providers_path(), "/providers/rules");
+        assert!(rule_provider_path("").is_err());
+        assert!(rule_provider_path(".").is_err());
+        assert!(rule_provider_path("..").is_err());
+        assert_eq!(
+            rule_provider_path("规则 / + %").unwrap(),
+            "/providers/rules/%E8%A7%84%E5%88%99%20%2F%20%2B%20%25"
+        );
         assert!(connection_path(".").is_err());
         let ws = websocket_url(
             &Url::parse("http://localhost:19090").unwrap(),

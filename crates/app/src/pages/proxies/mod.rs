@@ -2,6 +2,7 @@ pub(crate) mod delay;
 pub(crate) mod model;
 pub(crate) mod node_grid;
 pub(crate) mod overview;
+pub(crate) mod providers;
 
 use std::sync::Arc;
 
@@ -192,6 +193,7 @@ impl AppView {
             .child(self.render_tun_service_card(cx))
             .child(self.render_mode_bar(cx))
             .child(self.render_nodes(cx))
+            .child(self.render_proxy_providers(cx))
             .into_any_element()
     }
 

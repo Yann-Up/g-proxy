@@ -42,6 +42,9 @@ pub enum AppErrorKind {
     ServiceUnavailable,
     ServiceNotInstalled,
     ServiceReconnectFailed,
+    ProviderOperationFailed,
+    ProviderCapabilityUnsupported,
+    ProviderStaleGeneration,
 }
 
 #[derive(Clone, PartialEq, Eq)]

@@ -347,6 +347,17 @@ impl ActorState {
                 .fetch_rules_inner(op_seq)
                 .await
                 .map(CommandOutcome::RulesSnapshot),
+            AppCommand::FetchProviders
+            | AppCommand::RefreshProxyProvider { .. }
+            | AppCommand::RefreshAllProxyProviders
+            | AppCommand::RefreshRuleProvider { .. }
+            | AppCommand::RefreshAllRuleProviders
+            | AppCommand::HealthCheckProxyProvider { .. }
+            | AppCommand::HealthCheckAllProxyProviders
+            | AppCommand::HealthCheckRuleProvider { .. } => Err(AppError::new(
+                AppErrorKind::ActorClosed,
+                "provider commands run in background",
+            )),
             AppCommand::CloseConnection { id } => {
                 self.close_connection_inner(Some(id.as_str()), op_seq).await
             }

@@ -116,6 +116,7 @@ pub(crate) struct ProfilesState {
 }
 
 pub(crate) struct RulesState {
+    pub(crate) rule_view_tab: crate::state::RuleViewTab,
     pub(crate) rule_search_input: Entity<InputState>,
     pub(crate) rule_query: String,
     pub(crate) rule_sort: RuleSort,
@@ -336,6 +337,7 @@ impl RulesState {
             cx.new(|cx| InputState::new(window, cx).placeholder("按类型、匹配内容或目标策略过滤"));
         let initial_rule_rows = initial.rules.rules.clone();
         Self {
+            rule_view_tab: crate::state::RuleViewTab::Rules,
             rule_search_input,
             rule_query: String::new(),
             rule_sort: RuleSort::Position,

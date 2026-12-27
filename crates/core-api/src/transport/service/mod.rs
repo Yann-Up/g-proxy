@@ -16,8 +16,8 @@ use crate::transport::service::streams::from_ipc_log_level;
 use crate::transport::service::streams::to_ipc_log_level;
 use crate::types::{
     ConnectionsResponse, DelayResponse, GenerationEvent, LogEntry, LogLevel, MemorySample,
-    ProxiesResponse, ProxyProvidersResponse, RulesResponse, RuntimeConfigs, SelectProxyRequest,
-    TrafficSample, VersionInfo,
+    ProxiesResponse, ProxyProvidersResponse, RuleProvidersResponse, RulesResponse, RuntimeConfigs,
+    SelectProxyRequest, TrafficSample, VersionInfo,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -44,7 +44,8 @@ use uuid::Uuid;
 
 use super::limits::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, MAX_CONNECTIONS, MAX_ERROR_MESSAGE_CHARS,
-    MAX_PROVIDER_PROXIES, MAX_PROXY_PROVIDERS, MAX_RULES, invalid_config, invalid_limit_error,
+    MAX_PROVIDER_PROXIES, MAX_PROXY_PROVIDERS, MAX_RULE_PROVIDERS, MAX_RULES, invalid_config,
+    invalid_limit_error,
 };
 
 const DEFAULT_RECONCILE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -287,6 +288,19 @@ impl Transport for ServiceTransport {
         name: &str,
     ) -> impl Future<Output = Result<(), ApiError>> + Send {
         ServiceTransport::proxy_provider_healthcheck(self, name)
+    }
+
+    fn rule_providers(
+        &self,
+    ) -> impl Future<Output = Result<RuleProvidersResponse, ApiError>> + Send {
+        ServiceTransport::rule_providers(self)
+    }
+
+    fn update_rule_provider(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send {
+        ServiceTransport::update_rule_provider(self, name)
     }
 }
 
@@ -561,6 +575,23 @@ impl ServiceTransport {
 
     pub async fn healthcheck_proxy_provider(&self, name: &str) -> Result<(), ApiError> {
         self.proxy_provider_healthcheck(name).await
+    }
+
+    /// Lists rule providers via service `core_request`, subject to the service route/method
+    /// allowlist and running `core_generation` checks.
+    pub async fn rule_providers(&self) -> Result<RuleProvidersResponse, ApiError> {
+        let response: RuleProvidersResponse = self
+            .core_json(CoreMethod::Get, rest::rule_providers_path(), "", None, None)
+            .await?;
+        if response.providers.len() > MAX_RULE_PROVIDERS {
+            return Err(self.invalid_limit("rule providers", MAX_RULE_PROVIDERS));
+        }
+        Ok(response)
+    }
+
+    pub async fn update_rule_provider(&self, name: &str) -> Result<(), ApiError> {
+        let path = rest::rule_provider_path(name).map_err(|e| self.tag(e, None))?;
+        self.core_status_call(CoreMethod::Put, path, None).await
     }
 
     pub async fn select_proxy(&self, group: &str, node: &str) -> Result<(), ApiError> {

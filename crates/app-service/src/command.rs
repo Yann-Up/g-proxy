@@ -102,6 +102,14 @@ pub enum CommandKind {
     ToggleSystemProxy,
     FetchConnections,
     FetchRules,
+    FetchProviders,
+    RefreshProxyProvider,
+    RefreshAllProxyProviders,
+    RefreshRuleProvider,
+    RefreshAllRuleProviders,
+    HealthCheckProxyProvider,
+    HealthCheckAllProxyProviders,
+    HealthCheckRuleProvider,
     CloseConnection,
     CloseAllConnections,
     SetConnectionsPageVisible,
@@ -196,6 +204,22 @@ pub enum AppCommand {
     ToggleSystemProxy,
     FetchConnections,
     FetchRules,
+    FetchProviders,
+    RefreshProxyProvider {
+        name: String,
+    },
+    RefreshAllProxyProviders,
+    RefreshRuleProvider {
+        name: String,
+    },
+    RefreshAllRuleProviders,
+    HealthCheckProxyProvider {
+        name: String,
+    },
+    HealthCheckAllProxyProviders,
+    HealthCheckRuleProvider {
+        name: String,
+    },
     CloseConnection {
         id: String,
     },
@@ -310,6 +334,14 @@ impl AppCommand {
             Self::ToggleSystemProxy => CommandKind::ToggleSystemProxy,
             Self::FetchConnections => CommandKind::FetchConnections,
             Self::FetchRules => CommandKind::FetchRules,
+            Self::FetchProviders => CommandKind::FetchProviders,
+            Self::RefreshProxyProvider { .. } => CommandKind::RefreshProxyProvider,
+            Self::RefreshAllProxyProviders => CommandKind::RefreshAllProxyProviders,
+            Self::RefreshRuleProvider { .. } => CommandKind::RefreshRuleProvider,
+            Self::RefreshAllRuleProviders => CommandKind::RefreshAllRuleProviders,
+            Self::HealthCheckProxyProvider { .. } => CommandKind::HealthCheckProxyProvider,
+            Self::HealthCheckAllProxyProviders => CommandKind::HealthCheckAllProxyProviders,
+            Self::HealthCheckRuleProvider { .. } => CommandKind::HealthCheckRuleProvider,
             Self::CloseConnection { .. } => CommandKind::CloseConnection,
             Self::CloseAllConnections => CommandKind::CloseAllConnections,
             Self::SetConnectionsPageVisible { .. } => CommandKind::SetConnectionsPageVisible,
@@ -351,6 +383,16 @@ impl AppCommand {
             Self::RefreshSubscription { profile_id } => {
                 Some(format!("refresh-subscription:{profile_id}"))
             }
+            Self::FetchProviders => Some("providers:fetch".to_string()),
+            Self::RefreshProxyProvider { name } => Some(format!("provider:refresh-proxy:{name}")),
+            Self::RefreshAllProxyProviders => Some("provider:refresh-all-proxy".to_string()),
+            Self::RefreshRuleProvider { name } => Some(format!("provider:refresh-rule:{name}")),
+            Self::RefreshAllRuleProviders => Some("provider:refresh-all-rule".to_string()),
+            Self::HealthCheckProxyProvider { name } => {
+                Some(format!("provider:health-proxy:{name}"))
+            }
+            Self::HealthCheckAllProxyProviders => Some("provider:health-all-proxy".to_string()),
+            Self::HealthCheckRuleProvider { name } => Some(format!("provider:health-rule:{name}")),
             _ => None,
         }
     }

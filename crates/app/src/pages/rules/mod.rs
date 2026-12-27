@@ -1,4 +1,5 @@
 pub(crate) mod model;
+pub(crate) mod providers;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
@@ -27,7 +28,7 @@ use crate::state::busy::BusyOp;
 use crate::state::formatting::mode_label;
 
 impl AppView {
-    pub(crate) fn render_rules(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_rules_table(&self, cx: &mut Context<Self>) -> AnyElement {
         let rules = &self.snapshot.rules;
         let filtered = self.rules.rule_filtered_cache.len();
         let sort_cols: [(RuleSort, &str); 4] = [

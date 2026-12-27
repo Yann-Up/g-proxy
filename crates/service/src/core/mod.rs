@@ -3,6 +3,8 @@ mod http_proxy;
 mod launch;
 mod recovery;
 #[cfg(test)]
+mod rule_provider_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::candidate::{CandidateCompileInput, compile_service_candidate};

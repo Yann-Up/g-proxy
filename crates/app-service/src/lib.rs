@@ -250,6 +250,44 @@
 //!   apply. Custom `ConfigShellBackend`s injected via `with_config_shell_backend` can implement
 //!   `supports_open_file`/`open_file` for tests or future platform support.
 //!
+//! # Product P-1 Providers integration contract (for M69 UI)
+//!
+//! - `AppSnapshot.providers` ([`ProvidersSnapshot`]) is a bounded (`DEFAULT_MAX_PROVIDERS` entries
+//!   per kind, with `proxy_total_count`/`rule_total_count` and `proxy_truncated`/`rule_truncated`),
+//!   redacted summary bound to `core_generation`: proxy provider names, vehicle types, node counts,
+//!   optional `ProviderUsageSnapshot` (`upload`/`download`/`total`/`expire_unix` stay `None` when the
+//!   core omits them — never fabricated zero; zero or missing expiry is `None`) and parsed RFC3339
+//!   `updated_unix`; rule provider `rule_count`, `behavior`, `format`, `vehicle_type` and
+//!   `updated_unix`. It never carries node objects, passwords, test URLs, or subscription URLs.
+//! - `fetch_providers()` (`AppCommand::FetchProviders`) only issues read-only GETs for both provider
+//!   lists; opening a page never triggers implicit PUT refreshes or health checks. Partial read
+//!   failures (for example rule providers denied by legacy service route policy while proxy
+//!   providers succeed) are reported per kind via `proxy_last_error` / `rule_last_error` without
+//!   hiding the successful list.
+//! - Single and batch commands run in one dedicated background slot off the actor/UI loop with a
+//!   bounded in-flight queue and bounded inner batch concurrency (4). Duplicate in-flight or queued
+//!   actions are rejected with `AppErrorKind::QueueFull`. Per-provider pending state is published in
+//!   `BusySnapshot` (`refreshing_proxy_providers`, `refreshing_rule_providers`,
+//!   `healthcheck_proxy_providers`, and the `*_all_*` / `fetching_providers` flags).
+//! - Single commands (`refresh_proxy_provider`, `refresh_rule_provider`,
+//!   `healthcheck_proxy_provider`) return `ProviderActionReport` on success and `Err(AppError)` on
+//!   failure; batch commands (`refresh_all_proxy_providers`, `refresh_all_rule_providers`,
+//!   `healthcheck_all_proxy_providers`) return `ProviderActionReport` with exact per-item
+//!   `ProviderActionStatus::{Succeeded, Failed, Unsupported}` and counts. Successful refreshes
+//!   re-read the list off-loop so `updated_unix`/usage update in the published snapshot.
+//! - Rule refreshes use mihomo `PUT /providers/rules/{name}` (the real supported rule update API).
+//!   mihomo has no rule-provider healthcheck endpoint: `healthcheck_rule_provider` always fails with
+//!   `AppErrorKind::ProviderCapabilityUnsupported` and issues zero network requests. Service-mode
+//!   route denials (`MethodDenied`/`RouteDenied` from `service-ipc`) also surface as
+//!   `ProviderCapabilityUnsupported` rather than fake success.
+//! - Every result and snapshot publication checks `core_generation`, active host, and pending host
+//!   switch at completion. Queued and active provider entries carry their enqueue-time
+//!   `(core_generation, host)` context and are compared individually on reconciliation: routine
+//!   same-generation/host polls preserve pending work, while real generation/host transitions (or
+//!   pending host switches) cancel only stale entries with `AppErrorKind::ProviderStaleGeneration`
+//!   without overwriting the newer
+//!   snapshot. UI must still compare result `core_generation` against its current generation.
+//!
 //! Security: subscription URLs, share-link text, node passwords, and `controller_secret` are
 //! redacted from `Debug`, `AppError`, notifications, and snapshots. `SettingsSnapshot` never
 //! contains `controller_secret`; `ProfileSummary` exposes only `has_url` and a redacted
@@ -273,7 +311,7 @@ mod snapshot;
 mod streams;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use actor::{AppActor, AppActorHandle, AppActorOptions};
 pub use backend::AutoLaunchRestoreBackend;
@@ -299,13 +337,16 @@ pub use merge::{
 pub use snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
     ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
-    DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_RULES, DeepLinkImportPrompt,
-    DeepLinkRegistrationStatus, DeepLinkSnapshot, LogLine, LogSnapshot, MAX_LOG_ENTRIES,
-    MemorySnapshot, ProfileSummary, ProfilesSnapshot, ProxiesSnapshot, ProxyGroupSnapshot,
-    ProxyNodeSnapshot, RecoverableErrorSnapshot, RuleEntry, RulesSnapshot, ServiceConnectionState,
-    ServiceInstallRequirement, ServiceSnapshot, SettingsSnapshot, StreamConnectionStatus,
-    StreamKind, StreamStateSummary, StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot,
-    TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
+    DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PROVIDERS, DEFAULT_MAX_RULES,
+    DeepLinkImportPrompt, DeepLinkRegistrationStatus, DeepLinkSnapshot, LogLine, LogSnapshot,
+    MAX_LOG_ENTRIES, MemorySnapshot, ProfileSummary, ProfilesSnapshot, ProviderActionItemResult,
+    ProviderActionReport, ProviderActionStatus, ProviderKind, ProviderOperation,
+    ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot, ProxyGroupSnapshot,
+    ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry, RuleProviderEntry,
+    RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot,
+    SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary, StreamsSnapshot,
+    SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot,
+    TunSnapshot, VisibilitySnapshot,
 };
 pub use subscription::metadata::UserInfo;
 pub use subscription::profile::{

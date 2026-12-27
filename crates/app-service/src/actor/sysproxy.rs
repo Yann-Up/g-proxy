@@ -125,6 +125,7 @@ impl ActorState {
     }
 
     pub(crate) fn clear_busy_for(&mut self, command: &AppCommand, selection_seq: Option<u64>) {
+        apply_provider_busy(command, &mut self.snapshot.busy, false);
         if let Some(pid) = command.profile_id() {
             self.snapshot.busy.refreshing_profiles.remove(&pid);
         }
@@ -501,6 +502,48 @@ impl ActorState {
                     )
                 });
                 let _ = reply.send(res);
+            }
+            #[cfg(test)]
+            ActorQuery::TestProviderEnqueue(command, reply) => {
+                let (reply_tx, receiver) = oneshot::channel();
+                let env = Envelope {
+                    command,
+                    operation_id: Uuid::new_v4().to_string(),
+                    selection_seq: None,
+                    reply: reply_tx,
+                    op_seq: Some(1),
+                    follow_winner: false,
+                    followers: Vec::new(),
+                    settings_reply: None,
+                };
+                self.start_background_command(env).await;
+                let _ = reply.send(receiver);
+            }
+            #[cfg(test)]
+            ActorQuery::TestProviderReconcile(reply) => {
+                self.reconcile_streams_and_polling().await;
+                let _ = reply.send((self.provider_contexts.len(), self.polling.bg_pending.len()));
+            }
+            #[cfg(test)]
+            ActorQuery::TestProviderSetHost(host, reply) => {
+                self.host.active_host = host;
+                self.reconcile_streams_and_polling().await;
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            ActorQuery::TestProviderSetHostSwitch(record, reply) => {
+                self.host.host_switch = record.clone();
+                let field_val = match &record {
+                    Some(rec) => json!(rec),
+                    None => Value::Null,
+                };
+                let _ = self
+                    .storage
+                    .ui_state
+                    .write_fields(&[("host_switch", field_val)])
+                    .await;
+                self.reconcile_streams_and_polling().await;
+                let _ = reply.send(());
             }
         }
     }

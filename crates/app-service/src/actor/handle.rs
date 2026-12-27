@@ -3,6 +3,17 @@ use super::*;
 pub enum ActorQuery {
     RefreshAutoLaunch(oneshot::Sender<Result<AutoLaunchSnapshot, AppError>>),
     InspectCoreResources(oneshot::Sender<Result<CoreResourceStatus, AppError>>),
+    #[cfg(test)]
+    TestProviderEnqueue(
+        AppCommand,
+        oneshot::Sender<oneshot::Receiver<CommandCompletion>>,
+    ),
+    #[cfg(test)]
+    TestProviderReconcile(oneshot::Sender<(usize, usize)>),
+    #[cfg(test)]
+    TestProviderSetHost(HostKind, oneshot::Sender<()>),
+    #[cfg(test)]
+    TestProviderSetHostSwitch(Option<HostSwitchRecord>, oneshot::Sender<()>),
 }
 
 pub struct HandleInner {

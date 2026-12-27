@@ -18,6 +18,8 @@ pub(crate) const MAX_CONNECTIONS: usize = 16_384;
 
 pub(crate) const MAX_PROXY_PROVIDERS: usize = 4_096;
 
+pub(crate) const MAX_RULE_PROVIDERS: usize = 4_096;
+
 pub(crate) const MAX_PROVIDER_PROXIES: usize = 65_536;
 
 pub(crate) fn delay_ipc_timeout(timeout_ms: u32, base_timeout: Duration) -> Duration {

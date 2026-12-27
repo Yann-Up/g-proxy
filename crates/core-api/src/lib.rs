@@ -25,7 +25,8 @@ pub use transport::{
 };
 pub use types::{
     ConnectionInfo, ConnectionMetadata, ConnectionsResponse, DelayResponse, GenerationEvent,
-    GenerationFilter, LogEntry, LogLevel, MemorySample, ProxiesResponse, ProxyHistory, ProxyInfo,
-    ProxyProviderInfo, ProxyProvidersResponse, ReloadConfigRequest, RuleInfo, RuleStats,
-    RulesResponse, RuntimeConfigs, TrafficSample, TunRuntimeConfig, VersionInfo,
+    GenerationFilter, LogEntry, LogLevel, MemorySample, ProviderSubscriptionInfo, ProxiesResponse,
+    ProxyHistory, ProxyInfo, ProxyProviderInfo, ProxyProvidersResponse, ReloadConfigRequest,
+    RuleInfo, RuleProviderInfo, RuleProvidersResponse, RuleStats, RulesResponse, RuntimeConfigs,
+    TrafficSample, TunRuntimeConfig, VersionInfo,
 };

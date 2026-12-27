@@ -482,6 +482,49 @@ impl CoreBackend for ServiceCoreBackend {
         })
     }
 
+    fn proxy_providers<'a>(&'a self) -> BoxFut<'a, Result<ProxyProvidersResponse, AppError>> {
+        Box::pin(async move {
+            self.client
+                .proxy_providers()
+                .await
+                .map_err(|e| map_service_provider_error(e, "代理集合查询不被当前服务接口支持"))
+        })
+    }
+
+    fn rule_providers<'a>(&'a self) -> BoxFut<'a, Result<RuleProvidersResponse, AppError>> {
+        Box::pin(async move {
+            self.client.rule_providers().await.map_err(|e| {
+                map_service_provider_error(e, "规则集合查询被当前服务接口策略拒绝（不支持该能力）")
+            })
+        })
+    }
+
+    fn update_proxy_provider<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            self.client
+                .update_proxy_provider(name)
+                .await
+                .map_err(|e| map_service_provider_error(e, "代理集合刷新不被当前服务接口支持"))
+        })
+    }
+
+    fn update_rule_provider<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            self.client.update_rule_provider(name).await.map_err(|e| {
+                map_service_provider_error(e, "规则集合刷新被当前服务接口策略拒绝（不支持该能力）")
+            })
+        })
+    }
+
+    fn proxy_provider_healthcheck<'a>(&'a self, name: &'a str) -> BoxFut<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            self.client
+                .proxy_provider_healthcheck(name)
+                .await
+                .map_err(|e| map_service_provider_error(e, "代理集合健康检查不被当前服务接口支持"))
+        })
+    }
+
     fn close_connection<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<(), AppError>> {
         Box::pin(async move {
             self.client

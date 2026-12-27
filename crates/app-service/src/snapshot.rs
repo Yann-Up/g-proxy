@@ -15,9 +15,11 @@ use subscription::profile::{ProfileEntry, ProfileKind};
 mod connections_rules;
 mod core_profiles;
 mod platform;
+mod providers;
 mod streams;
 
 pub use connections_rules::*;
 pub use core_profiles::*;
 pub use platform::*;
+pub use providers::*;
 pub use streams::*;

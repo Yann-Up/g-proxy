@@ -199,6 +199,7 @@ pub struct AppSnapshot {
     pub last_notification: Option<AppNotification>,
     pub connections: Arc<ConnectionsSnapshot>,
     pub rules: Arc<RulesSnapshot>,
+    pub providers: Arc<ProvidersSnapshot>,
     pub visibility: VisibilitySnapshot,
     pub streams: StreamsSnapshot,
     pub auto_update: AutoUpdateSnapshot,
@@ -263,6 +264,7 @@ impl Default for AppSnapshot {
             last_notification: None,
             connections: Arc::new(ConnectionsSnapshot::default()),
             rules: Arc::new(RulesSnapshot::default()),
+            providers: Arc::new(ProvidersSnapshot::default()),
             visibility: VisibilitySnapshot::default(),
             streams: StreamsSnapshot::default(),
             auto_update: AutoUpdateSnapshot {

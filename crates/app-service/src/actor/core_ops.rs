@@ -579,7 +579,7 @@ impl ActorState {
                 | AppCommand::TestNodeDelay { .. }
                 | AppCommand::TestGroupDelay { .. }
                 | AppCommand::StartStream { .. }
-        )
+        ) || is_provider_command(command)
     }
 
     pub(crate) async fn start_background_command(&mut self, env: Envelope) {
@@ -594,7 +594,32 @@ impl ActorState {
             self.finish_background_now(env, Err(err));
             return;
         }
+        if is_provider_command(&env.command) {
+            self.register_provider_context(&env.operation_id);
+        }
         let slot_idx = bg_slot_index(&env.command);
+        if let Some(dup_key) = provider_duplicate_key(&env.command) {
+            let active_same = self.polling.bg_slots[PROVIDER_BG_SLOT]
+                .as_ref()
+                .and_then(|t| provider_duplicate_key(&t.env.command))
+                .is_some_and(|k| k == dup_key);
+            let queued_same = self
+                .polling
+                .bg_pending
+                .iter()
+                .filter_map(|queued| provider_duplicate_key(&queued.command))
+                .any(|k| k == dup_key);
+            if active_same || queued_same {
+                self.finish_background_now(
+                    env,
+                    Err(AppError::new(
+                        AppErrorKind::QueueFull,
+                        "相同的集合操作正在进行或排队中，请稍候重试",
+                    )),
+                );
+                return;
+            }
+        }
         if self.polling.bg_slots[slot_idx].is_some() {
             let cap = self.options.command_capacity.max(1);
             if self.polling.bg_pending.len() >= cap {

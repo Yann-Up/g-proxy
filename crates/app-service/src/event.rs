@@ -10,8 +10,8 @@ use crate::error::{AppError, AppErrorKind};
 use crate::merge::{MergeApplyResult, MergeDocument, MergeOpenResult, MergeValidationReport};
 use crate::snapshot::{
     AutoLaunchSnapshot, ConnectionsSnapshot, CoreStatusSnapshot, DeepLinkImportPrompt,
-    DeepLinkRegistrationStatus, ProfileSummary, RulesSnapshot, ServiceSnapshot, StreamKind,
-    StreamStateSummary, VisibilitySnapshot,
+    DeepLinkRegistrationStatus, ProfileSummary, ProviderActionReport, ProvidersSnapshot,
+    RulesSnapshot, ServiceSnapshot, StreamKind, StreamStateSummary, VisibilitySnapshot,
 };
 use subscription::UserInfo;
 
@@ -163,6 +163,8 @@ pub enum CommandOutcome {
     },
     ConnectionsSnapshot(ConnectionsSnapshot),
     RulesSnapshot(RulesSnapshot),
+    ProvidersSnapshot(ProvidersSnapshot),
+    ProviderActionCompleted(ProviderActionReport),
     ConnectionsClosed(ConnectionCloseResult),
     VisibilityChanged(VisibilitySnapshot),
     StreamStateChanged {

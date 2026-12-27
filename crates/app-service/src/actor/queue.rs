@@ -77,6 +77,9 @@ pub fn resolve_candidate_sources(
 }
 
 pub fn bg_slot_index(command: &AppCommand) -> usize {
+    if is_provider_command(command) {
+        return PROVIDER_BG_SLOT;
+    }
     match command {
         AppCommand::TestNodeDelay { .. } | AppCommand::TestGroupDelay { .. } => 1,
         AppCommand::StartStream { .. } => 2,
@@ -90,6 +93,30 @@ pub struct ActiveBackgroundCommand {
     pub cancel: CancellationToken,
     pub join: JoinHandle<()>,
     pub stream_info: Option<(StreamKind, String)>,
+    pub core_generation: Option<String>,
+}
+
+pub enum PreparedBg {
+    Ready {
+        join: JoinHandle<()>,
+        core_generation: Option<String>,
+    },
+    Done(Result<CommandOutcome, AppError>),
+}
+
+pub enum ProviderBgPayload {
+    Fetch {
+        proxy: Result<core_api::ProxyProvidersResponse, AppError>,
+        rule: Result<core_api::RuleProvidersResponse, AppError>,
+    },
+    Action {
+        report: ProviderActionReport,
+        pre_proxy: Option<core_api::ProxyProvidersResponse>,
+        pre_rule: Option<core_api::RuleProvidersResponse>,
+        post_proxy: Option<Result<core_api::ProxyProvidersResponse, AppError>>,
+        post_rule: Option<Result<core_api::RuleProvidersResponse, AppError>>,
+        preflight_error: Option<AppError>,
+    },
 }
 
 pub struct BgTaskDone {
@@ -126,6 +153,11 @@ pub enum BgOutcome {
     StreamOpen {
         request: Arc<crate::streams::ManualOpenRequest>,
         result: Result<crate::streams::StreamSource, core_api::ApiError>,
+    },
+    Providers {
+        gen_at_start: String,
+        host_at_start: HostKind,
+        payload: ProviderBgPayload,
     },
 }
 
