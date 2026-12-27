@@ -213,13 +213,39 @@ impl ProfileService {
         })
     }
 
+    /// Downloads `request.url` and persists it. When `request.profile_id` is `Some`, a
+    /// pre-download `ProfileRefreshToken` is captured from the store and checked at commit;
+    /// concurrent edits, deletes, or newer commits cause `SubscriptionError::StaleRefresh`
+    /// (or `StoreError::ProfileNotFound`) before any write.
     pub async fn refresh_remote(
         &self,
         request: &RemoteFetchRequest<'_>,
         cancel: Option<&CancellationToken>,
     ) -> Result<ProfileFetchOutcome, SubscriptionError> {
+        let expected_token = match request.profile_id {
+            Some(id) => {
+                core_manager::paths::validate_id(id, "profile")?;
+                let entry =
+                    self.store
+                        .find_profile(id)?
+                        .ok_or_else(|| StoreError::ProfileNotFound {
+                            profile_id: id.to_string(),
+                        })?;
+                if entry.kind != ProfileKind::Remote {
+                    return Err(StoreError::ProfileNotFound {
+                        profile_id: id.to_string(),
+                    }
+                    .into());
+                }
+                Some(ProfileRefreshToken {
+                    metadata_revision: entry.metadata_revision,
+                    url: entry.url.unwrap_or_default(),
+                })
+            }
+            None => None,
+        };
         let downloaded = self.download_remote(request, cancel).await?;
-        self.persist_downloaded(request, downloaded)
+        self.persist_downloaded_with_token(request, downloaded, expected_token.as_ref())
     }
 
     pub async fn refresh_profile(
@@ -338,6 +364,9 @@ impl ProfileService {
             .commit_active_revision(profile_id, source_revision, make_active_profile)
     }
 
+    /// Tokenless persistence is only valid for new-profile creation (`request.profile_id` is
+    /// `None`). Supplying an existing `profile_id` without a pre-fetch token fails with
+    /// `SubscriptionError::MissingRefreshToken` before parsing or any filesystem write.
     pub fn persist_downloaded(
         &self,
         request: &RemoteFetchRequest<'_>,
@@ -354,6 +383,9 @@ impl ProfileService {
     ) -> Result<ProfileFetchOutcome, SubscriptionError> {
         if let Some(id) = request.profile_id {
             core_manager::paths::validate_id(id, "profile")?;
+        }
+        if request.profile_id.is_some() && expected_token.is_none() {
+            return Err(SubscriptionError::MissingRefreshToken);
         }
         let normalized = parse_subscription(downloaded.body(), &self.parse_limits)?;
         let metadata = downloaded.metadata;
@@ -372,14 +404,7 @@ impl ProfileService {
                 &metadata,
                 expected,
             )?,
-            (Some(_), None) => self.store.save_source_revision_if_present(
-                &profile_id,
-                request.name_hint,
-                kind,
-                Some(request.url),
-                &normalized,
-                &metadata,
-            )?,
+            (Some(_), None) => return Err(SubscriptionError::MissingRefreshToken),
             (None, _) => self.store.save_source_revision(
                 &profile_id,
                 request.name_hint,

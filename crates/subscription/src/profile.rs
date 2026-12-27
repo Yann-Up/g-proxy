@@ -363,7 +363,8 @@ impl ProfileStore {
         .map_err(into_store_only_error)
     }
 
-    pub fn save_source_revision_if_present(
+    #[cfg(test)]
+    pub(crate) fn save_source_revision_if_present(
         &self,
         profile_id: &str,
         name_hint: &str,
@@ -458,7 +459,7 @@ impl ProfileStore {
         if let Some(expected) = meta.expected_refresh {
             let current = &file.profiles[entry_index];
             if current.metadata_revision != expected.metadata_revision
-                || current.url.as_deref() != Some(expected.url.as_str())
+                || current.url.as_deref().unwrap_or("") != expected.url
             {
                 return Err(SubscriptionError::StaleRefresh);
             }

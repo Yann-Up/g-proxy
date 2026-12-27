@@ -87,6 +87,8 @@ fn profile_summary(id: &str, name: &str) -> ProfileSummary {
         interval_hours: None,
         last_updated_at: None,
         userinfo: None,
+        user_agent: None,
+        update_policy: gpui_proxy_app_service::SubscriptionUpdatePolicy::Auto,
     }
 }
 

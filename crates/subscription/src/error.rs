@@ -100,6 +100,8 @@ pub enum SubscriptionError {
     InvalidProfileEdit(&'static str),
     #[error("subscription profile changed while refresh was in progress; stale result discarded")]
     StaleRefresh,
+    #[error("existing-profile refresh persistence requires a pre-fetch refresh token")]
+    MissingRefreshToken,
 }
 
 impl SubscriptionError {

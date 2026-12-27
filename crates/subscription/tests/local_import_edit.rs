@@ -753,3 +753,360 @@ async fn direct_profile_service_refresh_profile_discards_stale_on_edit_or_delete
         Some(del_pid.as_str())
     );
 }
+
+#[tokio::test]
+async fn generic_refresh_remote_existing_profile_rejects_stale_after_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path());
+    let (server, gates) = start_routed_server(vec![
+        ("/ga", body_marker("GenA"), true),
+        ("/gb", body_marker("GenB"), true),
+        ("/gc", body_marker("GenC"), false),
+    ])
+    .await;
+    let service = Arc::new(ProfileService::new(store.clone(), downloader()));
+
+    // Active profile with same-URL generic refresh racing an edit to URL B.
+    let init_a = service
+        .refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: None,
+                name_hint: "InitA",
+                url: &server.url("/ga?token=GenInitTokenA"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let pid_a = init_a.profile_id.clone();
+    store
+        .commit_active_revision(&pid_a, &init_a.source_revision, true)
+        .unwrap();
+    let url_b = server.url("/gb?token=GenEditedTokenB");
+    let url_a_same = server.url("/ga?token=GenRefreshUrlA");
+
+    let _ = gates.get("/ga").unwrap().send(false);
+    let base_ga = server.path_hits("/ga");
+    let s1 = service.clone();
+    let pid_a_c = pid_a.clone();
+    let t1 = tokio::spawn(async move {
+        s1.refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: Some(&pid_a_c),
+                name_hint: "RefreshNameA",
+                url: &url_a_same,
+            },
+            None,
+        )
+        .await
+    });
+    server.wait_for_hits("/ga", base_ga + 1).await;
+    service
+        .edit_profile(
+            &pid_a,
+            &ProfileEditPatch {
+                url: Some(url_b.clone()),
+                name: Some("EditedNameB".to_string()),
+                ..ProfileEditPatch::default()
+            },
+        )
+        .unwrap();
+    let mr_after_edit = store
+        .find_profile(&pid_a)
+        .unwrap()
+        .unwrap()
+        .metadata_revision;
+    let revs_after_edit = revision_file_count(dir.path(), &pid_a);
+    let _ = gates.get("/ga").unwrap().send(true);
+    let r1 = tokio::time::timeout(Duration::from_secs(5), t1)
+        .await
+        .expect("generic refresh task 1 resolves")
+        .unwrap();
+    assert!(
+        matches!(r1, Err(SubscriptionError::StaleRefresh)),
+        "got {r1:?}"
+    );
+    let after_a = store.find_profile(&pid_a).unwrap().unwrap();
+    assert_eq!(after_a.url.as_deref(), Some(url_b.as_str()));
+    assert_eq!(after_a.name, "EditedNameB");
+    assert_eq!(after_a.metadata_revision, mr_after_edit);
+    assert_eq!(
+        after_a.active_revision,
+        Some(init_a.source_revision.clone())
+    );
+    assert_eq!(revision_file_count(dir.path(), &pid_a), revs_after_edit);
+
+    // Inactive profile with cross-URL generic refresh (request.url = /gc != stored URL /gb)
+    // racing an edit; pre-fetch token tracks stored entry.url, not the new target URL.
+    let init_b = service
+        .refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: None,
+                name_hint: "InitB",
+                url: &url_b,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let pid_b = init_b.profile_id.clone();
+    let active_id_before = store.load_profiles().unwrap().active_profile_id;
+    let _ = gates.get("/gc").unwrap().send(false);
+    let base_gc = server.path_hits("/gc");
+    let s2 = service.clone();
+    let pid_b_c = pid_b.clone();
+    let url_c = server.url("/gc?token=GenTargetCToken");
+    let t2 = tokio::spawn(async move {
+        s2.refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: Some(&pid_b_c),
+                name_hint: "CrossRefresh",
+                url: &url_c,
+            },
+            None,
+        )
+        .await
+    });
+    server.wait_for_hits("/gc", base_gc + 1).await;
+    service
+        .edit_profile(
+            &pid_b,
+            &ProfileEditPatch {
+                name: Some("EditedDuringCross".to_string()),
+                ..ProfileEditPatch::default()
+            },
+        )
+        .unwrap();
+    let mr_b_edit = store
+        .find_profile(&pid_b)
+        .unwrap()
+        .unwrap()
+        .metadata_revision;
+    let revs_b_edit = revision_file_count(dir.path(), &pid_b);
+    let _ = gates.get("/gc").unwrap().send(true);
+    let r2 = tokio::time::timeout(Duration::from_secs(5), t2)
+        .await
+        .expect("cross-URL generic refresh resolves")
+        .unwrap();
+    assert!(matches!(r2, Err(SubscriptionError::StaleRefresh)));
+    let after_b = store.find_profile(&pid_b).unwrap().unwrap();
+    assert_eq!(after_b.name, "EditedDuringCross");
+    assert_eq!(after_b.url.as_deref(), Some(url_b.as_str()));
+    assert_eq!(after_b.metadata_revision, mr_b_edit);
+    assert!(after_b.active_revision.is_none());
+    assert_eq!(revision_file_count(dir.path(), &pid_b), revs_b_edit);
+    assert_eq!(
+        store.load_profiles().unwrap().active_profile_id,
+        active_id_before
+    );
+
+    // Control check: cross-URL refresh_remote WITHOUT an intervening edit still succeeds and
+    // updates entry.url to request.url (token captures pre-fetch stored entry.url).
+    let r3 = service
+        .refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: Some(&pid_b),
+                name_hint: "CrossRefreshNoEdit",
+                url: &server.url("/gc?token=GenTargetCNoEditToken"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let after_ok = store.find_profile(&pid_b).unwrap().unwrap();
+    assert_eq!(
+        after_ok.url.as_deref(),
+        Some(server.url("/gc?token=GenTargetCNoEditToken").as_str())
+    );
+    assert_ne!(r3.source_revision, init_b.source_revision);
+}
+
+#[tokio::test]
+async fn overlapping_generic_refresh_remote_only_one_token_winner_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path());
+    let (server, gates) = start_routed_server(vec![
+        ("/ov-seed", body_marker("Seed"), true),
+        ("/ov1", body_marker("OverlapOne"), false),
+        ("/ov2", body_marker("OverlapTwo"), false),
+    ])
+    .await;
+    let service = Arc::new(ProfileService::new(store.clone(), downloader()));
+
+    let init = service
+        .refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: None,
+                name_hint: "Seed",
+                url: &server.url("/ov-seed?token=SeedToken"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let pid = init.profile_id.clone();
+    store
+        .commit_active_revision(&pid, &init.source_revision, true)
+        .unwrap();
+    let revs_initial = revision_file_count(dir.path(), &pid);
+    let active_before = store.load_profiles().unwrap().active_profile_id;
+
+    let url1 = server.url("/ov1?token=OverlapOneSecret");
+    let url2 = server.url("/ov2?token=OverlapTwoSecret");
+    let s1 = service.clone();
+    let p1 = pid.clone();
+    let t1 = tokio::spawn(async move {
+        s1.refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: Some(&p1),
+                name_hint: "One",
+                url: &url1,
+            },
+            None,
+        )
+        .await
+    });
+    let s2 = service.clone();
+    let p2 = pid.clone();
+    let url2_for_task = url2.clone();
+    let t2 = tokio::spawn(async move {
+        s2.refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: Some(&p2),
+                name_hint: "Two",
+                url: &url2_for_task,
+            },
+            None,
+        )
+        .await
+    });
+    server.wait_for_hits("/ov1", 1).await;
+    server.wait_for_hits("/ov2", 1).await;
+
+    // R2 completes first and commits at token T0, advancing the token.
+    let _ = gates.get("/ov2").unwrap().send(true);
+    let r2 = tokio::time::timeout(Duration::from_secs(5), t2)
+        .await
+        .expect("R2 resolves")
+        .unwrap()
+        .expect("R2 commits");
+    let after_r2 = store.find_profile(&pid).unwrap().unwrap();
+    assert_eq!(after_r2.url.as_deref(), Some(url2.as_str()));
+
+    // R1 (captured same T0 before either completed) must now be rejected as stale.
+    let _ = gates.get("/ov1").unwrap().send(true);
+    let r1 = tokio::time::timeout(Duration::from_secs(5), t1)
+        .await
+        .expect("R1 resolves")
+        .unwrap();
+    assert!(
+        matches!(r1, Err(SubscriptionError::StaleRefresh)),
+        "got {r1:?}"
+    );
+
+    let after_r1 = store.find_profile(&pid).unwrap().unwrap();
+    assert_eq!(after_r1.url.as_deref(), Some(url2.as_str()));
+    assert_eq!(after_r1.metadata_revision, after_r2.metadata_revision);
+    assert_eq!(after_r1.active_revision, after_r2.active_revision);
+    assert_eq!(
+        after_r1.active_revision.as_deref(),
+        Some(init.source_revision.as_str())
+    );
+    assert_eq!(
+        store.load_profiles().unwrap().active_profile_id,
+        active_before
+    );
+    assert_eq!(revision_file_count(dir.path(), &pid), revs_initial + 1);
+    assert!(r2.source_revision != init.source_revision);
+}
+
+#[tokio::test]
+async fn public_tokenless_persist_downloaded_rejects_existing_profile_without_writes() {
+    use core_manager::atomic_write::backup_path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::new(dir.path());
+    let (server, _gates) = start_routed_server(vec![
+        ("/tk-seed", body_marker("TokenSeed"), true),
+        ("/tk-dl", body_marker("DownloadedBody"), true),
+    ])
+    .await;
+    let service = ProfileService::new(store.clone(), downloader());
+    let seed = service
+        .refresh_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: None,
+                name_hint: "Seed",
+                url: &server.url("/tk-seed?token=SeedToken"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let pid = seed.profile_id.clone();
+    let entry_before = store.find_profile(&pid).unwrap().unwrap();
+
+    let downloaded = service
+        .download_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: None,
+                name_hint: "dl",
+                url: &server.url("/tk-dl?token=DownloadTokenlessSecret"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let downloaded2 = service
+        .download_remote(
+            &subscription::RemoteFetchRequest {
+                profile_id: None,
+                name_hint: "dl2",
+                url: &server.url("/tk-dl?token=DownloadTokenlessSecret2"),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let json_path = store.paths().profiles_json();
+    let bak_path = backup_path(&json_path);
+    let json_before = std::fs::read(&json_path).unwrap();
+    let bak_before = std::fs::read(&bak_path).ok();
+    let revs_before = revision_file_count(dir.path(), &pid);
+
+    let req_existing = subscription::RemoteFetchRequest {
+        profile_id: Some(&pid),
+        name_hint: "AttemptOverwrite",
+        url: &server.url("/tk-dl?token=ExistingUrlTokenSecret"),
+    };
+    let err = service
+        .persist_downloaded(&req_existing, downloaded)
+        .unwrap_err();
+    assert!(
+        matches!(err, SubscriptionError::MissingRefreshToken),
+        "got {err:?}"
+    );
+    assert!(!err.to_string().contains("ExistingUrlTokenSecret"));
+    assert!(!format!("{err:?}").contains("ExistingUrlTokenSecret"));
+    assert!(
+        !format!("{err:?}").contains("AttemptOverwrite")
+            || !err.to_string().contains("ExistingUrlTokenSecret")
+    );
+
+    let err2 = service
+        .persist_downloaded_with_token(&req_existing, downloaded2, None)
+        .unwrap_err();
+    assert!(matches!(err2, SubscriptionError::MissingRefreshToken));
+    assert_eq!(std::fs::read(&json_path).unwrap(), json_before);
+    assert_eq!(std::fs::read(&bak_path).ok(), bak_before);
+    assert_eq!(revision_file_count(dir.path(), &pid), revs_before);
+    let entry_after = store.find_profile(&pid).unwrap().unwrap();
+    assert_eq!(entry_after, entry_before);
+    assert_eq!(entry_after.url, entry_before.url);
+    assert_eq!(
+        entry_after.metadata_revision,
+        entry_before.metadata_revision
+    );
+}
