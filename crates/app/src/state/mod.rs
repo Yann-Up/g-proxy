@@ -7,6 +7,7 @@ pub(crate) mod merge;
 pub(crate) mod merge_model;
 pub(crate) mod selection;
 mod sync;
+pub(crate) mod uwp_loopback;
 
 use std::{
     sync::{

@@ -23,6 +23,7 @@ impl AppView {
         }
         if page == Page::Settings {
             self.refresh_auto_launch_live(cx);
+            self.open_uwp_loopback_once(cx);
         }
         cx.notify();
     }

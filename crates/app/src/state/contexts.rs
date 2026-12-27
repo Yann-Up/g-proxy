@@ -162,6 +162,9 @@ pub(crate) struct SettingsState {
     pub(crate) fake_ip_flush_message: Option<String>,
     pub(crate) lan: crate::pages::settings::lan::LanAddressState,
     pub(crate) lan_discovery: Arc<dyn gpui_proxy_platform::lan_ipv4::LanIpv4Discovery>,
+    pub(crate) uwp_loopback: crate::state::uwp_loopback::UwpLoopbackUiState,
+    pub(crate) uwp_search_input: Entity<InputState>,
+    pub(crate) uwp_list_scroll: UniformListScrollHandle,
 }
 
 pub(crate) struct TunState {
@@ -432,6 +435,10 @@ impl SettingsState {
             initial_env_core.as_deref(),
             app_home_dir,
         );
+        let uwp_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索应用包名或显示名称，例如 Xbox、Store、XboxGamePass")
+        });
         Self {
             settings_error: None,
             settings_dirty: false,
@@ -453,6 +460,9 @@ impl SettingsState {
             fake_ip_flush_message: None,
             lan: crate::pages::settings::lan::LanAddressState::default(),
             lan_discovery: gpui_proxy_platform::lan_ipv4::default_lan_ipv4_discovery(),
+            uwp_loopback: crate::state::uwp_loopback::UwpLoopbackUiState::new(),
+            uwp_search_input,
+            uwp_list_scroll: UniformListScrollHandle::new(),
         }
     }
 }
