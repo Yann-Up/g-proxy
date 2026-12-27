@@ -188,6 +188,48 @@
 //!   installation state via `with_service_installed` so no SCM service installation, UAC, TUN adapter, or
 //!   route changes occur.
 //!
+//! # Product P-2 UWP loopback exemption contract (for M73 UI)
+//!
+//! - Read state via `handle.query_uwp_loopback_exemptions().await` or passively via
+//!   `subscribe_snapshots()` -> `AppSnapshot::uwp_loopback` (`UwpLoopbackSnapshot`). Entries in
+//!   `containers` (`service_ipc::UwpLoopbackContainer`) carry `sid` (`S-1-15-2-...`), package
+//!   `name`, optional sanitized `display_name`, readback `exempt` and `capability_flags`
+//!   (`platform::uwp_loopback::CAP_FLAG_*`). Enumeration returns all bounded valid AppContainers
+//!   (`<= 4096`); UI filters by package/display name for Microsoft Store / Xbox / UWP apps.
+//! - Toggle selectively with `handle.set_uwp_loopback_exemption(sid, enabled).await` (never an
+//!   "enable all" call). The privileged service validates `sid` against fresh enumeration and runs
+//!   read-modify-write preserving all unrelated exemptions plus post-set readback; the actor then
+//!   refreshes the list so returned `containers` reflect actual readback. Never coalesce or treat
+//!   `in_flight` / `Ok` before commit as applied state; TUN/system-proxy locks and `core_generation`
+//!   do not gate UWP operations.
+//! - Truthful capability (`UwpLoopbackSnapshot::capability`): `NotQueried` initially before any query;
+//!   `ServiceRequired` in local/no-service mode (query returns `Ok` with `ServiceRequired`, toggle
+//!   returns `Err(AppErrorKind::ServiceNotInstalled)` — no local mutation or UAC); `ElevationRequired` /
+//!   `AccessDenied` on service permission failures (`Err` kind `SystemProxyFailed`, exact status on
+//!   capability); `Unavailable` on service unreachable/unsupported (`ServiceUnavailable`); `Available`
+//!   on verified service responses (`last_error` redacted on failure). `elevation_required()` and
+//!   `requires_service()` helpers mirror the enum.
+//! - Off-actor execution and stale isolation: all pipe I/O runs on spawned tokio tasks bounded by
+//!   `UWP_ACTOR_TASK_TIMEOUT` (40s) with max 8 concurrent in-flight UWP requests (excess rejected
+//!   with `AppErrorKind::QueueFull`); the actor loop never blocks on pipe I/O. Commit is monotonic by
+//!   internal `request_seq`: an older result finishing after a newer one never overwrites shared
+//!   snapshot state and its caller gets an `Err` (`SystemProxyFailed`) message stating supersession;
+//!   invalid SIDs or unknown container SIDs fail with `AppErrorKind::SettingsInvalid`. Match `last_request_id`
+//!   (`Uuid`, unique per request) and `revision` when correlating UI responses. `Debug` on UWP types
+//!   redacts raw container names/display strings.
+//! - Service IPC (`service_ipc`): `ServiceCommand::ListUwpLoopback { operation_id }` is a non-journaled
+//!   read-only query returning `ServiceResult::ListUwpLoopback(ListUwpLoopbackResult { containers,
+//!   configured_exempt_sid_count, elevated })` (never touches journal 1 MiB stored-result cap).
+//!   `ServiceCommand::SetUwpLoopback(SetUwpLoopbackCommand { operation_id, op_seq (>0),
+//!   app_container_sid, enabled })` is journaled/idempotent (`OperationState::Completed` on success,
+//!   `Rejected` on `InvalidRequest`, `Failed` otherwise; replays return stored result without
+//!   re-writing) returning `ServiceResult::SetUwpLoopback(SetUwpLoopbackResult { container,
+//!   configured_exempt_sid_count })`. Service-side commands execute only after pipe client SID
+//!   authorization (authorized SID / Administrators / SYSTEM), never write HKCU and never expose
+//!   core secrets. Service handler timeouts (`UWP_LIST_TIMEOUT`/`UWP_SET_TIMEOUT` = 8s) include
+//!   UWP mutex wait; timed-out blocking workers retain the UWP mutex until completion. Cross-process
+//!   writers using `CheckNetIsolation` do not share this mutex (documented in `platform::uwp_loopback`).
+//!
 //! Failed subscription input: on `add_subscription` failure (bad URL, HTTP error, or candidate
 //! commit rejection), the returned `AppError` is redacted and the URL is not written to `profiles`
 //! or snapshots (an already-downloaded source revision may exist with `active_revision == None`).
@@ -309,6 +351,7 @@ mod merge;
 mod redact;
 mod snapshot;
 mod streams;
+mod uwp;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -361,6 +404,7 @@ pub use subscription::profile::{
     validate_subscription_url as validate_profile_subscription_url,
     validate_user_agent as validate_profile_user_agent,
 };
+pub use uwp::{UwpLoopbackCapability, UwpLoopbackSnapshot};
 
 #[derive(Debug)]
 pub enum UiEvent {

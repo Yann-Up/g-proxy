@@ -8,6 +8,7 @@ pub enum ActorQuery {
         events_tx: async_channel::Sender<GeoUpdateEvent>,
         reply: oneshot::Sender<Result<(), AppError>>,
     },
+    UwpLoopbackStart(crate::uwp::UwpLoopbackStartRequest),
     #[cfg(test)]
     TestProviderEnqueue(
         AppCommand,

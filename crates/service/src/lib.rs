@@ -72,6 +72,7 @@ pub mod scm;
 mod secret;
 pub mod state;
 mod streams;
+pub mod uwp;
 
 pub use candidate::{
     CandidateCompileInput, CompiledCandidate, DNS_DEFAULT_YAML, TUN_DEFAULT_YAML,
@@ -87,3 +88,33 @@ pub use host::ServiceHost;
 pub use pipe::{PipeServerConfig, PipeServerHandle, evaluate_client_access, start_pipe_server};
 pub use secret::ServiceSecret;
 pub use state::PersistedServiceState;
+
+#[cfg(test)]
+pub(crate) mod test_uwp_helpers {
+    use crate::config::HostOptions;
+    use crate::host::ServiceHost;
+    use service_ipc::SetUwpLoopbackCommand;
+    use uuid::Uuid;
+
+    pub(crate) async fn open_uwp_test_host(tag: &str) -> (tempfile::TempDir, ServiceHost) {
+        let tmp = tempfile::tempdir().unwrap();
+        let pipe_name = format!(r"\\.\pipe\gpui-proxy-uwp-{tag}-{}", Uuid::new_v4().simple());
+        let opts = HostOptions::for_testing(
+            tmp.path(),
+            std::env::current_exe().unwrap(),
+            pipe_name,
+            gpui_proxy_platform::current_user_sid().unwrap_or_else(|_| "S-1-5-18".to_string()),
+        );
+        let host = ServiceHost::open(opts).await.unwrap();
+        (tmp, host)
+    }
+
+    pub(crate) fn sample_set_cmd(op_seq: u64, sid: &str, enabled: bool) -> SetUwpLoopbackCommand {
+        SetUwpLoopbackCommand {
+            operation_id: Uuid::new_v4(),
+            op_seq,
+            app_container_sid: sid.to_string(),
+            enabled,
+        }
+    }
+}

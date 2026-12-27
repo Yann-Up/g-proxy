@@ -214,6 +214,7 @@ pub struct AppSnapshot {
     pub auto_launch: AutoLaunchSnapshot,
     pub deep_link: DeepLinkSnapshot,
     pub fake_ip_flush: FakeIpFlushSnapshot,
+    pub uwp_loopback: crate::uwp::UwpLoopbackSnapshot,
 }
 
 impl Default for SettingsSnapshot {
@@ -290,6 +291,7 @@ impl Default for AppSnapshot {
             auto_launch: AutoLaunchSnapshot::default(),
             deep_link: DeepLinkSnapshot::default(),
             fake_ip_flush: FakeIpFlushSnapshot::default(),
+            uwp_loopback: crate::uwp::UwpLoopbackSnapshot::default(),
         }
     }
 }

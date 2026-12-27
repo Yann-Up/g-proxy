@@ -16,6 +16,7 @@ pub mod privilege;
 pub mod shell;
 pub mod single_instance;
 pub mod sysproxy;
+pub mod uwp_loopback;
 mod win_reg;
 #[cfg(windows)]
 pub mod windows;

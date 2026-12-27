@@ -52,6 +52,11 @@ pub enum ServiceCommand {
     SubscribeEvents(SubscribeEventsCommand),
     UnsubscribeEvents(UnsubscribeEventsCommand),
     GetLogTail(GetLogTailCommand),
+    ListUwpLoopback {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<Uuid>,
+    },
+    SetUwpLoopback(crate::uwp::SetUwpLoopbackCommand),
 }
 
 impl ServiceCommand {
@@ -69,6 +74,8 @@ impl ServiceCommand {
             Self::SubscribeEvents(_) => "subscribe_events",
             Self::UnsubscribeEvents(_) => "unsubscribe_events",
             Self::GetLogTail(_) => "get_log_tail",
+            Self::ListUwpLoopback { .. } => "list_uwp_loopback",
+            Self::SetUwpLoopback(_) => "set_uwp_loopback",
         }
     }
 
@@ -83,9 +90,10 @@ impl ServiceCommand {
             | Self::UnsubscribeEvents(UnsubscribeEventsCommand { operation_id, .. }) => {
                 Some(*operation_id)
             }
-            Self::Status { operation_id } => *operation_id,
+            Self::Status { operation_id } | Self::ListUwpLoopback { operation_id } => *operation_id,
             Self::CoreRequest(c) => Some(c.operation_id),
             Self::SubscribeEvents(c) => Some(c.operation_id),
+            Self::SetUwpLoopback(c) => Some(c.operation_id),
             Self::GetLogTail(_) | Self::GetGeoStatus {} => None,
         }
     }
@@ -100,10 +108,12 @@ impl ServiceCommand {
             Self::CoreRequest(c) => Some(c.op_seq),
             Self::SubscribeEvents(c) => Some(c.op_seq),
             Self::ApplyGeoUpdate(c) => Some(c.op_seq),
+            Self::SetUwpLoopback(c) => Some(c.op_seq),
             Self::Status { .. }
             | Self::OperationStatus { .. }
             | Self::GetLogTail(_)
-            | Self::GetGeoStatus {} => None,
+            | Self::GetGeoStatus {}
+            | Self::ListUwpLoopback { .. } => None,
         }
     }
 
@@ -119,6 +129,8 @@ impl ServiceCommand {
             Self::CoreRequest(c) => c.validate().map(|_| ()),
             Self::SubscribeEvents(c) => c.validate(),
             Self::GetLogTail(c) => c.validate(),
+            Self::SetUwpLoopback(c) => c.validate(),
+            Self::ListUwpLoopback { .. } => Ok(()),
             Self::StopCore { .. }
             | Self::RestartCore { .. }
             | Self::Status { .. }
@@ -183,6 +195,11 @@ impl fmt::Debug for ServiceCommand {
                 .field("core_generation", &g.core_generation)
                 .field("max_lines", &g.max_lines)
                 .finish(),
+            Self::ListUwpLoopback { operation_id } => f
+                .debug_struct("ListUwpLoopback")
+                .field("operation_id", operation_id)
+                .finish(),
+            Self::SetUwpLoopback(c) => fmt::Debug::fmt(c, f),
         }
     }
 }
@@ -353,6 +370,17 @@ impl Serialize for ServiceRequest {
             ServiceCommand::GetLogTail(g) => {
                 map.serialize_entry("core_generation", &g.core_generation)?;
                 map.serialize_entry("max_lines", &g.max_lines)?;
+            }
+            ServiceCommand::ListUwpLoopback { operation_id } => {
+                if let Some(operation_id) = operation_id {
+                    map.serialize_entry("operation_id", operation_id)?;
+                }
+            }
+            ServiceCommand::SetUwpLoopback(c) => {
+                map.serialize_entry("app_container_sid", &c.app_container_sid)?;
+                map.serialize_entry("enabled", &c.enabled)?;
+                map.serialize_entry("op_seq", &c.op_seq)?;
+                map.serialize_entry("operation_id", &c.operation_id)?;
             }
         }
         map.end()
@@ -747,6 +775,18 @@ mod tests {
                         size: 8192,
                     })
                     .collect(),
+            }),
+            ServiceCommand::ListUwpLoopback { operation_id: None },
+            ServiceCommand::ListUwpLoopback {
+                operation_id: Some(Uuid::new_v4()),
+            },
+            ServiceCommand::SetUwpLoopback(crate::uwp::SetUwpLoopbackCommand {
+                operation_id: Uuid::new_v4(),
+                op_seq: 12,
+                app_container_sid:
+                    "S-1-15-2-101010101-202020202-303030303-404040404-505050505-606060606-707070707"
+                        .to_string(),
+                enabled: true,
             }),
         ];
         for command in commands {

@@ -686,6 +686,9 @@ impl ActorState {
                 }
                 let _ = reply.send(());
             }
+            ActorQuery::UwpLoopbackStart(req) => {
+                self.start_uwp_loopback_request(req);
+            }
             #[cfg(test)]
             ActorQuery::TestProviderEnqueue(command, reply) => {
                 let (reply_tx, receiver) = oneshot::channel();

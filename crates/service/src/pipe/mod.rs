@@ -389,3 +389,5 @@ unsafe fn inspect_pipe_instance(
 fn map_pipe_sec_err(err: PipeSecurityError) -> HostError {
     HostError::PipeSecurity(err.to_string())
 }
+#[cfg(test)]
+mod uwp_tests;
