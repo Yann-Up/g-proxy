@@ -4,6 +4,8 @@ use core_manager::supervisor::CandidateInput;
 use service_ipc::{ServiceCoreState, ServiceStatus};
 
 const UNKNOWN_SETTINGS_NOTE: &str = "候选提交结果未确认（超时或连接异常）：内核当前配置可能与已保存设置不同，已保存值不代表当前生效配置。请刷新服务状态执行对账；服务重启将按服务端已提交快照恢复。";
+const PENDING_SETTINGS_NOTE: &str = "服务端仍有正在执行的候选操作（pending），上次设置提交结果尚未确认完成；已保持未确认标记并拒绝持久化旧快照或构造替代候选，请稍后刷新服务状态完成设置对账。";
+const PENDING_CANDIDATE_REJECT_MSG: &str = "服务端仍有正在执行的操作（pending），设置提交结果尚未确认完成，已拒绝构造替代候选；请稍后刷新服务状态完成设置对账";
 
 pub(crate) fn non_port_snapshot_eq(a: &CoreSettingsSnapshot, b: &CoreSettingsSnapshot) -> bool {
     a.allow_lan == b.allow_lan
@@ -80,6 +82,18 @@ fn local_committed_matches_candidate(
 }
 
 fn snapshot_from_service_committed(st: &ServiceStatus) -> Option<CoreSettingsSnapshot> {
+    if st.pending.is_some()
+        || !matches!(
+            st.state,
+            ServiceCoreState::Running | ServiceCoreState::Stopped
+        )
+        || st.active_config_generation.is_none_or(|g| g.is_nil())
+    {
+        return None;
+    }
+    if st.state == ServiceCoreState::Running && st.core_generation.is_none_or(|g| g.is_nil()) {
+        return None;
+    }
     let meta = st.committed.as_ref()?;
     let mut snap = from_service_core_snapshot(&meta.core_settings_snapshot);
     snap.mixed_port = st.actual_mixed_port.unwrap_or(meta.actual_mixed_port);
@@ -154,21 +168,25 @@ impl ActorState {
             return;
         }
         let mut resolved = false;
+        let mut pending_operation = false;
         if self.host.active_host == HostKind::Service {
             let st = self.fetch_service_status_once().await.ok();
-            if let Some(st) = st
-                && let Some(snap) = snapshot_from_service_committed(&st)
-                && let Some(meta) = st.committed.as_ref()
-                && self
-                    .persist_verified_committed_settings(
-                        &snap,
-                        meta.profile_id.as_deref(),
-                        meta.source_revision.as_deref(),
-                    )
-                    .await
-                    .is_ok()
-            {
-                resolved = true;
+            if let Some(st) = st.as_ref() {
+                pending_operation = st.pending.is_some();
+                if !pending_operation
+                    && let Some(snap) = snapshot_from_service_committed(st)
+                    && let Some(meta) = st.committed.as_ref()
+                    && self
+                        .persist_verified_committed_settings(
+                            &snap,
+                            meta.profile_id.as_deref(),
+                            meta.source_revision.as_deref(),
+                        )
+                        .await
+                        .is_ok()
+                {
+                    resolved = true;
+                }
             }
         } else {
             let paths = self.storage.paths.clone();
@@ -196,10 +214,12 @@ impl ActorState {
         self.refresh_core_snapshot();
         self.refresh_settings_snapshot();
         self.snapshot.settings.apply_outcome_unknown = true;
-        self.snapshot.settings.apply_outcome_note = Some(
+        let note = if pending_operation {
+            PENDING_SETTINGS_NOTE
+        } else {
             "服务端暂无可核对的已提交状态，继续保持设置结果未确认标记；请勿将旧设置视为当前生效配置。"
-                .to_string(),
-        );
+        };
+        self.snapshot.settings.apply_outcome_note = Some(note.to_string());
         self.publish();
     }
 
@@ -209,10 +229,14 @@ impl ActorState {
         }
         self.reconcile_uncertain_settings_outcome().await;
         if self.snapshot.settings.apply_outcome_unknown {
-            return Err(AppError::new(
-                AppErrorKind::SettingsInvalid,
-                "上次设置提交结果尚未确认，请先刷新服务状态完成设置对账后再修改设置",
-            ));
+            let msg = if self.snapshot.settings.apply_outcome_note.as_deref()
+                == Some(PENDING_SETTINGS_NOTE)
+            {
+                PENDING_SETTINGS_NOTE
+            } else {
+                "上次设置提交结果尚未确认，请先刷新服务状态完成设置对账后再修改设置"
+            };
+            return Err(AppError::new(AppErrorKind::SettingsInvalid, msg));
         }
         Ok(())
     }
@@ -341,12 +365,23 @@ impl ActorState {
         target: &CandidateTarget,
         settings_snap: CoreSettingsSnapshot,
     ) -> Result<CoreSettingsSnapshot, AppError> {
+        let is_local_emergency_bootstrap =
+            matches!(target, CandidateTarget::LocalEmergencyBootstrap);
         if !self.snapshot.settings.apply_outcome_unknown {
+            if !is_local_emergency_bootstrap
+                && self.host.active_host == HostKind::Service
+                && self.host.host_switch.is_none()
+                && let Ok(st) = self.fetch_service_status_once().await
+                && st.pending.is_some()
+            {
+                return Err(AppError::new(
+                    AppErrorKind::SettingsInvalid,
+                    PENDING_CANDIDATE_REJECT_MSG,
+                ));
+            }
             return Ok(settings_snap);
         }
 
-        let is_local_emergency_bootstrap =
-            matches!(target, CandidateTarget::LocalEmergencyBootstrap);
         if is_local_emergency_bootstrap || self.host.host_switch.is_some() {
             if let Some(verified) =
                 Self::verified_local_committed_from_store(self.storage.runtime_store.clone()).await
@@ -374,6 +409,12 @@ impl ActorState {
             .core_settings_snapshot();
         self.reconcile_uncertain_settings_outcome().await;
         if self.snapshot.settings.apply_outcome_unknown {
+            if self.snapshot.settings.apply_outcome_note.as_deref() == Some(PENDING_SETTINGS_NOTE) {
+                return Err(AppError::new(
+                    AppErrorKind::SettingsInvalid,
+                    PENDING_SETTINGS_NOTE,
+                ));
+            }
             return Err(AppError::new(
                 AppErrorKind::SettingsInvalid,
                 "上次设置提交结果尚未确认，已拒绝基于未确认持久设置生成候选；请先刷新服务状态完成设置对账",

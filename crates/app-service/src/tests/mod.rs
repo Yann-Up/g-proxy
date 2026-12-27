@@ -11,3 +11,4 @@ mod subscriptions;
 mod tun_dns;
 mod tun_dns_r2;
 mod tun_dns_r3;
+mod tun_dns_r4;
