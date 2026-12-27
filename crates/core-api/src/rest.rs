@@ -56,6 +56,10 @@ pub fn configs_path() -> String {
     "/configs".to_string()
 }
 
+pub fn fakeip_flush_path() -> String {
+    "/cache/fakeip/flush".to_string()
+}
+
 pub fn proxies_path() -> String {
     "/proxies".to_string()
 }

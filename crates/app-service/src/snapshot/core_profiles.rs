@@ -221,6 +221,19 @@ pub struct SettingsSnapshot {
     pub custom_core_path: Option<PathBuf>,
     pub tun_enabled: bool,
     pub tun_stack: String,
+    pub tun_strict_route: bool,
+    pub dns_ipv6: bool,
+    pub dns_enhanced_mode: String,
+    pub custom_fake_ip_filter: Vec<String>,
+    pub upstream_dns: Vec<String>,
+    pub apply_outcome_unknown: bool,
+    pub apply_outcome_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeIpFlushResult {
+    pub core_generation: String,
+    pub completed_at_unix: i64,
 }
 
 impl SettingsSnapshot {
@@ -245,6 +258,13 @@ impl SettingsSnapshot {
             custom_core_path: settings.custom_core_path.clone(),
             tun_enabled: tun_enabled_setting(settings),
             tun_stack: tun_stack_setting(settings),
+            tun_strict_route: settings.tun_strict_route,
+            dns_ipv6: settings.dns_ipv6,
+            dns_enhanced_mode: settings.dns_enhanced_mode.clone(),
+            custom_fake_ip_filter: settings.custom_fake_ip_filter.clone(),
+            upstream_dns: settings.upstream_dns.clone(),
+            apply_outcome_unknown: false,
+            apply_outcome_note: None,
         }
     }
 }

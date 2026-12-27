@@ -3095,6 +3095,7 @@ pub fn service_start_cmd_fixture(paths: &AppPaths, op_id: Uuid, op_seq: u64) -> 
             allow_lan: s.allow_lan,
             mode: s.mode,
             log_level: s.log_level,
+            ..Default::default()
         },
     }
 }

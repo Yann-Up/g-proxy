@@ -546,7 +546,7 @@ pub(super) async fn run_actor(mut inner: SupervisorInner) {
                     let child = &mut inst.child;
                     tokio::select! {
                         biased;
-                        cmd = cmd_rx.recv() => LoopEvent::Command(cmd),
+                        cmd = cmd_rx.recv() => LoopEvent::Command(cmd.map(Box::new)),
                         res = child.wait() => LoopEvent::ChildExit(res),
                         _ = sleep_until_opt(at) => LoopEvent::BackoffElapsed,
                     }
@@ -554,7 +554,7 @@ pub(super) async fn run_actor(mut inner: SupervisorInner) {
                 None => {
                     tokio::select! {
                         biased;
-                        cmd = inner.cmd_rx.recv() => LoopEvent::Command(cmd),
+                        cmd = inner.cmd_rx.recv() => LoopEvent::Command(cmd.map(Box::new)),
                         _ = token_cancelled_opt(restart_cancel), if at.is_some() => LoopEvent::RestartCancelled,
                         _ = sleep_until_opt(at) => LoopEvent::BackoffElapsed,
                     }
@@ -570,7 +570,7 @@ pub(super) async fn run_actor(mut inner: SupervisorInner) {
                 break;
             }
             LoopEvent::Command(Some(cmd)) => {
-                if inner.handle_command(cmd).await {
+                if inner.handle_command(*cmd).await {
                     break;
                 }
             }

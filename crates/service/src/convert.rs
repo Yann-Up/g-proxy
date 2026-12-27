@@ -15,6 +15,11 @@ pub fn to_cm_snapshot(s: &CoreSettingsSnapshot) -> CmSnapshot {
         allow_lan: s.allow_lan,
         mode: s.mode.clone(),
         log_level: s.log_level.clone(),
+        tun_strict_route: s.tun_strict_route,
+        dns_ipv6: s.dns_ipv6,
+        dns_enhanced_mode: s.dns_enhanced_mode.clone(),
+        custom_fake_ip_filter: s.custom_fake_ip_filter.clone(),
+        upstream_dns: s.upstream_dns.clone(),
     }
 }
 
@@ -25,6 +30,11 @@ pub fn to_ipc_snapshot(s: &CmSnapshot) -> CoreSettingsSnapshot {
         allow_lan: s.allow_lan,
         mode: s.mode.clone(),
         log_level: s.log_level.clone(),
+        tun_strict_route: s.tun_strict_route,
+        dns_ipv6: s.dns_ipv6,
+        dns_enhanced_mode: s.dns_enhanced_mode.clone(),
+        custom_fake_ip_filter: s.custom_fake_ip_filter.clone(),
+        upstream_dns: s.upstream_dns.clone(),
     }
 }
 

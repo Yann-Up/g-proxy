@@ -697,6 +697,37 @@ impl ActorState {
                     Err(err) => PreparedBg::Done(Err(err)),
                 }
             }
+            AppCommand::FlushFakeIpCache => match self.prepare_fake_ip_flush_background().await {
+                Ok(ticket) => {
+                    let task_c = task_cancel.clone();
+                    let join = tokio::spawn(async move {
+                        let result = {
+                            let fut = ticket.core.flush_fake_ip_cache();
+                            tokio::pin!(fut);
+                            tokio::select! {
+                                biased;
+                                _ = task_c.cancelled() => return,
+                                r = &mut fut => r,
+                            }
+                        };
+                        let _ = done_tx
+                            .send(BgTaskDone {
+                                task_id,
+                                outcome: BgOutcome::FakeIpFlushed {
+                                    gen_at_start: ticket.core_generation,
+                                    host_at_start: ticket.host,
+                                    result,
+                                },
+                            })
+                            .await;
+                    });
+                    PreparedBg::Ready {
+                        join,
+                        core_generation: None,
+                    }
+                }
+                Err(err) => PreparedBg::Done(Err(err)),
+            },
             command if is_provider_command(command) => {
                 self.prepare_provider_background(
                     command,
@@ -785,7 +816,8 @@ impl ActorState {
                     self.record_recoverable_error(&err, Some(HostKind::Service));
                     return Err(err);
                 }
-                self.install_service_backend(st)?;
+                self.install_service_backend(st.clone())?;
+                self.sync_service_committed_settings_from_status(&st).await;
                 self.finish_lifecycle_success().await;
                 self.refresh_host_snapshots();
                 Ok(self.snapshot.core.clone())

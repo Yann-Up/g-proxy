@@ -670,7 +670,7 @@ fn core_request_denies_configs_mutation_paths_and_bad_schemas() {
         core_cmd(CoreMethod::Get, "/proxies\\..\\version", "", None),
         core_cmd(CoreMethod::Get, "/proxies/raw space/delay", "", None),
         core_cmd(CoreMethod::Get, "/cache/fakeip/flush", "", None),
-        core_cmd(CoreMethod::Post, "/cache/fakeip/flush", "", None),
+        core_cmd(CoreMethod::Get, "/cache/fakeip/flush/extra", "", None),
         core_cmd(CoreMethod::Get, "/dns/query?name=a.com", "", None),
         core_cmd(CoreMethod::Get, "/", "", None),
         core_cmd(CoreMethod::Put, "/proxies", "", Some(json!({"name": "x"}))),

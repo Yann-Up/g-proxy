@@ -1,4 +1,6 @@
 mod actor;
+#[cfg(test)]
+mod fakeip_tests;
 mod http_proxy;
 mod launch;
 mod recovery;
@@ -138,7 +140,7 @@ enum CoreCmd {
 }
 
 enum LoopEvent {
-    Cmd(Option<CoreCmd>),
+    Cmd(Option<Box<CoreCmd>>),
     ChildExit(std::io::Result<std::process::ExitStatus>),
     BackoffElapsed,
 }

@@ -16,6 +16,7 @@ pub mod runtime;
 pub mod settings;
 pub mod subscription;
 pub mod transaction;
+pub mod tun_dns;
 pub mod yaml_bounds;
 
 pub use error::{ConfigError, ParseError, RuntimeError, SkippedEntry, StoreError, SupervisorError};

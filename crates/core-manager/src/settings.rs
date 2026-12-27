@@ -20,7 +20,7 @@ pub const DEFAULT_SYSTEM_PROXY_BYPASS: &str =
     "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
 pub const DEFAULT_TUN_STACK: &str = "mixed";
 
-const PROMOTED_EXTRA_KEYS: [&str; 9] = [
+const PROMOTED_EXTRA_KEYS: [&str; 14] = [
     "system_proxy_bypass",
     "disable_system_proxy_on_core_failure",
     "auto_update_subscriptions",
@@ -30,6 +30,11 @@ const PROMOTED_EXTRA_KEYS: [&str; 9] = [
     "tun_enabled",
     "tun_stack",
     "service_keep_running_on_ui_exit",
+    "tun_strict_route",
+    "dns_ipv6",
+    "dns_enhanced_mode",
+    "custom_fake_ip_filter",
+    "upstream_dns",
 ];
 
 fn default_true() -> bool {
@@ -44,7 +49,11 @@ fn default_tun_stack() -> String {
     DEFAULT_TUN_STACK.to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_dns_enhanced_mode() -> String {
+    service_ipc::tun_dns::default_dns_enhanced_mode()
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CoreSettingsSnapshot {
     pub mixed_port: u16,
@@ -52,6 +61,16 @@ pub struct CoreSettingsSnapshot {
     pub allow_lan: bool,
     pub mode: String,
     pub log_level: String,
+    #[serde(default)]
+    pub tun_strict_route: bool,
+    #[serde(default)]
+    pub dns_ipv6: bool,
+    #[serde(default = "default_dns_enhanced_mode")]
+    pub dns_enhanced_mode: String,
+    #[serde(default)]
+    pub custom_fake_ip_filter: Vec<String>,
+    #[serde(default)]
+    pub upstream_dns: Vec<String>,
 }
 
 impl Default for CoreSettingsSnapshot {
@@ -62,7 +81,32 @@ impl Default for CoreSettingsSnapshot {
             allow_lan: false,
             mode: "rule".to_string(),
             log_level: "info".to_string(),
+            tun_strict_route: false,
+            dns_ipv6: false,
+            dns_enhanced_mode: default_dns_enhanced_mode(),
+            custom_fake_ip_filter: Vec::new(),
+            upstream_dns: Vec::new(),
         }
+    }
+}
+
+impl fmt::Debug for CoreSettingsSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreSettingsSnapshot")
+            .field("mixed_port", &self.mixed_port)
+            .field("controller_port", &self.controller_port)
+            .field("allow_lan", &self.allow_lan)
+            .field("mode", &self.mode)
+            .field("log_level", &self.log_level)
+            .field("tun_strict_route", &self.tun_strict_route)
+            .field("dns_ipv6", &self.dns_ipv6)
+            .field("dns_enhanced_mode", &self.dns_enhanced_mode)
+            .field(
+                "custom_fake_ip_filter_count",
+                &self.custom_fake_ip_filter.len(),
+            )
+            .field("upstream_dns_count", &self.upstream_dns.len())
+            .finish()
     }
 }
 
@@ -86,6 +130,11 @@ impl CoreSettingsSnapshot {
         ) {
             return Err("log_level must be silent, error, warning, info, or debug");
         }
+        service_ipc::tun_dns::validate_tun_dns_fields(
+            &self.dns_enhanced_mode,
+            &self.custom_fake_ip_filter,
+            &self.upstream_dns,
+        )?;
         Ok(())
     }
 }
@@ -120,6 +169,16 @@ pub struct AppSettings {
     pub tun_enabled: bool,
     #[serde(default = "default_tun_stack")]
     pub tun_stack: String,
+    #[serde(default)]
+    pub tun_strict_route: bool,
+    #[serde(default)]
+    pub dns_ipv6: bool,
+    #[serde(default = "default_dns_enhanced_mode")]
+    pub dns_enhanced_mode: String,
+    #[serde(default)]
+    pub custom_fake_ip_filter: Vec<String>,
+    #[serde(default)]
+    pub upstream_dns: Vec<String>,
     #[serde(default = "default_true")]
     pub service_keep_running_on_ui_exit: bool,
     #[serde(flatten)]
@@ -148,6 +207,11 @@ impl Default for AppSettings {
             silent_start_to_tray: false,
             tun_enabled: false,
             tun_stack: default_tun_stack(),
+            tun_strict_route: false,
+            dns_ipv6: false,
+            dns_enhanced_mode: default_dns_enhanced_mode(),
+            custom_fake_ip_filter: Vec::new(),
+            upstream_dns: Vec::new(),
             service_keep_running_on_ui_exit: true,
             extra: Map::new(),
         }
@@ -159,7 +223,7 @@ impl Serialize for AppSettings {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(21 + self.extra.len()))?;
+        let mut map = serializer.serialize_map(Some(25 + self.extra.len()))?;
         map.serialize_entry("version", &self.version)?;
         map.serialize_entry("mixed_port", &self.mixed_port)?;
         map.serialize_entry("controller_port", &self.controller_port)?;
@@ -182,6 +246,11 @@ impl Serialize for AppSettings {
         map.serialize_entry("silent_start_to_tray", &self.silent_start_to_tray)?;
         map.serialize_entry("tun_enabled", &self.tun_enabled)?;
         map.serialize_entry("tun_stack", &self.tun_stack)?;
+        map.serialize_entry("tun_strict_route", &self.tun_strict_route)?;
+        map.serialize_entry("dns_ipv6", &self.dns_ipv6)?;
+        map.serialize_entry("dns_enhanced_mode", &self.dns_enhanced_mode)?;
+        map.serialize_entry("custom_fake_ip_filter", &self.custom_fake_ip_filter)?;
+        map.serialize_entry("upstream_dns", &self.upstream_dns)?;
         map.serialize_entry(
             "service_keep_running_on_ui_exit",
             &self.service_keep_running_on_ui_exit,
@@ -209,6 +278,14 @@ impl fmt::Debug for AppSettings {
             .field("custom_core_path", &self.custom_core_path)
             .field("tun_enabled", &self.tun_enabled)
             .field("tun_stack", &self.tun_stack)
+            .field("tun_strict_route", &self.tun_strict_route)
+            .field("dns_ipv6", &self.dns_ipv6)
+            .field("dns_enhanced_mode", &self.dns_enhanced_mode)
+            .field(
+                "custom_fake_ip_filter_count",
+                &self.custom_fake_ip_filter.len(),
+            )
+            .field("upstream_dns_count", &self.upstream_dns.len())
             .field("auto_launch", &self.auto_launch)
             .field("silent_start_to_tray", &self.silent_start_to_tray)
             .finish()
@@ -223,6 +300,11 @@ impl AppSettings {
             allow_lan: self.allow_lan,
             mode: self.mode.clone(),
             log_level: self.log_level.clone(),
+            tun_strict_route: self.tun_strict_route,
+            dns_ipv6: self.dns_ipv6,
+            dns_enhanced_mode: self.dns_enhanced_mode.clone(),
+            custom_fake_ip_filter: self.custom_fake_ip_filter.clone(),
+            upstream_dns: self.upstream_dns.clone(),
         }
     }
 
@@ -232,6 +314,11 @@ impl AppSettings {
         self.allow_lan = snapshot.allow_lan;
         self.mode = snapshot.mode.clone();
         self.log_level = snapshot.log_level.clone();
+        self.tun_strict_route = snapshot.tun_strict_route;
+        self.dns_ipv6 = snapshot.dns_ipv6;
+        self.dns_enhanced_mode = snapshot.dns_enhanced_mode.clone();
+        self.custom_fake_ip_filter = snapshot.custom_fake_ip_filter.clone();
+        self.upstream_dns = snapshot.upstream_dns.clone();
     }
 
     pub fn secret_is_valid(&self) -> bool {
@@ -264,7 +351,7 @@ impl fmt::Debug for SettingsStore {
 }
 
 fn valid_settings_file(settings: &AppSettings) -> bool {
-    settings.secret_is_valid()
+    settings.secret_is_valid() && settings.core_settings_snapshot().validate().is_ok()
 }
 
 impl SettingsStore {
@@ -486,7 +573,7 @@ mod tests {
         store.save(&loaded).unwrap();
         let raw = String::from_utf8(fs::read(&main).unwrap()).unwrap();
         let obj: serde_json::Map<String, Value> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(obj.len(), 21);
+        assert_eq!(obj.len(), 26);
         for key in PROMOTED_EXTRA_KEYS {
             assert!(obj.contains_key(key), "missing promoted key {key}");
         }

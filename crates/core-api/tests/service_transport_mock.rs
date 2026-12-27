@@ -1250,7 +1250,7 @@ async fn transport_trait_business_surface_matches_whitelist() {
 }
 
 enum ReadOutcome {
-    Req(ServiceRequest),
+    Req(Box<ServiceRequest>),
     Timeout,
     Closed,
 }
@@ -1262,7 +1262,7 @@ async fn read_outcome(conn: &mut ServerStream, dur: Duration) -> ReadOutcome {
     )
     .await
     {
-        Ok(Ok(req)) => ReadOutcome::Req(req),
+        Ok(Ok(req)) => ReadOutcome::Req(Box::new(req)),
         Err(_) => ReadOutcome::Timeout,
         Ok(Err(service_ipc::FrameError::Timeout(_))) => ReadOutcome::Timeout,
         Ok(Err(_)) => ReadOutcome::Closed,
@@ -1339,7 +1339,7 @@ async fn delayed_subscribe_reconciles_completed_and_adopts_without_orphan() {
                         sub_op_id = req.operation_id().unwrap();
                         sub_seq = req.op_seq().unwrap();
                         sub_received_at = Some(tokio::time::Instant::now());
-                        sub_req = Some(req);
+                        sub_req = Some(*req);
                     }
                     ServiceCommand::OperationStatus { operation_id } => {
                         assert_eq!(*operation_id, sub_op_id);

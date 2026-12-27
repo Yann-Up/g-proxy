@@ -5,31 +5,7 @@ use core_manager::yaml_bounds::parse_yaml_value_bounded;
 use serde_norway::{Mapping, Value};
 use service_ipc::{CoreSettingsSnapshot, ServiceError};
 
-pub const TUN_DEFAULT_YAML: &str = r#"tun:
-  enable: true
-  stack: mixed
-  device: gpui-proxy-tun
-  auto-route: true
-  auto-detect-interface: true
-  dns-hijack:
-    - any:53
-  strict-route: false
-"#;
-pub const DNS_DEFAULT_YAML: &str = r#"dns:
-  enable: true
-  ipv6: false
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  fake-ip-filter:
-    - '*.lan'
-    - '*.local'
-    - localhost.ptlogin2.qq.com
-  nameserver:
-    - 223.5.5.5
-    - 119.29.29.29
-  proxy-server-nameserver:
-    - https://223.5.5.5/dns-query
-"#;
+pub use core_manager::merge::{DNS_DEFAULT_YAML, TUN_DEFAULT_YAML};
 
 pub fn canonical_provider_cache_hash(provider: &Mapping) -> Result<String, ServiceError> {
     let mut sorted = BTreeMap::new();
@@ -162,6 +138,7 @@ pub(super) fn apply_tun_dns_defaults(
     map: &mut Mapping,
     dns_existing: Option<Mapping>,
     force_tun: bool,
+    snapshot: &CoreSettingsSnapshot,
 ) -> Result<(), ServiceError> {
     let tun_defaults_doc = parse_yaml_value_bounded(TUN_DEFAULT_YAML, &ParseLimits::default())
         .map_err(|_| invalid("invalid tun defaults"))?;
@@ -220,5 +197,7 @@ pub(super) fn apply_tun_dns_defaults(
     let mut dns_map = dns_merged;
     dns_map.insert(Value::String("enable".to_string()), Value::Bool(true));
     map.insert(Value::String("dns".to_string()), Value::Mapping(dns_map));
+    let cm_snapshot = crate::convert::to_cm_snapshot(snapshot);
+    core_manager::tun_dns::apply_tun_dns_overrides(map, &cm_snapshot).map_err(map_config_err)?;
     Ok(())
 }

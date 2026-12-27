@@ -47,6 +47,7 @@ pub trait Transport: Clone + Send + Sync + 'static {
     fn connections(&self) -> impl Future<Output = Result<ConnectionsResponse, ApiError>> + Send;
     fn close_connection(&self, id: &str) -> impl Future<Output = Result<(), ApiError>> + Send;
     fn close_all_connections(&self) -> impl Future<Output = Result<(), ApiError>> + Send;
+    fn flush_fake_ip_cache(&self) -> impl Future<Output = Result<(), ApiError>> + Send;
     fn proxy_providers(
         &self,
     ) -> impl Future<Output = Result<ProxyProvidersResponse, ApiError>> + Send;

@@ -139,6 +139,7 @@ async fn real_service_host_end_to_end_transport_without_secret_or_http_reload() 
         allow_lan: false,
         mode: "rule".to_string(),
         log_level: "info".to_string(),
+        ..Default::default()
     };
 
     let start_res = transport

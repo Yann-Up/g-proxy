@@ -8,6 +8,7 @@ fn snap() -> CoreSettingsSnapshot {
         allow_lan: false,
         mode: "rule".to_string(),
         log_level: "info".to_string(),
+        ..Default::default()
     }
 }
 

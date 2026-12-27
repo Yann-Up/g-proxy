@@ -140,6 +140,7 @@ async fn read_pipe_request_validation_error_correlates_id_and_small_chinese_ok()
                 allow_lan: false,
                 mode: "rule".into(),
                 log_level: "info".into(),
+                ..Default::default()
             },
         },
     ));
@@ -258,6 +259,7 @@ rules:
                 allow_lan: false,
                 mode: "rule".into(),
                 log_level: "info".into(),
+                ..Default::default()
             },
         },
     ));

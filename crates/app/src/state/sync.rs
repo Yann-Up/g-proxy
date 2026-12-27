@@ -163,11 +163,20 @@ impl AppView {
         let controller_value = settings.controller_port.to_string();
         let test_url_value = settings.test_url.clone();
         let bypass_value = settings.system_proxy_bypass.clone();
+        let filter_input = self.settings.fake_ip_filter_input.clone();
+        let dns_input = self.settings.upstream_dns_input.clone();
+        let filter_value = settings.custom_fake_ip_filter.join("\n");
+        let dns_value = settings.upstream_dns.join("\n");
         let _ = self.window_handle.update(cx, move |_, window, app| {
             sync_input_value(&mixed_port, &mixed_value, window, app);
             sync_input_value(&controller_port, &controller_value, window, app);
             sync_input_value(&test_url, &test_url_value, window, app);
             sync_input_value(&bypass, &bypass_value, window, app);
+            for (input, value) in [(filter_input, filter_value), (dns_input, dns_value)] {
+                if input.read(app).value() != value.as_str() {
+                    input.update(app, |state, cx| state.set_value(value, window, cx));
+                }
+            }
         });
     }
 

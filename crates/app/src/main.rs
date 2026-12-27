@@ -21,6 +21,8 @@ mod tests;
 mod tests_merge;
 #[cfg(test)]
 mod tests_tun;
+#[cfg(test)]
+mod tests_tun_dns;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LaunchArgs {

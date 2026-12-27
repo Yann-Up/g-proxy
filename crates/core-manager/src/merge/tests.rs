@@ -126,6 +126,7 @@ fn semantic_and_host_layers_enforce_ownership_and_loopback() {
         allow_lan: false,
         mode: "rule".to_string(),
         log_level: "warning".to_string(),
+        ..Default::default()
     };
     let (semantic, notices, _) =
         generate_semantic_candidate(Some(&source_yaml), None, &settings, &ParseLimits::default())
@@ -212,6 +213,7 @@ fn dangerous_merge_fields_are_sanitized_from_merge_and_source() {
         allow_lan: false,
         mode: "rule".to_string(),
         log_level: "info".to_string(),
+        ..Default::default()
     };
     let (semantic, _, _) = generate_semantic_candidate(
         Some(&serde_norway::to_string(&source).unwrap()),
@@ -280,6 +282,7 @@ tun:
         allow_lan: false,
         mode: "rule".to_string(),
         log_level: "info".to_string(),
+        ..Default::default()
     };
     let (semantic, _, _) =
         generate_semantic_candidate(Some(source_yaml), None, &settings, &ParseLimits::default())

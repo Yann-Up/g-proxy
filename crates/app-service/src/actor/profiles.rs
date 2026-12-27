@@ -56,6 +56,7 @@ pub enum CandidateTarget {
         source_revision: Option<String>,
     },
     BootstrapDirect,
+    LocalEmergencyBootstrap,
 }
 
 pub fn apply_non_core_patch(settings: &mut AppSettings, patch: &SettingsPatch) {

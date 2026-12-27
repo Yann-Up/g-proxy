@@ -246,6 +246,21 @@ impl LocalTransport {
         .await
     }
 
+    pub async fn flush_fake_ip_cache(&self) -> Result<(), ApiError> {
+        let resp = self
+            .execute("POST", &rest::fakeip_flush_path(), "", None, None)
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(self.http_error(&resp));
+        }
+        if resp.exceeded_limit {
+            return Err(self.tagged(ApiError::new(ApiErrorKind::ResponseTooLarge {
+                limit: MAX_JSON_BODY_BYTES,
+            })));
+        }
+        Ok(())
+    }
+
     pub async fn proxies(&self) -> Result<ProxiesResponse, ApiError> {
         self.send_json("GET", &rest::proxies_path(), "", None, None)
             .await
@@ -462,6 +477,10 @@ impl Transport for LocalTransport {
 
     fn close_all_connections(&self) -> impl Future<Output = Result<(), ApiError>> + Send {
         LocalTransport::close_all_connections(self)
+    }
+
+    fn flush_fake_ip_cache(&self) -> impl Future<Output = Result<(), ApiError>> + Send {
+        LocalTransport::flush_fake_ip_cache(self)
     }
 
     fn proxy_providers(

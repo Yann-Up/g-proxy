@@ -21,6 +21,20 @@ impl ActorState {
     pub(crate) fn refresh_core_snapshot(&mut self) {
         if let Some(core) = &self.host.core {
             let status = core.status();
+            if !self.snapshot.fake_ip_flush.in_flight
+                && self.snapshot.fake_ip_flush.last_core_generation.is_some()
+            {
+                let live_gen = if matches!(status.state, CoreState::Running { .. }) {
+                    status_core_generation(&status)
+                } else {
+                    None
+                };
+                if self.snapshot.fake_ip_flush.last_core_generation != live_gen {
+                    self.snapshot.fake_ip_flush.last_core_generation = None;
+                    self.snapshot.fake_ip_flush.last_completed_at_unix = None;
+                    self.snapshot.fake_ip_flush.last_error = None;
+                }
+            }
             self.snapshot.core = CoreStatusSnapshot::from_core_status(
                 &status,
                 &self.storage.settings.controller_secret,
