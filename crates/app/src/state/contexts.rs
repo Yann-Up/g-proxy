@@ -169,6 +169,16 @@ pub(crate) struct SettingsState {
     pub(crate) uwp_loopback: crate::state::uwp_loopback::UwpLoopbackUiState,
     pub(crate) uwp_search_input: Entity<InputState>,
     pub(crate) uwp_list_scroll: UniformListScrollHandle,
+    pub(crate) backup_picker: Arc<dyn crate::pages::settings::backup::BackupFilePicker>,
+    pub(crate) backup_op_seq: u64,
+    pub(crate) backup_error: Option<String>,
+    pub(crate) backup_last_result: Option<String>,
+    pub(crate) toggle_hotkey_input: Entity<InputState>,
+    pub(crate) cycle_hotkey_input: Entity<InputState>,
+    pub(crate) hotkeys_dirty: bool,
+    pub(crate) hotkeys_edit_seq: u64,
+    pub(crate) hotkeys_op_seq: u64,
+    pub(crate) hotkeys_error: Option<String>,
 }
 
 pub(crate) struct TunState {
@@ -437,6 +447,30 @@ impl SettingsState {
                 .default_value(current)
                 .placeholder("mihomo.exe 完整路径，例如 D:\\tools\\mihomo.exe")
         });
+        let toggle_hotkey_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(
+                    initial
+                        .settings
+                        .global_hotkeys
+                        .toggle_system_proxy
+                        .clone()
+                        .unwrap_or_default(),
+                )
+                .placeholder("留空禁用，例如 Ctrl+Shift+P")
+        });
+        let cycle_hotkey_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(
+                    initial
+                        .settings
+                        .global_hotkeys
+                        .cycle_proxy_mode
+                        .clone()
+                        .unwrap_or_default(),
+                )
+                .placeholder("留空禁用，例如 Ctrl+Shift+M")
+        });
         let initial_env_core = std::env::var_os("GPUI_PROXY_CORE_PATH")
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from);
@@ -473,6 +507,16 @@ impl SettingsState {
             uwp_loopback: crate::state::uwp_loopback::UwpLoopbackUiState::new(),
             uwp_search_input,
             uwp_list_scroll: UniformListScrollHandle::new(),
+            backup_picker: Arc::new(crate::pages::settings::backup::GpuiBackupFilePicker),
+            backup_op_seq: 0,
+            backup_error: None,
+            backup_last_result: None,
+            toggle_hotkey_input,
+            cycle_hotkey_input,
+            hotkeys_dirty: false,
+            hotkeys_edit_seq: 0,
+            hotkeys_op_seq: 0,
+            hotkeys_error: None,
         }
     }
 }

@@ -5,9 +5,11 @@
 //! `gpui-proxy-subscription` crate, which composes these primitives one-way.
 
 pub mod atomic_write;
+pub mod backup;
 pub mod download;
 pub mod error;
 pub mod geo;
+pub mod hotkeys;
 pub mod job;
 pub mod logs;
 pub mod merge;

@@ -5,14 +5,15 @@ use std::task::{Context, Poll};
 
 use tokio::sync::oneshot;
 
+use crate::backup::{BackupExportReport, BackupImportReport};
 use crate::command::ProxyMode;
 use crate::error::{AppError, AppErrorKind};
 use crate::merge::{MergeApplyResult, MergeDocument, MergeOpenResult, MergeValidationReport};
 use crate::snapshot::{
     AutoLaunchSnapshot, ConnectionsSnapshot, CoreStatusSnapshot, DeepLinkImportPrompt,
-    DeepLinkRegistrationStatus, FakeIpFlushResult, ProfileSummary, ProviderActionReport,
-    ProvidersSnapshot, RulesSnapshot, ServiceSnapshot, StreamKind, StreamStateSummary,
-    VisibilitySnapshot,
+    DeepLinkRegistrationStatus, FakeIpFlushResult, HotkeysSnapshot, ProfileSummary,
+    ProviderActionReport, ProvidersSnapshot, RulesSnapshot, ServiceSnapshot, StreamKind,
+    StreamStateSummary, VisibilitySnapshot,
 };
 use subscription::UserInfo;
 
@@ -196,6 +197,9 @@ pub enum CommandOutcome {
     MergeReloaded(Box<MergeApplyResult>),
     MergeLocationOpened(MergeOpenResult),
     DiagnosticsExported(crate::diagnostics::DiagnosticExportResult),
+    BackupExported(BackupExportReport),
+    BackupImported(BackupImportReport),
+    HotkeysChanged(HotkeysSnapshot),
     Coalesced {
         superseded_by_operation_id: String,
     },

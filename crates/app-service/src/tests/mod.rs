@@ -1,3 +1,4 @@
+mod backup_hotkeys;
 mod diagnostics;
 mod geo_update;
 pub(crate) mod harness;

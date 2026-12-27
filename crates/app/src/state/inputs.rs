@@ -157,6 +157,18 @@ impl AppView {
                 }
             }));
         }
+        for input in [
+            &self.settings.toggle_hotkey_input,
+            &self.settings.cycle_hotkey_input,
+        ] {
+            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.settings.hotkeys_dirty = true;
+                    this.settings.hotkeys_edit_seq = this.settings.hotkeys_edit_seq.wrapping_add(1);
+                    cx.notify();
+                }
+            }));
+        }
         self._subscriptions = subscriptions;
     }
 }

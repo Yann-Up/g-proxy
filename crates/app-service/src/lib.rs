@@ -230,6 +230,39 @@
 //!   UWP mutex wait; timed-out blocking workers retain the UWP mutex until completion. Cross-process
 //!   writers using `CheckNetIsolation` do not share this mutex (documented in `platform::uwp_loopback`).
 //!
+//! # Product P-2 backup & global hotkeys contract (M75)
+//!
+//! - Backup: `export_backup(path)` writes a versioned (`BACKUP_SCHEMA_VERSION`, `format =
+//!   "gpui-proxy-backup"`) JSON file of at most `MAX_BACKUP_BYTES` (2 MiB) via atomic no-clobber
+//!   creation (`AlreadyExists` / `AppErrorKind::StorageFailed` without overwriting). It contains
+//!   only allowlisted user preferences (never `controller_secret`, `system_proxy_enabled`,
+//!   `tun_enabled`, `auto_launch` or `custom_core_path`) and existing global/profile Merge YAML
+//!   associated by opaque local `profile_id`. Merge templates containing credential/secret keys or
+//!   provider subscription URLs are refused. `Debug` and errors never include destination/source
+//!   paths or raw OS error strings.
+//! - `import_backup(path)` / `import_backup_with_options` read a regular non-symlink local file with
+//!   no network access, validate strict JSON (unknown fields rejected), preferences, canonical
+//!   global hotkeys, YAML size/depth/node bounds and the effective candidate config for every local
+//!   profile BEFORE touching files. Default `MissingProfilePolicy::Reject` fails without recreating
+//!   subscriptions; explicit `SkipMissing` skips missing profile layers and reports the count.
+//!   Commits use conditional sha256/expected-absent merge writes plus conditional settings save with
+//!   prior `.bak` rotation and rollback. Core candidate rejection (`Rejected`) restores prior
+//!   settings/merge files; post-commit (`Committed`/`Uncertain`) errors KEEP committed files and
+//!   return `Err` explicitly stating they were not rolled back. Non-core hotkey conflicts/skips on a
+//!   committed import return `Ok` with non-empty `warnings` and UI shows warning state, never plain
+//!   success. UI uses GPUI async native file dialogs and `backup_op_seq` + settings edit-seq checks
+//!   to avoid stale completions or overwriting dirty inputs.
+//! - Hotkeys: `AppSettings::global_hotkeys` (`GlobalHotkeys`, absent = both disabled in legacy
+//!   settings) persists canonical strings validated for modifiers, VKs, reserved combos and
+//!   duplicates. `set_global_hotkeys` saves settings then applies via the platform
+//!   `GlobalHotkeyRuntime` (`with_hotkey_runtime` injects mocks in tests; never real RegisterHotKey).
+//!   `AppSnapshot::hotkeys` exposes truthful `Disabled`/`Registered`/`Conflict`/`Failed` per-action
+//!   state; healthy unchanged configs are not re-registered. Runtime events carry registration
+//!   `generation` and are routed into normal `AppCommand::ToggleSystemProxy` / `CycleProxyMode`
+//!   envelopes (stale generation, duplicate pending or disabled-action triggers dropped). Hotkeys
+//!   are unregistered and the worker loop shut down cleanly before actor exit. `cycle_proxy_mode`
+//!   cycles rule → global → direct → rule through the candidate commit path.
+//!
 //! Failed subscription input: on `add_subscription` failure (bad URL, HTTP error, or candidate
 //! commit rejection), the returned `AppError` is redacted and the URL is not written to `profiles`
 //! or snapshots (an already-downloaded source revision may exist with `active_revision == None`).
@@ -343,6 +376,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 
 mod actor;
 mod backend;
+mod backup;
 mod command;
 mod diagnostics;
 mod error;
@@ -363,10 +397,15 @@ pub use actor::{
 };
 pub use backend::AutoLaunchRestoreBackend;
 pub use backend::{ServiceClient, ServiceFut, ServiceUnitFut};
+pub use backup::{
+    BackupExportReport, BackupImportOptions, BackupImportReport, MissingProfilePolicy,
+};
 pub use command::{AppCommand, CommandKind, ProxyMode, SettingsPatch};
 pub use core_api::LogLevel;
 pub use core_manager::AppPaths;
 pub use core_manager::logs::is_process_path_rule;
+pub use core_manager::backup::{BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES};
+pub use core_manager::hotkeys::GlobalHotkeys;
 pub use core_manager::paths::GPUI_PROXY_HOME_ENV;
 pub use core_manager::tun_dns::{
     MAX_FAKE_IP_FILTER_APPEND, MAX_UPSTREAM_DNS,
@@ -387,6 +426,7 @@ pub use event::{
     SysproxyRecoveryStatus,
 };
 pub use gpui_proxy_platform::autolaunch::RunValueEntry;
+pub use gpui_proxy_platform::hotkey::{HotkeyAction, HotkeyChord, HotkeyRegistrationState};
 pub use host_switch::{HostKind, HostSwitchPhase, HostSwitchRecord};
 pub use merge::{
     ConfigNotice, ConfigShellBackend, MAX_MERGE_YAML_BYTES, MergeApplyResult, MergeDocument,
@@ -398,14 +438,15 @@ pub use snapshot::{
     ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
     DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PROVIDERS, DEFAULT_MAX_RULES,
     DeepLinkImportPrompt, DeepLinkRegistrationStatus, DeepLinkSnapshot, FakeIpFlushResult,
-    FakeIpFlushSnapshot, LogLine, LogSnapshot, MAX_LOG_ENTRIES, MemorySnapshot, ProfileSummary,
-    ProfilesSnapshot, ProviderActionItemResult, ProviderActionReport, ProviderActionStatus,
-    ProviderKind, ProviderOperation, ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot,
-    ProxyGroupSnapshot, ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry,
-    RuleProviderEntry, RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement,
-    ServiceSnapshot, SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary,
-    StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY,
-    TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
+    FakeIpFlushSnapshot, HotkeySlotSnapshot, HotkeysSnapshot, LogLine, LogSnapshot,
+    MAX_LOG_ENTRIES, MemorySnapshot, ProfileSummary, ProfilesSnapshot, ProviderActionItemResult,
+    ProviderActionReport, ProviderActionStatus, ProviderKind, ProviderOperation,
+    ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot, ProxyGroupSnapshot,
+    ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry, RuleProviderEntry,
+    RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot,
+    SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary, StreamsSnapshot,
+    SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot,
+    TunSnapshot, VisibilitySnapshot,
 };
 pub use subscription::metadata::UserInfo;
 pub use subscription::profile::{

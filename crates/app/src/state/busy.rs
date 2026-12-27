@@ -12,6 +12,8 @@ pub(crate) enum BusyOp {
     Settings,
     ResourceCheck,
     GeoUpdate,
+    BackupTransfer,
+    GlobalHotkeys,
     FetchConnections,
     FetchRules,
     FetchProviders,

@@ -705,3 +705,64 @@ impl AppActorHandle {
         }
     }
 }
+
+impl AppActorHandle {
+    pub async fn export_backup(
+        &self,
+        path: impl Into<PathBuf>,
+    ) -> Result<crate::backup::BackupExportReport, AppError> {
+        self.execute_typed(
+            AppCommand::ExportBackup { path: path.into() },
+            |out| match out {
+                CommandOutcome::BackupExported(report) => Some(report),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn import_backup(
+        &self,
+        path: impl Into<PathBuf>,
+    ) -> Result<crate::backup::BackupImportReport, AppError> {
+        self.import_backup_with_options(path, crate::backup::BackupImportOptions::default())
+            .await
+    }
+
+    pub async fn import_backup_with_options(
+        &self,
+        path: impl Into<PathBuf>,
+        options: crate::backup::BackupImportOptions,
+    ) -> Result<crate::backup::BackupImportReport, AppError> {
+        self.execute_typed(
+            AppCommand::ImportBackup {
+                path: path.into(),
+                options,
+            },
+            |out| match out {
+                CommandOutcome::BackupImported(report) => Some(report),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn set_global_hotkeys(
+        &self,
+        hotkeys: core_manager::hotkeys::GlobalHotkeys,
+    ) -> Result<crate::snapshot::HotkeysSnapshot, AppError> {
+        self.execute_typed(AppCommand::SetGlobalHotkeys { hotkeys }, |out| match out {
+            CommandOutcome::HotkeysChanged(snapshot) => Some(snapshot),
+            _ => None,
+        })
+        .await
+    }
+
+    pub async fn cycle_proxy_mode(&self) -> Result<ProxyMode, AppError> {
+        self.execute_typed(AppCommand::CycleProxyMode, |out| match out {
+            CommandOutcome::ModeChanged { mode } => Some(mode),
+            _ => None,
+        })
+        .await
+    }
+}

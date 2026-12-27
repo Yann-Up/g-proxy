@@ -1,13 +1,16 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use crate::hotkeys::GlobalHotkeys;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::atomic_write::{BackedJsonStore, BackedLoad};
+use crate::atomic_write::{
+    BackedJsonStore, BackedLoad, atomic_write_bytes, atomic_write_bytes_checked,
+};
 use crate::error::StoreError;
 use crate::paths::AppPaths;
 
@@ -181,6 +184,8 @@ pub struct AppSettings {
     pub upstream_dns: Vec<String>,
     #[serde(default = "default_true")]
     pub service_keep_running_on_ui_exit: bool,
+    #[serde(default)]
+    pub global_hotkeys: GlobalHotkeys,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -213,6 +218,7 @@ impl Default for AppSettings {
             custom_fake_ip_filter: Vec::new(),
             upstream_dns: Vec::new(),
             service_keep_running_on_ui_exit: true,
+            global_hotkeys: GlobalHotkeys::default(),
             extra: Map::new(),
         }
     }
@@ -223,7 +229,13 @@ impl Serialize for AppSettings {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(Some(25 + self.extra.len()))?;
+        let extra_count = self
+            .extra
+            .keys()
+            .filter(|k| k.as_str() != "global_hotkeys")
+            .count();
+        let hotkey_count = usize::from(!self.global_hotkeys.is_empty());
+        let mut map = serializer.serialize_map(Some(25 + hotkey_count + extra_count))?;
         map.serialize_entry("version", &self.version)?;
         map.serialize_entry("mixed_port", &self.mixed_port)?;
         map.serialize_entry("controller_port", &self.controller_port)?;
@@ -255,8 +267,11 @@ impl Serialize for AppSettings {
             "service_keep_running_on_ui_exit",
             &self.service_keep_running_on_ui_exit,
         )?;
+        if !self.global_hotkeys.is_empty() {
+            map.serialize_entry("global_hotkeys", &self.global_hotkeys)?;
+        }
         for (key, value) in &self.extra {
-            if !PROMOTED_EXTRA_KEYS.contains(&key.as_str()) {
+            if !PROMOTED_EXTRA_KEYS.contains(&key.as_str()) && key.as_str() != "global_hotkeys" {
                 map.serialize_entry(key, value)?;
             }
         }
@@ -351,7 +366,9 @@ impl fmt::Debug for SettingsStore {
 }
 
 fn valid_settings_file(settings: &AppSettings) -> bool {
-    settings.secret_is_valid() && settings.core_settings_snapshot().validate().is_ok()
+    settings.secret_is_valid()
+        && settings.core_settings_snapshot().validate().is_ok()
+        && settings.global_hotkeys.validate().is_ok()
 }
 
 impl SettingsStore {
@@ -408,9 +425,47 @@ impl SettingsStore {
         let _guard = self.json.lock();
         self.json.save_validated_backup_locked(settings)
     }
+
+    pub fn main_sha256(&self) -> Option<String> {
+        std::fs::read(self.paths.settings_json())
+            .ok()
+            .map(|bytes| crate::merge::sha256_hex(&bytes))
+    }
+
+    pub fn save_conditional(
+        &self,
+        settings: &AppSettings,
+        expected_main_sha256: Option<&str>,
+    ) -> Result<(), StoreError> {
+        validate_settings_for_save(settings)?;
+        let _guard = self.json.lock();
+        let path = self.paths.settings_json();
+        let bak = self.json.backup();
+        let new_bytes = self.json.pretty_bytes(settings)?;
+        let previous = std::fs::read(&path).ok();
+        let check_path = path.clone();
+        atomic_write_bytes_checked(&path, &new_bytes, move || {
+            let current = std::fs::read(&check_path).ok();
+            let current_sha = current.as_deref().map(crate::merge::sha256_hex);
+            if current_sha.as_deref() != expected_main_sha256 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "settings.json changed before conditional save",
+                ));
+            }
+            if let Some(prev) = previous.as_deref()
+                && let Ok(parsed) = serde_json::from_slice::<AppSettings>(prev)
+                && valid_settings_file(&parsed)
+            {
+                atomic_write_bytes(&bak, prev)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| StoreError::io("write settings atomically with condition", &path, e))
+    }
 }
 
-fn validate_settings_for_save(settings: &AppSettings) -> Result<(), StoreError> {
+pub fn validate_settings_for_save(settings: &AppSettings) -> Result<(), StoreError> {
     if !settings.secret_is_valid() {
         return Err(StoreError::InvalidSettingsData(
             "controller_secret must be 64 lowercase hex characters",
@@ -418,6 +473,10 @@ fn validate_settings_for_save(settings: &AppSettings) -> Result<(), StoreError> 
     }
     settings
         .core_settings_snapshot()
+        .validate()
+        .map_err(StoreError::InvalidSettingsData)?;
+    settings
+        .global_hotkeys
         .validate()
         .map_err(StoreError::InvalidSettingsData)
 }
@@ -707,6 +766,22 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp residue: {leftovers:?}");
+    }
+
+    #[test]
+    fn empty_hotkeys_keep_legacy_json_and_nonempty_round_trips_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let mut s = store.load().unwrap();
+        s.global_hotkeys.toggle_system_proxy = Some("Ctrl+Shift+P".into());
+        store.save(&s).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert_eq!(raw.matches("\"global_hotkeys\"").count(), 1);
+        assert_eq!(store.load().unwrap().global_hotkeys, s.global_hotkeys);
+        s.global_hotkeys = Default::default();
+        store.save(&s).unwrap();
+        let raw_cleared = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(!raw_cleared.contains("global_hotkeys"));
     }
 
     #[test]
