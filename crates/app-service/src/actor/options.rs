@@ -38,6 +38,7 @@ pub struct AppActorOptions {
     pub(crate) auto_launch_backend: Option<Box<dyn AutoLaunchRestoreBackend + Send>>,
     pub(crate) deep_link_backend: Option<Box<dyn DeepLinkBackend + Send>>,
     pub(crate) service_manager: Option<Arc<dyn PrivilegedServiceManager>>,
+    pub(crate) config_shell_backend: Option<Arc<dyn crate::merge::ConfigShellBackend>>,
     #[cfg(test)]
     pub(crate) fail_next_settings_save: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -183,6 +184,7 @@ impl Default for AppActorOptions {
             auto_launch_backend: None,
             deep_link_backend: None,
             service_manager: None,
+            config_shell_backend: None,
             #[cfg(test)]
             fail_next_settings_save: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -257,6 +259,14 @@ impl AppActorOptions {
 
     pub fn with_service_manager(mut self, manager: Arc<dyn PrivilegedServiceManager>) -> Self {
         self.service_manager = Some(manager);
+        self
+    }
+
+    pub fn with_config_shell_backend(
+        mut self,
+        backend: Arc<dyn crate::merge::ConfigShellBackend>,
+    ) -> Self {
+        self.config_shell_backend = Some(backend);
         self
     }
 

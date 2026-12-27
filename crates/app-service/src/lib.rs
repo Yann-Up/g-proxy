@@ -171,6 +171,42 @@
 //! or snapshots (an already-downloaded source revision may exist with `active_revision == None`).
 //! Keep the user's text field value in UI state on `Err` and clear it only on `Ok`.
 //!
+//! # Product P-1 Merge integration contract (for M66 UI)
+//!
+//! - [`MergeTarget::Global`] addresses `<AppHome>/global-merge.yaml`; [`MergeTarget::Profile`]
+//!   addresses `<AppHome>/profiles/<profile_id>/merge.yaml` and requires an existing profile.
+//!   Merge layers compose as `source → global merge → profile merge → app-owned forced fields` and
+//!   are statically checked with `apply_merge_layer` + `validate_static_config`.
+//! - All Merge operations run through the serialized, bounded `AppActor` command channel (never
+//!   call them with `block_on` on the UI thread). File I/O and directory/editor shell calls execute
+//!   in `spawn_blocking`. Merge commands are never coalesced.
+//! - `read_merge(target)` returns `MergeDocument` (raw user YAML for the editor plus `content_sha256`
+//!   and `content_sha256 == None` when absent; raw content may contain user secrets — do not log it;
+//!   its `Debug` is redacted). `validate_merge(target, text)` returns `Ok(report)` with `report.valid`
+//!   (`false` also covers inputs over `MAX_MERGE_YAML_BYTES` = 1 MiB); when valid,
+//!   `report.effective_config_yaml` holds a size-bounded semantic candidate with passwords, UUIDs,
+//!   secrets, authorization/token headers and URL credential paths/queries masked. It never applies.
+//! - `save_merge(target, text)` (or `save_merge_with_apply(target, text, false)` to skip hot reload)
+//!   validates first, atomically writes `merge.yaml` via same-directory flush+rename, and hot-applies
+//!   to the running core only when `target` affects it (`Global` always; `Profile` only when active).
+//!   Static validation failure returns `Err(AppErrorKind::CoreConfigRejected)` with no file write.
+//!   Kernel/service rejection also preserves the active LKG config and rolls `merge.yaml` back to its
+//!   previous bytes. Saving a non-active profile merge or saving while stopped returns
+//!   `applied_to_core == false` after a successful atomic write.
+//! - After external editing, `reload_merge(target)` re-reads the on-disk file from `spawn_blocking`,
+//!   revalidates and hot-applies when relevant and running. On invalid disk content it fails with
+//!   `CoreConfigRejected` and leaves BOTH the active runtime config and the user's file untouched.
+//! - `open_merge_directory(target)` invokes `platform::shell::open_directory` off the UI thread and
+//!   returns `launched: true` on success. `open_merge_in_editor(target)` currently has no
+//!   `platform::shell` file-open primitive, so with the default backend it returns `Ok` with
+//!   `launched: false`, `editor_deferred: true` and a verified safe absolute `file_path` (plus
+//!   `directory` and `exists`) without launching anything: M66 must hand `file_path` to its non-blocking
+//!   UI/OS editor opener rather than calling ShellExecute on the UI thread. If `exists == false` and
+//!   the chosen editor needs an existing file, create it off the UI thread via
+//!   `save_merge_with_apply(target, "", false)` first. Call `reload_merge(target)` when the user clicks
+//!   apply. Custom `ConfigShellBackend`s injected via `with_config_shell_backend` can implement
+//!   `supports_open_file`/`open_file` for tests or future platform support.
+//!
 //! Security: subscription URLs, share-link text, node passwords, and `controller_secret` are
 //! redacted from `Debug`, `AppError`, notifications, and snapshots. `SettingsSnapshot` never
 //! contains `controller_secret`; `ProfileSummary` exposes only `has_url` and a redacted
@@ -188,6 +224,7 @@ mod command;
 mod error;
 mod event;
 mod host_switch;
+mod merge;
 mod redact;
 mod snapshot;
 mod streams;
@@ -211,6 +248,10 @@ pub use event::{
 };
 pub use gpui_proxy_platform::autolaunch::RunValueEntry;
 pub use host_switch::{HostKind, HostSwitchPhase, HostSwitchRecord};
+pub use merge::{
+    ConfigNotice, ConfigShellBackend, MAX_MERGE_YAML_BYTES, MergeApplyResult, MergeDocument,
+    MergeOpenMode, MergeOpenResult, MergeTarget, MergeValidationReport, PlatformConfigShellBackend,
+};
 pub use snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
     ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,

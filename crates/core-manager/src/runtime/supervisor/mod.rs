@@ -10,10 +10,10 @@ mod reliability_tests;
 #[cfg(test)]
 mod token_order_tests;
 
-use crate::error::{ConfigError, StoreError, SupervisorError};
+use crate::error::{ConfigError, SupervisorError};
 use crate::job::JobObject;
 use crate::logs::LogBuffer;
-use crate::merge::{generate_semantic_candidate, inject_host_runtime};
+use crate::merge::inject_host_runtime;
 use crate::paths::{AppPaths, canonical_or_absolute};
 use crate::ports::{MAX_PORT_ATTEMPTS_LIMIT, next_free_port_with_retry, select_port_pair_async};
 use crate::settings::{CoreSettingsSnapshot, SettingsStore};
@@ -471,12 +471,14 @@ impl CoreSupervisor {
         source_revision: &str,
         source_yaml: String,
     ) -> Result<CoreStatus, SupervisorError> {
-        let merge_path = self.paths.merge_yaml(profile_id)?;
-        let merge_yaml = match std::fs::read_to_string(&merge_path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(StoreError::io("read merge.yaml", &merge_path, e).into()),
-        };
+        let merge_yaml = crate::merge::read_merge_file(
+            &self.paths,
+            &crate::merge::MergeTarget::Profile {
+                profile_id: profile_id.to_string(),
+            },
+        )?;
+        let global_merge_yaml =
+            crate::merge::read_merge_file(&self.paths, &crate::merge::MergeTarget::Global)?;
         let settings = self
             .settings_slot
             .read()
@@ -484,6 +486,7 @@ impl CoreSupervisor {
             .clone();
         let input = CandidateInput {
             source_yaml: Some(source_yaml),
+            global_merge_yaml,
             merge_yaml,
             settings,
             profile_id: Some(profile_id.to_string()),

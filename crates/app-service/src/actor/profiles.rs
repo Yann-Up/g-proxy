@@ -35,6 +35,7 @@ pub type CandidateSources = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 pub enum CandidateTarget {
@@ -514,6 +515,8 @@ impl ActorState {
                 | AppCommand::SetConnectionsVisibility { .. }
                 | AppCommand::StopStream { .. }
                 | AppCommand::ClearLogs
+                | AppCommand::ReadMerge { .. }
+                | AppCommand::ValidateMerge { .. }
                 | AppCommand::Shutdown
                 | AppCommand::ForceShutdown
         );

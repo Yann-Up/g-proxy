@@ -212,6 +212,7 @@ pub struct MockCoreShared {
     pub max_in_flight: usize,
     pub switch_calls: Vec<(String, String)>,
     pub candidate_modes: Vec<CandidateRecord>,
+    pub candidate_inputs: Vec<CandidateInput>,
     pub apply_queue: VecDeque<Result<(), SupervisorError>>,
     pub switch_queue: VecDeque<SupervisorError>,
     pub apply_delay_ms: u64,
@@ -289,6 +290,7 @@ impl MockCore {
                 max_in_flight: 0,
                 switch_calls: Vec::new(),
                 candidate_modes: Vec::new(),
+                candidate_inputs: Vec::new(),
                 apply_queue: VecDeque::new(),
                 switch_queue: VecDeque::new(),
                 apply_delay_ms: 0,
@@ -601,6 +603,7 @@ impl MockCore {
             input.settings.mixed_port,
             input.settings.controller_port,
         ));
+        g.candidate_inputs.push(input.clone());
         if let Some(err) = g.apply_queue.pop_front().and_then(|r| r.err()) {
             return Err(err);
         }
@@ -3003,6 +3006,7 @@ pub fn seed_crashed_local_active(paths: &AppPaths) -> (String, String) {
     let input = CandidateInput {
         source_yaml: Some(source),
         merge_yaml: Some(merge),
+        global_merge_yaml: None,
         settings: snap.clone(),
         profile_id: Some(pid.clone()),
         source_revision: Some(rev.clone()),

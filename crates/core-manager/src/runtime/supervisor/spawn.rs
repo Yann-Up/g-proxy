@@ -171,6 +171,7 @@ impl SupervisorInner {
             attempt_settings.mixed_port = mixed_port;
             attempt_settings.controller_port = ctrl_port;
             let source_yaml = input.source_yaml.clone();
+            let global_merge_yaml = input.global_merge_yaml.clone();
             let merge_yaml = input.merge_yaml.clone();
             let runtime_store = self.runtime_store.clone();
             let local_secret = self.local_secret.clone();
@@ -185,12 +186,14 @@ impl SupervisorInner {
             let probe_hook = self.options.fault_hooks.candidate_prep_probe.clone();
             let (config_gen, final_path) =
                 run_supervisor_blocking(move || -> Result<(String, PathBuf), SupervisorError> {
-                    let (semantic, _notices, merge_hash) = generate_semantic_candidate(
-                        source_yaml.as_deref(),
-                        merge_yaml.as_deref(),
-                        &attempt_settings,
-                        &ParseLimits::default(),
-                    )?;
+                    let (semantic, _notices, merge_hash) =
+                        crate::merge::generate_semantic_candidate_with_layers(
+                            source_yaml.as_deref(),
+                            global_merge_yaml.as_deref(),
+                            merge_yaml.as_deref(),
+                            &attempt_settings,
+                            &ParseLimits::default(),
+                        )?;
                     let final_bytes = inject_host_runtime(&semantic, ctrl_port, &local_secret)?;
                     let (config_gen, final_path, sha) =
                         runtime_store.prepare_generation_files(&semantic, &final_bytes)?;

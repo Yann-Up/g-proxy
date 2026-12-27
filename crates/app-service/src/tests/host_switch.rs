@@ -148,6 +148,7 @@ mod service_yaml_offload_tests {
         CandidateInput {
             source_yaml: Some(source),
             merge_yaml: Some("rules:\n  - MATCH,Proxy\n".to_string()),
+            global_merge_yaml: None,
             settings: core_manager::settings::CoreSettingsSnapshot {
                 mixed_port: 7890,
                 controller_port: 19090,
@@ -718,6 +719,7 @@ rules:
 "#
             .to_string(),
         ),
+        global_merge_yaml: None,
         merge_yaml: Some(
             r#"dns:
   custom-field: merge-value
@@ -2083,6 +2085,7 @@ async fn service_startup_does_not_build_local_replaying_supervisor_before_host_k
     let stale_input = CandidateInput {
         source_yaml: None,
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: stale_local_snap.clone(),
         profile_id: None,
         source_revision: None,
@@ -2151,6 +2154,7 @@ async fn service_core_backend_forwards_input_op_seq_and_fresh_generation() {
     let input = CandidateInput {
         source_yaml: Some(source_yaml),
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: settings.core_settings_snapshot(),
         profile_id: Some(pid),
         source_revision: Some(rev),
@@ -2213,6 +2217,7 @@ async fn service_core_backend_maps_semantic_failures_and_missing_gen_without_nil
     let base_input = CandidateInput {
         source_yaml: Some("proxies: []\nrules:\n  - MATCH,DIRECT\n".to_string()),
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: settings.core_settings_snapshot(),
         profile_id: None,
         source_revision: None,

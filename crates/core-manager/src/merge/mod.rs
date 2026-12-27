@@ -1,4 +1,6 @@
 mod layers;
+mod redact;
+mod store;
 
 use crate::error::{ConfigError, ParseError};
 use crate::settings::CoreSettingsSnapshot;
@@ -8,6 +10,11 @@ use serde_norway::{Mapping, Value};
 use sha2::{Digest, Sha256};
 
 pub use layers::{apply_merge_layer, validate_static_config};
+pub use redact::redact_effective_config_yaml;
+pub use store::{
+    MAX_MERGE_YAML_BYTES, MergeTarget, ensure_merge_directory, merge_parse_limits, read_merge_file,
+    remove_merge_file_if_exists, validate_merge_syntax, write_merge_file_atomic,
+};
 
 pub const MAX_SEMANTIC_CANDIDATE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -162,21 +169,26 @@ pub fn generate_semantic_candidate(
     settings: &CoreSettingsSnapshot,
     limits: &ParseLimits,
 ) -> Result<(String, Vec<ConfigNotice>, Option<String>), ConfigError> {
+    generate_semantic_candidate_with_layers(source_yaml, None, merge_yaml, settings, limits)
+}
+
+pub fn generate_semantic_candidate_with_layers(
+    source_yaml: Option<&str>,
+    global_merge_yaml: Option<&str>,
+    merge_yaml: Option<&str>,
+    settings: &CoreSettingsSnapshot,
+    limits: &ParseLimits,
+) -> Result<(String, Vec<ConfigNotice>, Option<String>), ConfigError> {
     settings.validate().map_err(ConfigError::InvalidSettings)?;
     let source_value = match source_yaml.map(str::trim).filter(|s| !s.is_empty()) {
         Some(text) => parse_yaml_mapping(text, "source", limits)?,
         None => direct_only_template(),
     };
     let mut notices = Vec::new();
-    let (merged_value, merge_hash) = match merge_yaml.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(text) => {
-            let merge_value = parse_yaml_mapping(text, "merge", limits)?;
-            let (merged, merge_notices) = apply_merge_layer(&source_value, &merge_value)?;
-            notices.extend(merge_notices);
-            (merged, Some(sha256_hex(text.as_bytes())))
-        }
-        None => (source_value, None),
-    };
+    let (global_merged, global_present) =
+        apply_optional_merge_layer(source_value, global_merge_yaml, limits, &mut notices)?;
+    let (merged_value, profile_present) =
+        apply_optional_merge_layer(global_merged, merge_yaml, limits, &mut notices)?;
 
     let forced = apply_app_owned_fields(merged_value, settings, &mut notices)?;
     validate_static_config(&forced)?;
@@ -193,7 +205,36 @@ pub fn generate_semantic_candidate(
             limit: MAX_SEMANTIC_CANDIDATE_BYTES,
         });
     }
+    let merge_hash = if global_present || profile_present {
+        store::combined_merge_hash(
+            if global_present {
+                global_merge_yaml
+            } else {
+                None
+            },
+            if profile_present { merge_yaml } else { None },
+        )
+    } else {
+        None
+    };
     Ok((yaml, notices, merge_hash))
+}
+
+fn apply_optional_merge_layer(
+    base: Value,
+    merge_yaml: Option<&str>,
+    limits: &ParseLimits,
+    notices: &mut Vec<ConfigNotice>,
+) -> Result<(Value, bool), ConfigError> {
+    match merge_yaml.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => {
+            let merge_value = parse_yaml_mapping(text, "merge", limits)?;
+            let (merged, merge_notices) = apply_merge_layer(&base, &merge_value)?;
+            notices.extend(merge_notices);
+            Ok((merged, true))
+        }
+        None => Ok((base, false)),
+    }
 }
 
 fn apply_app_owned_fields(
@@ -363,8 +404,9 @@ pub fn generate_forward_semantic_candidate(
     tun_stack: &str,
 ) -> Result<String, ConfigError> {
     let limits = ParseLimits::default();
-    let (base_yaml, _, _) = generate_semantic_candidate(
+    let (base_yaml, _, _) = generate_semantic_candidate_with_layers(
         input.source_yaml.as_deref(),
+        input.global_merge_yaml.as_deref(),
         input.merge_yaml.as_deref(),
         &input.settings,
         &limits,

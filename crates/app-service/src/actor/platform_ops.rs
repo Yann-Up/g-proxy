@@ -431,29 +431,33 @@ impl ActorState {
             .iter()
             .find(|p| p.id == active_id)
             .and_then(|p| p.active_revision.clone());
+        let global_merge_path = Some(self.storage.paths.global_merge_yaml());
         let merge_path = self.storage.paths.merge_yaml(&active_id).ok();
-        let stamp_path = merge_path.clone();
-        let merge_stamp = tokio::task::spawn_blocking(move || {
-            stamp_path.as_ref().and_then(|p| {
-                std::fs::metadata(p)
-                    .ok()
-                    .map(|m| (m.len(), m.modified().ok()))
+        let stamp_paths = [global_merge_path.clone(), merge_path.clone()];
+        let merge_stamps = tokio::task::spawn_blocking(move || {
+            stamp_paths.each_ref().map(|entry| {
+                entry.as_ref().and_then(|p| {
+                    std::fs::metadata(p)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| (m.len(), m.modified().ok()))
+                })
             })
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or([None, None]);
         let core_snap = self.storage.settings.core_settings_snapshot();
         if let Some(cached) = self.selection.preferred_group_order_cache.as_ref()
             && cached.active_id == active_id
             && cached.rev == rev
             && cached.settings == core_snap
-            && cached.merge_stamp == merge_stamp
+            && cached.merge_stamps == merge_stamps
         {
             return cached.names.clone();
         }
 
         let store = self.storage.profile_store.clone();
+        let global_merge_for_task = global_merge_path.clone();
         let merge_for_task = merge_path.clone();
         let active_for_task = active_id.clone();
         let rev_for_task = rev.clone();
@@ -461,6 +465,7 @@ impl ActorState {
         let names = tokio::task::spawn_blocking(move || {
             compute_preferred_groups(
                 &store,
+                global_merge_for_task.as_deref(),
                 merge_for_task.as_deref(),
                 &active_for_task,
                 rev_for_task.as_deref(),
@@ -474,7 +479,7 @@ impl ActorState {
             active_id,
             rev,
             settings: core_snap,
-            merge_stamp,
+            merge_stamps,
             names: names.clone(),
         });
         names

@@ -2,6 +2,7 @@ use super::*;
 
 pub fn compute_preferred_groups(
     store: &ProfileStore,
+    global_merge_path: Option<&Path>,
     merge_path: Option<&Path>,
     active_id: &str,
     rev: Option<&str>,
@@ -10,13 +11,18 @@ pub fn compute_preferred_groups(
     match rev {
         Some(rev) => match store.read_source_revision(active_id, rev) {
             Ok(source_yaml) => {
+                let global_merge_yaml =
+                    global_merge_path.and_then(|p| std::fs::read_to_string(p).ok());
                 let merge_yaml = merge_path.and_then(|p| std::fs::read_to_string(p).ok());
-                if let Ok((semantic, _, _)) = core_manager::merge::generate_semantic_candidate(
-                    Some(&source_yaml),
-                    merge_yaml.as_deref(),
-                    core_snap,
-                    &core_manager::subscription::ParseLimits::default(),
-                ) && let Some(names) = extract_group_names(&semantic)
+                if let Ok((semantic, _, _)) =
+                    core_manager::merge::generate_semantic_candidate_with_layers(
+                        Some(&source_yaml),
+                        global_merge_yaml.as_deref(),
+                        merge_yaml.as_deref(),
+                        core_snap,
+                        &core_manager::subscription::ParseLimits::default(),
+                    )
+                    && let Some(names) = extract_group_names(&semantic)
                 {
                     names
                 } else {
@@ -29,11 +35,13 @@ pub fn compute_preferred_groups(
     }
 }
 
+pub type MergeFileStamp = (u64, Option<std::time::SystemTime>);
+
 pub struct PreferredGroupOrderCache {
     pub active_id: String,
     pub rev: Option<String>,
     pub settings: CoreSettingsSnapshot,
-    pub merge_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    pub merge_stamps: [Option<MergeFileStamp>; 2],
     pub names: Vec<String>,
 }
 
@@ -342,7 +350,7 @@ impl ActorState {
         let secret = self.storage.settings.controller_secret.clone();
         let store = self.storage.profile_store.clone();
         let paths = self.storage.paths.clone();
-        let (source_yaml, merge_yaml, profile_id_out, source_revision_out) =
+        let (source_yaml, global_merge_yaml, merge_yaml, profile_id_out, source_revision_out) =
             tokio::task::spawn_blocking(move || {
                 resolve_candidate_sources(&store, &paths, &secret, &target)
             })
@@ -357,6 +365,7 @@ impl ActorState {
         self.storage.settings_revision = self.storage.settings_revision.saturating_add(1);
         Ok(CandidateInput {
             source_yaml,
+            global_merge_yaml,
             merge_yaml,
             settings: settings_snap,
             profile_id: profile_id_out,

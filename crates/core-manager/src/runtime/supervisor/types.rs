@@ -283,6 +283,7 @@ impl SupervisorOptions {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CandidateInput {
     pub source_yaml: Option<String>,
+    pub global_merge_yaml: Option<String>,
     pub merge_yaml: Option<String>,
     pub settings: CoreSettingsSnapshot,
     pub profile_id: Option<String>,
@@ -295,6 +296,10 @@ impl fmt::Debug for CandidateInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CandidateInput")
             .field("source_bytes", &self.source_yaml.as_ref().map(String::len))
+            .field(
+                "global_merge_bytes",
+                &self.global_merge_yaml.as_ref().map(String::len),
+            )
             .field("merge_bytes", &self.merge_yaml.as_ref().map(String::len))
             .field("settings", &self.settings)
             .field("profile_id", &self.profile_id)
@@ -309,6 +314,7 @@ impl CandidateInput {
     pub fn bootstrap(settings: CoreSettingsSnapshot) -> Self {
         Self {
             source_yaml: None,
+            global_merge_yaml: None,
             merge_yaml: None,
             settings,
             profile_id: None,

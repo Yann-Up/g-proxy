@@ -5,6 +5,7 @@ use std::str::FromStr;
 use core_api::LogLevel;
 use serde::{Deserialize, Serialize};
 
+use crate::merge::{MergeOpenMode, MergeTarget};
 use crate::snapshot::StreamKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -121,6 +122,11 @@ pub enum CommandKind {
     ReconnectService,
     RefreshServiceStatus,
     ClearRecoverableError,
+    ReadMerge,
+    ValidateMerge,
+    SaveMerge,
+    ReloadMerge,
+    OpenMerge,
     Shutdown,
     ForceShutdown,
 }
@@ -240,6 +246,25 @@ pub enum AppCommand {
     ReconnectService,
     RefreshServiceStatus,
     ClearRecoverableError,
+    ReadMerge {
+        target: MergeTarget,
+    },
+    ValidateMerge {
+        target: MergeTarget,
+        content: String,
+    },
+    SaveMerge {
+        target: MergeTarget,
+        content: String,
+        apply: bool,
+    },
+    ReloadMerge {
+        target: MergeTarget,
+    },
+    OpenMerge {
+        target: MergeTarget,
+        mode: MergeOpenMode,
+    },
     Shutdown,
     ForceShutdown,
 }
@@ -289,6 +314,11 @@ impl AppCommand {
             Self::ReconnectService => CommandKind::ReconnectService,
             Self::RefreshServiceStatus => CommandKind::RefreshServiceStatus,
             Self::ClearRecoverableError => CommandKind::ClearRecoverableError,
+            Self::ReadMerge { .. } => CommandKind::ReadMerge,
+            Self::ValidateMerge { .. } => CommandKind::ValidateMerge,
+            Self::SaveMerge { .. } => CommandKind::SaveMerge,
+            Self::ReloadMerge { .. } => CommandKind::ReloadMerge,
+            Self::OpenMerge { .. } => CommandKind::OpenMerge,
             Self::Shutdown => CommandKind::Shutdown,
             Self::ForceShutdown => CommandKind::ForceShutdown,
         }
@@ -310,6 +340,11 @@ impl AppCommand {
             Self::RefreshSubscription { profile_id }
             | Self::ActivateSubscription { profile_id }
             | Self::DeleteSubscription { profile_id } => Some(profile_id.clone()),
+            Self::ReadMerge { target }
+            | Self::ValidateMerge { target, .. }
+            | Self::SaveMerge { target, .. }
+            | Self::ReloadMerge { target }
+            | Self::OpenMerge { target, .. } => target.profile().map(str::to_string),
             _ => None,
         }
     }
@@ -456,6 +491,35 @@ impl fmt::Debug for AppCommand {
                     Self::SetCustomCorePath { path } => f
                         .debug_struct("SetCustomCorePath")
                         .field("path", path)
+                        .finish(),
+                    Self::ReadMerge { target } => {
+                        f.debug_struct("ReadMerge").field("target", target).finish()
+                    }
+                    Self::ValidateMerge { target, content } => f
+                        .debug_struct("ValidateMerge")
+                        .field("target", target)
+                        .field("content_bytes", &content.len())
+                        .field("content", &"<redacted>")
+                        .finish(),
+                    Self::SaveMerge {
+                        target,
+                        content,
+                        apply,
+                    } => f
+                        .debug_struct("SaveMerge")
+                        .field("target", target)
+                        .field("content_bytes", &content.len())
+                        .field("content", &"<redacted>")
+                        .field("apply", apply)
+                        .finish(),
+                    Self::ReloadMerge { target } => f
+                        .debug_struct("ReloadMerge")
+                        .field("target", target)
+                        .finish(),
+                    Self::OpenMerge { target, mode } => f
+                        .debug_struct("OpenMerge")
+                        .field("target", target)
+                        .field("mode", mode)
                         .finish(),
                     Self::RefreshSubscription { profile_id } => f
                         .debug_tuple("RefreshSubscription")

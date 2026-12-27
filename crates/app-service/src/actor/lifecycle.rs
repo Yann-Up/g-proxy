@@ -490,6 +490,30 @@ impl ActorState {
                 self.publish();
                 Ok(CommandOutcome::RecoverableErrorCleared)
             }
+            AppCommand::ReadMerge { target } => self
+                .read_merge_inner(target)
+                .await
+                .map(CommandOutcome::MergeRead),
+            AppCommand::ValidateMerge { target, content } => self
+                .validate_merge_inner(target, content)
+                .await
+                .map(CommandOutcome::MergeValidated),
+            AppCommand::SaveMerge {
+                target,
+                content,
+                apply,
+            } => self
+                .save_merge_inner(target, content, *apply, op_seq)
+                .await
+                .map(|result| CommandOutcome::MergeSaved(Box::new(result))),
+            AppCommand::ReloadMerge { target } => self
+                .reload_merge_inner(target, op_seq)
+                .await
+                .map(|result| CommandOutcome::MergeReloaded(Box::new(result))),
+            AppCommand::OpenMerge { target, mode } => self
+                .open_merge_inner(target, *mode)
+                .await
+                .map(CommandOutcome::MergeLocationOpened),
             AppCommand::Shutdown | AppCommand::ForceShutdown => Ok(CommandOutcome::Shutdown(
                 self.run_shutdown_cleanup(true).await,
             )),

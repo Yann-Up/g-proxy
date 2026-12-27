@@ -216,6 +216,7 @@ mod log_capture {
         let make_input = || CandidateInput {
             source_yaml: Some(proxies_yaml("LogNode")),
             merge_yaml: None,
+            global_merge_yaml: None,
             settings: AppSettings::default().core_settings_snapshot(),
             profile_id: None,
             source_revision: None,

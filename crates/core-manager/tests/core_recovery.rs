@@ -63,6 +63,7 @@ fn candidate(s: &AppSettings) -> CandidateInput {
     CandidateInput {
         source_yaml: Some(base_yaml()),
         merge_yaml: None,
+        global_merge_yaml: None,
         settings: s.core_settings_snapshot(),
         profile_id: None,
         source_revision: None,
