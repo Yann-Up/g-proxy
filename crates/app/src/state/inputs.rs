@@ -18,8 +18,16 @@ impl AppView {
         let log_search_input = self.logs.log_search_input.clone();
         let links_input = self.profiles.links_input.clone();
         let custom_core_input = self.settings.custom_core_input.clone();
+        let merge_editor_input = self.merge.editor_input.clone();
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(
+            cx.subscribe(&merge_editor_input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.note_merge_editor_input(cx);
+                }
+            }),
+        );
         subscriptions.push(cx.subscribe(&url_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_subscription(cx);

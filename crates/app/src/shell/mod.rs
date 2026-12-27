@@ -101,6 +101,9 @@ impl Render for AppView {
             .when(self.snapshot.deep_link.pending_import.is_some(), |root| {
                 root.child(self.render_deep_link_confirm_dialog(cx))
             })
+            .when(self.merge.active.is_some(), |root| {
+                root.child(self.render_merge_modal(cx))
+            })
     }
 }
 
@@ -235,10 +238,15 @@ impl AppView {
     pub(crate) fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
         let had_overlay = self.shell.theme_menu_open
             || self.snapshot.deep_link.pending_import.is_some()
+            || self.merge.active.is_some()
             || self.has_dismissible_tun_overlay();
         if self.shell.theme_menu_open {
             self.shell.theme_menu_open = false;
             cx.notify();
+        }
+        if self.merge.active.is_some() {
+            self.close_merge_dialog(cx);
+            return true;
         }
         if self.snapshot.deep_link.pending_import.is_some() {
             self.dismiss_deep_link_import_action(cx);

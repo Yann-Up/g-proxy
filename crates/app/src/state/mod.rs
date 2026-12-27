@@ -3,6 +3,8 @@ mod contexts;
 pub(crate) mod exit;
 pub(crate) mod formatting;
 mod inputs;
+pub(crate) mod merge;
+pub(crate) mod merge_model;
 pub(crate) mod selection;
 mod sync;
 
@@ -197,6 +199,7 @@ pub struct AppView {
     pub(crate) proxies: ProxiesState,
     pub(crate) connections: ConnectionsState,
     pub(crate) profiles: ProfilesState,
+    pub(crate) merge: merge_model::MergeUiState,
     pub(crate) rules: RulesState,
     pub(crate) logs: LogsState,
     pub(crate) settings: SettingsState,
@@ -238,6 +241,7 @@ impl AppView {
         let connections =
             ConnectionsState::new(window, &initial, initial_traffic, initial_memory, cx);
         let profiles = ProfilesState::new(window, cx);
+        let merge = merge_model::MergeUiState::new(window, cx);
         let rules = RulesState::new(window, &initial, cx);
         let logs = LogsState::new(initial_logs, window, cx);
         let settings = SettingsState::new(window, &initial, &app_home_dir, cx);
@@ -264,6 +268,7 @@ impl AppView {
             proxies,
             connections,
             profiles,
+            merge,
             rules,
             logs,
             settings,

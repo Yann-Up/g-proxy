@@ -1,11 +1,13 @@
 use super::*;
 use crate::merge::{
     MAX_MERGE_YAML_BYTES, MergeApplyResult, MergeDocument, MergeOpenMode, MergeOpenResult,
-    MergeTarget, MergeValidationReport, merge_validation_limit_report, safe_merge_config_error,
+    MergeTarget, MergeValidationReport, MergeWriteCondition, merge_validation_limit_report,
+    safe_merge_config_error,
 };
 use core_manager::merge::{
-    ensure_merge_directory, generate_semantic_candidate_with_layers, read_merge_file,
-    redact_effective_config_yaml, remove_merge_file_if_exists, sha256_hex, write_merge_file_atomic,
+    ensure_merge_directory, generate_semantic_candidate_with_layers, is_merge_external_conflict,
+    read_merge_file, redact_effective_config_yaml, remove_merge_file_if_exists, sha256_hex,
+    write_merge_file_atomic, write_merge_file_conditional,
 };
 use core_manager::subscription::ParseLimits;
 
@@ -19,6 +21,17 @@ pub(crate) fn read_merge_text_mapped(
 
 fn invalid_merge_err(message: &str, secret: &str) -> AppError {
     AppError::with_secrets(AppErrorKind::CoreConfigRejected, message, &[secret])
+}
+
+fn merge_store_write_error(err: &StoreError, secret: &str) -> AppError {
+    if is_merge_external_conflict(err) {
+        AppError::new(
+            AppErrorKind::MergeExternalModified,
+            "merge file changed on disk before save completed; external bytes were preserved and nothing was written",
+        )
+    } else {
+        AppError::from_store(err, secret)
+    }
 }
 
 fn validation_failed_err(report: &MergeValidationReport, secret: &str) -> AppError {
@@ -295,6 +308,7 @@ impl ActorState {
         target: &MergeTarget,
         content: &str,
         apply: bool,
+        condition: MergeWriteCondition,
         op_seq: u64,
     ) -> Result<MergeApplyResult, AppError> {
         if content.len() > MAX_MERGE_YAML_BYTES {
@@ -328,8 +342,13 @@ impl ActorState {
                 return Err(validation_failed_err(&report, &secret_for_task));
             }
             let previous = read_merge_text_mapped(&paths, &target_c, &secret_for_task)?;
-            write_merge_file_atomic(&paths, &target_c, &content_c)
-                .map_err(|e| AppError::from_store(&e, &secret_for_task))?;
+            let write_result = match &condition {
+                MergeWriteCondition::Unconditional => {
+                    write_merge_file_atomic(&paths, &target_c, &content_c)
+                }
+                other => write_merge_file_conditional(&paths, &target_c, &content_c, other.clone()),
+            };
+            write_result.map_err(|e| merge_store_write_error(&e, &secret_for_task))?;
             Ok((previous, report))
         })
         .await?;
@@ -552,11 +571,51 @@ impl AppActorHandle {
         content: impl Into<String>,
         apply: bool,
     ) -> Result<MergeApplyResult, AppError> {
+        self.save_merge_with_condition(
+            target,
+            content.into(),
+            apply,
+            MergeWriteCondition::Unconditional,
+        )
+        .await
+    }
+
+    pub async fn save_merge_expected(
+        &self,
+        target: MergeTarget,
+        content: impl Into<String>,
+        apply: bool,
+        expected_sha256: Option<String>,
+    ) -> Result<MergeApplyResult, AppError> {
+        let condition = match expected_sha256 {
+            Some(sha) => MergeWriteCondition::ExpectedSha256(sha),
+            None => MergeWriteCondition::ExpectedAbsent,
+        };
+        self.save_merge_with_condition(target, content.into(), apply, condition)
+            .await
+    }
+
+    pub async fn create_merge_if_absent(
+        &self,
+        target: MergeTarget,
+        content: impl Into<String>,
+    ) -> Result<MergeApplyResult, AppError> {
+        self.save_merge_expected(target, content, false, None).await
+    }
+
+    async fn save_merge_with_condition(
+        &self,
+        target: MergeTarget,
+        content: String,
+        apply: bool,
+        condition: MergeWriteCondition,
+    ) -> Result<MergeApplyResult, AppError> {
         self.execute_typed(
             AppCommand::SaveMerge {
                 target,
-                content: content.into(),
+                content,
                 apply,
+                condition,
             },
             |out| match out {
                 CommandOutcome::MergeSaved(result) => Some(*result),

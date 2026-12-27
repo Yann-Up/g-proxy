@@ -102,3 +102,35 @@ pub(crate) fn is_presentable(window: &Window) -> bool {
         None => window.is_visible(),
     }
 }
+
+pub(crate) fn open_file_with_default_app(path: &std::path::Path) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    super::ensure_editor_file_openable(path)?;
+    let file_w = gpui_proxy_platform::windows::wide_null(path.as_os_str())
+        .map_err(|_| "Merge 文件路径编码无效".to_owned())?;
+    let verb_w = gpui_proxy_platform::windows::wide_null("open")
+        .map_err(|_| "系统打开指令编码失败".to_owned())?;
+    // SAFETY: file_w and verb_w are NUL-terminated UTF-16 buffers alive for the duration of the
+    // call; verb is "open" (never "runas", so no UAC elevation), lpParameters and lpDirectory are
+    // null, and ensure_editor_file_openable verified an existing regular non-symlink absolute file.
+    let result = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb_w.as_ptr(),
+            file_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result as isize;
+    if code <= 32 {
+        Err(format!(
+            "系统默认程序未能打开文件（错误码 {code}）；可先使用「打开目录」手动选择编辑器"
+        ))
+    } else {
+        Ok(())
+    }
+}

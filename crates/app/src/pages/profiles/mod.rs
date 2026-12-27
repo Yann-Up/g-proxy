@@ -1,4 +1,5 @@
 pub(crate) mod card;
+pub(crate) mod merge;
 pub(crate) mod share_links;
 
 use gpui_kit::assets::IconName;
@@ -217,6 +218,7 @@ impl AppView {
         );
 
         list = list.child(self.render_subscription_form(cx, adding));
+        list = list.child(self.render_global_merge_card(cx));
         list = list.child(self.render_share_link_import_card(cx));
 
         if profiles.is_empty() {

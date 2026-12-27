@@ -121,6 +121,41 @@ fn rename_replace(tmp: &Path, target: &Path) -> io::Result<()> {
     fs::rename(tmp, target)
 }
 
+/// Prepares and flushes a same-directory temp file first, then runs `check_before_replace` and
+/// immediately performs the atomic rename replacement without yielding between them.
+/// `temp_write_lock` is released around the callback so callers/tests may safely run other atomic
+/// writers inside it. On any error the temp file is removed and `path` is left untouched.
+pub fn atomic_write_bytes_checked<F>(
+    path: &Path,
+    bytes: &[u8],
+    check_before_replace: F,
+) -> io::Result<()>
+where
+    F: FnOnce() -> io::Result<()>,
+{
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let tmp = temp_sibling(path);
+
+    let write_result = (|| -> io::Result<()> {
+        {
+            let _temp_guard = temp_write_lock();
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+        }
+        check_before_replace()?;
+        let _temp_guard = temp_write_lock();
+        retry_on_sharing(|| rename_replace(tmp.as_path(), path))
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackedLoad<T> {
     Loaded(T),

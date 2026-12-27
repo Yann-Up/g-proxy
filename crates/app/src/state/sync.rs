@@ -125,6 +125,16 @@ impl AppView {
             });
         }
         self.apply_tun_snapshot_extras(&snapshot);
+        if let Some(target) = self.merge.target()
+            && !crate::state::merge_model::merge_target_exists(&target, &snapshot.profiles.profiles)
+        {
+            self.merge.active = None;
+            self.apply_status(
+                "目标订阅已被删除，已关闭对应的 Merge 窗口".to_owned(),
+                NotificationLevel::Warning,
+                cx,
+            );
+        }
         self.snapshot = snapshot;
         if conns_changed {
             self.rebuild_connection_cache();

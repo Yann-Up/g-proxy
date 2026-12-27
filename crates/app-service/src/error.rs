@@ -24,6 +24,7 @@ pub enum AppErrorKind {
     ProfileParse,
     ProfileNotFound,
     StorageFailed,
+    MergeExternalModified,
     SettingsInvalid,
     SystemProxyExternalModified,
     SystemProxyRecoveryRequired,

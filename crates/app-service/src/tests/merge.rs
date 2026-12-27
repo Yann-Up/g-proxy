@@ -67,6 +67,7 @@ async fn merge_actor_full_flow() {
             target: profile_target.clone(),
             content: "password: CommandDebugSecret123".to_string(),
             apply: true,
+            condition: MergeWriteCondition::Unconditional,
         }
     );
     assert!(!cmd_dbg.contains("CommandDebugSecret123"));
@@ -965,4 +966,105 @@ async fn service_backend_and_actor_start_paths_track_commit_state_and_refresh_un
         "actor start branch reconciles snapshot generation from truthful status after refresh failure"
     );
     assert!(state.snapshot.core.is_running());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_save_and_expected_absent_preserve_external_bytes_and_return_distinct_error() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let (pid, _) = seed_profile(&env.paths);
+    let target = MergeTarget::Profile {
+        profile_id: pid.clone(),
+    };
+    let handle = AppActor::spawn(&rt().handle(), actor_options(&env)).unwrap();
+
+    let initial_doc = handle.read_merge(target.clone()).await.unwrap();
+    let initial_sha = initial_doc.content_sha256.clone().unwrap();
+    let merge_path = env.paths.merge_yaml(&pid).unwrap();
+    let before_candidates = candidate_count(&env);
+
+    let external_text = "append-rules:\n  - DOMAIN-SUFFIX,external-wins.example,DIRECT\n# ExtToken=ExternalSecretToken777\n";
+    std::fs::write(&merge_path, external_text).unwrap();
+
+    let draft_secret = "DraftOnlySecret888";
+    let draft =
+        format!("append-rules:\n  - \"DOMAIN-SUFFIX,ui-draft.example,DIRECT,{draft_secret}\"\n");
+    let err = handle
+        .save_merge_expected(target.clone(), draft, true, Some(initial_sha))
+        .await
+        .expect_err("stale expected sha must fail with external change error");
+    assert_eq!(err.kind, AppErrorKind::MergeExternalModified);
+    assert_eq!(std::fs::read_to_string(&merge_path).unwrap(), external_text);
+    for text in [err.message.clone(), format!("{err:?}")] {
+        assert!(
+            !text.contains(draft_secret),
+            "AppError leaked draft secret: {text}"
+        );
+        assert!(
+            !text.contains("ExternalSecretToken777"),
+            "AppError leaked disk secret: {text}"
+        );
+    }
+    assert_eq!(
+        candidate_count(&env),
+        before_candidates,
+        "rejected conditional save must not hot-apply"
+    );
+
+    let create_err = handle
+        .create_merge_if_absent(target.clone(), "")
+        .await
+        .expect_err("expected-absent create on existing file must not clobber");
+    assert_eq!(create_err.kind, AppErrorKind::MergeExternalModified);
+    assert_eq!(std::fs::read_to_string(&merge_path).unwrap(), external_text);
+
+    let fresh_sha = handle
+        .read_merge(target.clone())
+        .await
+        .unwrap()
+        .content_sha256
+        .unwrap();
+    let saved = handle
+        .save_merge_expected(target.clone(), "append-rules: []\n", false, Some(fresh_sha))
+        .await
+        .expect("matching sha conditional save succeeds");
+    assert!(!saved.applied_to_core && saved.validation.valid);
+    assert_eq!(
+        std::fs::read_to_string(&merge_path).unwrap(),
+        "append-rules: []\n"
+    );
+
+    let global_target = MergeTarget::Global;
+    let created = handle
+        .create_merge_if_absent(
+            global_target.clone(),
+            "append-rules:\n  - DOMAIN-SUFFIX,g.example,DIRECT\n",
+        )
+        .await
+        .unwrap();
+    assert!(!created.applied_to_core);
+    assert!(created.content_sha256.is_some());
+    let second_create = handle.create_merge_if_absent(global_target, "").await;
+    assert!(matches!(second_create, Err(e) if e.kind == AppErrorKind::MergeExternalModified));
+    assert!(
+        std::fs::read_to_string(env.paths.global_merge_yaml())
+            .unwrap()
+            .contains("g.example")
+    );
+
+    let forced = handle
+        .save_merge_with_apply(
+            target.clone(),
+            "append-rules:\n  - DOMAIN-SUFFIX,force.example,DIRECT\n",
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!forced.applied_to_core);
+    assert!(
+        std::fs::read_to_string(&merge_path)
+            .unwrap()
+            .contains("force.example")
+    );
+
+    let _ = handle.force_shutdown().await;
 }

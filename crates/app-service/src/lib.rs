@@ -186,8 +186,22 @@
 //!   (`false` also covers inputs over `MAX_MERGE_YAML_BYTES` = 1 MiB); when valid,
 //!   `report.effective_config_yaml` holds a size-bounded semantic candidate with passwords, UUIDs,
 //!   secrets, authorization/token headers and URL credential paths/queries masked. It never applies.
+//! - `save_merge_expected(target, text, apply, Some(sha256))` performs a backend conditional save:
+//!   the target's current bounded sha256 is re-checked inside the persistence write path after the
+//!   temp file is flushed and immediately before the atomic rename, in one synchronous blocking
+//!   closure. On mismatch (or when the file vanished) it fails with `AppErrorKind::MergeExternalModified`
+//!   without writing and without hot-applying. `expected_sha256 == None` (also exposed as
+//!   `create_merge_if_absent`) means expected-absent create-only using OS-atomic `hard_link` no-clobber
+//!   creation: an existing file is never overwritten and also returns `MergeExternalModified`.
+//!   Explicit user force-overwrite remains `save_merge_with_apply` (`MergeWriteCondition::Unconditional`).
+//!   Cross-process note: non-cooperating external editors share no cross-process lock with AppActor,
+//!   so hash-checked replace cannot eliminate the tiny final read-to-rename syscall window against an
+//!   arbitrary external process; expected-absent create and AppActor-serialized saves are fully
+//!   clobber-free. This replaces any UI-only precheck and never claims a separate UI `read_merge` check
+//!   is an atomic CAS.
 //! - `save_merge(target, text)` (or `save_merge_with_apply(target, text, false)` to skip hot reload)
-//!   validates first, atomically writes `merge.yaml` via same-directory flush+rename, and hot-applies
+//!   performs an explicit unconditional write (intentional overwrite), validates first, atomically
+//!   writes `merge.yaml` via same-directory flush+rename, and hot-applies
 //!   to the running core only when `target` affects it (`Global` always; `Profile` only when active).
 //!   Static validation failure returns `Err(AppErrorKind::CoreConfigRejected)` with no file write.
 //!   Definite pre-commit rejection (`Rejected`, including candidate input construction failure or
@@ -209,7 +223,8 @@
 //!   `directory` and `exists`) without launching anything: M66 must hand `file_path` to its non-blocking
 //!   UI/OS editor opener rather than calling ShellExecute on the UI thread. If `exists == false` and
 //!   the chosen editor needs an existing file, create it off the UI thread via
-//!   `save_merge_with_apply(target, "", false)` first. Call `reload_merge(target)` when the user clicks
+//!   `create_merge_if_absent(target, "")` (expected-absent atomic create, never clobbers) first.
+//!   Call `reload_merge(target)` when the user clicks
 //!   apply. Custom `ConfigShellBackend`s injected via `with_config_shell_backend` can implement
 //!   `supports_open_file`/`open_file` for tests or future platform support.
 //!
@@ -256,7 +271,8 @@ pub use gpui_proxy_platform::autolaunch::RunValueEntry;
 pub use host_switch::{HostKind, HostSwitchPhase, HostSwitchRecord};
 pub use merge::{
     ConfigNotice, ConfigShellBackend, MAX_MERGE_YAML_BYTES, MergeApplyResult, MergeDocument,
-    MergeOpenMode, MergeOpenResult, MergeTarget, MergeValidationReport, PlatformConfigShellBackend,
+    MergeOpenMode, MergeOpenResult, MergeTarget, MergeValidationReport, MergeWriteCondition,
+    PlatformConfigShellBackend,
 };
 pub use snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
