@@ -440,6 +440,7 @@ impl ActorState {
             return;
         };
         let env = task.env;
+        self.provider_contexts.remove(&env.operation_id);
         let op_seq = env.op_seq.unwrap_or(0);
         if matches!(
             self.snapshot.phase,
@@ -652,6 +653,7 @@ impl ActorState {
         let mut kept_pending = VecDeque::new();
         for env in std::mem::take(&mut self.polling.bg_pending) {
             if pred(&env) {
+                self.provider_contexts.remove(&env.operation_id);
                 let op_seq = env.op_seq.unwrap_or(0);
                 send_envelope_completion(env, op_seq, Err(err.clone()));
             } else {
@@ -663,6 +665,7 @@ impl ActorState {
         for task in cancelled {
             task.cancel.cancel();
             task.join.abort();
+            self.provider_contexts.remove(&task.env.operation_id);
             self.clear_busy_for(&task.env.command, task.env.selection_seq);
             let op_seq = task.env.op_seq.unwrap_or(0);
             send_envelope_completion(task.env, op_seq, Err(err.clone()));

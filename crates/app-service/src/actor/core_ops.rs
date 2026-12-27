@@ -594,6 +594,9 @@ impl ActorState {
             self.finish_background_now(env, Err(err));
             return;
         }
+        if is_provider_command(&env.command) {
+            self.register_provider_context(&env.operation_id);
+        }
         let slot_idx = bg_slot_index(&env.command);
         if let Some(dup_key) = provider_duplicate_key(&env.command) {
             let active_same = self.polling.bg_slots[PROVIDER_BG_SLOT]

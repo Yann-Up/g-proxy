@@ -281,8 +281,11 @@
 //!   route denials (`MethodDenied`/`RouteDenied` from `service-ipc`) also surface as
 //!   `ProviderCapabilityUnsupported` rather than fake success.
 //! - Every result and snapshot publication checks `core_generation`, active host, and pending host
-//!   switch at completion; generation/host changes cancel in-flight and queued provider tasks and
-//!   reject late results with `AppErrorKind::ProviderStaleGeneration` without overwriting the newer
+//!   switch at completion. Queued and active provider entries carry their enqueue-time
+//!   `(core_generation, host)` context and are compared individually on reconciliation: routine
+//!   same-generation/host polls preserve pending work, while real generation/host transitions (or
+//!   pending host switches) cancel only stale entries with `AppErrorKind::ProviderStaleGeneration`
+//!   without overwriting the newer
 //!   snapshot. UI must still compare result `core_generation` against its current generation.
 //!
 //! Security: subscription URLs, share-link text, node passwords, and `controller_secret` are

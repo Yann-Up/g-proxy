@@ -334,6 +334,7 @@ impl ActorState {
         result: Result<CommandOutcome, AppError>,
     ) {
         let op_seq = env.op_seq.unwrap_or(0);
+        self.provider_contexts.remove(&env.operation_id);
         self.clear_busy_for(&env.command, env.selection_seq);
         self.emit_completion_notification(&env.command, &result, &env.operation_id, op_seq);
         self.publish();

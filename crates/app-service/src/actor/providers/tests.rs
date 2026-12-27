@@ -777,3 +777,295 @@ async fn rfc3339_parser_rejects_invalid_and_zero_dates() {
         rfc3339_unix_seconds("2026-12-27T00:00:00Z")
     );
 }
+
+fn two_provider_fixture() -> ProxyProvidersResponse {
+    let mut map = BTreeMap::new();
+    for name in ["slow", "other"] {
+        map.insert(
+            name.to_string(),
+            proxy_info(name, "HTTP", "2026-12-27T08:00:00Z", None, 2),
+        );
+    }
+    ProxyProvidersResponse { providers: map }
+}
+
+fn refresh_cmd(name: &str) -> AppCommand {
+    AppCommand::RefreshProxyProvider {
+        name: name.to_string(),
+    }
+}
+
+fn assert_stale_completion(
+    completion: Result<crate::CommandCompletion, tokio::sync::oneshot::error::RecvError>,
+) {
+    let err = completion
+        .expect("completion sender delivered")
+        .result
+        .expect_err("expected stale provider error");
+    assert_eq!(
+        err.kind,
+        AppErrorKind::ProviderStaleGeneration,
+        "unexpected error: {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_generation_reconciliation_preserves_queued_provider_work_and_executes_it() {
+    let (_tmp, handle, mock) =
+        spawn_provider_actor(two_provider_fixture(), RuleProvidersResponse::default()).await;
+    mock.state
+        .lock()
+        .unwrap()
+        .gate_names
+        .insert("slow".to_string());
+
+    let mut rx_active = handle.test_enqueue_provider(refresh_cmd("slow")).await;
+    tokio::time::timeout(Duration::from_secs(2), mock.gate.started.notified())
+        .await
+        .expect("slow gated refresh started");
+    assert!(matches!(
+        rx_active.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    let mut rx_queued = handle.test_enqueue_provider(refresh_cmd("other")).await;
+    for _ in 0..3 {
+        let (contexts, pending) = handle.test_reconcile_providers().await;
+        assert_eq!(
+            (contexts, pending),
+            (2, 1),
+            "same-generation reconciliation must keep both active and queued work"
+        );
+        assert!(matches!(
+            rx_queued.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(calls_of(&mock, "put_proxy:other").len(), 0);
+    }
+
+    let dup_err = handle
+        .submit(refresh_cmd("other"))
+        .await
+        .await
+        .result
+        .unwrap_err();
+    assert_eq!(dup_err.kind, AppErrorKind::QueueFull);
+    let (contexts, pending) = handle.test_reconcile_providers().await;
+    assert_eq!(
+        (contexts, pending),
+        (2, 1),
+        "duplicate rejection must clean its own context entry without touching live ones"
+    );
+
+    mock.gate.release.notify_one();
+    let active_out = tokio::time::timeout(Duration::from_secs(5), &mut rx_active)
+        .await
+        .expect("active completion")
+        .expect("active channel")
+        .result
+        .expect("active refresh succeeds");
+    let crate::CommandOutcome::ProviderActionCompleted(active_report) = active_out else {
+        panic!("expected provider action outcome");
+    };
+    assert_eq!(active_report.items[0].name, "slow");
+    assert_eq!(
+        active_report.items[0].status,
+        ProviderActionStatus::Succeeded
+    );
+
+    let queued_completion = tokio::time::timeout(Duration::from_secs(5), &mut rx_queued)
+        .await
+        .expect("queued provider command must later execute after active slot frees")
+        .expect("queued channel")
+        .result
+        .expect("queued refresh succeeds");
+    let crate::CommandOutcome::ProviderActionCompleted(queued_report) = queued_completion else {
+        panic!("expected provider action outcome");
+    };
+    assert_eq!(queued_report.items[0].name, "other");
+    assert_eq!(
+        queued_report.items[0].status,
+        ProviderActionStatus::Succeeded
+    );
+    assert_eq!(calls_of(&mock, "put_proxy:slow").len(), 1);
+    assert_eq!(calls_of(&mock, "put_proxy:other").len(), 1);
+    assert!(handle.snapshot().busy.refreshing_proxy_providers.is_empty());
+    let (contexts, pending) = handle.test_reconcile_providers().await;
+    assert_eq!((contexts, pending), (0, 0));
+
+    handle.test_set_provider_host(HostKind::Service).await;
+    mock.state
+        .lock()
+        .unwrap()
+        .gate_names
+        .insert("slow".to_string());
+    let mut rx_a2 = handle.test_enqueue_provider(refresh_cmd("slow")).await;
+    tokio::time::timeout(Duration::from_secs(2), mock.gate.started.notified())
+        .await
+        .expect("service-host slow refresh started");
+    let mut rx_q2 = handle.test_enqueue_provider(refresh_cmd("other")).await;
+    for _ in 0..2 {
+        let (contexts, pending) = handle.test_reconcile_providers().await;
+        assert_eq!((contexts, pending), (2, 1));
+    }
+    mock.gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), &mut rx_a2)
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), &mut rx_q2)
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .unwrap();
+    handle.test_set_provider_host(HostKind::Local).await;
+    shutdown_handle(&handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_generation_transition_cancels_stale_active_and_queued_without_mutation() {
+    let (_tmp, handle, mock) =
+        spawn_provider_actor(two_provider_fixture(), RuleProvidersResponse::default()).await;
+    let before = handle.fetch_providers().await.unwrap();
+    assert_eq!(before.proxy_providers.len(), 2);
+    mock.state
+        .lock()
+        .unwrap()
+        .gate_names
+        .insert("slow".to_string());
+
+    let mut rx_active = handle.test_enqueue_provider(refresh_cmd("slow")).await;
+    tokio::time::timeout(Duration::from_secs(2), mock.gate.started.notified())
+        .await
+        .unwrap();
+    let mut rx_queued = handle.test_enqueue_provider(refresh_cmd("other")).await;
+    assert_eq!(handle.test_reconcile_providers().await, (2, 1));
+
+    let new_gen_uuid = Uuid::new_v4();
+    mock.inner.set_running_gen(new_gen_uuid);
+
+    let (contexts, pending) = handle.test_reconcile_providers().await;
+    assert_eq!(
+        (contexts, pending),
+        (0, 0),
+        "generation transition must cancel and remove stale active and queued entries"
+    );
+    assert_stale_completion(
+        tokio::time::timeout(Duration::from_secs(2), &mut rx_active)
+            .await
+            .expect("active stale completion delivered"),
+    );
+    assert_stale_completion(
+        tokio::time::timeout(Duration::from_secs(2), &mut rx_queued)
+            .await
+            .expect("queued stale completion delivered"),
+    );
+
+    let snap = handle.snapshot();
+    assert!(snap.busy.refreshing_proxy_providers.is_empty());
+    assert!(!snap.busy.refresh_all_proxy_providers);
+    assert_eq!(calls_of(&mock, "put_proxy:other").len(), 0);
+    assert!(
+        snap.providers.core_generation.is_none() && snap.providers.find_proxy("slow").is_none(),
+        "old-generation snapshot must be cleared and never written by stale task"
+    );
+
+    mock.state.lock().unwrap().gate_names.clear();
+    mock.gate.release.notify_waiters();
+    let fresh = handle
+        .fetch_providers()
+        .await
+        .expect("fetch on new generation succeeds");
+    assert_eq!(
+        fresh.core_generation.as_deref(),
+        Some(new_gen_uuid.to_string().as_str())
+    );
+    let refreshed_other = handle.refresh_proxy_provider("other").await.unwrap();
+    assert_eq!(
+        refreshed_other.core_generation,
+        new_gen_uuid.to_string(),
+        "fresh operation on new generation succeeds after stale cleanup"
+    );
+    shutdown_handle(&handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_transition_and_host_switch_paths_cancel_stale_queue_and_recover_cleanly() {
+    let (_tmp, handle, mock) =
+        spawn_provider_actor(two_provider_fixture(), RuleProvidersResponse::default()).await;
+    mock.state
+        .lock()
+        .unwrap()
+        .gate_names
+        .insert("slow".to_string());
+
+    let mut rx_a1 = handle.test_enqueue_provider(refresh_cmd("slow")).await;
+    tokio::time::timeout(Duration::from_secs(2), mock.gate.started.notified())
+        .await
+        .unwrap();
+    let mut rx_q1 = handle.test_enqueue_provider(refresh_cmd("other")).await;
+    assert_eq!(handle.test_reconcile_providers().await, (2, 1));
+
+    handle.test_set_provider_host(HostKind::Service).await;
+    assert_stale_completion(
+        tokio::time::timeout(Duration::from_secs(2), &mut rx_a1)
+            .await
+            .unwrap(),
+    );
+    assert_stale_completion(
+        tokio::time::timeout(Duration::from_secs(2), &mut rx_q1)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(handle.test_reconcile_providers().await, (0, 0));
+    assert!(handle.snapshot().busy.refreshing_proxy_providers.is_empty());
+
+    handle.test_set_provider_host(HostKind::Local).await;
+    let mut rx_a2 = handle.test_enqueue_provider(refresh_cmd("slow")).await;
+    tokio::time::timeout(Duration::from_secs(2), mock.gate.started.notified())
+        .await
+        .unwrap();
+    let mut rx_q2 = handle.test_enqueue_provider(refresh_cmd("other")).await;
+    assert_eq!(handle.test_reconcile_providers().await, (2, 1));
+
+    let record = HostSwitchRecord {
+        operation_id: Uuid::new_v4().to_string(),
+        from_host: HostKind::Local,
+        to_host: HostKind::Service,
+        phase: HostSwitchPhase::Prepared,
+        prev_system_proxy_enabled: false,
+    };
+    handle.test_set_provider_host_switch(Some(record)).await;
+
+    assert_stale_completion(
+        tokio::time::timeout(Duration::from_secs(2), &mut rx_a2)
+            .await
+            .unwrap(),
+    );
+    assert_stale_completion(
+        tokio::time::timeout(Duration::from_secs(2), &mut rx_q2)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(handle.test_reconcile_providers().await, (0, 0));
+    assert!(handle.snapshot().busy.refreshing_proxy_providers.is_empty());
+    assert_eq!(calls_of(&mock, "put_proxy:other").len(), 0);
+
+    let switch_err = handle.refresh_proxy_provider("other").await.unwrap_err();
+    assert_eq!(switch_err.kind, AppErrorKind::HostSwitchInProgress);
+    assert_eq!(calls_of(&mock, "put_proxy:other").len(), 0);
+    assert_eq!(handle.test_reconcile_providers().await.0, 0);
+
+    handle.test_set_provider_host_switch(None).await;
+    mock.state.lock().unwrap().gate_names.clear();
+    mock.gate.release.notify_waiters();
+    let recovered = handle.refresh_proxy_provider("other").await.unwrap();
+    assert_eq!(recovered.items[0].name, "other");
+    assert_eq!(recovered.items[0].status, ProviderActionStatus::Succeeded);
+    assert_eq!(calls_of(&mock, "put_proxy:other").len(), 1);
+    assert_eq!(handle.test_reconcile_providers().await, (0, 0));
+    shutdown_handle(&handle).await;
+}

@@ -4,6 +4,12 @@ use super::*;
 
 pub(crate) const PROVIDER_BG_SLOT: usize = MAX_BG_SLOTS - 1;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderTaskContext {
+    pub(crate) core_gen: Option<String>,
+    pub(crate) host: HostKind,
+}
+
 mod exec;
 
 use self::exec::{
@@ -203,22 +209,78 @@ impl ActorState {
         }
     }
 
+    pub(crate) fn register_provider_context(&mut self, operation_id: &str) {
+        let core_gen = self.host.core.as_ref().and_then(|c| {
+            let st = c.status();
+            if matches!(st.state, CoreState::Running { .. }) {
+                status_core_generation(&st)
+            } else {
+                None
+            }
+        });
+        let ctx = ProviderTaskContext {
+            core_gen,
+            host: self.host.active_host,
+        };
+        self.provider_contexts.insert(operation_id.to_string(), ctx);
+    }
+
+    fn provider_context_is_current(
+        &self,
+        operation_id: &str,
+        fallback_gen: Option<&str>,
+        current_gen: Option<&str>,
+        current_host: HostKind,
+        host_switch_pending: bool,
+    ) -> bool {
+        if host_switch_pending {
+            return false;
+        }
+        match self.provider_contexts.get(operation_id) {
+            Some(ctx) => ctx.core_gen.as_deref() == current_gen && ctx.host == current_host,
+            None => fallback_gen.is_none_or(|g| Some(g) == current_gen),
+        }
+    }
+
     pub(crate) fn cancel_stale_provider_tasks(&mut self, current_gen: Option<&str>) -> bool {
+        let current_host = self.host.active_host;
+        let host_switch_pending =
+            self.host.host_switch.is_some() || self.persisted_host_switch_present();
         let mut changed = false;
-        if let Some(task) = self.polling.bg_slots[PROVIDER_BG_SLOT].as_ref()
-            && task.core_generation.as_deref() != current_gen
-            && let Some(task) = self.polling.bg_slots[PROVIDER_BG_SLOT].take()
-        {
+
+        let active_stale = self.polling.bg_slots[PROVIDER_BG_SLOT]
+            .as_ref()
+            .is_some_and(|task| {
+                !self.provider_context_is_current(
+                    &task.env.operation_id,
+                    task.core_generation.as_deref(),
+                    current_gen,
+                    current_host,
+                    host_switch_pending,
+                )
+            });
+        if active_stale && let Some(task) = self.polling.bg_slots[PROVIDER_BG_SLOT].take() {
             task.cancel.cancel();
             task.join.abort();
+            self.provider_contexts.remove(&task.env.operation_id);
             self.clear_busy_for(&task.env.command, task.env.selection_seq);
             let op_seq = task.env.op_seq.unwrap_or(0);
             send_envelope_completion(task.env, op_seq, Err(stale_provider_error()));
             changed = true;
         }
+
         let mut kept = VecDeque::new();
         for env in std::mem::take(&mut self.polling.bg_pending) {
-            if is_provider_command(&env.command) {
+            if is_provider_command(&env.command)
+                && !self.provider_context_is_current(
+                    &env.operation_id,
+                    None,
+                    current_gen,
+                    current_host,
+                    host_switch_pending,
+                )
+            {
+                self.provider_contexts.remove(&env.operation_id);
                 let op_seq = env.op_seq.unwrap_or(0);
                 send_envelope_completion(env, op_seq, Err(stale_provider_error()));
                 changed = true;
@@ -227,7 +289,49 @@ impl ActorState {
             }
         }
         self.polling.bg_pending = kept;
+        if changed {
+            self.publish();
+        }
         changed
+    }
+}
+
+#[cfg(test)]
+impl AppActorHandle {
+    async fn test_provider_query<R>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<R>) -> ActorQuery,
+    ) -> R {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .query_tx
+            .send(make(tx))
+            .await
+            .expect("actor query channel open");
+        rx.await.expect("actor query reply delivered")
+    }
+
+    pub(crate) async fn test_enqueue_provider(
+        &self,
+        command: AppCommand,
+    ) -> oneshot::Receiver<CommandCompletion> {
+        self.test_provider_query(|tx| ActorQuery::TestProviderEnqueue(command, tx))
+            .await
+    }
+
+    pub(crate) async fn test_reconcile_providers(&self) -> (usize, usize) {
+        self.test_provider_query(ActorQuery::TestProviderReconcile)
+            .await
+    }
+
+    pub(crate) async fn test_set_provider_host(&self, host: HostKind) {
+        self.test_provider_query(|tx| ActorQuery::TestProviderSetHost(host, tx))
+            .await
+    }
+
+    pub(crate) async fn test_set_provider_host_switch(&self, record: Option<HostSwitchRecord>) {
+        self.test_provider_query(|tx| ActorQuery::TestProviderSetHostSwitch(record, tx))
+            .await
     }
 }
 
