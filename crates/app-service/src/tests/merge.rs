@@ -406,3 +406,253 @@ async fn open_merge_directory_and_editor_boundaries() {
     assert_eq!(&*file_shell.files.lock().unwrap(), &[opened.file_path]);
     let _ = file_handle.force_shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_validation_report_redacts_credential_aliases_and_rule_set_urls() {
+    let env = make_env(original_proxy_snapshot(), false);
+    let (pid, _) = seed_profile(&env.paths);
+    let handle = AppActor::spawn(&rt().handle(), actor_options(&env)).unwrap();
+    let target = MergeTarget::Profile {
+        profile_id: pid.clone(),
+    };
+    let merge = r#"prepend-rules:
+  - RULE-SET,https://provider.example/private/rules.yaml?token=RuleQuerySecret,Proxy
+append-proxies:
+  - name: CredProbe
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    secret_key: SecretKeyUnder99
+    secret-key: SecretKeyDash88
+    shared_secret: SharedSecretUnder77
+    shared-secret: SharedSecretDash66
+    controller_secret: CtrlSecretUnder55
+    controller-secret: CtrlSecretDash44
+    apikey: ApiKeyPlain33
+    pwd: PwdValue22
+"#;
+    let report = handle.validate_merge(target, merge).await.unwrap();
+    assert!(report.valid, "{:?}", report.error);
+    let eff = report.effective_config_yaml.as_deref().unwrap();
+    for secret in [
+        "SecretKeyUnder99",
+        "SecretKeyDash88",
+        "SharedSecretUnder77",
+        "SharedSecretDash66",
+        "CtrlSecretUnder55",
+        "CtrlSecretDash44",
+        "ApiKeyPlain33",
+        "PwdValue22",
+        "RuleQuerySecret",
+        "/private/rules",
+        "<redacted-url>",
+    ] {
+        assert!(!eff.contains(secret), "preview leaked {secret}: {eff}");
+    }
+    assert!(eff.contains("RULE-SET,https://provider.example/<redacted>,Proxy"));
+    let _ = handle.force_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn save_merge_post_commit_reconcile_failure_keeps_committed_merge_bytes() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let (pid, _) = seed_profile(&env.paths);
+    let target = MergeTarget::Profile {
+        profile_id: pid.clone(),
+    };
+    let opts = actor_options(&env);
+    let fail_settings = opts.fail_next_settings_save.clone();
+    let handle = AppActor::spawn(&rt().handle(), opts).unwrap();
+
+    let baseline = "prepend-rules:\n  - DOMAIN-SUFFIX,baseline-commit.example,DIRECT\n";
+    handle.save_merge(target.clone(), baseline).await.unwrap();
+    let base_gen = active_generation(&env).expect("baseline active generation");
+
+    fail_settings.store(true, std::sync::atomic::Ordering::SeqCst);
+    let next_merge = "prepend-rules:\n  - DOMAIN-SUFFIX,committed-next.example,DIRECT\n";
+    let err = handle
+        .save_merge(target.clone(), next_merge)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, AppErrorKind::StorageFailed);
+    assert!(!fail_settings.load(std::sync::atomic::Ordering::SeqCst));
+
+    let committed_gen = active_generation(&env);
+    assert!(committed_gen.is_some() && committed_gen != Some(base_gen));
+    assert_eq!(
+        handle.snapshot().core.active_config_generation,
+        committed_gen
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.paths.merge_yaml(&pid).unwrap()).unwrap(),
+        next_merge,
+        "merge.yaml must stay consistent with the already committed core generation"
+    );
+    let last_merge = env
+        .core
+        .shared
+        .lock()
+        .unwrap()
+        .candidate_inputs
+        .last()
+        .and_then(|input| input.merge_yaml.clone());
+    assert_eq!(last_merge.as_deref(), Some(next_merge));
+    assert!(handle.snapshot().core.is_running());
+
+    let _ = handle.force_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn save_merge_candidate_input_failure_rolls_back_written_merge_bytes() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let store = ProfileStore::new(env.paths.root().to_path_buf());
+    let pid = "profile-without-revision".to_string();
+    store
+        .ensure_profile(Some(&pid), "No Revision", ProfileKind::Local)
+        .unwrap();
+    store.reconcile_active_profile(Some(&pid), None).unwrap();
+    assert_eq!(
+        store.load_profiles().unwrap().active_profile_id.as_deref(),
+        Some(pid.as_str())
+    );
+    let merge_path = env.paths.merge_yaml(&pid).unwrap();
+    let baseline = "prepend-rules:\n  - DOMAIN-SUFFIX,preexisting-no-rev.example,DIRECT\n";
+    std::fs::create_dir_all(merge_path.parent().unwrap()).unwrap();
+    std::fs::write(&merge_path, baseline).unwrap();
+
+    let handle = AppActor::spawn(&rt().handle(), actor_options(&env)).unwrap();
+    assert!(handle.snapshot().core.is_running());
+    let calls_before = candidate_count(&env);
+
+    let proposed = "prepend-rules:\n  - DOMAIN-SUFFIX,uncommitted-no-rev.example,DIRECT\n";
+    let err = handle
+        .save_merge(
+            MergeTarget::Profile {
+                profile_id: pid.clone(),
+            },
+            proposed,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, AppErrorKind::ProfileParse);
+    assert_eq!(std::fs::read_to_string(&merge_path).unwrap(), baseline);
+    assert_eq!(candidate_count(&env), calls_before);
+
+    std::fs::remove_file(&merge_path).unwrap();
+    let err_second = handle
+        .save_merge(
+            MergeTarget::Profile {
+                profile_id: pid.clone(),
+            },
+            proposed,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_second.kind, AppErrorKind::ProfileParse);
+    assert!(
+        !merge_path.exists(),
+        "rollback removes a merge file that did not exist before the failed save"
+    );
+
+    let _ = handle.force_shutdown().await;
+}
+
+#[test]
+fn preferred_groups_use_bounded_merge_reads_with_source_fallback() {
+    use core_manager::merge::{
+        MAX_MERGE_YAML_BYTES, extract_group_names, read_merge_file, write_merge_file_atomic,
+    };
+    use core_manager::settings::AppSettings;
+
+    let temp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::new(temp.path().join("home"));
+    let store = ProfileStore::new(paths.root().to_path_buf());
+    let pid = "profile-pref-bounded".to_string();
+    store
+        .ensure_profile(Some(&pid), "Pref", ProfileKind::Local)
+        .unwrap();
+    let source_yaml = r#"proxies:
+  - {name: N1, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-256-gcm, password: unit-test-only}
+proxy-groups:
+  - {name: SourceMain, type: select, proxies: [N1, DIRECT]}
+  - {name: SourceSecond, type: select, proxies: [DIRECT]}
+rules:
+  - MATCH,SourceMain
+"#;
+    let normalized = parse_subscription(source_yaml.as_bytes(), &Default::default()).unwrap();
+    let stored = store
+        .save_source_revision(
+            &pid,
+            "Pref",
+            ProfileKind::Local,
+            None,
+            &normalized,
+            &Default::default(),
+        )
+        .unwrap();
+    let rev = stored.source_revision.clone();
+    let core_snap = AppSettings::default().core_settings_snapshot();
+    let stored_source = store.read_source_revision(&pid, &rev).unwrap();
+    let expected_source_groups = extract_group_names(&stored_source).unwrap();
+    assert!(expected_source_groups.contains(&"SourceMain".to_string()));
+
+    let global_target = MergeTarget::Global;
+    let profile_target = MergeTarget::Profile {
+        profile_id: pid.clone(),
+    };
+    write_merge_file_atomic(
+        &paths,
+        &global_target,
+        "append-proxy-groups:\n  - {name: FromGlobal, type: select, proxies: [DIRECT]}\n",
+    )
+    .unwrap();
+    write_merge_file_atomic(
+        &paths,
+        &profile_target,
+        "append-proxy-groups:\n  - {name: FromProfile, type: select, proxies: [DIRECT]}\n",
+    )
+    .unwrap();
+
+    let names =
+        crate::actor::compute_preferred_groups(&store, &paths, &pid, Some(&rev), &core_snap);
+    assert!(names.contains(&"FromGlobal".to_string()), "{names:?}");
+    assert!(names.contains(&"FromProfile".to_string()), "{names:?}");
+
+    let oversize_valid = format!("append-rules: []\n# {}\n", "x".repeat(MAX_MERGE_YAML_BYTES));
+    assert!(oversize_valid.len() > MAX_MERGE_YAML_BYTES);
+    std::fs::write(paths.global_merge_yaml(), &oversize_valid).unwrap();
+    assert!(read_merge_file(&paths, &global_target).is_err());
+    assert_eq!(
+        crate::actor::compute_preferred_groups(&store, &paths, &pid, Some(&rev), &core_snap),
+        expected_source_groups,
+        "oversized global merge must hit source-group fallback"
+    );
+
+    write_merge_file_atomic(
+        &paths,
+        &global_target,
+        "append-proxy-groups:\n  - {name: FromGlobal, type: select, proxies: [DIRECT]}\n",
+    )
+    .unwrap();
+    std::fs::write(profile_target.merge_path(&paths).unwrap(), &oversize_valid).unwrap();
+    assert!(read_merge_file(&paths, &profile_target).is_err());
+    assert_eq!(
+        crate::actor::compute_preferred_groups(&store, &paths, &pid, Some(&rev), &core_snap),
+        expected_source_groups,
+        "oversized profile merge must hit source-group fallback"
+    );
+
+    let profile_file = profile_target.merge_path(&paths).unwrap();
+    std::fs::write(&profile_file, [0xff, 0xfe, 0xfd]).unwrap();
+    assert_eq!(
+        crate::actor::compute_preferred_groups(&store, &paths, &pid, Some(&rev), &core_snap),
+        expected_source_groups,
+        "non-UTF-8 external merge must hit source-group fallback"
+    );
+    std::fs::write(&profile_file, "append-proxy-groups: [unclosed\n").unwrap();
+    assert_eq!(
+        crate::actor::compute_preferred_groups(&store, &paths, &pid, Some(&rev), &core_snap),
+        expected_source_groups,
+        "invalid external merge YAML must hit source-group fallback"
+    );
+}

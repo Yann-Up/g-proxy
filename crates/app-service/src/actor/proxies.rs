@@ -2,8 +2,7 @@ use super::*;
 
 pub fn compute_preferred_groups(
     store: &ProfileStore,
-    global_merge_path: Option<&Path>,
-    merge_path: Option<&Path>,
+    paths: &AppPaths,
     active_id: &str,
     rev: Option<&str>,
     core_snap: &CoreSettingsSnapshot,
@@ -11,14 +10,28 @@ pub fn compute_preferred_groups(
     match rev {
         Some(rev) => match store.read_source_revision(active_id, rev) {
             Ok(source_yaml) => {
-                let global_merge_yaml =
-                    global_merge_path.and_then(|p| std::fs::read_to_string(p).ok());
-                let merge_yaml = merge_path.and_then(|p| std::fs::read_to_string(p).ok());
+                let source_groups = || extract_group_names(&source_yaml).unwrap_or_default();
+                let global_merge = match core_manager::merge::read_merge_file(
+                    paths,
+                    &core_manager::merge::MergeTarget::Global,
+                ) {
+                    Ok(text) => text,
+                    Err(_) => return source_groups(),
+                };
+                let profile_merge = match core_manager::merge::read_merge_file(
+                    paths,
+                    &core_manager::merge::MergeTarget::Profile {
+                        profile_id: active_id.to_string(),
+                    },
+                ) {
+                    Ok(text) => text,
+                    Err(_) => return source_groups(),
+                };
                 if let Ok((semantic, _, _)) =
                     core_manager::merge::generate_semantic_candidate_with_layers(
                         Some(&source_yaml),
-                        global_merge_yaml.as_deref(),
-                        merge_yaml.as_deref(),
+                        global_merge.as_deref(),
+                        profile_merge.as_deref(),
                         core_snap,
                         &core_manager::subscription::ParseLimits::default(),
                     )
@@ -26,7 +39,7 @@ pub fn compute_preferred_groups(
                 {
                     names
                 } else {
-                    extract_group_names(&source_yaml).unwrap_or_default()
+                    source_groups()
                 }
             }
             Err(_) => Vec::new(),

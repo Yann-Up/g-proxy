@@ -6,6 +6,11 @@ pub struct ForwardContext {
     pub local_backend: Option<Arc<dyn CoreBackend>>,
 }
 
+pub(crate) struct CandidateApplyFailure {
+    pub error: AppError,
+    pub committed: bool,
+}
+
 pub async fn forward_semantic_candidate_blocking(
     input: &CandidateInput,
     target: HostKind,
@@ -323,13 +328,31 @@ impl ActorState {
         &mut self,
         input: CandidateInput,
     ) -> Result<CoreStatus, AppError> {
+        self.apply_candidate_tracked(input)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) async fn apply_candidate_tracked(
+        &mut self,
+        input: CandidateInput,
+    ) -> Result<CoreStatus, CandidateApplyFailure> {
         if self.host.active_host == HostKind::Local && self.host.host_ownership_unconfirmed {
-            return Err(AppError::new(
-                AppErrorKind::HostSwitchInProgress,
-                "service core ownership is unconfirmed; refusing local candidate apply/start",
-            ));
+            return Err(CandidateApplyFailure {
+                error: AppError::new(
+                    AppErrorKind::HostSwitchInProgress,
+                    "service core ownership is unconfirmed; refusing local candidate apply/start",
+                ),
+                committed: false,
+            });
         }
-        let core_ref = self.ensure_core_backend().await?;
+        let core_ref = self
+            .ensure_core_backend()
+            .await
+            .map_err(|error| CandidateApplyFailure {
+                error,
+                committed: false,
+            })?;
         let events_rx = self.host.core_events_rx.clone();
         let (in_profile_id, in_source_rev, in_settings) = (
             input.profile_id.clone(),
@@ -348,14 +371,21 @@ impl ActorState {
         }
         match res {
             Ok(status) => {
-                self.post_commit_reconcile(
-                    in_profile_id.as_deref(),
-                    in_source_rev.as_deref(),
-                    &in_settings,
-                    &status,
-                )
-                .await?;
-                Ok(status)
+                match self
+                    .post_commit_reconcile(
+                        in_profile_id.as_deref(),
+                        in_source_rev.as_deref(),
+                        &in_settings,
+                        &status,
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(status),
+                    Err(error) => Err(CandidateApplyFailure {
+                        error,
+                        committed: true,
+                    }),
+                }
             }
             Err(e) => {
                 self.refresh_core_snapshot();
@@ -363,10 +393,11 @@ impl ActorState {
                 if let Err(err) = self.refresh_profiles_snapshot().await {
                     tracing::warn!(error = %err, "profiles snapshot refresh after candidate failure failed");
                 }
-                Err(AppError::from_supervisor(
-                    &e,
-                    &self.storage.settings.controller_secret,
-                ))
+                let error = AppError::from_supervisor(&e, &self.storage.settings.controller_secret);
+                Err(CandidateApplyFailure {
+                    error,
+                    committed: false,
+                })
             }
         }
     }

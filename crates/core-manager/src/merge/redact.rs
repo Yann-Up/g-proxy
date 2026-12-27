@@ -10,28 +10,33 @@ fn sensitive_key(key: &str) -> bool {
     let normalized = key.trim().to_ascii_lowercase().replace('_', "-");
     matches!(
         normalized.as_str(),
-        "secret"
-            | "password"
+        "password"
             | "passwd"
-            | "passphrase"
-            | "private-key-passphrase"
-            | "uuid"
+            | "pwd"
+            | "secret"
             | "token"
             | "access-token"
             | "refresh-token"
             | "id-token"
-            | "private-key"
-            | "client-key"
             | "client-secret"
+            | "client-key"
+            | "private-key"
+            | "api-key"
+            | "apikey"
+            | "x-api-key"
+            | "secret-key"
+            | "shared-secret"
+            | "controller-secret"
+            | "uuid"
+            | "psk"
             | "authorization"
             | "proxy-authorization"
             | "auth"
             | "auth-str"
-            | "psk"
-            | "api-key"
-            | "x-api-key"
             | "cookie"
             | "cookies"
+            | "passphrase"
+            | "private-key-passphrase"
             | "credential"
             | "credentials"
             | "username"
@@ -47,9 +52,60 @@ fn redact_url_string(raw: &str) -> Value {
     Value::String(service_ipc::redact::redact_url_summary(raw))
 }
 
+fn is_scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+fn is_url_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || b.is_ascii_control()
+        || matches!(
+            b,
+            b',' | b';' | b'\'' | b'"' | b'`' | b'<' | b'>' | b')' | b'}'
+        )
+}
+
+fn redact_embedded_urls(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b':' && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+            let mut start = i;
+            while start > cursor && is_scheme_byte(bytes[start - 1]) {
+                start -= 1;
+            }
+            if start < i
+                && bytes[start].is_ascii_alphabetic()
+                && (start == 0
+                    || !matches!(
+                        bytes[start - 1],
+                        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'+' | b'-' | b'.'
+                    ))
+            {
+                let mut end = i + 3;
+                while end < bytes.len() && !is_url_terminator(bytes[end]) {
+                    end += 1;
+                }
+                if end > i + 3 {
+                    out.push_str(&raw[cursor..start]);
+                    out.push_str(&service_ipc::redact::redact_url_summary(&raw[start..end]));
+                    cursor = end;
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&raw[cursor..]);
+    out
+}
+
 fn redact_scalar_string(value: &str) -> Option<Value> {
     if value.contains("://") {
-        return Some(redact_url_string(value));
+        return Some(Value::String(redact_embedded_urls(value)));
     }
     if uuid::Uuid::parse_str(value).is_ok() {
         return Some(Value::String(REDACTED_PLACEHOLDER.to_string()));

@@ -457,16 +457,14 @@ impl ActorState {
         }
 
         let store = self.storage.profile_store.clone();
-        let global_merge_for_task = global_merge_path.clone();
-        let merge_for_task = merge_path.clone();
+        let paths_for_task = self.storage.paths.clone();
         let active_for_task = active_id.clone();
         let rev_for_task = rev.clone();
         let snap_for_task = core_snap.clone();
         let names = tokio::task::spawn_blocking(move || {
             compute_preferred_groups(
                 &store,
-                global_merge_for_task.as_deref(),
-                merge_for_task.as_deref(),
+                &paths_for_task,
                 &active_for_task,
                 rev_for_task.as_deref(),
                 &snap_for_task,

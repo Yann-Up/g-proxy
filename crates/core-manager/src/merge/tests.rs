@@ -624,3 +624,69 @@ custom-uri: trojan://trojanPassSecret@example.com:443?allowInsecure=1
     assert!(redacted.contains("KeepVisibleNode") && redacted.contains("node.example.com"));
     assert!(redacted.contains("<redacted>"));
 }
+
+#[test]
+fn effective_config_redacts_shared_credential_key_aliases_and_preserves_rule_text() {
+    let semantic = r#"
+proxies:
+  - name: CredVariants
+    type: ss
+    server: example.com
+    port: 8388
+    secret_key: SecretKeyUnder99
+    secret-key: SecretKeyDash88
+    shared_secret: SharedSecretUnder77
+    shared-secret: SharedSecretDash66
+    controller_secret: CtrlSecretUnder55
+    controller-secret: CtrlSecretDash44
+    apikey: ApiKeyPlain33
+    pwd: PwdValue22
+    api_key: ApiKeyUnder11
+rules:
+  - RULE-SET,https://provider.example/private/rules.yaml?token=RuleQuerySecret,Proxy
+  - RULE-SET,https://user:EmbedUserPass@provider.example/rules2.yaml,Proxy
+"#;
+    let redacted = redact_effective_config_yaml(semantic).unwrap();
+    for forbidden in [
+        "SecretKeyUnder99",
+        "SecretKeyDash88",
+        "SharedSecretUnder77",
+        "SharedSecretDash66",
+        "CtrlSecretUnder55",
+        "CtrlSecretDash44",
+        "ApiKeyPlain33",
+        "PwdValue22",
+        "ApiKeyUnder11",
+        "RuleQuerySecret",
+        "EmbedUserPass",
+        "/private/rules",
+        "rules2.yaml",
+        "<redacted-url>",
+    ] {
+        assert!(
+            !redacted.contains(forbidden),
+            "leaked {forbidden}: {redacted}"
+        );
+    }
+    assert!(redacted.contains("RULE-SET,https://provider.example/<redacted>,Proxy"));
+    assert!(redacted.contains("CredVariants"));
+}
+
+#[test]
+fn embedded_and_whole_url_redaction_preserve_non_url_parts() {
+    let yaml = "rule: RULE-SET,https://sub.example.com/a/b.yaml?x=secretquery,GroupPolicy
+whole: https://u:p@example.com/private/path?token=qs
+";
+    let redacted = redact_effective_config_yaml(yaml).unwrap();
+    assert!(
+        redacted.contains("RULE-SET,https://sub.example.com/<redacted>,GroupPolicy"),
+        "{redacted}"
+    );
+    assert!(
+        redacted.contains("https://example.com/<redacted>"),
+        "{redacted}"
+    );
+    for bad in ["secretquery", "a/b.yaml", "p@", "/private/path", "token=qs"] {
+        assert!(!redacted.contains(bad), "{bad} leaked in {redacted}");
+    }
+}

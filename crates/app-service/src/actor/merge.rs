@@ -178,6 +178,24 @@ fn file_exists_regular(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn merge_error_after_rollback(
+    original: AppError,
+    rollback: Result<(), AppError>,
+    secret: &str,
+) -> AppError {
+    match rollback {
+        Ok(()) => original,
+        Err(rb_err) => AppError::with_secrets(
+            original.kind,
+            format!(
+                "{}; restoring previous merge file failed: {}",
+                original.message, rb_err.message
+            ),
+            &[secret],
+        ),
+    }
+}
+
 impl ActorState {
     async fn merge_target_affects_running_core(
         &mut self,
@@ -252,6 +270,26 @@ impl ActorState {
         .await
     }
 
+    async fn rollback_saved_merge(
+        &mut self,
+        target: &MergeTarget,
+        previous: Option<String>,
+    ) -> Result<(), AppError> {
+        let rollback_paths = self.storage.paths.clone();
+        let rollback_target = target.clone();
+        let rollback_secret = self.storage.settings.controller_secret.clone();
+        run_blocking_io(move || {
+            match previous {
+                Some(prev_text) => {
+                    write_merge_file_atomic(&rollback_paths, &rollback_target, &prev_text)
+                }
+                None => remove_merge_file_if_exists(&rollback_paths, &rollback_target),
+            }
+            .map_err(|e| AppError::from_store(&e, &rollback_secret))
+        })
+        .await
+    }
+
     pub(crate) async fn save_merge_inner(
         &mut self,
         target: &MergeTarget,
@@ -296,40 +334,37 @@ impl ActorState {
         })
         .await?;
 
+        let mut previous = previous;
         let mut applied_to_core = false;
-        if apply && self.merge_target_affects_running_core(target).await? {
-            let input = self
+        let affects_running = match self.merge_target_affects_running_core(target).await {
+            Ok(affects) => apply && affects,
+            Err(err) => {
+                let rollback = self.rollback_saved_merge(target, previous.take()).await;
+                return Err(merge_error_after_rollback(err, rollback, &secret));
+            }
+        };
+        if affects_running {
+            let input = match self
                 .candidate_input(
                     CandidateTarget::ActiveProfileOrBootstrap,
                     settings_snap,
                     op_seq,
                 )
-                .await?;
-            if let Err(apply_err) = self.apply_candidate(input).await {
-                let rollback_paths = self.storage.paths.clone();
-                let rollback_target = target.clone();
-                let rollback_secret = secret.clone();
-                let rollback = run_blocking_io(move || {
-                    match previous {
-                        Some(prev_text) => {
-                            write_merge_file_atomic(&rollback_paths, &rollback_target, &prev_text)
-                        }
-                        None => remove_merge_file_if_exists(&rollback_paths, &rollback_target),
-                    }
-                    .map_err(|e| AppError::from_store(&e, &rollback_secret))
-                })
-                .await;
-                return Err(match rollback {
-                    Ok(()) => apply_err,
-                    Err(rb_err) => AppError::with_secrets(
-                        apply_err.kind,
-                        format!(
-                            "{}; restoring previous merge file failed: {}",
-                            apply_err.message, rb_err.message
-                        ),
-                        &[&secret],
-                    ),
-                });
+                .await
+            {
+                Ok(input) => input,
+                Err(err) => {
+                    let rollback = self.rollback_saved_merge(target, previous.take()).await;
+                    return Err(merge_error_after_rollback(err, rollback, &secret));
+                }
+            };
+            if let Err(failure) = self.apply_candidate_tracked(input).await {
+                if failure.committed {
+                    self.refresh_core_snapshot();
+                    return Err(failure.error);
+                }
+                let rollback = self.rollback_saved_merge(target, previous.take()).await;
+                return Err(merge_error_after_rollback(failure.error, rollback, &secret));
             }
             applied_to_core = true;
         }

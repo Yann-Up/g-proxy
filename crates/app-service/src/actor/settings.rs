@@ -44,6 +44,17 @@ impl ActorState {
         &mut self,
         settings: AppSettings,
     ) -> Result<(), AppError> {
+        #[cfg(test)]
+        if self
+            .options
+            .fail_next_settings_save
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::new(
+                AppErrorKind::StorageFailed,
+                "injected settings persistence failure",
+            ));
+        }
         let store = self.storage.settings_store.clone();
         let secret = settings.controller_secret.clone();
         tokio::task::spawn_blocking(move || store.save(&settings))
