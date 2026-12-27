@@ -9,3 +9,4 @@ mod shutdown;
 mod streams_and_polling;
 mod subscriptions;
 mod tun_dns;
+mod tun_dns_r2;

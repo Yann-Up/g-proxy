@@ -360,6 +360,9 @@ impl ActorState {
         settings_snap: CoreSettingsSnapshot,
         op_seq: u64,
     ) -> Result<CandidateInput, AppError> {
+        let effective_settings = self
+            .guard_candidate_settings_before_build(&target, settings_snap)
+            .await?;
         let secret = self.storage.settings.controller_secret.clone();
         let store = self.storage.profile_store.clone();
         let paths = self.storage.paths.clone();
@@ -380,7 +383,7 @@ impl ActorState {
             source_yaml,
             global_merge_yaml,
             merge_yaml,
-            settings: settings_snap,
+            settings: effective_settings,
             profile_id: profile_id_out,
             source_revision: source_revision_out,
             settings_revision: self.storage.settings_revision,

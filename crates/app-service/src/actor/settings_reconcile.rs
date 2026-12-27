@@ -251,3 +251,138 @@ impl ActorState {
         note
     }
 }
+
+pub(crate) fn merge_caller_intent_over_reconciled(
+    before: &CoreSettingsSnapshot,
+    requested: &CoreSettingsSnapshot,
+    reconciled: &CoreSettingsSnapshot,
+) -> CoreSettingsSnapshot {
+    CoreSettingsSnapshot {
+        mixed_port: if requested.mixed_port != before.mixed_port {
+            requested.mixed_port
+        } else {
+            reconciled.mixed_port
+        },
+        controller_port: if requested.controller_port != before.controller_port {
+            requested.controller_port
+        } else {
+            reconciled.controller_port
+        },
+        allow_lan: if requested.allow_lan != before.allow_lan {
+            requested.allow_lan
+        } else {
+            reconciled.allow_lan
+        },
+        mode: if requested.mode != before.mode {
+            requested.mode.clone()
+        } else {
+            reconciled.mode.clone()
+        },
+        log_level: if requested.log_level != before.log_level {
+            requested.log_level.clone()
+        } else {
+            reconciled.log_level.clone()
+        },
+        tun_strict_route: if requested.tun_strict_route != before.tun_strict_route {
+            requested.tun_strict_route
+        } else {
+            reconciled.tun_strict_route
+        },
+        dns_ipv6: if requested.dns_ipv6 != before.dns_ipv6 {
+            requested.dns_ipv6
+        } else {
+            reconciled.dns_ipv6
+        },
+        dns_enhanced_mode: if requested.dns_enhanced_mode != before.dns_enhanced_mode {
+            requested.dns_enhanced_mode.clone()
+        } else {
+            reconciled.dns_enhanced_mode.clone()
+        },
+        custom_fake_ip_filter: if requested.custom_fake_ip_filter != before.custom_fake_ip_filter {
+            requested.custom_fake_ip_filter.clone()
+        } else {
+            reconciled.custom_fake_ip_filter.clone()
+        },
+        upstream_dns: if requested.upstream_dns != before.upstream_dns {
+            requested.upstream_dns.clone()
+        } else {
+            reconciled.upstream_dns.clone()
+        },
+    }
+}
+
+impl ActorState {
+    async fn verified_local_committed_from_store(
+        runtime_store: core_manager::transaction::RuntimeStore,
+    ) -> Option<CoreSettingsSnapshot> {
+        let state = run_blocking_io(move || {
+            runtime_store.load_state().map_err(|e| {
+                AppError::with_secrets(AppErrorKind::StorageFailed, e.to_string(), &[])
+            })
+        })
+        .await
+        .ok()?;
+        state.active_config_generation.as_ref()?;
+        let meta = state.committed_metadata?;
+        let mut snap = meta.core_settings_snapshot;
+        snap.mixed_port = meta.actual_mixed_port;
+        snap.controller_port = meta.actual_controller_port;
+        if snap.mixed_port < 1024
+            || snap.controller_port < 1024
+            || snap.mixed_port == snap.controller_port
+        {
+            return None;
+        }
+        Some(snap)
+    }
+
+    pub(crate) async fn guard_candidate_settings_before_build(
+        &mut self,
+        target: &CandidateTarget,
+        settings_snap: CoreSettingsSnapshot,
+    ) -> Result<CoreSettingsSnapshot, AppError> {
+        if !self.snapshot.settings.apply_outcome_unknown {
+            return Ok(settings_snap);
+        }
+
+        let is_bootstrap_direct = matches!(target, CandidateTarget::BootstrapDirect);
+        if is_bootstrap_direct || self.host.host_switch.is_some() {
+            if let Some(verified) =
+                Self::verified_local_committed_from_store(self.storage.runtime_store.clone()).await
+            {
+                return Ok(verified);
+            }
+            if is_bootstrap_direct {
+                let mut safe = settings_snap;
+                safe.tun_strict_route = false;
+                safe.dns_ipv6 = false;
+                safe.dns_enhanced_mode = "fake-ip".to_string();
+                safe.custom_fake_ip_filter.clear();
+                safe.upstream_dns.clear();
+                return Ok(safe);
+            }
+            return Err(AppError::new(
+                AppErrorKind::SettingsInvalid,
+                "宿主切换恢复缺少已核实的本地已提交快照，拒绝使用未确认持久设置生成候选",
+            ));
+        }
+
+        let before_snap = self
+            .load_settings_from_disk()
+            .await?
+            .core_settings_snapshot();
+        self.reconcile_uncertain_settings_outcome().await;
+        if self.snapshot.settings.apply_outcome_unknown {
+            return Err(AppError::new(
+                AppErrorKind::SettingsInvalid,
+                "上次设置提交结果尚未确认，已拒绝基于未确认持久设置生成候选；请先刷新服务状态完成设置对账",
+            ));
+        }
+        let reconciled = self.storage.settings.core_settings_snapshot();
+        let merged = merge_caller_intent_over_reconciled(&before_snap, &settings_snap, &reconciled);
+        merged
+            .validate()
+            .map_err(|msg| AppError::new(AppErrorKind::SettingsInvalid, msg))?;
+        Ok(merged)
+    }
+}
