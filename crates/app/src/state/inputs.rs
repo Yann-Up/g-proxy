@@ -19,6 +19,7 @@ impl AppView {
         let links_input = self.profiles.links_input.clone();
         let custom_core_input = self.settings.custom_core_input.clone();
         let merge_editor_input = self.merge.editor_input.clone();
+        let uwp_search_input = self.settings.uwp_search_input.clone();
 
         let mut subscriptions = Vec::new();
         subscriptions.push(
@@ -77,6 +78,16 @@ impl AppView {
                 if matches!(event, InputEvent::Change) {
                     this.logs.log_query = entity.read(cx).value().to_string();
                     this.rebuild_log_cache();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &uwp_search_input,
+            |this, entity, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = entity.read(cx).value().to_string();
+                    this.settings.uwp_loopback.set_query(&text);
                     cx.notify();
                 }
             },

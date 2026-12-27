@@ -136,6 +136,9 @@ impl AppView {
             );
         }
         let allow_lan_changed = snapshot.settings.allow_lan != self.snapshot.settings.allow_lan;
+        self.settings
+            .uwp_loopback
+            .observe_backend(&snapshot.uwp_loopback);
         self.snapshot = snapshot;
         if !self.snapshot.settings.allow_lan {
             self.settings.lan.clear();
