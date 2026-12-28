@@ -176,12 +176,16 @@ Var /GLOBAL UnServiceInstaller
   ${EndIf}
 !macroend
 
-!macro InitCommonVars
-  SetShellVarContext current
-  StrCpy $AppHome "$APPDATA\gpui-proxy"
+!macro RefreshInstDirPaths
   StrCpy $AppCoreDir "$INSTDIR\core"
   !insertmacro BuildFileInDir "$INSTDIR" "gpui-proxy.exe" $AppExePath
   !insertmacro BuildFileInDir "$INSTDIR" "gpui-proxy-service-setup.exe" $ServiceSetupExePath
+!macroend
+
+!macro InitCommonVars
+  SetShellVarContext current
+  StrCpy $AppHome "$APPDATA\gpui-proxy"
+  !insertmacro RefreshInstDirPaths
   IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +3
     StrCpy $PowerShellExe "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
     Goto +2
@@ -284,7 +288,7 @@ Function .onInit
 FunctionEnd
 
 Function PageOptions
-  StrCpy $AppCoreDir "$INSTDIR\core"
+  !insertmacro RefreshInstDirPaths
   nsDialogs::Create 1018
   Pop $R0
   ${If} $R0 == error
@@ -326,7 +330,7 @@ Section "-Prepare" SecPrepare
   SetOutPath "$PLUGINSDIR\exit-helper"
   File /oname=gpui-proxy.exe "${APP_EXE_PATH}"
 
-  StrCpy $AppCoreDir "$INSTDIR\core"
+  !insertmacro RefreshInstDirPaths
   !insertmacro CmdDirArg "$INSTDIR" $InstDirArg
   !insertmacro CmdDirArg "$OldInstDir" $OldInstDirArg
   !insertmacro CmdDirArg "$AppCoreDir" $AppCoreDirArg

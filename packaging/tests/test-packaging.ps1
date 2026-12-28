@@ -2787,6 +2787,11 @@ Invoke-TestCase 'NsisBrandingAndSwitches: static GProxy external brand, internal
     Assert-True ($code.Contains('StrCpy $AppHome "$APPDATA\gpui-proxy"')) 'internal AppHome data directory unchanged'
     Assert-True ($code.Contains('StrCpy $AppCoreDir "$INSTDIR\core"')) 'AppCoreDir follows install directory ($INSTDIR\core)'
     Assert-True (-not $code.Contains('StrCpy $AppCoreDir "$AppHome\core"')) 'AppCoreDir no longer pinned to AppData AppHome'
+    Assert-True ([regex]::Matches($code, '!insertmacro RefreshInstDirPaths').Count -ge 3) 'RefreshInstDirPaths refreshes AppCoreDir, AppExePath and ServiceSetupExePath in init, options page and install section'
+    $prepStart = $code.IndexOf('Section "-Prepare" SecPrepare')
+    $prepRefresh = $code.IndexOf('!insertmacro RefreshInstDirPaths', $prepStart)
+    $prepStopCore = $code.IndexOf('stop_core_retry:', $prepStart)
+    Assert-True ($prepRefresh -gt $prepStart -and $prepRefresh -lt $prepStopCore) 'SecPrepare refreshes ServiceSetupExePath and AppExePath from final INSTDIR before helpers run'
     Assert-True ($code.IndexOf('!insertmacro MUI_PAGE_DIRECTORY') -ge 0 -and $code.IndexOf('!insertmacro MUI_PAGE_DIRECTORY') -lt $code.IndexOf('Page custom PageOptions PageOptionsLeave')) 'directory page precedes options page so options page shows final core sync directory'
     Assert-True ($code.Contains('Delete "$AppCoreDir\mihomo.exe"') -and $code.Contains('RMDir "$AppCoreDir"')) 'uninstall removes synced core files and empty core dir without recursive INSTDIR deletion'
     Assert-True ($code.Contains('File "${APP_EXE_PATH}"') -and $code.Contains('"$INSTDIR\gpui-proxy.exe"')) 'internal executable filename unchanged'
