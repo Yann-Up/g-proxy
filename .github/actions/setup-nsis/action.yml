@@ -1,0 +1,110 @@
+name: Setup pinned NSIS
+description: Resolve or fetch SHA-256-verified portable NSIS >= pinned version from packaging/core-pins.json
+
+outputs:
+  makensis-path:
+    description: Verified path to makensis.exe meeting the minimum version pinned in packaging/core-pins.json
+    value: ${{ steps.resolve.outputs.makensis-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Cache pinned portable NSIS
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ~/.cache/gproxy/nsis
+        key: nsis-pins-${{ runner.os }}-${{ hashFiles('packaging/core-pins.json') }}
+
+    - name: Resolve and verify makensis (>= pinned version)
+      id: resolve
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        Set-StrictMode -Version Latest
+
+        $pins = Get-Content -LiteralPath 'packaging/core-pins.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+        $minVerStr = [string]$pins.nsis.version
+        $minVer = [version]$minVerStr
+        $expectedZipSha = ([string]$pins.nsis.zipSha256).ToLowerInvariant()
+        $zipUrls = @($pins.nsis.zipUrls | ForEach-Object { [string]$_ })
+
+        function Test-MakensisCandidate([string]$CandidatePath, [version]$MinVersion) {
+          if ([string]::IsNullOrWhiteSpace($CandidatePath) -or -not (Test-Path -LiteralPath $CandidatePath -PathType Leaf)) {
+            return $false
+          }
+          $raw = (& $CandidatePath /VERSION 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { return $false }
+          $m = [regex]::Match($raw, '(\d+\.\d+(?:\.\d+){0,2})')
+          if (-not $m.Success) { return $false }
+          $ver = [version]$m.Groups[1].Value
+          if ($ver -lt $MinVersion) {
+            Write-Host "Skipping makensis at $CandidatePath (version $ver < required $MinVersion)"
+            return $false
+          }
+          Write-Host "Accepted makensis at $CandidatePath ($raw)"
+          return $true
+        }
+
+        $cacheDir = Join-Path $HOME '.cache\gproxy\nsis'
+        $zipPath = Join-Path $cacheDir "nsis-$minVerStr.zip"
+        $portableExe = Join-Path $cacheDir "nsis-$minVerStr\makensis.exe"
+        $resolved = $null
+
+        if ((Test-Path -LiteralPath $zipPath -PathType Leaf) -and (Test-Path -LiteralPath $portableExe -PathType Leaf)) {
+          $cachedSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          if ($cachedSha -eq $expectedZipSha -and (Test-MakensisCandidate -CandidatePath $portableExe -MinVersion $minVer)) {
+            $resolved = $portableExe
+          }
+        }
+
+        if (-not $resolved) {
+          $candidates = @()
+          $mkCmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+          if ($mkCmd -and $mkCmd.Source) { $candidates += $mkCmd.Source }
+          foreach ($dir in @("${env:ProgramFiles(x86)}\NSIS", "$env:ProgramFiles\NSIS")) {
+            if (-not [string]::IsNullOrWhiteSpace($dir)) {
+              $candidates += (Join-Path $dir 'makensis.exe')
+            }
+          }
+          foreach ($cand in ($candidates | Select-Object -Unique)) {
+            if (Test-MakensisCandidate -CandidatePath $cand -MinVersion $minVer) {
+              $resolved = [System.IO.Path]::GetFullPath($cand)
+              break
+            }
+          }
+        }
+
+        if (-not $resolved) {
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $okZip = (Test-Path -LiteralPath $zipPath -PathType Leaf) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant() -eq $expectedZipSha)
+          if (-not $okZip) {
+            $downloaded = $false
+            foreach ($url in $zipUrls) {
+              if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }
+              Write-Host "Downloading pinned portable NSIS ${minVerStr}: $url"
+              & curl.exe -fsSL --retry 2 --connect-timeout 30 --max-time 300 -o $zipPath $url
+              if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+                $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+                if ($actualSha -eq $expectedZipSha) {
+                  $downloaded = $true
+                  break
+                }
+                Write-Warning "NSIS archive SHA-256 mismatch from $url (got $actualSha, expected $expectedZipSha)"
+              }
+            }
+            if (-not $downloaded) {
+              throw "Failed to fetch SHA-256-verified pinned NSIS $minVerStr archive."
+            }
+          }
+          $extractTarget = Join-Path $cacheDir "nsis-$minVerStr"
+          if (Test-Path -LiteralPath $extractTarget) {
+            Remove-Item -LiteralPath $extractTarget -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $cacheDir -Force
+          if (-not (Test-MakensisCandidate -CandidatePath $portableExe -MinVersion $minVer)) {
+            throw "Extracted portable makensis.exe missing or below required version $minVerStr at $portableExe"
+          }
+          $resolved = [System.IO.Path]::GetFullPath($portableExe)
+        }
+
+        "makensis-path=$resolved" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append

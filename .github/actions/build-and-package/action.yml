@@ -1,0 +1,266 @@
+name: Build and package GProxy Windows Release
+description: Fetch verified core/Geo resources, compile Windows Release binaries, package NSIS installer, and run 6-artifact verification
+
+inputs:
+  requested-version:
+    description: Optional explicit release version; when set, must match Cargo.toml workspace.package.version
+    required: false
+    default: ''
+  sign:
+    description: Enable and require Authenticode signing
+    required: false
+    default: 'false'
+  sign-cert-thumbprint:
+    description: 40-hex SHA-1 signing certificate thumbprint
+    required: false
+    default: ''
+  sign-timestamp-url:
+    description: RFC 3161 timestamp server URL
+    required: false
+    default: ''
+  signtool-path:
+    description: Optional explicit path to signtool.exe
+    required: false
+    default: ''
+  output-dir:
+    description: Output directory for packaged artifacts
+    required: false
+    default: 'target/package/Release'
+
+outputs:
+  version:
+    description: Verified release version matching Cargo.toml
+    value: ${{ steps.version.outputs.version }}
+  output-dir:
+    description: Normalized output directory containing packaged artifacts
+    value: ${{ steps.version.outputs.output-dir }}
+  installer-file:
+    description: Main NSIS installer filename
+    value: gpui-proxy-${{ steps.version.outputs.version }}-win-x64.exe
+  bundle-zip:
+    description: Release bundle zip filename
+    value: gproxy-${{ steps.version.outputs.version }}-win-x64-release-bundle.zip
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Cargo registry and git dependencies
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        restore-keys: |
+          cargo-registry-${{ runner.os }}-
+
+    - name: Cache Cargo Release build dependencies
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          target/release/build
+          target/release/deps
+          target/release/.fingerprint
+          target/.rustc_info.json
+        key: cargo-target-release-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        restore-keys: |
+          cargo-target-release-${{ runner.os }}-
+
+    - name: Cache pinned core and Geo resources
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: resources/core
+        key: core-pins-${{ runner.os }}-${{ hashFiles('packaging/core-pins.json') }}
+
+    - name: Resolve and validate release version
+      id: version
+      shell: pwsh
+      env:
+        INPUT_REQUESTED_VERSION: ${{ inputs.requested-version }}
+        INPUT_OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        Set-StrictMode -Version Latest
+
+        $toml = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+        $m = [regex]::Match($toml, '(?ms)^\[workspace\.package\][ \t]*\r?\n(?:(?!^[ \t]*\[)[^\r\n]*\r?\n)*?[ \t]*version[ \t]*=[ \t]*"([^"]+)"')
+        if (-not $m.Success) {
+          throw 'Could not read [workspace.package] version from Cargo.toml'
+        }
+        $cargoVersion = $m.Groups[1].Value
+        $requested = $env:INPUT_REQUESTED_VERSION
+        if ([string]::IsNullOrWhiteSpace($requested)) {
+          $requested = $cargoVersion
+        }
+        if ($requested -cne $cargoVersion) {
+          throw "Release version '$requested' must match Cargo.toml workspace.package.version '$cargoVersion' (override is disabled)."
+        }
+
+        $normOutDir = ($env:INPUT_OUTPUT_DIR -replace '\\', '/').TrimEnd('/')
+        if ([string]::IsNullOrWhiteSpace($normOutDir)) {
+          $normOutDir = 'target/package/Release'
+        }
+
+        "version=$requested" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "output-dir=$normOutDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        Write-Host "Resolved release version: $requested (outputDir=$normOutDir)"
+
+    - name: Fetch and verify pinned mihomo core and immutable Geo resources
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-core.ps1
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    - name: Setup verified NSIS (>= pinned version)
+      id: nsis
+      uses: ./.github/actions/setup-nsis
+
+    - name: Compile Release binaries and build Windows NSIS installer
+      shell: pwsh
+      env:
+        RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        PACKAGE_OUTPUT_DIR: ${{ steps.version.outputs.output-dir }}
+        MAKENSIS_PATH: ${{ steps.nsis.outputs.makensis-path }}
+        INPUT_SIGN: ${{ inputs.sign }}
+        SIGN_CERT_THUMBPRINT: ${{ inputs.sign-cert-thumbprint }}
+        SIGN_TIMESTAMP_URL: ${{ inputs.sign-timestamp-url }}
+        SIGNTOOL_PATH: ${{ inputs.signtool-path }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        Set-StrictMode -Version Latest
+        Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+
+        $wantSign = ($env:INPUT_SIGN -eq 'true')
+        $thumb = $env:SIGN_CERT_THUMBPRINT
+        $signArgs = @()
+        if ($wantSign) {
+          if ($thumb -notmatch '^[0-9a-fA-F]{40}$') {
+            throw 'Signing was requested (sign=true) but SIGN_CERT_THUMBPRINT is missing or not a 40-hex thumbprint.'
+          }
+          $signtool = $env:SIGNTOOL_PATH
+          if ([string]::IsNullOrWhiteSpace($signtool)) {
+            $sdkBin = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending | Select-Object -First 1
+            if ($sdkBin) {
+              $candidate = Join-Path $sdkBin.FullName 'x64\signtool.exe'
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) { $signtool = $candidate }
+            }
+          }
+          if (-not $signtool -or -not (Test-Path -LiteralPath $signtool -PathType Leaf)) {
+            throw 'signtool.exe not found; set SIGNTOOL_PATH repository variable or install Windows SDK.'
+          }
+          $tsUrl = if ([string]::IsNullOrWhiteSpace($env:SIGN_TIMESTAMP_URL)) { 'https://timestamp.digicert.com' } else { $env:SIGN_TIMESTAMP_URL }
+          $signArgs = @('-SignToolPath', $signtool, '-SignCertThumbprint', $thumb, '-TimestampUrl', $tsUrl, '-RequireSigned')
+        } elseif (-not [string]::IsNullOrWhiteSpace($thumb)) {
+          Write-Host 'SIGN_CERT_THUMBPRINT is present but sign is false; producing unsigned build.'
+        }
+
+        $outDirWin = $env:PACKAGE_OUTPUT_DIR -replace '/', '\'
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 `
+          -Configuration Release `
+          -Version $env:RELEASE_VERSION `
+          -OutputDir $outDirWin `
+          -MakensisPath $env:MAKENSIS_PATH `
+          @signArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $expectedReleaseExes = @('gpui-proxy-service-setup.exe', 'gpui-proxy-service.exe', 'gpui-proxy.exe')
+        $actualReleaseExes = @(Get-ChildItem -LiteralPath (Join-Path $PWD 'target\release') -Filter '*.exe' -File | Select-Object -ExpandProperty Name | Sort-Object)
+        if (($actualReleaseExes -join ',') -ne ($expectedReleaseExes -join ',')) {
+          throw "Unexpected Release executables in target/release: [$($actualReleaseExes -join ', ')] (expected: [$($expectedReleaseExes -join ', ')])"
+        }
+
+    - name: Verify 6 artifacts, SHA256SUMS, PE metadata and create release bundle
+      shell: pwsh
+      env:
+        RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        PACKAGE_OUTPUT_DIR: ${{ steps.version.outputs.output-dir }}
+        INPUT_SIGN: ${{ inputs.sign }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        Set-StrictMode -Version Latest
+        Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+
+        $outDir = Join-Path $PWD ($env:PACKAGE_OUTPUT_DIR -replace '/', '\')
+        $installerName = "gpui-proxy-$env:RELEASE_VERSION-win-x64.exe"
+        $installer = Join-Path $outDir $installerName
+        $setupExe = Join-Path $outDir 'gpui-proxy-service-setup.exe'
+        $svcExe = Join-Path $outDir 'gpui-proxy-service.exe'
+        $reqSigned = if ($env:INPUT_SIGN -eq 'true') { @('-RequireSigned') } else { @() }
+
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $installer @reqSigned
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $setupExe @reqSigned
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $expectedFiles = @(
+          $installerName,
+          'gpui-proxy-service-setup.exe',
+          'gpui-proxy-service.exe',
+          'core-manifest.json',
+          'service-manifest.json',
+          'build-info.json'
+        )
+        $sumLines = @(Get-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($sumLines.Count -ne 6) {
+          throw "SHA256SUMS.txt must contain 6 entries, found $($sumLines.Count)"
+        }
+        $listedNames = New-Object System.Collections.Generic.List[string]
+        $hashMap = @{}
+        foreach ($line in $sumLines) {
+          if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+            throw "Malformed SHA256SUMS.txt line: $line"
+          }
+          $expectedHash = $Matches[1]
+          $leaf = $Matches[2]
+          if ($leaf -ne (Split-Path -Leaf $leaf)) {
+            throw "SHA256SUMS.txt entry must be a leaf filename: $leaf"
+          }
+          $listedNames.Add($leaf)
+          $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $outDir $leaf)).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA-256 mismatch for $leaf"
+          }
+          $hashMap[$leaf] = $actualHash
+        }
+        foreach ($f in $expectedFiles) {
+          if (-not (Test-Path -LiteralPath (Join-Path $outDir $f) -PathType Leaf)) {
+            throw "Missing release artifact: $f"
+          }
+          if (-not $listedNames.Contains($f)) {
+            throw "SHA256SUMS.txt is missing artifact: $f"
+          }
+        }
+        foreach ($exe in @($installer, $setupExe, $svcExe)) {
+          $vi = (Get-Item -LiteralPath $exe).VersionInfo
+          if ($vi.ProductName -ne 'GProxy') {
+            throw "Unexpected ProductName on $exe : $($vi.ProductName)"
+          }
+        }
+
+        $bundleName = "gproxy-$env:RELEASE_VERSION-win-x64-release-bundle.zip"
+        $bundleZip = Join-Path $outDir $bundleName
+        $bundleItems = @($expectedFiles + 'SHA256SUMS.txt') | ForEach-Object { Join-Path $outDir $_ }
+        Compress-Archive -LiteralPath $bundleItems -DestinationPath $bundleZip -Force
+        $bundleHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $bundleZip).Hash.ToLowerInvariant()
+
+        Write-Host "RELEASE_VERIFY_OK version=$env:RELEASE_VERSION artifacts=$($expectedFiles.Count + 1) zip=$bundleZip"
+
+        if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+          $bt = [char]96
+          $summary = New-Object System.Text.StringBuilder
+          [void]$summary.AppendLine("## GProxy Windows Release Package (${bt}v$env:RELEASE_VERSION${bt})")
+          [void]$summary.AppendLine("")
+          [void]$summary.AppendLine("| Artifact | Size (MiB) | SHA-256 |")
+          [void]$summary.AppendLine("| --- | ---: | --- |")
+          foreach ($f in $expectedFiles) {
+            $sz = [Math]::Round((Get-Item -LiteralPath (Join-Path $outDir $f)).Length / 1MB, 2)
+            [void]$summary.AppendLine("| ${bt}$f${bt} | $sz | ${bt}$($hashMap[$f])${bt} |")
+          }
+          $bundleSz = [Math]::Round((Get-Item -LiteralPath $bundleZip).Length / 1MB, 2)
+          [void]$summary.AppendLine("| ${bt}$bundleName${bt} | $bundleSz | ${bt}$bundleHash${bt} |")
+          $summary.ToString() | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+        }
