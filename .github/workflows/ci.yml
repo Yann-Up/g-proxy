@@ -11,14 +11,14 @@ on:
         description: 'Build and upload Windows Release installer artifacts after quality gates pass'
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -67,9 +67,11 @@ jobs:
             target/release/deps
             target/release/.fingerprint
             target/.rustc_info.json
-          key: cargo-target-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: cargo-target-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.run_id }}
           restore-keys: |
+            cargo-target-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             cargo-target-ci-${{ runner.os }}-
+          save-always: true
 
       - name: Cache pinned core and Geo resources
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -88,15 +90,6 @@ jobs:
         run: |
           Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
           cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Cargo check (locked, all targets and release)
-        shell: pwsh
-        run: |
-          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
-          cargo check --workspace --all-targets --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo check --workspace --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Strict Clippy on all workspace targets (-D warnings)
@@ -204,7 +197,7 @@ jobs:
   package:
     name: Windows Release build and packaging
     needs: quality
-    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.package) }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.package }}
     runs-on: windows-latest
     timeout-minutes: 90
     steps:

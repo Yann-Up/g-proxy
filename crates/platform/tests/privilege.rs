@@ -46,7 +46,14 @@ impl TempDir {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
+        let resolved_root =
+            std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp dir");
+        let root_text = resolved_root.to_string_lossy();
+        let root = match root_text.strip_prefix(r"\\?\") {
+            Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+            _ => resolved_root,
+        };
+        let path = root.join(format!(
             "gpui-proxy-priv-{tag}-{}-{id}-{nanos}",
             std::process::id()
         ));
@@ -1914,14 +1921,18 @@ fn handle_bound_acl_apply_and_verified_file_read() {
         Err(PathBoundaryError::FileTooLarge { .. })
     ));
 
-    // Apply DACL via pinned handle on a temp directory (non-elevated owner lacks explicit WRITE_OWNER
-    // open right, so owner_sid is None and owner already equals current user).
+    // Apply DACL via pinned handle on a temp directory (non-elevated tokens keep the current user as
+    // owner; elevated administrator tokens may assign BUILTIN\Administrators as owner).
     let dir_path = temp.path.join("protected-dir");
     std::fs::create_dir_all(&dir_path).unwrap();
     apply_protected_acl_by_handle(&dir_path, &good_sddl, None, policy, AclTarget::Directory)
         .unwrap();
     let snap = read_path_acl(&dir_path).unwrap();
-    assert_eq!(snap.owner_sid.as_deref(), Some(sid.as_str()));
+    assert!(
+        matches!(snap.owner_sid.as_deref(), Some(owner) if owner == sid.as_str() || owner == ADMINISTRATORS_SID),
+        "unexpected owner_sid: {:?}",
+        snap.owner_sid
+    );
     assert!(evaluate_protected_acl(&snap, policy, AclTarget::Directory).is_ok());
 
     // Pinned handle open rejects a junction reparse directory itself.
