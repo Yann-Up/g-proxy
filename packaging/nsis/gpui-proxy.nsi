@@ -177,14 +177,26 @@ Var /GLOBAL UnServiceInstaller
 !macroend
 
 !macro RefreshInstDirPaths
+  StrCpy $AppHome "$INSTDIR"
   StrCpy $AppCoreDir "$INSTDIR\core"
   !insertmacro BuildFileInDir "$INSTDIR" "gpui-proxy.exe" $AppExePath
   !insertmacro BuildFileInDir "$INSTDIR" "gpui-proxy-service-setup.exe" $ServiceSetupExePath
 !macroend
 
+!macro CleanUserDataSubdir Name
+  System::Call 'kernel32::GetFileAttributesW(t "$AppHome\${Name}") i .r0'
+  ${If} $0 != -1
+    IntOp $1 $0 & 1024
+    ${If} $1 == 0
+      RMDir /r "$AppHome\${Name}"
+    ${Else}
+      DetailPrint "Skipped reparse-point user data subdir: $AppHome\${Name}"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro InitCommonVars
   SetShellVarContext current
-  StrCpy $AppHome "$APPDATA\gpui-proxy"
   !insertmacro RefreshInstDirPaths
   IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +3
     StrCpy $PowerShellExe "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
@@ -243,12 +255,12 @@ LangString UnSubheader ${LANG_ENGLISH} "Choose service removal and whether to de
 LangString UnSubheader ${LANG_SIMPCHINESE} "选择是否移除特权服务以及是否删除个人用户数据。"
 LangString UnOptRunLabel ${LANG_ENGLISH} "Remove auto-launch entry for this installation"
 LangString UnOptRunLabel ${LANG_SIMPCHINESE} "移除本安装的开机自启项"
-LangString UnOptDataLabel ${LANG_ENGLISH} "Delete user data, profiles, subscriptions and logs"
-LangString UnOptDataLabel ${LANG_SIMPCHINESE} "删除用户数据、订阅配置与日志"
+LangString UnOptDataLabel ${LANG_ENGLISH} "Delete user config, subscriptions and logs (keep program files)"
+LangString UnOptDataLabel ${LANG_SIMPCHINESE} "删除用户配置、订阅与日志（保留程序文件）"
 LangString UnOptSvcLabel ${LANG_ENGLISH} "Also remove privileged TUN service (needs administrator approval)"
 LangString UnOptSvcLabel ${LANG_SIMPCHINESE} "同时移除特权 TUN 服务（需要管理员授权）"
-LangString UnInfoLabel ${LANG_ENGLISH} "User data location: $AppHome$\r$\nUser data is preserved unless its checkbox is checked. Service uninstall needs UAC approval."
-LangString UnInfoLabel ${LANG_SIMPCHINESE} "用户数据位置：$AppHome$\r$\n默认保留用户数据，勾选后才删除。卸载特权服务需要 UAC 授权。"
+LangString UnInfoLabel ${LANG_ENGLISH} "User data is stored inside the install directory: $AppHome$\r$\nPreserved by default; deleting data removes only config/subscription/log items. Service uninstall needs UAC."
+LangString UnInfoLabel ${LANG_SIMPCHINESE} "用户数据目录（即安装目录）：$AppHome$\r$\n默认保留；勾选删除仅清理配置/订阅/日志项，不动程序文件。卸载服务需 UAC。"
 LangString FinishRunText ${LANG_ENGLISH} "Launch GProxy now"
 LangString FinishRunText ${LANG_SIMPCHINESE} "立即启动 GProxy"
 
@@ -717,7 +729,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   ${If} $UnDeleteUserData == ${BST_CHECKED}
-    ${If} $AppHome == "$APPDATA\gpui-proxy"
+    ${If} $AppHome != ""
       Push $0
       Push $1
       System::Call 'kernel32::GetFileAttributesW(t "$AppHome") i .r0'
@@ -728,16 +740,29 @@ Section "Uninstall"
         ${If} $1 != 0
           DetailPrint "Refused to delete user data: $AppHome is a reparse point or NTFS junction"
         ${Else}
-          RMDir /r "$AppHome"
-          DetailPrint "Removed user data: $AppHome"
+          Delete "$AppHome\settings.json"
+          Delete "$AppHome\settings.json.bak"
+          Delete "$AppHome\profiles.json"
+          Delete "$AppHome\profiles.json.bak"
+          Delete "$AppHome\ui-state.json"
+          Delete "$AppHome\ui-state.json.bak"
+          Delete "$AppHome\global-merge.yaml"
+          Delete "$AppHome\global-merge.yaml.bak"
+          !insertmacro CleanUserDataSubdir "profiles"
+          !insertmacro CleanUserDataSubdir "runtime"
+          !insertmacro CleanUserDataSubdir "logs"
+          !insertmacro CleanUserDataSubdir "staging"
+          !insertmacro CleanUserDataSubdir "geo-update-staging"
+          !insertmacro CleanUserDataSubdir "data"
+          DetailPrint "Removed owned user data items under $AppHome; program files left untouched."
         ${EndIf}
       ${EndIf}
       Pop $1
       Pop $0
     ${Else}
-      DetailPrint "Skipped unexpected user data path: $AppHome"
+      DetailPrint "Skipped empty AppHome path"
     ${EndIf}
   ${Else}
-    DetailPrint "Preserved user data: $AppHome"
+    DetailPrint "Preserved user data in install directory: $AppHome"
   ${EndIf}
 SectionEnd

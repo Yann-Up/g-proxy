@@ -9,8 +9,8 @@ use core_manager::ShareLinkPreview;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::*;
 use gpui_proxy_app_service::{
-    AppPaths, AppSnapshot, ConnectionEntry, CoreLifecycleState, LogLine, LogSnapshot,
-    MemorySnapshot, NotificationLevel, ProxiesSnapshot, ProxyMode, RuleEntry, TrafficSnapshot,
+    AppSnapshot, ConnectionEntry, CoreLifecycleState, LogLine, LogSnapshot, MemorySnapshot,
+    NotificationLevel, ProxiesSnapshot, ProxyMode, RuleEntry, TrafficSnapshot,
 };
 
 use crate::theme;
@@ -599,12 +599,5 @@ impl LifecycleFlags {
 }
 
 pub(crate) fn resolve_app_home_dir() -> std::path::PathBuf {
-    AppPaths::from_env()
-        .map(|p| p.root().to_path_buf())
-        .unwrap_or_else(|_| {
-            std::env::var_os("APPDATA")
-                .filter(|v| !v.is_empty())
-                .map(|v| std::path::PathBuf::from(v).join("gpui-proxy"))
-                .unwrap_or_else(|| std::path::PathBuf::from("data"))
-        })
+    gpui_proxy_app_service::default_app_root_dir()
 }

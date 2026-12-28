@@ -6,20 +6,22 @@ pub fn default_app_paths() -> AppPaths {
     if let Ok(paths) = AppPaths::from_env() {
         return paths;
     }
-    AppPaths::new(gpui_proxy_platform::default_app_data_dir())
-        .with_core_dir(default_install_core_dir())
+    AppPaths::new(default_install_root_dir())
+}
+
+pub fn default_app_root_dir() -> PathBuf {
+    default_app_paths().root().to_path_buf()
 }
 
 pub fn default_core_data_dir() -> PathBuf {
     default_app_paths().core_data_dir()
 }
 
-fn default_install_core_dir() -> PathBuf {
+fn default_install_root_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(PathBuf::from))
-        .map(|dir| dir.join("core"))
-        .unwrap_or_else(|| gpui_proxy_platform::default_app_data_dir().join("core"))
+        .unwrap_or_else(gpui_proxy_platform::default_app_data_dir)
 }
 
 #[cfg(test)]

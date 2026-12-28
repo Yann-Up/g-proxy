@@ -632,14 +632,18 @@ Invoke-TestCase 'NsisScript: static safety invariants (per-user, quoting, P3 iso
 
     Assert-True ($code -match 'StrCpy \$UnDeleteUserData \$\{BST_UNCHECKED\}') 'user data preserved by default on uninstall'
     Assert-True ($code -match 'StrCpy \$UnRemoveAutoLaunch \$\{BST_CHECKED\}') 'auto-launch removal selected by default on uninstall'
-    Assert-True ($code -match '\$\{If\} \$UnDeleteUserData == \$\{BST_CHECKED\}\s*\$\{If\} \$AppHome == "\$APPDATA\\gpui-proxy"') 'user data deletion still gated by explicit opt-in and exact default AppHome path'
-    $appHomeIdx = $code.IndexOf('${If} $AppHome == "$APPDATA\gpui-proxy"')
-    $rmdirIdx = $code.IndexOf('RMDir /r "$AppHome"')
-    Assert-True ($appHomeIdx -ge 0 -and $rmdirIdx -gt $appHomeIdx) 'guarded AppHome RMDir /r located after exact-path check'
-    $appHomeBlock = $code.Substring($appHomeIdx, $rmdirIdx - $appHomeIdx)
-    Assert-True ($appHomeBlock.Contains('GetFileAttributesW(t "$AppHome") i .r0') -and $appHomeBlock.Contains('IntOp $1 $0 & 1024') -and $appHomeBlock.Contains('reparse point or NTFS junction')) 'AppHome reparse point/junction check precedes recursive deletion and logs refusal'
+    Assert-True ($code -match '\$\{If\} \$UnDeleteUserData == \$\{BST_CHECKED\}\s*\$\{If\} \$AppHome != ""') 'user data deletion gated by explicit opt-in and non-empty AppHome check'
+    $appHomeIdx = $code.IndexOf('System::Call ''kernel32::GetFileAttributesW(t "$AppHome") i .r0''')
+    Assert-True ($appHomeIdx -ge 0) 'AppHome GetFileAttributesW reparse check located'
+    $appHomeGuardEnd = $code.IndexOf('DetailPrint "Removed owned user data items under $AppHome', $appHomeIdx)
+    Assert-True ($appHomeGuardEnd -gt $appHomeIdx) 'user data removal runs after AppHome reparse guard'
+    $appHomeBlock = $code.Substring($appHomeIdx, $appHomeGuardEnd - $appHomeIdx)
+    Assert-True ($appHomeBlock.Contains('IntOp $1 $0 & 1024') -and $appHomeBlock.Contains('reparse point or NTFS junction')) 'AppHome reparse point/junction check precedes deletion and logs refusal'
+    Assert-True ($appHomeBlock.Contains('Delete "$AppHome\settings.json"') -and $appHomeBlock.Contains('Delete "$AppHome\profiles.json"')) 'explicit user data files deleted on opt-in'
     Assert-True ($code -notmatch 'GetFileAttributesW\(w |\.rR\d+') 'System::Call never uses WORD param w or invalid .rRn register target'
-    Assert-Equal 1 ([regex]::Matches($code, 'RMDir /r')).Count 'only a single guarded RMDir /r exists in NSIS script'
+    Assert-Equal 1 ([regex]::Matches($code, 'RMDir /r')).Count 'only one RMDir /r template exists (inside CleanUserDataSubdir macro)'
+    Assert-True ($code.Contains('RMDir /r "$AppHome\${Name}"')) 'recursive removal only targets fixed named subdirectories under AppHome'
+    Assert-True (-not $code.Contains('RMDir /r "$AppHome"')) 'never recursive-delete whole AppHome/install dir'
     Assert-True ($code -notmatch 'RMDir /r "\$INSTDIR"') 'never recursive-delete arbitrary INSTDIR on uninstall'
     $runDeleteMatches = [regex]::Matches($code, 'DeleteRegValue HKCU "\$\{RUN_KEY\}"')
     Assert-True ($runDeleteMatches.Count -gt 0) 'Run deletion exists'
@@ -2303,33 +2307,54 @@ if ($resolvedMakensis) {
         Assert-Equal 'code=0' ([IO.File]::ReadAllText($probeResultPath)) 'all clash retention and mock cleanup cases passed'
     }
 
-    Invoke-TestCase 'NsisAppHome: compiled reparse-point junction refusal and normal dir removal' {
+    Invoke-TestCase 'NsisAppHome: compiled junction refusals and selective cleanup preserving program files' {
         $raw = Get-Content -LiteralPath $nsiScriptPath -Raw -Encoding UTF8
         $dataIfIdx = $raw.LastIndexOf('${If} $UnDeleteUserData == ${BST_CHECKED}')
         $secEndIdx = $raw.LastIndexOf('SectionEnd')
         Assert-True ($dataIfIdx -ge 0 -and $secEndIdx -gt $dataIfIdx) 'user data deletion block located'
-        $dataBlock = $raw.Substring($dataIfIdx, $secEndIdx - $dataIfIdx).Trim().Replace('$APPDATA', '$ProbeAppData')
-        $dataLines = @($dataBlock -split "`r?`n")
+        $dataLines = @(($raw.Substring($dataIfIdx, $secEndIdx - $dataIfIdx).Trim()) -split "`r?`n")
+        $mStart = $raw.IndexOf('!macro CleanUserDataSubdir')
+        $mEnd = $raw.IndexOf('!macroend', $mStart)
+        Assert-True ($mStart -ge 0 -and $mEnd -gt $mStart) 'CleanUserDataSubdir macro located'
+        $macroLines = @(($raw.Substring($mStart, $mEnd + '!macroend'.Length - $mStart)) -split "`r?`n")
 
         $fxRoot = Join-Path $script:TempRoot 'apphome-junction-fx'
-        $externalTarget = Join-Path $fxRoot 'external-target'
-        New-Item -ItemType Directory -Force -Path $externalTarget | Out-Null
-        [IO.File]::WriteAllText((Join-Path $externalTarget 'sentinel.txt'), 'keep-me')
-        $appDataFake = Join-Path $fxRoot 'FakeRoaming'
-        New-Item -ItemType Directory -Force -Path $appDataFake | Out-Null
-        $appHomePath = Join-Path $appDataFake 'gpui-proxy'
-        New-Item -ItemType Junction -Path $appHomePath -Value $externalTarget | Out-Null
+        foreach ($mode in @('junction', 'normal', 'subjunction')) {
+            $modeRoot = Join-Path $fxRoot $mode
+            $externalTarget = Join-Path $modeRoot 'external-target'
+            $appDataFake = Join-Path $modeRoot 'FakeInstallParent'
+            New-Item -ItemType Directory -Force -Path $externalTarget, $appDataFake | Out-Null
+            [IO.File]::WriteAllText((Join-Path $externalTarget 'sentinel.txt'), 'keep-me')
+            [IO.File]::WriteAllText((Join-Path $externalTarget 'settings.json'), 'external-settings')
+            $appHomePath = Join-Path $appDataFake 'gpui-proxy'
+            New-Item -ItemType Junction -Path $appHomePath -Value $externalTarget | Out-Null
 
-        foreach ($mode in @('junction', 'normal')) {
             if ($mode -eq 'normal') {
                 (Get-Item -LiteralPath $appHomePath -Force).Delete()
                 New-Item -ItemType Directory -Force -Path $appHomePath | Out-Null
-                [IO.File]::WriteAllText((Join-Path $appHomePath 'inner.txt'), 'delete-me')
+                foreach ($f in @('settings.json', 'profiles.json', 'ui-state.json', 'global-merge.yaml', 'gpui-proxy.exe')) {
+                    [IO.File]::WriteAllText((Join-Path $appHomePath $f), "content-$f")
+                }
+                foreach ($d in @('profiles', 'runtime', 'logs', 'staging', 'geo-update-staging', 'data')) {
+                    $sub = Join-Path $appHomePath $d
+                    New-Item -ItemType Directory -Force -Path $sub | Out-Null
+                    [IO.File]::WriteAllText((Join-Path $sub 'item.txt'), 'user-item')
+                }
+            } elseif ($mode -eq 'subjunction') {
+                (Get-Item -LiteralPath $appHomePath -Force).Delete()
+                New-Item -ItemType Directory -Force -Path $appHomePath | Out-Null
+                New-Item -ItemType Junction -Path (Join-Path $appHomePath 'profiles') -Value $externalTarget | Out-Null
             }
-            $exe = Join-Path $fxRoot "probe-$mode.exe"
-            $nsi = Join-Path $fxRoot "probe-$mode.nsi"
+
+            $exe = Join-Path $modeRoot "probe-$mode.exe"
+            $nsi = Join-Path $modeRoot "probe-$mode.nsi"
             $lines = New-Object System.Collections.Generic.List[string]
-            foreach ($l in @('Unicode true', 'RequestExecutionLevel user', '!include "LogicLib.nsh"', '!include "WinMessages.nsh"', ('OutFile "' + $exe + '"'), 'Var /GLOBAL AppHome', 'Var /GLOBAL UnDeleteUserData', 'Var /GLOBAL ProbeAppData', 'Section "-Probe"', ('  StrCpy $ProbeAppData "' + $appDataFake + '"'), '  StrCpy $AppHome "$ProbeAppData\gpui-proxy"', '  StrCpy $UnDeleteUserData ${BST_CHECKED}')) {
+            foreach ($l in @('Unicode true', 'RequestExecutionLevel user', '!include "LogicLib.nsh"', '!include "WinMessages.nsh"', ('OutFile "' + $exe + '"'), 'Var /GLOBAL AppHome', 'Var /GLOBAL UnDeleteUserData', 'Var /GLOBAL ProbeAppData')) {
+                $lines.Add($l)
+            }
+            $lines.AddRange([string[]]$macroLines)
+            $lines.Add('Section "-Probe"')
+            foreach ($l in @(('  StrCpy $ProbeAppData "' + $appDataFake + '"'), ('  StrCpy $AppHome "' + $appHomePath + '"'), '  StrCpy $UnDeleteUserData ${BST_CHECKED}')) {
                 $lines.Add($l)
             }
             $lines.AddRange([string[]]$dataLines)
@@ -2343,10 +2368,20 @@ if ($resolvedMakensis) {
                 Assert-True (Test-Path -LiteralPath $appHomePath) 'junction link still exists after uninstall probe'
                 $attrAfter = (Get-Item -LiteralPath $appHomePath -Force).Attributes
                 Assert-True (($attrAfter -band [IO.FileAttributes]::ReparsePoint) -ne 0) 'junction still has ReparsePoint attribute'
-                Assert-Equal 'keep-me' ([IO.File]::ReadAllText((Join-Path $externalTarget 'sentinel.txt'))) 'external junction target file untouched by refused RMDir /r'
+                Assert-Equal 'keep-me' ([IO.File]::ReadAllText((Join-Path $externalTarget 'sentinel.txt'))) 'external junction target sentinel untouched'
+                Assert-Equal 'external-settings' ([IO.File]::ReadAllText((Join-Path $externalTarget 'settings.json'))) 'external junction target user file untouched'
+            } elseif ($mode -eq 'subjunction') {
+                Assert-True (Test-Path -LiteralPath (Join-Path $appHomePath 'profiles')) 'subdirectory junction preserved (not followed/deleted)'
+                Assert-Equal 'keep-me' ([IO.File]::ReadAllText((Join-Path $externalTarget 'sentinel.txt'))) 'subdirectory junction target untouched'
             } else {
-                Assert-True (-not (Test-Path -LiteralPath $appHomePath)) 'normal AppHome directory removed when not a reparse point'
-                Assert-True (Test-Path -LiteralPath (Join-Path $externalTarget 'sentinel.txt')) 'external target still intact after normal dir removal'
+                Assert-True (Test-Path -LiteralPath $appHomePath) 'AppHome install directory itself preserved'
+                foreach ($f in @('settings.json', 'profiles.json', 'ui-state.json', 'global-merge.yaml')) {
+                    Assert-True (-not (Test-Path -LiteralPath (Join-Path $appHomePath $f))) "user config file removed: $f"
+                }
+                foreach ($d in @('profiles', 'runtime', 'logs', 'staging', 'geo-update-staging', 'data')) {
+                    Assert-True (-not (Test-Path -LiteralPath (Join-Path $appHomePath $d))) "user data subdir removed: $d"
+                }
+                Assert-True (Test-Path -LiteralPath (Join-Path $appHomePath 'gpui-proxy.exe')) 'program exe in AppHome preserved'
             }
         }
     }
@@ -2784,7 +2819,7 @@ Invoke-TestCase 'NsisBrandingAndSwitches: static GProxy external brand, internal
     Assert-True ($code.Contains('!define APP_KEY "Software\gpui-proxy"')) 'internal HKCU Software\gpui-proxy key unchanged'
     Assert-True ($code.Contains('!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\gpui-proxy"')) 'internal Uninstall registry key unchanged'
     Assert-True ($code.Contains('!define RUN_VALUE_NAME "gpui-proxy"')) 'internal Run value name unchanged'
-    Assert-True ($code.Contains('StrCpy $AppHome "$APPDATA\gpui-proxy"')) 'internal AppHome data directory unchanged'
+    Assert-True ($code.Contains('StrCpy $AppHome "$INSTDIR"')) 'AppHome data root follows install directory'
     Assert-True ($code.Contains('StrCpy $AppCoreDir "$INSTDIR\core"')) 'AppCoreDir follows install directory ($INSTDIR\core)'
     Assert-True (-not $code.Contains('StrCpy $AppCoreDir "$AppHome\core"')) 'AppCoreDir no longer pinned to AppData AppHome'
     Assert-True ([regex]::Matches($code, '!insertmacro RefreshInstDirPaths').Count -ge 3) 'RefreshInstDirPaths refreshes AppCoreDir, AppExePath and ServiceSetupExePath in init, options page and install section'

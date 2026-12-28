@@ -121,11 +121,7 @@ pub(crate) fn run() -> Result<()> {
     let launch = parse_launch_args(raw_args.iter().skip(1).map(String::as_str));
     let home_override = std::env::var_os(gpui_proxy_app_service::GPUI_PROXY_HOME_ENV)
         .filter(|value| !value.is_empty());
-    let data_root = home_override
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| AppPaths::from_env().ok().map(|p| p.root().to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("data"));
+    let data_root = gpui_proxy_app_service::default_app_root_dir();
     let _log_guard = logging::init_file_logging(&logging::logs_dir_for_root(&data_root));
 
     tracing::info!(
