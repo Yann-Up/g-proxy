@@ -8,7 +8,8 @@ pub(crate) mod uwp_loopback;
 
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
-use gpui_kit::component::{Disableable as _, Selectable, Sizable};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::SettingsPatch;
@@ -17,20 +18,211 @@ use crate::theme;
 
 use crate::components::controls::capsule_switch;
 use crate::components::core_state_label;
+use crate::components::feedback::error_box;
 use crate::components::primitives::card;
+use crate::components::primitives::dot;
 use crate::components::primitives::labeled_input;
 use crate::components::primitives::section_heading;
 use crate::components::primitives::setting_row;
 use crate::state::AppView;
 use crate::state::SettingsPatchOrigin;
+use crate::state::SettingsTab;
 use crate::state::busy::BusyOp;
 use crate::state::formatting::auto_launch_status_text;
 use crate::state::formatting::auto_update_scheduler_text;
 use crate::state::formatting::deep_link_status_text;
 use crate::state::formatting::effective_auto_launch_enabled;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsTabBadge {
+    Warning,
+    Active,
+}
+
+pub(crate) fn settings_tab_badge(
+    tab: SettingsTab,
+    settings_dirty: bool,
+    apply_outcome_unknown: bool,
+    geo_running: bool,
+    hotkeys_dirty: bool,
+) -> Option<SettingsTabBadge> {
+    match tab {
+        SettingsTab::Proxy if settings_dirty => Some(SettingsTabBadge::Warning),
+        SettingsTab::TunDns if apply_outcome_unknown || settings_dirty => {
+            Some(SettingsTabBadge::Warning)
+        }
+        SettingsTab::Core if geo_running => Some(SettingsTabBadge::Active),
+        SettingsTab::Tools if hotkeys_dirty => Some(SettingsTabBadge::Warning),
+        _ => None,
+    }
+}
+
 impl AppView {
+    pub(crate) fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.settings.active_tab == tab {
+            return;
+        }
+        self.settings.active_tab = tab;
+        self.shell
+            .main_scroll_handle
+            .set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
     pub(crate) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active_tab = self.settings.active_tab;
+        let settings_busy = self.settings_busy();
+        let settings_dirty = self.settings.settings_dirty;
+        let apply_outcome_unknown = self.snapshot.settings.apply_outcome_unknown;
+        let geo_running =
+            self.settings.geo_panel.running || self.busy.ops.contains(&BusyOp::GeoUpdate);
+        let hotkeys_dirty = self.settings.hotkeys_dirty;
+
+        let tab_bar = TabBar::new("settings-tabs")
+            .underline()
+            .w_full()
+            .selected_index(active_tab.index())
+            .on_click(cx.listener(|this, ix, _, cx| {
+                if let Some(tab) = SettingsTab::from_index(*ix) {
+                    this.select_settings_tab(tab, cx);
+                }
+            }))
+            .children(SettingsTab::ALL.into_iter().map(|tab| {
+                let selected = tab == active_tab;
+                let badge = settings_tab_badge(
+                    tab,
+                    settings_dirty,
+                    apply_outcome_unknown,
+                    geo_running,
+                    hotkeys_dirty,
+                );
+                let badge_color = badge.map(|kind| match kind {
+                    SettingsTabBadge::Warning => theme::colors().warning,
+                    SettingsTabBadge::Active => theme::colors().cyan,
+                });
+                Tab::new()
+                    .aria_label(format!("切换到{}设置页签", tab.label()))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .child(Icon::new(tab.icon()).size_4().text_color(rgb(if selected {
+                                theme::colors().cyan
+                            } else {
+                                theme::colors().muted_text
+                            })))
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .text_color(rgb(if selected {
+                                        theme::colors().text
+                                    } else {
+                                        theme::colors().muted_text
+                                    }))
+                                    .child(tab.label()),
+                            )
+                            .when_some(badge_color, |row, color| row.child(dot(color))),
+                    )
+            }));
+
+        let tab_body = match active_tab {
+            SettingsTab::Proxy => self.render_settings_proxy_tab(cx),
+            SettingsTab::Preferences => self.render_settings_preferences_tab(cx),
+            SettingsTab::TunDns => self.render_settings_tun_dns_tab(cx),
+            SettingsTab::Core => self.render_settings_core_tab(cx),
+            SettingsTab::Tools => self.render_settings_tools_tab(cx),
+        };
+
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(tab_bar)
+            .when(settings_busy || settings_dirty, |this| {
+                this.child(self.render_settings_dirty_banner(active_tab, settings_busy, cx))
+            })
+            .when_some(self.settings.settings_error.clone(), |this, error| {
+                this.child(
+                    error_box()
+                        .id("settings-inline-error")
+                        .w_full()
+                        .text_sm()
+                        .child(error),
+                )
+            })
+            .child(tab_body)
+            .into_any_element()
+    }
+
+    fn render_settings_dirty_banner(
+        &self,
+        active_tab: SettingsTab,
+        settings_busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let show_quick_save = !settings_busy
+            && self.settings.settings_dirty
+            && !matches!(active_tab, SettingsTab::Proxy | SettingsTab::TunDns);
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(theme::colors().border))
+            .bg(rgb(theme::colors().surface_subtle))
+            .px_4()
+            .py_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::colors().muted_text))
+                    .child(if settings_busy {
+                        "正在提交设置事务，请稍候…"
+                    } else {
+                        "有未保存的端口、测速或 TUN/DNS 设置；切换页签不会丢失输入，保存失败时输入内容会保留。"
+                    }),
+            )
+            .when(!settings_busy && self.settings.settings_dirty, |row| {
+                row.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .when(show_quick_save, |actions| {
+                            actions.child(
+                                Button::new("save-settings-banner")
+                                    .primary()
+                                    .small()
+                                    .label("立即保存")
+                                    .accessibility_label("立即保存未提交的设置表单")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_settings_form(cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("reset-settings-form")
+                                .ghost()
+                                .small()
+                                .label("还原为已保存值")
+                                .accessibility_label("还原设置表单为已保存值")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let settings = this.snapshot.settings.clone();
+                                    this.sync_settings_inputs_from(&settings, cx);
+                                    this.settings.settings_dirty = false;
+                                    this.settings.settings_edit_seq =
+                                        this.settings.settings_edit_seq.wrapping_add(1);
+                                    this.settings.settings_error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_settings_proxy_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let settings = &self.snapshot.settings;
         let settings_busy = self.settings_busy();
 
@@ -51,46 +243,6 @@ impl AppView {
                         .map_or("—".to_owned(), |p| p.to_string())
                 ),
             ))
-            .when(settings_busy || self.settings.settings_dirty, |this| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .rounded_lg()
-                        .bg(rgb(theme::colors().surface_subtle))
-                        .px_4()
-                        .py_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::colors().muted_text))
-                                .child(if settings_busy {
-                                    "正在提交设置事务，请稍候…"
-                                } else {
-                                    "有未保存的端口或测速设置；保存失败时输入内容会保留。"
-                                }),
-                        )
-                        .when(!settings_busy && self.settings.settings_dirty, |row| {
-                            row.child(
-                                Button::new("reset-settings-form")
-                                    .ghost()
-                                    .small()
-                                    .label("还原为已保存值")
-                                    .accessibility_label("还原设置表单为已保存值")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let settings = this.snapshot.settings.clone();
-                                        this.sync_settings_inputs_from(&settings, cx);
-                                        this.settings.settings_dirty = false;
-                                        this.settings.settings_edit_seq =
-                                            this.settings.settings_edit_seq.wrapping_add(1);
-                                        this.settings.settings_error = None;
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                )
-            })
             .child(
                 card()
                     .v_flex()
@@ -171,42 +323,38 @@ impl AppView {
                         false,
                     ))
                     .child(
-                        v_flex()
-                            .w_full()
-                            .gap_3()
-                            .p_5()
-                            .pt_0()
-                            .child(
-                                h_flex().items_center().gap_3().child(
-                                    Button::new("save-settings")
-                                        .primary()
-                                        .small()
-                                        .h_10()
-                                        .px_4()
-                                        .label(if settings_busy {
-                                            "保存中…"
-                                        } else {
-                                            "保存设置"
-                                        })
-                                        .loading(settings_busy)
-                                        .disabled(settings_busy)
-                                        .accessibility_label("保存网络与测速设置")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_settings_form(cx);
-                                        })),
-                                ),
-                            )
-                            .when_some(self.settings.settings_error.clone(), |col, error| {
-                                col.child(
-                                    div()
-                                        .id("settings-inline-error")
-                                        .text_sm()
-                                        .text_color(rgb(theme::colors().danger))
-                                        .child(error),
-                                )
-                            }),
+                        v_flex().w_full().gap_3().p_5().pt_0().child(
+                            h_flex().items_center().gap_3().child(
+                                Button::new("save-settings")
+                                    .primary()
+                                    .small()
+                                    .h_10()
+                                    .px_4()
+                                    .label(if settings_busy {
+                                        "保存中…"
+                                    } else {
+                                        "保存设置"
+                                    })
+                                    .loading(settings_busy)
+                                    .disabled(settings_busy)
+                                    .accessibility_label("保存网络与测速设置")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_settings_form(cx);
+                                    })),
+                            ),
+                        ),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_settings_preferences_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let settings = &self.snapshot.settings;
+        let settings_busy = self.settings_busy();
+
+        v_flex()
+            .w_full()
+            .gap_4()
             .child(section_heading("系统代理与偏好", ""))
             .child(
                 card()
@@ -370,14 +518,25 @@ impl AppView {
                         false,
                     )),
             )
-            .child(self.render_hotkeys_card(cx))
-            .child(self.render_backup_card(cx))
+            .into_any_element()
+    }
+
+    fn render_settings_tun_dns_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_4()
             .child(section_heading(
                 "TUN 与 DNS",
                 "配置经候选事务校验提交；TUN 开关与系统代理互斥规则保持不变",
             ))
             .child(self.render_tun_dns_card(cx))
-            .child(self.render_uwp_loopback_card(cx))
+            .into_any_element()
+    }
+
+    fn render_settings_core_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_4()
             .child(section_heading("内核控制", ""))
             .child(
                 card()
@@ -401,5 +560,61 @@ impl AppView {
             .child(self.render_custom_core_card(cx))
             .child(self.render_resource_status_card(cx))
             .into_any_element()
+    }
+
+    fn render_settings_tools_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(self.render_hotkeys_card(cx))
+            .child(self.render_backup_card(cx))
+            .child(self.render_uwp_loopback_card(cx))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SettingsTabBadge, settings_tab_badge};
+    use crate::state::SettingsTab;
+
+    #[test]
+    fn settings_tab_indices_roundtrip_and_reject_out_of_bounds() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Proxy);
+        for (expected_idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
+            assert_eq!(tab.index(), expected_idx);
+            assert_eq!(SettingsTab::from_index(expected_idx), Some(tab));
+            assert!(!tab.label().is_empty());
+        }
+        assert_eq!(SettingsTab::from_index(SettingsTab::ALL.len()), None);
+        assert_eq!(SettingsTab::from_index(usize::MAX), None);
+    }
+
+    #[test]
+    fn settings_tab_badges_reflect_dirty_and_active_states() {
+        assert_eq!(
+            settings_tab_badge(SettingsTab::Proxy, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            settings_tab_badge(SettingsTab::Proxy, true, false, false, false),
+            Some(SettingsTabBadge::Warning)
+        );
+        assert_eq!(
+            settings_tab_badge(SettingsTab::TunDns, false, true, false, false),
+            Some(SettingsTabBadge::Warning)
+        );
+        assert_eq!(
+            settings_tab_badge(SettingsTab::Core, false, false, true, false),
+            Some(SettingsTabBadge::Active)
+        );
+        assert_eq!(
+            settings_tab_badge(SettingsTab::Tools, false, false, false, true),
+            Some(SettingsTabBadge::Warning)
+        );
+        assert_eq!(
+            settings_tab_badge(SettingsTab::Preferences, true, true, true, true),
+            None
+        );
     }
 }

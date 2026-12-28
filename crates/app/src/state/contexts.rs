@@ -146,6 +146,7 @@ pub(crate) struct LogsState {
 }
 
 pub(crate) struct SettingsState {
+    pub(crate) active_tab: crate::state::SettingsTab,
     pub(crate) settings_error: Option<String>,
     pub(crate) settings_dirty: bool,
     pub(crate) settings_edit_seq: u64,
@@ -484,6 +485,7 @@ impl SettingsState {
                 .placeholder("搜索应用包名或显示名称，例如 Xbox、Store、XboxGamePass")
         });
         Self {
+            active_tab: crate::state::SettingsTab::default(),
             settings_error: None,
             settings_dirty: false,
             settings_edit_seq: 0,

@@ -321,6 +321,13 @@ fn apply(colors: ThemeColors, cx: &mut App) {
         theme.table_active_border = RgbToken(colors.primary).to_color().into();
         theme.table_row_border = RgbToken(colors.border).to_color().into();
 
+        theme.tab = RgbToken(colors.surface).to_color().into();
+        theme.tab_active = RgbToken(colors.surface_elevated).to_color().into();
+        theme.tab_active_foreground = RgbToken(colors.text).to_color().into();
+        theme.tab_bar = RgbToken(colors.surface_subtle).to_color().into();
+        theme.tab_bar_segmented = RgbToken(colors.surface_subtle).to_color().into();
+        theme.tab_foreground = RgbToken(colors.muted_text).to_color().into();
+
         theme.overlay = RgbaToken(colors.overlay).to_color().into();
 
         theme.radius = px(10.);

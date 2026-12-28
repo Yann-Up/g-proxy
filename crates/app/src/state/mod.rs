@@ -62,6 +62,67 @@ impl RuleViewTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    #[default]
+    Proxy,
+    Preferences,
+    TunDns,
+    Core,
+    Tools,
+}
+
+impl SettingsTab {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Proxy,
+        Self::Preferences,
+        Self::TunDns,
+        Self::Core,
+        Self::Tools,
+    ];
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Proxy => 0,
+            Self::Preferences => 1,
+            Self::TunDns => 2,
+            Self::Core => 3,
+            Self::Tools => 4,
+        }
+    }
+
+    pub(crate) const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Proxy),
+            1 => Some(Self::Preferences),
+            2 => Some(Self::TunDns),
+            3 => Some(Self::Core),
+            4 => Some(Self::Tools),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Proxy => "代理与网络",
+            Self::Preferences => "系统偏好",
+            Self::TunDns => "TUN 与 DNS",
+            Self::Core => "内核与资源",
+            Self::Tools => "快捷键与工具",
+        }
+    }
+
+    pub(crate) const fn icon(self) -> IconName {
+        match self {
+            Self::Proxy => IconName::Globe,
+            Self::Preferences => IconName::SlidersHorizontal,
+            Self::TunDns => IconName::Shield,
+            Self::Core => IconName::Cpu,
+            Self::Tools => IconName::Wrench,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeDelayFilter {
     All,
