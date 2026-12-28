@@ -125,7 +125,7 @@ pub use self::host::{
 };
 #[cfg(test)]
 pub use self::lifecycle::coalesce_select_queue_for_test;
-pub use self::lifecycle::{AppActor, default_app_paths};
+pub use self::lifecycle::{AppActor, default_app_paths, default_core_data_dir};
 pub use self::options::{AppActorOptions, LocalBackendBuildSpec, build_local_backend_from_config};
 pub use self::platform_ops::inspect_core_resources_sync;
 pub use self::profiles::{

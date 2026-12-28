@@ -212,6 +212,7 @@ pub(crate) struct LifecycleFlags {
     pub(crate) shutdown_in_progress: bool,
     pub(crate) exit_failed: bool,
     pub(crate) app_home_dir: std::path::PathBuf,
+    pub(crate) core_dir: std::path::PathBuf,
     pub(crate) window_visible: bool,
     pub(crate) visibility_poll_paused: bool,
     pub(crate) visibility_poll_wake: async_channel::Sender<()>,
@@ -411,7 +412,7 @@ impl SettingsState {
     pub(crate) fn new(
         window: &mut Window,
         initial: &AppSnapshot,
-        app_home_dir: &Path,
+        core_dir: &Path,
         cx: &mut Context<AppView>,
     ) -> Self {
         let mixed_port_input = cx.new(|cx| {
@@ -478,7 +479,7 @@ impl SettingsState {
         let resource_status = crate::pages::settings::core_resources::pending_core_resource_status(
             initial.settings.custom_core_path.as_deref(),
             initial_env_core.as_deref(),
-            app_home_dir,
+            core_dir,
         );
         let uwp_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -569,6 +570,7 @@ impl LifecycleFlags {
         started_at: Instant,
         initial: &AppSnapshot,
     ) -> Self {
+        let core_dir = gpui_proxy_app_service::default_core_data_dir();
         let initial_window_visible = crate::platform_window::is_presentable(window);
         let initial_notification_seq = initial.last_notification.as_ref().map_or(0, |n| n.seq);
         let initial_core_state = initial.core.state;
@@ -576,6 +578,7 @@ impl LifecycleFlags {
             shutdown_in_progress: false,
             exit_failed: false,
             app_home_dir,
+            core_dir,
             window_visible: initial_window_visible,
             visibility_poll_paused: false,
             visibility_poll_wake,

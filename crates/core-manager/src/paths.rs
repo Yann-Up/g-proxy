@@ -43,13 +43,21 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     root: PathBuf,
+    core_dir: PathBuf,
 }
 
 impl AppPaths {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let root = absolute_path(&root).unwrap_or(root);
-        Self { root }
+        let core_dir = root.join("core");
+        Self { root, core_dir }
+    }
+
+    pub fn with_core_dir(mut self, core_dir: impl Into<PathBuf>) -> Self {
+        let core_dir = core_dir.into();
+        self.core_dir = absolute_path(&core_dir).unwrap_or(core_dir);
+        self
     }
 
     pub fn from_env() -> Result<Self, StoreError> {
@@ -132,7 +140,7 @@ impl AppPaths {
     }
 
     pub fn core_data_dir(&self) -> PathBuf {
-        self.root.join("core")
+        self.core_dir.clone()
     }
 
     pub fn logs_dir(&self) -> PathBuf {
@@ -184,6 +192,20 @@ mod tests {
         assert_eq!(paths.root(), expected.as_path());
         assert!(paths.core_data_dir().starts_with(paths.root()));
         assert!(paths.generations_dir().starts_with(paths.root()));
+    }
+
+    #[test]
+    fn with_core_dir_overrides_core_location_independently_of_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("user-data");
+        let custom_core = tmp.path().join("install").join("core");
+        let paths = AppPaths::new(&root).with_core_dir(&custom_core);
+        assert_eq!(paths.root(), absolute_path(&root).unwrap().as_path());
+        assert_eq!(paths.core_data_dir(), custom_core.as_path());
+        assert_eq!(
+            AppPaths::new(&root).core_data_dir(),
+            root.join("core").as_path()
+        );
     }
 
     #[test]

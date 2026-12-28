@@ -1,6 +1,6 @@
 ﻿; gpui-proxy ordinary-user (P2) NSIS installer
 ; Per-user only: RequestExecutionLevel user, %LOCALAPPDATA%\Programs\gpui-proxy, HKCU registry.
-; Core + Geo resources are synced into %APPDATA%\gpui-proxy\core by packaging/sync-core.ps1
+; Core + Geo resources are synced into $INSTDIR\core by packaging/sync-core.ps1
 ; with SHA-256 verification, atomic ReplaceFile/MoveFile commits and interrupted-run recovery.
 ; P2 bundles the native cargo gpui-proxy-service-setup.exe plus gpui-proxy-service.exe payload and
 ; service-manifest.json beside gpui-proxy.exe (never registers a service from user-writable paths).
@@ -179,7 +179,7 @@ Var /GLOBAL UnServiceInstaller
 !macro InitCommonVars
   SetShellVarContext current
   StrCpy $AppHome "$APPDATA\gpui-proxy"
-  StrCpy $AppCoreDir "$AppHome\core"
+  StrCpy $AppCoreDir "$INSTDIR\core"
   !insertmacro BuildFileInDir "$INSTDIR" "gpui-proxy.exe" $AppExePath
   !insertmacro BuildFileInDir "$INSTDIR" "gpui-proxy-service-setup.exe" $ServiceSetupExePath
   IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +3
@@ -207,8 +207,8 @@ Var /GLOBAL UnServiceInstaller
   ClearErrors
 !macroend
 
-Page custom PageOptions PageOptionsLeave
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom PageOptions PageOptionsLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 
@@ -231,8 +231,8 @@ LangString OptClashLabel ${LANG_ENGLISH} "Register clash:// URL protocol handler
 LangString OptClashLabel ${LANG_SIMPCHINESE} "为当前用户注册 clash:// 协议处理程序（可选）"
 LangString OptServiceLabel ${LANG_ENGLISH} "Also install or upgrade the privileged TUN service after setup (needs UAC approval)"
 LangString OptServiceLabel ${LANG_SIMPCHINESE} "安装后同时安装或升级特权 TUN 服务（需要 UAC 管理员授权）"
-LangString OptCoreInfo ${LANG_ENGLISH} "Bundled mihomo and Geo resources are synced to:$\r$\n$AppCoreDir$\r$\nNormal UI setup updates only per-user files; an installed SYSTEM service is detected and left untouched unless you opt into service setup above."
-LangString OptCoreInfo ${LANG_SIMPCHINESE} "内置 mihomo 与 Geo 资源同步位置：$\r$\n$AppCoreDir$\r$\n常规界面安装仅更新当前用户文件；已安装的 SYSTEM 服务会被检测并保持不变，除非您在上方勾选服务安装。"
+LangString OptCoreInfo ${LANG_ENGLISH} "Bundled mihomo and Geo resources are synced under the install directory:$\r$\n$AppCoreDir$\r$\nNormal UI setup updates only files under this per-user install directory; an installed SYSTEM service is detected and left untouched unless you opt into service setup above."
+LangString OptCoreInfo ${LANG_SIMPCHINESE} "内置 mihomo 与 Geo 资源同步位置（跟随安装目录）：$\r$\n$AppCoreDir$\r$\n常规界面安装仅更新该用户安装目录下的文件；已安装的 SYSTEM 服务会被检测并保持不变，除非您在上方勾选服务安装。"
 LangString UnHeader ${LANG_ENGLISH} "Uninstall GProxy options"
 LangString UnHeader ${LANG_SIMPCHINESE} "卸载 GProxy 选项"
 LangString UnSubheader ${LANG_ENGLISH} "Choose service removal and whether to delete personal user data."
@@ -284,6 +284,7 @@ Function .onInit
 FunctionEnd
 
 Function PageOptions
+  StrCpy $AppCoreDir "$INSTDIR\core"
   nsDialogs::Create 1018
   Pop $R0
   ${If} $R0 == error
@@ -325,6 +326,7 @@ Section "-Prepare" SecPrepare
   SetOutPath "$PLUGINSDIR\exit-helper"
   File /oname=gpui-proxy.exe "${APP_EXE_PATH}"
 
+  StrCpy $AppCoreDir "$INSTDIR\core"
   !insertmacro CmdDirArg "$INSTDIR" $InstDirArg
   !insertmacro CmdDirArg "$OldInstDir" $OldInstDirArg
   !insertmacro CmdDirArg "$AppCoreDir" $AppCoreDirArg
@@ -516,6 +518,9 @@ Function un.onInit
   !insertmacro InitCommonVars
   StrCpy $OldInstDir ""
   ReadRegStr $OldInstDir HKCU "${APP_KEY}" "InstallDir"
+  ${If} $OldInstDir != ""
+    StrCpy $AppCoreDir "$OldInstDir\core"
+  ${EndIf}
   StrCpy $UnRemoveAutoLaunch ${BST_CHECKED}
   StrCpy $UnDeleteUserData ${BST_UNCHECKED}
   StrCpy $UnRemoveService ${BST_CHECKED}
@@ -692,6 +697,19 @@ Section "Uninstall"
   RMDir "$INSTDIR\resources\core"
   RMDir "$INSTDIR\resources\scripts"
   RMDir "$INSTDIR\resources"
+
+  ${If} $AppCoreDir != ""
+    Delete "$AppCoreDir\mihomo.exe"
+    Delete "$AppCoreDir\geoip.metadb"
+    Delete "$AppCoreDir\geosite.dat"
+    Delete "$AppCoreDir\country.mmdb"
+    Delete "$AppCoreDir\core-manifest.json"
+    Delete "$AppCoreDir\core-sync-intent.json"
+    Delete "$AppCoreDir\geo-provenance.json"
+    Delete "$AppCoreDir\cache.db"
+    RMDir "$AppCoreDir"
+  ${EndIf}
+
   RMDir "$INSTDIR"
 
   ${If} $UnDeleteUserData == ${BST_CHECKED}

@@ -12,8 +12,8 @@ previous installation directory before an upgrade changes it. Executable paths a
 Win32_Process, Get-Process and QueryFullProcessImageNameW so elevated same-user processes can be
 matched. Same-session gpui-proxy.exe processes whose path remains unresolvable block StopUi with
 exit 10 after the --exit attempt rather than being silently ignored. StopCore terminates orphaned
-mihomo.exe processes under the given core directories only and never touches services or P3
-privileged component paths.
+mihomo.exe processes under the given core directories (plus install/core and install/resources\core
+for current/previous install dirs) only and never touches services or P3 privileged component paths.
 #>
 [CmdletBinding()]
 param(
@@ -121,7 +121,7 @@ function Resolve-ProcessImagePath($Row) {
 $script:InstallRoots = Get-NormalizedRootList @($InstallDir, $PreviousInstallDir, (Get-PreviousInstallDirFromRegistry))
 $script:CoreRoots = Get-NormalizedRootList @($CoreDir)
 foreach ($r in $script:InstallRoots) {
-    $script:CoreRoots = Get-NormalizedRootList (@($script:CoreRoots) + (Join-Path $r 'resources\core'))
+    $script:CoreRoots = Get-NormalizedRootList (@($script:CoreRoots) + (Join-Path $r 'resources\core') + (Join-Path $r 'core'))
 }
 $script:CurrentSessionId = (Get-Process -Id $PID).SessionId
 

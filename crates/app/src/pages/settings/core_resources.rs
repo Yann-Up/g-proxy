@@ -115,13 +115,13 @@ impl GeoUpdatePanelState {
 pub(crate) fn pending_core_resource_status(
     custom_core: Option<&std::path::Path>,
     explicit_core: Option<&std::path::Path>,
-    app_home: &std::path::Path,
+    core_dir: &std::path::Path,
 ) -> CoreResourceStatus {
     let resolved_core = custom_core
         .filter(|p| !p.as_os_str().is_empty())
         .or(explicit_core)
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| app_home.join("core").join("mihomo.exe"));
+        .unwrap_or_else(|| core_dir.join("mihomo.exe"));
     CoreResourceStatus {
         core_exists: false,
         resolved_core,
@@ -479,7 +479,7 @@ impl AppView {
         } else {
             "未找到或为空文件".to_owned()
         };
-        let home_core_dir = self.lifecycle.app_home_dir.join("core");
+        let home_core_dir = self.lifecycle.core_dir.clone();
         let logs_dir = self.lifecycle.app_home_dir.join("logs");
         let geo_busy =
             self.settings.geo_panel.running || self.busy.ops.contains(&BusyOp::GeoUpdate);

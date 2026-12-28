@@ -29,9 +29,10 @@
 //!    # Ok(())
 //!    # }
 //!    ```
-//!    Production paths default to `GPUI_PROXY_HOME` when set (otherwise `%APPDATA%\gpui-proxy` via
-//!    explicit env / local app data resolution) and discover `mihomo.exe` from custom settings, an
-//!    injected `core_path`, `<AppHome>/core`, or `resources/core`. Pass `AppPaths::new(temp_dir)`
+//!    Production user data defaults to `GPUI_PROXY_HOME` when set (otherwise `%APPDATA%\gpui-proxy`),
+//!    while the default core data directory is `<exe_dir>\core` (or `<GPUI_PROXY_HOME>/core` when
+//!    `GPUI_PROXY_HOME` is set) and discovery checks `mihomo.exe` from custom settings, an injected
+//!    `core_path`, that core data directory, or `resources/core`. Pass `AppPaths::new(temp_dir)`
 //!    and `AppActorOptions::core_path` for isolated tests.
 //! 2. Consume snapshots in GPUI `cx.spawn` via [`AppActorHandle::subscribe_snapshots`] (a tokio
 //!    `watch` channel that naturally coalesces to the latest [`AppSnapshot`] — always use
@@ -392,7 +393,7 @@ mod uwp;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use actor::{AppActor, AppActorHandle, AppActorOptions};
+pub use actor::{AppActor, AppActorHandle, AppActorOptions, default_core_data_dir};
 pub use actor::{
     GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage, GeoUpdateTicket,
 };

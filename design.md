@@ -854,7 +854,7 @@ strip = true
 - **普通 UI 安装包（NSIS）**：
 
   - 安装到 `%LocalAppData%\Programs\gpui-proxy`，使用 `RequestExecutionLevel user`。
-  - 首启或升级时将普通模式 `mihomo.exe` 与 Geo 资源同步到 `%APPDATA%\gpui-proxy\core`，`-d` 指向该可写数据目录。同步使用临时文件和哈希校验，避免覆盖到一半被启动。
+  - 首启或升级时将普通模式 `mihomo.exe` 与 Geo 资源同步到 `<安装目录>\core`（跟随安装目录 `$INSTDIR\core`），`-d` 指向该可写数据目录（未设置 `GPUI_PROXY_HOME` 时主程序默认 `core_data_dir` 亦为 `<程序所在目录>\core`；用户数据/配置/日志仍保留在 `%APPDATA%\gpui-proxy`）。同步使用临时文件和哈希校验，避免覆盖到一半被启动。
   - UI 安装目录保持当前用户可写是可以接受的，因为普通模式内核也只拥有当前用户权限；这些文件路径不能传给 SYSTEM 服务执行。
 
 - **P3 服务组件**：主安装包检测到用户选择 TUN 后，启动独立提权安装器，按 §10.4 安装到 `%ProgramFiles%` / `%ProgramData%` 并设置 ACL。服务专用内核由该安装器同步，UI 的普通模式自定义内核路径对服务无效。

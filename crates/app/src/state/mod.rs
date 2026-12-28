@@ -312,6 +312,7 @@ impl AppView {
         let self_weak = cx.weak_entity();
         let window_handle = window.window_handle();
         let app_home_dir = resolve_app_home_dir();
+        let core_dir = gpui_proxy_app_service::default_core_data_dir();
         close_to_tray_flag.store(initial.settings.close_to_tray, Ordering::SeqCst);
         tray.update_state(&initial, false, false, false);
 
@@ -323,7 +324,7 @@ impl AppView {
         let merge = merge_model::MergeUiState::new(window, cx);
         let rules = RulesState::new(window, &initial, cx);
         let logs = LogsState::new(initial_logs, window, cx);
-        let settings = SettingsState::new(window, &initial, &app_home_dir, cx);
+        let settings = SettingsState::new(window, &initial, &core_dir, cx);
         let tun = TunState::new(cx);
         let deep_link = DeepLinkModalState::new(window, cx);
         let lifecycle = LifecycleFlags::new(

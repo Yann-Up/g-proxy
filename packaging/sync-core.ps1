@@ -14,7 +14,7 @@ to the manifest-verified state. mihomo.exe is committed after the Geo data files
 Directory containing the bundled resource files to read.
 
 .PARAMETER TargetDir
-Per-user writable core directory (normally %APPDATA%\gpui-proxy\core). Tests must pass a temp path.
+Per-user writable core directory (normally $INSTDIR\core, i.e. <install dir>\core). Tests must pass a temp path.
 
 .PARAMETER ManifestPath
 JSON manifest produced by scripts/package.ps1 with schemaVersion=1 and files.<name>.{sha256,size}.
