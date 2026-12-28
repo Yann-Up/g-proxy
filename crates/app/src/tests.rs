@@ -296,7 +296,16 @@ fn temp_home(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_nanos();
-    std::env::temp_dir().join(format!("gpui-proxy-{label}-{}-{nanos}", std::process::id()))
+    long_temp_root().join(format!("gpui-proxy-{label}-{}-{nanos}", std::process::id()))
+}
+
+fn long_temp_root() -> PathBuf {
+    let resolved = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp dir");
+    let text = resolved.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => resolved,
+    }
 }
 
 fn free_ports(count: usize) -> Vec<u16> {

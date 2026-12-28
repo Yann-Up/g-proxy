@@ -24,7 +24,13 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let resolved = std::fs::canonicalize(std::env::temp_dir()).expect("canonicalize temp dir");
+        let text = resolved.to_string_lossy();
+        let root = match text.strip_prefix(r"\\?\") {
+            Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+            _ => resolved,
+        };
+        let path = root.join(format!(
             "gpui-proxy-tun-{label}-{}-{nanos}",
             std::process::id()
         ));
