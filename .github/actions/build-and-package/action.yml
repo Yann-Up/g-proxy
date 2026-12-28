@@ -168,12 +168,13 @@ runs:
         }
 
         $outDirWin = $env:PACKAGE_OUTPUT_DIR -replace '/', '\'
+        $overrideArgs = if ($env:ALLOW_VERSION_OVERRIDE -eq 'true') { @('-AllowVersionOverride') } else { @() }
         powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 `
           -Configuration Release `
           -Version $env:RELEASE_VERSION `
-          -AllowVersionOverride:($env:ALLOW_VERSION_OVERRIDE -eq 'true') `
           -OutputDir $outDirWin `
           -MakensisPath $env:MAKENSIS_PATH `
+          @overrideArgs `
           @signArgs
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -202,9 +203,10 @@ runs:
         $svcExe = Join-Path $outDir 'gpui-proxy-service.exe'
         $reqSigned = if ($env:INPUT_SIGN -eq 'true') { @('-RequireSigned') } else { @() }
 
-        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -AllowVersionOverride:($env:ALLOW_VERSION_OVERRIDE -eq 'true') -InstallerPath $installer @reqSigned
+        $overrideArgs = if ($env:ALLOW_VERSION_OVERRIDE -eq 'true') { @('-AllowVersionOverride') } else { @() }
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $installer @overrideArgs @reqSigned
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -AllowVersionOverride:($env:ALLOW_VERSION_OVERRIDE -eq 'true') -InstallerPath $setupExe @reqSigned
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $setupExe @overrideArgs @reqSigned
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $expectedFiles = @(
