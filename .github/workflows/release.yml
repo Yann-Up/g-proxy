@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version; must equal workspace.package.version in Cargo.toml (defaults to tag or Cargo.toml)'
+        description: 'Release version; must equal Cargo.toml workspace.package.version or its -prerelease suffix (defaults to tag or Cargo.toml)'
         required: false
         type: string
       sign:

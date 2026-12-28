@@ -3,7 +3,7 @@ description: Fetch verified core/Geo resources, compile Windows Release binaries
 
 inputs:
   requested-version:
-    description: Optional explicit release version; when set, must match Cargo.toml workspace.package.version
+    description: Optional explicit release version; when set, must match Cargo.toml workspace.package.version or its -prerelease suffix
     required: false
     default: ''
   sign:
@@ -29,7 +29,7 @@ inputs:
 
 outputs:
   version:
-    description: Verified release version matching Cargo.toml
+    description: Verified release version (Cargo.toml version or its prerelease version)
     value: ${{ steps.version.outputs.version }}
   output-dir:
     description: Normalized output directory containing packaged artifacts
@@ -93,15 +93,23 @@ runs:
         if ([string]::IsNullOrWhiteSpace($requested)) {
           $requested = $cargoVersion
         }
+        $prePattern = '^' + [regex]::Escape($cargoVersion) + '-([0-9A-Za-z]+)([.-][0-9A-Za-z]+)*$'
+        $allowOverride = $false
         if ($requested -cne $cargoVersion) {
-          throw "Release version '$requested' must match Cargo.toml workspace.package.version '$cargoVersion' (override is disabled)."
+          if ($requested -cmatch $prePattern) {
+            $allowOverride = $true
+          } else {
+            throw "Release version '$requested' must match Cargo.toml workspace.package.version '$cargoVersion' or its prerelease version (e.g. $($cargoVersion)-rc.1)."
+          }
         }
+        $allowText = if ($allowOverride) { 'true' } else { 'false' }
 
         $normOutDir = ($env:INPUT_OUTPUT_DIR -replace '\\', '/').TrimEnd('/')
         if ([string]::IsNullOrWhiteSpace($normOutDir)) {
           $normOutDir = 'target/package/Release'
         }
 
+        "allow-override=$allowText" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
         "version=$requested" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
         "output-dir=$normOutDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
         Write-Host "Resolved release version: $requested (outputDir=$normOutDir)"
@@ -122,6 +130,7 @@ runs:
       shell: pwsh
       env:
         RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        ALLOW_VERSION_OVERRIDE: ${{ steps.version.outputs.allow-override }}
         PACKAGE_OUTPUT_DIR: ${{ steps.version.outputs.output-dir }}
         MAKENSIS_PATH: ${{ steps.nsis.outputs.makensis-path }}
         INPUT_SIGN: ${{ inputs.sign }}
@@ -162,6 +171,7 @@ runs:
         powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 `
           -Configuration Release `
           -Version $env:RELEASE_VERSION `
+          -AllowVersionOverride:($env:ALLOW_VERSION_OVERRIDE -eq 'true') `
           -OutputDir $outDirWin `
           -MakensisPath $env:MAKENSIS_PATH `
           @signArgs
@@ -177,6 +187,7 @@ runs:
       shell: pwsh
       env:
         RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        ALLOW_VERSION_OVERRIDE: ${{ steps.version.outputs.allow-override }}
         PACKAGE_OUTPUT_DIR: ${{ steps.version.outputs.output-dir }}
         INPUT_SIGN: ${{ inputs.sign }}
       run: |
@@ -191,9 +202,9 @@ runs:
         $svcExe = Join-Path $outDir 'gpui-proxy-service.exe'
         $reqSigned = if ($env:INPUT_SIGN -eq 'true') { @('-RequireSigned') } else { @() }
 
-        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $installer @reqSigned
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -AllowVersionOverride:($env:ALLOW_VERSION_OVERRIDE -eq 'true') -InstallerPath $installer @reqSigned
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $setupExe @reqSigned
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -AllowVersionOverride:($env:ALLOW_VERSION_OVERRIDE -eq 'true') -InstallerPath $setupExe @reqSigned
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $expectedFiles = @(
