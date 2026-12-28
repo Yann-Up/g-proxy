@@ -1,6 +1,6 @@
 # 归档说明（WP-18）
 
-本文档原路径为 `crates/app/VERIFICATION.md`，自 WP-18 起归档至 `docs/archive/VERIFICATION.md`，仅作历史验证记录参考，**不再作为当前行为或验收标准的依据**。文中早期手工验证描述的 `GPUI_PROXY_HOME` 隔离单实例锁 / Mock 后端旁路行为已在后续版本中移除；当前架构约束、隔离测试策略与标准验证命令请以仓库根目录 `AGENTS.md`、`README.md` 以及 `.github/workflows/ci.yml` 为准。
+本文档原路径为 `crates/app/VERIFICATION.md`，自 WP-18 起归档至 `_docs/archive/VERIFICATION.md`，仅作历史验证记录参考，**不再作为当前行为或验收标准的依据**。文中早期手工验证描述的 `GPUI_PROXY_HOME` 隔离单实例锁 / Mock 后端旁路行为已在后续版本中移除；当前架构约束、隔离测试策略与标准验证命令请以仓库根目录 `AGENTS.md`、`README.md` 以及 `.github/workflows/ci.yml` 为准。
 
 ---
 

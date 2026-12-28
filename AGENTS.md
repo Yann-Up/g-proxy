@@ -100,6 +100,6 @@ cargo deny check licenses bans sources
 ## 5. 文档真源与按需查阅
 
 - **代码优先于历史文档**：不要在任务开始时通读 `design.md`（~91 KB），其顶部已附 **「文档状态索引」**（WP-18）标注各章节现行有效 vs 已演进状态，先查索引再按需定位。
-- 原 `crates/app/VERIFICATION.md` 已归档至 **`docs/archive/VERIFICATION.md`**，仅作历史验证记录参考（其中部分早期 `GPUI_PROXY_HOME` 隔离/Mock 行为已移除），不可作为当前行为或验收依据。
+- 原 `crates/app/VERIFICATION.md` 已归档至 **`_docs/archive/VERIFICATION.md`**，仅作历史验证记录参考（其中部分早期 `GPUI_PROXY_HOME` 隔离/Mock 行为已移除），不可作为当前行为或验收依据。
 - 仅在涉及对应深度规格时局部查阅 `design.md`：订阅/YAML Merge/候选事务（§5）、本地 JSON 存储格式（§8）、Windows 系统代理与 TUN 特权服务契约（§10）。
 - 面向用户的项目说明、构建/发布/CI 使用说明与许可证/漏洞报告渠道见 `README.md`、`LICENSE`、`SECURITY.md`。

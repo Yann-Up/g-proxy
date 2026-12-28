@@ -26,7 +26,7 @@
 | §12 工程代码结构 | 已演进 | 当前为 **9 个 crate**（新增/拆出 `service-ipc`、`service-setup`、`subscription`）；目录结构以仓库代码与 `AGENTS.md` §2 表格为准 |
 | §13 开发环境要求 | 部分已演进 | 工具链已锁定 `1.100.1`（`rust-toolchain.toml`）并强制 MSVC；标准验证命令与宿主机保护以 `AGENTS.md` §4 和 `.github/workflows/ci.yml` 为准，新增 `[workspace.lints]`、`rustfmt.toml`、`clippy.toml`、`deny.toml` |
 | §14 编译配置与打包发行 | profile 有效，打包流程已演进 | 根 `[profile]` 配置一致；NSIS 打包统一使用 `scripts/package.ps1` 与 `packaging/core-pins.json`（固定 mihomo、不可变 commit Geo、便携 NSIS 3.11），品牌为 `GProxy`，支持静默开关与可选 Authenticode 签名及 `SHA256SUMS.txt` 6 产物 `-VerifyOnly` 校验 |
-| §15 错误处理、日志与测试计划 | 原则现行有效 | 测试分层与脱敏原则有效；现行质量门禁命令与宿主机保护以 `AGENTS.md` §4 及 CI 为准；历史验证记录已从 `crates/app/VERIFICATION.md` 归档至 [`docs/archive/VERIFICATION.md`](docs/archive/VERIFICATION.md) |
+| §15 错误处理、日志与测试计划 | 原则现行有效 | 测试分层与脱敏原则有效；现行质量门禁命令与宿主机保护以 `AGENTS.md` §4 及 CI 为准；历史验证记录已从 `crates/app/VERIFICATION.md` 归档至 [`_docs/archive/VERIFICATION.md`](_docs/archive/VERIFICATION.md) |
 | §16 分期里程碑与完成标准 | 历史规划（主体已完成并演进） | P0–P3 主体能力已落地并经历 Wave 0–5 修复与治理；发布工程化与质量门禁以 WP-16 / WP-17 / WP-18 落地状态为准 |
 | 附录 A：初始 Cargo 文件 | 历史起点参考 | P0 单 crate 脚手架示例，**不可直接覆盖**当前 workspace 根 `Cargo.toml` 或 `Cargo.lock` |
 | 附录 B：节点分享链接解析要点 | 现行有效 | 实现位于 `crates/subscription/src/link_parse/`（`ss`/`trojan`/`vmess`/`vless`） |

@@ -8,11 +8,11 @@ GProxy 是面向 Windows 10 / Windows 11（`x86_64-pc-windows-msvc`）的原生�
 
 ## 功能特性
 
-- **原生界面与交互**：GPUI 原生渲染、简体中文界面与无障碍标签、托盘驻留、系统代理与规则/全局模式切换、节点与策略组管理、延迟测试、连接与流量统计、实时日志、主题配色（`crates/app/theme-colors.json`）。
-- **订阅与配置**：订阅下载（固定直连 `.no_proxy()`、大小/深度上限、SSRF 防护）、`ss://` / `trojan://` / `vmess://` / `vless://` 分享链接解析与预览、基于 `serde_norway` 的 YAML 深合并与候选配置事务（失败不破坏当前 active 配置）、同目录临时文件 flush 后原子替换。
-- **单实例与命令行**：单实例互斥锁与本地命名管道命令，支持 `--exit`、`--show-window`；`clash://` 深链处理。
-- **普通模式与 SYSTEM 服务模式**：普通模式由 UI 托管 mihomo 子进程并加入 Win32 Job Object（进程退出自动清理）；TUN 模式通过原生提权安装器 `gpui-proxy-service-setup.exe` 安装 SYSTEM 服务 `gpui-proxy-service`，内核 secret 不下发 UI；TUN 与系统代理严格互斥，TUN 仅在宿主切换 `Committed` 后显示激活。
-- **供应链固定与打包**：唯一清单 `packaging/core-pins.json` 固定 mihomo zip/exe SHA-256、meta-rules-dat 不可变 commit SHA 与各 Geo SHA-256+size、便携 NSIS 版本与 SHA-256；可选 Authenticode 代码签名流水线。
+- **原生界面与交互**：GPUI 原生渲染、简体中文界面与无障碍标签、托盘驻留（含代理模式切换与复制终端代理命令）、开机静默启动到托盘、系统代理与规则/全局/直连模式切换、节点搜索/延迟排序/超时过滤/延迟测试、Proxy & Rule Providers 管理、3,000+ 连接虚拟列表/进程筛选/详情抽屉/实时流量图、实时日志与脱敏诊断包导出、多套主题配色（`crates/app/theme-colors.json`）、分页签设置中心。
+- **订阅、协议与覆写**：订阅下载（固定直连 `.no_proxy()`、大小/深度上限、SSRF 防护）、`ss://` / `trojan://` / `vmess://` / `vless://` / `hysteria2://` / `hy2://` / `tuic://` / `socks5://` 分享链接解析与预览、本地 `.yaml`/`.yml` 导入与订阅编辑、基于 `serde_norway` 的全局/单订阅 YAML Merge 覆写与脱敏生效预览、候选配置事务（失败不破坏当前 active 配置）、同目录临时文件 flush 后原子替换。
+- **单实例、工具与快捷键**：单实例互斥锁与本地命名管道命令（支持 `--exit`、`--show-window`）、`clash://` 深链处理、允许局域网时展示本机 IP 与复制终端代理环境变量命令（PowerShell / CMD / Bash）、Windows UWP AppContainer 回环豁免、版本化配置备份导入导出（schema v1 + 隐私脱敏）、全局快捷键（切换系统代理 / 循环代理模式）。
+- **普通模式、SYSTEM 服务模式与 TUN/DNS**：普通模式由 UI 托管 mihomo 子进程并加入 Win32 Job Object（进程退出自动清理）；TUN 模式通过原生提权安装器 `gpui-proxy-service-setup.exe` 安装 SYSTEM 服务 `gpui-proxy-service`，内核 secret 不下发 UI；TUN 与系统代理严格互斥，TUN 仅在宿主切换 `Committed` 后显示激活；支持 `strict-route`、DNS IPv6、`fake-ip`/`redir-host`、Windows 默认 `fake-ip-filter` 基线、自定义过滤/上游 DNS 与清空 Fake-IP 缓存。
+- **供应链固定、Geo 安全更新与打包**：唯一清单 `packaging/core-pins.json` 固定 mihomo zip/exe SHA-256、meta-rules-dat 不可变 commit SHA 与各 Geo SHA-256+size、便携 NSIS 版本与 SHA-256；支持运行期基于 GitHub API asset digest 与不可变 commit 的安全手动 GeoIP/GeoSite 更新（Local/Service 原子提交与结构化回滚）；可选 Authenticode 代码签名流水线。
 
 ## 架构与 Workspace 模块（共 9 个 crate）
 
@@ -98,5 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyO
 
 - `design.md`：原始设计蓝图（顶部附章节现行有效 / 已演进状态索引）。
 - `AGENTS.md`：AI 代理与开发者约束、模块边界、安全红线与标准验证命令。
-- `docs/archive/VERIFICATION.md`：历史界面与接口验证记录归档（仅作历史参考）。
+- `_docs/`：历史评审、演进规划与归档文档目录（均仅作历史背景参考，现行实现以代码、`AGENTS.md` 与 `README.md` 为准）：
+  - `_docs/archive/VERIFICATION.md`：早期界面与接口验证记录归档。
+  - `_docs/PRODUCTION_REVIEW_AND_PLAN.md`、`PRODUCT_GAP_ANALYSIS.md`、`WAVE0_KIMI_DISPATCH.md`、`WAVE1_FIXUP_SPEC*.md`、`WAVE1_KIMI_DISPATCH.md`：历史架构重构与产品能力演进规划/评审记录。
 - `packaging/core-pins.json`：内核、Geo 与便携 NSIS 版本及 SHA-256 唯一真源。
