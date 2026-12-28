@@ -127,6 +127,27 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-core.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Normalize TEMP/TMP to long paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class LongPathUtil {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              public static extern uint GetLongPathName(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+          }
+          '@
+          $sb = New-Object System.Text.StringBuilder 1024
+          $n = [LongPathUtil]::GetLongPathName($env:TEMP, $sb, [uint32]$sb.Capacity)
+          if ($n -eq 0 -or $n -ge $sb.Capacity) { throw 'GetLongPathName failed for TEMP' }
+          $longTemp = $sb.ToString()
+          "TEMP=$longTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$longTemp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host 'Normalized TEMP/TMP to long paths'
+
       - name: Run workspace tests (locked, no ignored tests)
         shell: pwsh
         run: |

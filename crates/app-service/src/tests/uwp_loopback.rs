@@ -453,13 +453,19 @@ impl gpui_proxy_platform::uwp_loopback::UwpLoopbackBackend for ServiceHostUwpBac
 async fn production_service_transport_client_talks_to_real_service_pipe_and_actor() {
     use gpui_proxy_service::{HostOptions, ServiceHost};
     let tmp = tempfile::tempdir().unwrap();
+    let resolved_tmp = std::fs::canonicalize(tmp.path()).unwrap();
+    let resolved_text = resolved_tmp.to_string_lossy();
+    let service_root = match resolved_text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") => std::path::PathBuf::from(rest),
+        _ => resolved_tmp,
+    };
     let pipe_name = format!(
         r"\\.\pipe\gpui-proxy-app-svc-uwp-{}",
         Uuid::new_v4().simple()
     );
     let sid = gpui_proxy_platform::current_user_sid().unwrap_or_else(|_| "S-1-5-18".to_string());
     let s_opts = HostOptions::for_testing(
-        tmp.path(),
+        &service_root,
         std::env::current_exe().unwrap(),
         &pipe_name,
         sid,
