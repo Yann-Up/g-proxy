@@ -168,15 +168,13 @@ runs:
         }
 
         $outDirWin = $env:PACKAGE_OUTPUT_DIR -replace '/', '\'
+        $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (-not (Test-Path -LiteralPath $psExe)) { $psExe = (Get-Command powershell.exe).Source }
         $overrideArgs = if ($env:ALLOW_VERSION_OVERRIDE -eq 'true') { @('-AllowVersionOverride') } else { @() }
-        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 `
-          -Configuration Release `
-          -Version $env:RELEASE_VERSION `
-          -OutputDir $outDirWin `
-          -MakensisPath $env:MAKENSIS_PATH `
-          @overrideArgs `
-          @signArgs
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $allArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PWD 'scripts\package.ps1'),
+          '-Configuration', 'Release', '-Version', $env:RELEASE_VERSION, '-OutputDir', $outDirWin, '-MakensisPath', $env:MAKENSIS_PATH) + $overrideArgs + $signArgs
+        & $psExe @allArgs
+        if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed with exit code $LASTEXITCODE" }
 
         $expectedReleaseExes = @('gpui-proxy-service-setup.exe', 'gpui-proxy-service.exe', 'gpui-proxy.exe')
         $actualReleaseExes = @(Get-ChildItem -LiteralPath (Join-Path $PWD 'target\release') -Filter '*.exe' -File | Select-Object -ExpandProperty Name | Sort-Object)
@@ -203,11 +201,16 @@ runs:
         $svcExe = Join-Path $outDir 'gpui-proxy-service.exe'
         $reqSigned = if ($env:INPUT_SIGN -eq 'true') { @('-RequireSigned') } else { @() }
 
+        $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (-not (Test-Path -LiteralPath $psExe)) { $psExe = (Get-Command powershell.exe).Source }
         $overrideArgs = if ($env:ALLOW_VERSION_OVERRIDE -eq 'true') { @('-AllowVersionOverride') } else { @() }
-        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $installer @overrideArgs @reqSigned
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -VerifyOnly -Version $env:RELEASE_VERSION -InstallerPath $setupExe @overrideArgs @reqSigned
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $pkgFile = Join-Path $PWD 'scripts\package.ps1'
+        $verifyArgs1 = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $pkgFile, '-VerifyOnly', '-Version', $env:RELEASE_VERSION, '-InstallerPath', $installer) + $overrideArgs + $reqSigned
+        & $psExe @verifyArgs1
+        if ($LASTEXITCODE -ne 0) { throw "package.ps1 VerifyOnly failed for main installer with exit code $LASTEXITCODE" }
+        $verifyArgs2 = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $pkgFile, '-VerifyOnly', '-Version', $env:RELEASE_VERSION, '-InstallerPath', $setupExe) + $overrideArgs + $reqSigned
+        & $psExe @verifyArgs2
+        if ($LASTEXITCODE -ne 0) { throw "package.ps1 VerifyOnly failed for service installer with exit code $LASTEXITCODE" }
 
         $expectedFiles = @(
           $installerName,
