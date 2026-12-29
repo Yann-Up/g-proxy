@@ -264,6 +264,11 @@ impl ElevationLauncher for WindowsElevationLauncher {
     fn run(&self, request: &ServiceElevationRequest) -> Result<u32, ElevationError> {
         use gpui_proxy_platform::privilege::{DEFAULT_ELEVATION_TIMEOUT, elevate_runas_and_wait};
 
+        if crate::sandbox_mode_enabled() {
+            return Err(ElevationError::InvalidTarget(
+                "沙箱开发模式已禁用真实 UAC 提权与服务安装",
+            ));
+        }
         validate_service_installer_exe(&request.exe)?;
         if !request.exe.is_file() {
             return Err(ElevationError::InvalidTarget(
@@ -343,6 +348,18 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if self.busy.ops.contains(&BusyOp::Elevation) {
+            return;
+        }
+        if crate::sandbox_mode_enabled() {
+            self.tun.elevation_confirm = None;
+            self.tun.service_guide_open = false;
+            self.apply_status(
+                "沙箱开发模式已禁用真实 UAC 提权与服务安装；真实服务联调请使用非沙箱安装版。"
+                    .to_owned(),
+                NotificationLevel::Warning,
+                cx,
+            );
+            cx.notify();
             return;
         }
         self.tun.elevation_confirm = None;

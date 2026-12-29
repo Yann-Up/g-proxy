@@ -366,3 +366,39 @@ fn client_fails_bounded_when_no_primary_pipe_exists() {
         Err(IpcError::InvalidCommand(DeepLinkError::UnsupportedScheme))
     );
 }
+
+#[test]
+fn instance_namespace_mutex_and_pipe_names_are_isolated_and_validated() {
+    let tag = format!("nstest-{}", std::process::id());
+    let ns_a = format!("{tag}-a");
+    let ns_b = format!("{tag}-b");
+    assert!(validate_instance_namespace(&ns_a).is_ok());
+    for bad in ["", "-bad", "a/b", r"a\b", "中文", &"a".repeat(33)] {
+        assert!(
+            validate_instance_namespace(bad).is_err(),
+            "accepted {bad:?}"
+        );
+    }
+
+    let pipe_a = instance_pipe_name_for_namespace(Some(&ns_a)).unwrap();
+    assert!(pipe_a.contains(&format!("{ns_a}-")));
+    assert!(validate_pipe_name(&pipe_a).is_ok());
+    assert_eq!(
+        instance_pipe_name_for_namespace(None).unwrap(),
+        current_user_pipe_name().unwrap()
+    );
+    assert_ne!(
+        instance_pipe_name_for_namespace(Some(&ns_a)).unwrap(),
+        instance_pipe_name_for_namespace(Some(&ns_b)).unwrap()
+    );
+
+    let g1 = acquire_single_instance_named(Some(&ns_a)).unwrap();
+    assert!(matches!(g1, InstanceStatus::Primary(_)));
+    let g2 = acquire_single_instance_named(Some(&ns_b)).unwrap();
+    assert!(matches!(g2, InstanceStatus::Primary(_)));
+    assert!(matches!(
+        acquire_single_instance_named(Some(&ns_a)).unwrap(),
+        InstanceStatus::AlreadyRunning
+    ));
+    assert!(acquire_single_instance_named(Some("bad ns!")).is_err());
+}

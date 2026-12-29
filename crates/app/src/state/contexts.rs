@@ -599,5 +599,5 @@ impl LifecycleFlags {
 }
 
 pub(crate) fn resolve_app_home_dir() -> std::path::PathBuf {
-    gpui_proxy_app_service::default_app_root_dir()
+    crate::app_data_root_for_mode(crate::sandbox_mode_enabled())
 }

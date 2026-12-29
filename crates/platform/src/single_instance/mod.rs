@@ -62,8 +62,35 @@ pub enum InstanceStatus {
 }
 
 pub fn acquire_single_instance() -> anyhow::Result<InstanceStatus> {
+    acquire_single_instance_named(None)
+}
+
+pub fn validate_instance_namespace(namespace: &str) -> Result<(), String> {
+    if namespace.is_empty()
+        || namespace.len() > 32
+        || !namespace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || !namespace.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return Err(
+            "instance namespace must be 1-32 ASCII letters/digits/-/_ and start alphanumeric"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn acquire_single_instance_named(namespace: Option<&str>) -> anyhow::Result<InstanceStatus> {
+    if let Some(ns) = namespace {
+        validate_instance_namespace(ns).map_err(anyhow::Error::msg)?;
+    }
     let sid = crate::current_user_sid()?;
-    let instance = ::single_instance::SingleInstance::new(&format!("gpui-proxy-{sid}"))
+    let mutex_name = match namespace {
+        Some(ns) => format!("gpui-proxy-{ns}-{sid}"),
+        None => format!("gpui-proxy-{sid}"),
+    };
+    let instance = ::single_instance::SingleInstance::new(&mutex_name)
         .context("failed to create single-instance mutex")?;
     if instance.is_single() {
         Ok(InstanceStatus::Primary(SingleInstanceGuard {
@@ -71,6 +98,19 @@ pub fn acquire_single_instance() -> anyhow::Result<InstanceStatus> {
         }))
     } else {
         Ok(InstanceStatus::AlreadyRunning)
+    }
+}
+
+pub fn instance_pipe_name_for_namespace(namespace: Option<&str>) -> anyhow::Result<String> {
+    match namespace {
+        None => current_user_pipe_name(),
+        Some(ns) => {
+            validate_instance_namespace(ns).map_err(anyhow::Error::msg)?;
+            let sid = crate::current_user_sid()?;
+            let name = format!("{PIPE_PREFIX}{PIPE_BASENAME_PREFIX}{ns}-{sid}");
+            validate_pipe_name(&name).map_err(anyhow::Error::from)?;
+            Ok(name)
+        }
     }
 }
 

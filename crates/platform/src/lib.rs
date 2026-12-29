@@ -14,6 +14,7 @@ pub mod deeplink;
 pub mod hotkey;
 pub mod lan_ipv4;
 pub mod privilege;
+pub mod sandbox;
 pub mod shell;
 pub mod single_instance;
 pub mod sysproxy;
@@ -22,7 +23,10 @@ mod win_reg;
 #[cfg(windows)]
 pub mod windows;
 
-pub use single_instance::{InstanceStatus, SingleInstanceGuard, acquire_single_instance};
+pub use single_instance::{
+    InstanceStatus, SingleInstanceGuard, acquire_single_instance, acquire_single_instance_named,
+    instance_pipe_name_for_namespace,
+};
 
 /// Platform-native mihomo core binary file name.
 pub const CORE_BINARY_NAME: &str = if cfg!(windows) {

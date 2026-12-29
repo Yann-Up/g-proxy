@@ -302,7 +302,7 @@ rules:
 
 ### 6.1 运行目录结构（Windows）
 
-默认根目录固定为 `%APPDATA%\gpui-proxy\`，下文记作 `<AppHome>`（用 `directories` crate 获取；开发期允许环境变量 `GPUI_PROXY_HOME` 指定目录到项目内 `data/` 避免污染正式配置）：
+默认数据根目录未设 `GPUI_PROXY_HOME` 时为程序所在目录（安装版即安装目录；历史版本曾为 `%APPDATA%\gpui-proxy\`），下文记作 `<AppHome>`；`GPUI_PROXY_HOME` 可显式指定目录，沙箱开发模式（`GPUI_PROXY_SANDBOX=1`）默认 `<仓库>/target/dev-home` 避免污染正式配置：
 
 ```text
 <AppHome>/
@@ -817,7 +817,7 @@ gpui-proxy/
 
 ### 13.3 样式开发热更新
 
-在 PowerShell 运行 `scripts/dev-watch.ps1`。脚本使用 `cargo-watch` 监听 Rust 与 Cargo 文件并自动重新编译、重启应用，缺少工具时会先执行 `cargo install cargo-watch --locked`。`crates/app/theme-colors.json` 被排除在进程重启监听之外，由 debug 应用每 500ms 检查文件变化；合法修改直接更新主题与页面颜色，非法文件保留上一版并显示错误。JSON 支持 `#RRGGBB`、`#RRGGBBAA` 与 `0x` 前缀，未列出的 token 使用内置默认值，可用 `GPUI_PROXY_THEME_PATH` 指定其他颜色文件。Release 默认读取 exe 同目录的 `theme-colors.json`，不存在或无效时使用嵌入的默认配色，且不启动文件监听。
+debug 二进制默认开启沙箱开发模式，直接在 PowerShell 运行 `cargo run -p gpui-proxy --locked` 即可与日常安装版并行隔离运行（数据根目录默认 `<仓库>/target/dev-home`，`GPUI_PROXY_HOME` 可覆盖；设 `GPUI_PROXY_SANDBOX=0` 显式退出沙箱联调真实后端；Release 恒非沙箱，`#[cfg(test)]` 单元测试默认非沙箱）。需要热重载时才可选运行 `scripts/dev-watch.ps1`（或 `scripts/dev-watch.cmd`）：脚本使用 `cargo-watch` 监听 Rust 与 Cargo 文件并自动重新编译、重启应用，缺少工具时只提示手动 `cargo install cargo-watch` 而不自动安装，脚本显式设置 `GPUI_PROXY_SANDBOX=1` 并默认 `GPUI_PROXY_HOME` 为 `<仓库>/target/dev-home`。沙箱与日常安装版的隔离包括：单实例互斥体与 UI 命令管道使用独立 `sandbox` 命名空间（`gpui-proxy-sandbox-<SID>` 与 `\\.\pipe\gpui-proxy-ui-sandbox-<SID>`），系统代理/自启/`clash://`/全局热键均为沙箱内存模拟（热键如实返回未注册状态），SCM/服务管道与真实 UAC 提权安装完全隔离，UI 顶部显示沙箱提示。也可手动设置 `GPUI_PROXY_SANDBOX=1` 运行 debug 二进制（Release 编译忽略该环境变量）；非沙箱 debug 仍使用真实平台后端与固定单实例锁。`crates/app/theme-colors.json` 被排除在进程重启监听之外，由 debug 应用每 500ms 检查文件变化；合法修改直接更新主题与页面颜色，非法文件保留上一版并显示错误。JSON 支持 `#RRGGBB`、`#RRGGBBAA` 与 `0x` 前缀，未列出的 token 使用内置默认值，可用 `GPUI_PROXY_THEME_PATH` 指定其他颜色文件。Release 默认读取 exe 同目录的 `theme-colors.json`，不存在或无效时使用嵌入的默认配色，且不启动文件监听。
 
 ---
 

@@ -127,6 +127,7 @@ pub use self::host::{
 pub use self::lifecycle::coalesce_select_queue_for_test;
 pub use self::lifecycle::{
     AppActor, default_app_paths, default_app_root_dir, default_core_data_dir,
+    default_sandbox_data_root,
 };
 pub use self::options::{AppActorOptions, LocalBackendBuildSpec, build_local_backend_from_config};
 pub use self::platform_ops::inspect_core_resources_sync;
@@ -281,6 +282,13 @@ impl ActorState {
         streams_rt: StreamsRuntime,
         stream_notices_rx: async_channel::Receiver<StreamNotice>,
     ) -> Result<Self, AppError> {
+        #[cfg(test)]
+        if options.service_installed_override.is_none()
+            && options.service_client.is_none()
+            && options.service_transport_options.is_none()
+        {
+            options.service_installed_override = Some(false);
+        }
         let paths = options.paths.clone().unwrap_or_else(default_app_paths);
         let settings_store = SettingsStore::from_paths(paths.clone());
         let profile_store = ProfileStore::new(paths.root().to_path_buf());

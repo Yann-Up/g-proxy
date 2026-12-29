@@ -395,6 +395,7 @@ pub(crate) mod tests;
 
 pub use actor::{
     AppActor, AppActorHandle, AppActorOptions, default_app_root_dir, default_core_data_dir,
+    default_sandbox_data_root,
 };
 pub use actor::{
     GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage, GeoUpdateTicket,

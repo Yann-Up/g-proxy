@@ -359,6 +359,14 @@ impl AppView {
         };
         view.subscribe_inputs(cx);
         view.finish_initialization(cx, snap_rx, visibility_poll_rx);
+        if crate::sandbox_mode_enabled() {
+            view.apply_status(
+                "沙箱开发模式：系统代理、自启、clash:// 与热键仅在沙箱内存模拟，特权 TUN 服务与真实提权已隔离，数据写入独立沙箱目录。"
+                    .to_owned(),
+                NotificationLevel::Info,
+                cx,
+            );
+        }
         view
     }
 }

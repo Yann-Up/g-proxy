@@ -123,6 +123,40 @@ pub(crate) fn service_pipe_env_override() -> Option<String> {
     }
 }
 
+pub(crate) fn sandbox_mode_enabled() -> bool {
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+    #[cfg(test)]
+    {
+        std::env::var(gpui_proxy_platform::sandbox::GPUI_PROXY_SANDBOX_ENV)
+            .ok()
+            .and_then(|v| gpui_proxy_platform::sandbox::sandbox_flag_value(&v))
+            .unwrap_or(false)
+    }
+    #[cfg(all(not(test), debug_assertions))]
+    {
+        std::env::var(gpui_proxy_platform::sandbox::GPUI_PROXY_SANDBOX_ENV)
+            .ok()
+            .and_then(|v| gpui_proxy_platform::sandbox::sandbox_flag_value(&v))
+            .unwrap_or(true)
+    }
+}
+
+pub(crate) fn app_data_root_for_mode(sandbox: bool) -> std::path::PathBuf {
+    std::env::var_os(gpui_proxy_app_service::GPUI_PROXY_HOME_ENV)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            if sandbox {
+                gpui_proxy_app_service::default_sandbox_data_root()
+            } else {
+                gpui_proxy_app_service::default_app_root_dir()
+            }
+        })
+}
+
 fn main() -> anyhow::Result<()> {
     bootstrap::run()
 }

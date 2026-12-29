@@ -2946,6 +2946,8 @@ Invoke-TestCase 'DevWatch: no silent cargo install, prints manual command and re
     }
     Assert-True ($raw.Contains('cargo install cargo-watch --locked')) 'manual cargo-watch install command printed as guidance'
     Assert-True ($raw.Contains('core-utils.ps1') -and $raw.Contains('Get-SanitizedBuildPath')) 'dev-watch dot-sources core-utils and uses Get-SanitizedBuildPath'
+    Assert-True ($raw.Contains('$env:GPUI_PROXY_SANDBOX = "1"')) 'dev-watch enables sandbox dev mode by default'
+    Assert-True ($raw.Contains('$env:GPUI_PROXY_HOME')) 'dev-watch sets isolated sandbox GPUI_PROXY_HOME when unset'
 
     # Verify Get-SanitizedBuildPath strips directories containing non-Microsoft link.exe
     $fakeLinkDir = Join-Path $script:TempRoot 'fake-git-link-dir'

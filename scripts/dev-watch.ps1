@@ -25,6 +25,11 @@ try {
     }
 
     $env:GPUI_PROXY_THEME_PATH = Join-Path $root "crates\app\theme-colors.json"
+    $env:GPUI_PROXY_SANDBOX = "1"
+    if ([string]::IsNullOrWhiteSpace($env:GPUI_PROXY_HOME)) {
+        $env:GPUI_PROXY_HOME = Join-Path $root "target\dev-home"
+    }
+    Write-Host "[DEV-SANDBOX] GPUI_PROXY_SANDBOX=1 GPUI_PROXY_HOME=$env:GPUI_PROXY_HOME (independent from installed GProxy)"
 
     $cargoCmd = Get-Command cargo.exe -ErrorAction SilentlyContinue
     if (-not $cargoCmd) { throw "cargo.exe was not found on sanitized PATH." }

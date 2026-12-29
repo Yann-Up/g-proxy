@@ -9,6 +9,14 @@ pub fn default_app_paths() -> AppPaths {
     AppPaths::new(default_install_root_dir())
 }
 
+pub fn default_sandbox_data_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(|ws| ws.join("target").join("dev-home"))
+        .unwrap_or_else(|| std::env::temp_dir().join("gpui-proxy-sandbox"))
+}
+
 pub fn default_app_root_dir() -> PathBuf {
     default_app_paths().root().to_path_buf()
 }

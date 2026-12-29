@@ -11,8 +11,9 @@ use gpui_proxy_app_service::{
     AppActor, AppActorOptions, AppPaths, AppRuntime, UiEvent, bounded_events,
 };
 use gpui_proxy_platform::{
-    InstanceStatus, acquire_single_instance,
+    InstanceStatus, acquire_single_instance_named,
     deeplink::extract_deep_link_from_args,
+    instance_pipe_name_for_namespace,
     single_instance::{
         ClientOptions, CommandServerHandle, InstanceCommand, ServerOptions, send_command,
         spawn_command_listener,
@@ -119,9 +120,8 @@ pub(crate) fn run() -> Result<()> {
     let started_at = Instant::now();
     let raw_args: Vec<String> = std::env::args().collect();
     let launch = parse_launch_args(raw_args.iter().skip(1).map(String::as_str));
-    let home_override = std::env::var_os(gpui_proxy_app_service::GPUI_PROXY_HOME_ENV)
-        .filter(|value| !value.is_empty());
-    let data_root = gpui_proxy_app_service::default_app_root_dir();
+    let sandbox_mode = crate::sandbox_mode_enabled();
+    let data_root = crate::app_data_root_for_mode(sandbox_mode);
     let _log_guard = logging::init_file_logging(&logging::logs_dir_for_root(&data_root));
 
     tracing::info!(
@@ -138,9 +138,20 @@ pub(crate) fn run() -> Result<()> {
             None
         }
     };
-    let pipe_name_override = crate::pipe_name_env_override();
+    let instance_namespace = if sandbox_mode {
+        Some(gpui_proxy_platform::sandbox::SANDBOX_INSTANCE_NAMESPACE)
+    } else {
+        None
+    };
+    let pipe_name_override = match crate::pipe_name_env_override() {
+        Some(name) => Some(name),
+        None => match instance_namespace {
+            Some(ns) => Some(instance_pipe_name_for_namespace(Some(ns))?),
+            None => None,
+        },
+    };
 
-    let instance_guard = match acquire_single_instance()? {
+    let instance_guard = match acquire_single_instance_named(instance_namespace)? {
         InstanceStatus::Primary(guard) => {
             if launch.exit {
                 tracing::info!("--exit requested with no running primary instance");
@@ -174,11 +185,8 @@ pub(crate) fn run() -> Result<()> {
 
     let runtime = AppRuntime::new(2)?;
     let runtime_handle = runtime.handle();
-    let mut actor_options = AppActorOptions::default();
+    let mut actor_options = AppActorOptions::default().with_paths(AppPaths::new(data_root.clone()));
     actor_options.auto_start_core_after_recovery = true;
-    if let Some(home) = home_override {
-        actor_options.paths = Some(AppPaths::new(home));
-    }
     if let Some(core_path) =
         std::env::var_os("GPUI_PROXY_CORE_PATH").filter(|value| !value.is_empty())
     {
@@ -189,6 +197,19 @@ pub(crate) fn run() -> Result<()> {
     }
     if let Ok(exe) = std::env::current_exe() {
         actor_options = actor_options.with_platform_exe_path(exe);
+    }
+    if sandbox_mode {
+        actor_options = actor_options
+            .with_sysproxy_backend(gpui_proxy_platform::sandbox::SandboxProxyBackend::default())
+            .with_auto_launch_backend(
+                gpui_proxy_platform::sandbox::SandboxAutoLaunchBackend::default(),
+            )
+            .with_deep_link_backend(gpui_proxy_platform::sandbox::SandboxDeepLinkBackend::default())
+            .with_hotkey_runtime(Arc::new(gpui_proxy_platform::sandbox::SandboxHotkeyRuntime))
+            .with_service_manager(Arc::new(
+                gpui_proxy_platform::sandbox::SandboxServiceManager,
+            ))
+            .with_service_installed(false);
     }
     let actor = AppActor::spawn(&runtime_handle, actor_options)?;
 
