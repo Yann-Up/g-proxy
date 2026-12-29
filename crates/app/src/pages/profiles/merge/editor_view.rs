@@ -14,10 +14,11 @@ use crate::theme;
 
 use super::templates::MergeTemplateKind;
 
-const TEMPLATE_KINDS: [MergeTemplateKind; 4] = [
+const TEMPLATE_KINDS: [MergeTemplateKind; 5] = [
     MergeTemplateKind::AppendDirectRules,
     MergeTemplateKind::AppendProxyRules,
     MergeTemplateKind::PrependDirectRules,
+    MergeTemplateKind::PrependAiAgentRules,
     MergeTemplateKind::CustomDns,
 ];
 

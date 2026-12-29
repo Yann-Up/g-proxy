@@ -6,6 +6,8 @@ use async_channel::Sender;
 use gpui_proxy_app_service::{
     ActorPhase, AppSnapshot, CommandKind, CoreLifecycleState, HostKind, ProxyMode, UiEvent,
 };
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -23,16 +25,90 @@ const MODE_DIRECT_MENU_ID: &str = "tray-mode-direct";
 const COPY_POWERSHELL_MENU_ID: &str = "tray-copy-powershell";
 const COPY_CMD_MENU_ID: &str = "tray-copy-cmd";
 const COPY_BASH_MENU_ID: &str = "tray-copy-bash";
+const COPY_DOTENV_MENU_ID: &str = "tray-copy-dotenv";
+const NODE_MENU_ID_PREFIX: &str = "tray-node-";
+const MAX_TRAY_NODE_GROUPS: usize = 8;
+const MAX_TRAY_NODES_PER_GROUP: usize = 32;
 const ICON_SIZE: u32 = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrayAction {
     Core,
     SystemProxy,
     Tun,
     OpenWindow,
     SetMode(ProxyMode),
+    SelectNode { group: String, node: String },
     CopyTerminal(TerminalShell),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrayNodeMenuItem {
+    pub(crate) node_name: String,
+    pub(crate) label: String,
+    pub(crate) selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrayGroupMenuEntry {
+    pub(crate) group_name: String,
+    pub(crate) label: String,
+    pub(crate) nodes: Vec<TrayNodeMenuItem>,
+}
+
+pub(crate) fn build_tray_group_menu_entries(snapshot: &AppSnapshot) -> Vec<TrayGroupMenuEntry> {
+    if !snapshot.core.is_running() {
+        return Vec::new();
+    }
+    snapshot
+        .proxies
+        .groups
+        .iter()
+        .filter(|g| g.group_type.eq_ignore_ascii_case("Selector") && !g.nodes.is_empty())
+        .take(MAX_TRAY_NODE_GROUPS)
+        .map(|group| {
+            let group_label = match group.selected.as_deref() {
+                Some(sel) if !sel.is_empty() => format!("{} · {}", group.name, sel),
+                _ => group.name.clone(),
+            };
+            let nodes = group
+                .nodes
+                .iter()
+                .take(MAX_TRAY_NODES_PER_GROUP)
+                .map(|node| {
+                    let label = match node.delay_ms {
+                        Some(ms) => format!("{} ({ms} ms)", node.name),
+                        None => node.name.clone(),
+                    };
+                    TrayNodeMenuItem {
+                        node_name: node.name.clone(),
+                        label,
+                        selected: group.selected.as_deref() == Some(node.name.as_str()),
+                    }
+                })
+                .collect();
+            TrayGroupMenuEntry {
+                group_name: group.name.clone(),
+                label: group_label,
+                nodes,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn resolve_tray_menu_action(
+    id: &str,
+    node_targets: &HashMap<String, (String, String)>,
+) -> Option<TrayAction> {
+    if let Some(action) = tray_action_for_menu_id(id) {
+        return Some(action);
+    }
+    node_targets
+        .get(id)
+        .map(|(group, node)| TrayAction::SelectNode {
+            group: group.clone(),
+            node: node.clone(),
+        })
 }
 
 pub(crate) fn tray_action_for_menu_id(id: &str) -> Option<TrayAction> {
@@ -47,6 +123,7 @@ pub(crate) fn tray_action_for_menu_id(id: &str) -> Option<TrayAction> {
         COPY_POWERSHELL_MENU_ID => Some(TrayAction::CopyTerminal(TerminalShell::PowerShell)),
         COPY_CMD_MENU_ID => Some(TrayAction::CopyTerminal(TerminalShell::Cmd)),
         COPY_BASH_MENU_ID => Some(TrayAction::CopyTerminal(TerminalShell::Bash)),
+        COPY_DOTENV_MENU_ID => Some(TrayAction::CopyTerminal(TerminalShell::DotEnv)),
         _ => None,
     }
 }
@@ -63,6 +140,9 @@ pub(crate) struct AppTray {
     mode_rule_item: CheckMenuItem,
     mode_global_item: CheckMenuItem,
     mode_direct_item: CheckMenuItem,
+    nodes_submenu: Submenu,
+    node_menu_targets: Arc<Mutex<HashMap<String, (String, String)>>>,
+    last_nodes_menu: Mutex<Option<Vec<TrayGroupMenuEntry>>>,
     copy_submenu: Submenu,
 }
 
@@ -91,10 +171,19 @@ pub(crate) fn build_tray(
         .append(&mode_direct_item)
         .context("append direct mode item to tray menu")?;
 
+    let nodes_submenu = Submenu::new("快捷切换节点", true);
+    let nodes_empty_item = MenuItem::new("内核启动后显示可选节点", false, None);
+    nodes_submenu
+        .append(&nodes_empty_item)
+        .context("append placeholder item to tray nodes submenu")?;
+    let node_menu_targets: Arc<Mutex<HashMap<String, (String, String)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
     let copy_submenu = Submenu::new("复制代理环境变量", true);
     let copy_powershell_item = MenuItem::with_id(COPY_POWERSHELL_MENU_ID, "PowerShell", true, None);
     let copy_cmd_item = MenuItem::with_id(COPY_CMD_MENU_ID, "CMD", true, None);
     let copy_bash_item = MenuItem::with_id(COPY_BASH_MENU_ID, "Bash", true, None);
+    let copy_dotenv_item = MenuItem::with_id(COPY_DOTENV_MENU_ID, ".env", true, None);
     copy_submenu
         .append(&copy_powershell_item)
         .context("append PowerShell copy item to tray menu")?;
@@ -104,6 +193,9 @@ pub(crate) fn build_tray(
     copy_submenu
         .append(&copy_bash_item)
         .context("append Bash copy item to tray menu")?;
+    copy_submenu
+        .append(&copy_dotenv_item)
+        .context("append .env copy item to tray menu")?;
 
     let exit_item = MenuItem::with_id(EXIT_MENU_ID, "退出 GProxy", true, None);
     menu.append(&status_item)
@@ -120,6 +212,8 @@ pub(crate) fn build_tray(
         .context("append TUN item to tray menu")?;
     menu.append(&mode_submenu)
         .context("append proxy mode submenu to tray menu")?;
+    menu.append(&nodes_submenu)
+        .context("append nodes submenu to tray menu")?;
     menu.append(&copy_submenu)
         .context("append terminal copy submenu to tray menu")?;
     menu.append(&PredefinedMenuItem::separator())
@@ -163,6 +257,7 @@ pub(crate) fn build_tray(
         })
         .context("spawn tray click event forwarder")?;
 
+    let node_targets_for_thread = node_menu_targets.clone();
     thread::Builder::new()
         .name("tray-menu-events".to_owned())
         .spawn(move || {
@@ -171,10 +266,18 @@ pub(crate) fn build_tray(
                     if events.send_blocking(UiEvent::ExitRequested).is_err() {
                         break;
                     }
-                } else if let Some(action) = tray_action_for_menu_id(event.id.as_ref()) {
-                    match tray_actions.try_send(action) {
-                        Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
-                        Err(async_channel::TrySendError::Closed(_)) => break,
+                } else {
+                    let action = {
+                        let guard = node_targets_for_thread
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        resolve_tray_menu_action(event.id.as_ref(), &guard)
+                    };
+                    if let Some(action) = action {
+                        match tray_actions.try_send(action) {
+                            Ok(()) | Err(async_channel::TrySendError::Full(_)) => {}
+                            Err(async_channel::TrySendError::Closed(_)) => break,
+                        }
                     }
                 }
             }
@@ -193,6 +296,9 @@ pub(crate) fn build_tray(
         mode_rule_item,
         mode_global_item,
         mode_direct_item,
+        nodes_submenu,
+        node_menu_targets,
+        last_nodes_menu: Mutex::new(None),
         copy_submenu,
     })
 }
@@ -283,10 +389,60 @@ impl AppTray {
         self.mode_global_item.set_enabled(mode_ready);
         self.mode_direct_item.set_enabled(mode_ready);
         self.copy_submenu.set_enabled(true);
+        self.sync_nodes_submenu(snapshot);
 
         let _ = self
             .tray_icon
             .set_tooltip(Some(format!("GProxy · {core_text} · {mode_text}")));
+    }
+
+    fn sync_nodes_submenu(&self, snapshot: &AppSnapshot) {
+        let entries = build_tray_group_menu_entries(snapshot);
+        {
+            let mut last = self
+                .last_nodes_menu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.as_ref() == Some(&entries) {
+                return;
+            }
+            *last = Some(entries.clone());
+        }
+
+        while self.nodes_submenu.remove_at(0).is_some() {}
+
+        let mut next_targets = HashMap::new();
+        if entries.is_empty() {
+            let placeholder = MenuItem::new(
+                if snapshot.core.is_running() {
+                    "当前配置暂无可手动切换的策略组"
+                } else {
+                    "内核启动后显示可选节点"
+                },
+                false,
+                None,
+            );
+            let _ = self.nodes_submenu.append(&placeholder);
+        } else {
+            let mut seq = 0usize;
+            for group in entries {
+                let group_sub = Submenu::new(group.label, true);
+                for node in group.nodes {
+                    seq += 1;
+                    let id = format!("{NODE_MENU_ID_PREFIX}{seq}");
+                    next_targets.insert(id.clone(), (group.group_name.clone(), node.node_name));
+                    let item = CheckMenuItem::with_id(id, node.label, true, node.selected, None);
+                    let _ = group_sub.append(&item);
+                }
+                let _ = self.nodes_submenu.append(&group_sub);
+            }
+        }
+
+        let mut targets = self
+            .node_menu_targets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *targets = next_targets;
     }
 }
 
@@ -324,7 +480,85 @@ mod tests {
             tray_action_for_menu_id(COPY_BASH_MENU_ID),
             Some(TrayAction::CopyTerminal(TerminalShell::Bash))
         );
+        assert_eq!(
+            tray_action_for_menu_id(COPY_DOTENV_MENU_ID),
+            Some(TrayAction::CopyTerminal(TerminalShell::DotEnv))
+        );
         assert_eq!(tray_action_for_menu_id(EXIT_MENU_ID), None);
         assert_eq!(tray_action_for_menu_id("unknown-menu"), None);
+
+        let mut targets = HashMap::new();
+        targets.insert(
+            "tray-node-1".to_owned(),
+            ("Proxy".to_owned(), "JP-01".to_owned()),
+        );
+        assert_eq!(
+            resolve_tray_menu_action("tray-node-1", &targets),
+            Some(TrayAction::SelectNode {
+                group: "Proxy".to_owned(),
+                node: "JP-01".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn tray_group_entries_include_only_selector_groups_when_running() {
+        use gpui_proxy_app_service::{
+            CoreLifecycleState, ProxiesSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot,
+        };
+        use std::sync::Arc;
+
+        let mut snap = AppSnapshot {
+            proxies: Arc::new(ProxiesSnapshot {
+                groups: vec![
+                    ProxyGroupSnapshot {
+                        name: "Auto".to_owned(),
+                        group_type: "URLTest".to_owned(),
+                        selected: Some("HK-01".to_owned()),
+                        selection_seq: 1,
+                        nodes: vec![ProxyNodeSnapshot {
+                            name: "HK-01".to_owned(),
+                            proxy_type: "SS".to_owned(),
+                            delay_ms: Some(30),
+                            tested: true,
+                        }],
+                    },
+                    ProxyGroupSnapshot {
+                        name: "Proxy".to_owned(),
+                        group_type: "Selector".to_owned(),
+                        selected: Some("US-01".to_owned()),
+                        selection_seq: 2,
+                        nodes: vec![
+                            ProxyNodeSnapshot {
+                                name: "US-01".to_owned(),
+                                proxy_type: "VLESS".to_owned(),
+                                delay_ms: Some(140),
+                                tested: true,
+                            },
+                            ProxyNodeSnapshot {
+                                name: "JP-01".to_owned(),
+                                proxy_type: "Trojan".to_owned(),
+                                delay_ms: None,
+                                tested: false,
+                            },
+                        ],
+                    },
+                ],
+                ..ProxiesSnapshot::default()
+            }),
+            ..AppSnapshot::default()
+        };
+        assert!(build_tray_group_menu_entries(&snap).is_empty());
+
+        snap.core.state = CoreLifecycleState::Running;
+        let entries = build_tray_group_menu_entries(&snap);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].group_name, "Proxy");
+        assert_eq!(entries[0].label, "Proxy · US-01");
+        assert_eq!(entries[0].nodes.len(), 2);
+        assert_eq!(entries[0].nodes[0].label, "US-01 (140 ms)");
+        assert!(entries[0].nodes[0].selected);
+        assert_eq!(entries[0].nodes[1].label, "JP-01");
+        assert!(!entries[0].nodes[1].selected);
     }
 }

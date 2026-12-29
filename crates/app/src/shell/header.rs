@@ -128,20 +128,35 @@ impl AppView {
                 h_flex()
                     .items_center()
                     .gap_2p5()
-                    .child(
+                    .child({
+                        let copied = matches!(
+                            self.shell.copied_terminal_shell,
+                            Some((TerminalShell::PowerShell, _))
+                        );
                         Button::new("header-copy-terminal-proxy")
                             .secondary()
                             .small()
                             .h_9()
                             .px_3()
-                            .label("复制终端代理命令")
-                            .icon(Icon::new(IconName::Copy).size_4())
-                            .tooltip("默认复制 PowerShell 终端代理命令（仅含 127.0.0.1 混合端口，不含密钥）；CMD / Bash 命令可在设置页复制")
+                            .label(if copied {
+                                crate::i18n::tr("已复制代理命令", "Copied Proxy Env")
+                            } else {
+                                crate::i18n::tr("复制终端代理命令", "Copy Proxy Env")
+                            })
+                            .icon(
+                                Icon::new(if copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                })
+                                .size_4(),
+                            )
+                            .tooltip("默认复制 PowerShell 代理环境变量（含 127.0.0.1 混合端口与本地 NO_PROXY，不含密钥）；CMD / Bash / .env 可在设置页或托盘复制")
                             .accessibility_label("复制终端代理命令（PowerShell）到剪贴板")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_terminal_proxy_command(TerminalShell::PowerShell, cx);
-                            })),
-                    )
+                            }))
+                    })
                     .child(
                         h_flex()
                             .items_center()
@@ -175,7 +190,8 @@ impl AppView {
                                         theme::colors().muted_text
                                     }))
                                     .child(format!(
-                                        "内核：{}",
+                                        "{}{}",
+                                        crate::i18n::tr("内核：", "Core: "),
                                         core_state_label(self.snapshot.core.state)
                                     )),
                             ),
@@ -207,7 +223,7 @@ impl AppView {
                                     } else {
                                         theme::colors().text
                                     }))
-                                    .child("系统代理"),
+                                    .child(crate::i18n::tr("系统代理", "System Proxy")),
                             )
                             .child(
                                 capsule_switch(

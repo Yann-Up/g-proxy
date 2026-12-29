@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
-        LoadImageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, ShowWindow, WM_SETICON,
+        LoadImageW, SW_RESTORE, SW_SHOW, SendMessageW, ShowWindow, WM_SETICON,
     },
 };
 
@@ -66,13 +66,6 @@ pub(crate) fn set_icon(window: &Window) {
     }
 }
 
-pub(crate) fn hide_to_tray(window: &mut Window) {
-    if let Some(hwnd) = hwnd(window) {
-        // SAFETY: hwnd is a valid window handle obtained from the GPUI window on the UI thread; ShowWindow only borrows it.
-        unsafe { ShowWindow(hwnd, SW_HIDE) };
-    }
-}
-
 pub(crate) fn show_and_activate(window: &mut Window) {
     if let Some(hwnd) = hwnd(window) {
         // SAFETY: hwnd is a valid window handle obtained from the GPUI window on the UI thread; IsIconic and ShowWindow only query/borrow it.
@@ -85,14 +78,6 @@ pub(crate) fn show_and_activate(window: &mut Window) {
         }
     }
     window.activate_window();
-}
-
-pub(crate) fn toggle(window: &mut Window) {
-    if is_presentable(window) {
-        hide_to_tray(window);
-    } else {
-        show_and_activate(window);
-    }
 }
 
 pub(crate) fn is_presentable(window: &Window) -> bool {

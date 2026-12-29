@@ -648,6 +648,30 @@ impl ActorState {
                 }
                 let _ = reply.send(());
             }
+            ActorQuery::CheckAppUpdate {
+                current_version,
+                policy,
+                reply,
+            } => {
+                let local_proxy_port = self.snapshot.core.is_running().then(|| {
+                    self.snapshot
+                        .settings
+                        .actual_mixed_port
+                        .filter(|&p| p != 0)
+                        .unwrap_or(self.snapshot.settings.mixed_port)
+                });
+                tokio::spawn(async move {
+                    let opts = subscription::AppUpdateCheckOptions {
+                        policy,
+                        local_proxy_port,
+                        ..subscription::AppUpdateCheckOptions::default()
+                    };
+                    let res = subscription::check_app_update(&current_version, &opts)
+                        .await
+                        .map_err(|msg| AppError::new(AppErrorKind::ProfileDownload, msg));
+                    let _ = reply.send(res);
+                });
+            }
             ActorQuery::InspectCoreResources(reply) => {
                 let explicit = self.options.core_path.clone();
                 let settings = self.storage.settings.clone();

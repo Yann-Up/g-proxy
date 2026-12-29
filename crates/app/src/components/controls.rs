@@ -9,12 +9,12 @@ use crate::theme;
 
 pub(crate) fn core_state_label(state: CoreLifecycleState) -> &'static str {
     match state {
-        CoreLifecycleState::Stopped => "已停止",
-        CoreLifecycleState::Starting => "启动中",
-        CoreLifecycleState::Running => "运行中",
-        CoreLifecycleState::Restarting { .. } => "重启中",
-        CoreLifecycleState::Stopping => "停止中",
-        CoreLifecycleState::Crashed => "异常退出",
+        CoreLifecycleState::Stopped => crate::i18n::tr("已停止", "Stopped"),
+        CoreLifecycleState::Starting => crate::i18n::tr("启动中", "Starting"),
+        CoreLifecycleState::Running => crate::i18n::tr("运行中", "Running"),
+        CoreLifecycleState::Restarting { .. } => crate::i18n::tr("重启中", "Restarting"),
+        CoreLifecycleState::Stopping => crate::i18n::tr("停止中", "Stopping"),
+        CoreLifecycleState::Crashed => crate::i18n::tr("异常退出", "Crashed"),
     }
 }
 

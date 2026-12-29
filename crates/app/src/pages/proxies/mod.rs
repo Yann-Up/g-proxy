@@ -268,6 +268,41 @@ impl AppView {
                                         }
                                     })),
                             )
+                            .when_some(
+                                self.selected_group_name()
+                                    .and_then(|name| self.snapshot.proxies.find_group(name))
+                                    .map(|group| {
+                                        (
+                                            group.name.clone(),
+                                            crate::pages::proxies::delay::timed_out_node_names(
+                                                group,
+                                            )
+                                            .len(),
+                                        )
+                                    })
+                                    .filter(|(_, count)| *count > 0),
+                                |row, (group_name, timeout_count)| {
+                                    let group_busy = self.group_delay_busy(&group_name);
+                                    row.child(
+                                        Button::new("probe-timeout-nodes")
+                                            .outline()
+                                            .small()
+                                            .h_10()
+                                            .px_3()
+                                            .label(format!("重测超时 ({timeout_count})"))
+                                            .disabled(group_busy || self.proxies.testing_all)
+                                            .accessibility_label(format!(
+                                                "仅重新测试当前策略组中 {timeout_count} 个超时节点"
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.test_group_timeout_nodes(
+                                                    group_name.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("probe-nodes")
                                     .primary()

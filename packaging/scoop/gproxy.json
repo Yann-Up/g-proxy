@@ -1,0 +1,43 @@
+{
+    "version": "0.1.0",
+    "description": "Native GPU-accelerated Windows proxy client built with Rust, GPUI, and mihomo",
+    "homepage": "https://github.com/Yann-Up/g-proxy",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Yann-Up/g-proxy/releases/download/v0.1.0/gpui-proxy-0.1.0-win-x64.zip",
+            "hash": "REPLACE_WITH_RELEASE_BUNDLE_ZIP_SHA256"
+        }
+    },
+    "bin": "gpui-proxy.exe",
+    "shortcuts": [
+        [
+            "gpui-proxy.exe",
+            "GProxy"
+        ]
+    ],
+    "persist": [
+        "profiles",
+        "runtime",
+        "logs",
+        "settings.json",
+        "profiles.json",
+        "global-merge.yaml",
+        "ui-state.json",
+        "ui-language.json",
+        "theme-preset.json"
+    ],
+    "checkver": {
+        "github": "https://github.com/Yann-Up/g-proxy"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Yann-Up/g-proxy/releases/download/v$version/gpui-proxy-$version-win-x64.zip",
+                "hash": {
+                    "url": "https://github.com/Yann-Up/g-proxy/releases/download/v$version/SHA256SUMS.txt"
+                }
+            }
+        }
+    }
+}

@@ -1,11 +1,12 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
-use gpui_kit::component::label::Label;
 use gpui_kit::component::{Disableable as _, Icon, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_proxy_app_service::{ActorPhase, CoreLifecycleState, ProxyMode};
+use gpui_proxy_app_service::{
+    ActorPhase, CoreLifecycleState, ProxyGroupSnapshot, ProxyMode, ProxyNodeSnapshot,
+};
 
 use crate::theme;
 
@@ -20,9 +21,219 @@ use crate::components::primitives::pill;
 use crate::state::AppView;
 use crate::state::CoreAction;
 use crate::state::busy::BusyOp;
+use crate::state::formatting::OverviewDelayPresentation;
 use crate::state::formatting::mode_description;
 use crate::state::formatting::mode_label;
 use crate::state::formatting::overview_delay_presentation;
+
+fn metadata_divider() -> Div {
+    div()
+        .w(px(1.))
+        .h(px(12.))
+        .flex_shrink_0()
+        .bg(rgba(theme::colors().white_border_soft))
+}
+
+fn render_outbound_metadata_rail(
+    group: Option<&ProxyGroupSnapshot>,
+    node: Option<&ProxyNodeSnapshot>,
+    selected_group_nodes: usize,
+) -> Div {
+    let colors = theme::colors();
+    let rail = h_flex()
+        .max_w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2p5()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgba(colors.white_border_soft))
+        .bg(rgba(colors.glass_dark))
+        .px_3()
+        .py_1p5();
+
+    match group {
+        Some(group) => rail
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Layers)
+                            .size_3p5()
+                            .text_color(rgb(colors.violet_bright)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(rgb(colors.text))
+                            .child(group.name.clone()),
+                    ),
+            )
+            .child(metadata_divider())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(colors.muted_text))
+                    .child(group.group_type.clone()),
+            )
+            .when_some(node, |row, node| {
+                row.child(metadata_divider()).child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(rgb(colors.cyan_text))
+                        .child(node.proxy_type.clone()),
+                )
+            })
+            .child(metadata_divider())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(colors.muted_text))
+                    .child(format!("{selected_group_nodes} 个候选")),
+            ),
+        None => rail
+            .child(
+                Icon::new(IconName::Zap)
+                    .size_3p5()
+                    .text_color(rgb(colors.violet_bright)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgb(colors.muted_text))
+                    .child("内核运行后自动加载策略组与节点"),
+            ),
+    }
+}
+
+fn render_outbound_delay_panel(delay: &OverviewDelayPresentation) -> Div {
+    let colors = theme::colors();
+    let ratio = f32::from(delay.quality_percent) / 100.0;
+    v_flex()
+        .w(px(204.))
+        .h_full()
+        .flex_shrink_0()
+        .justify_between()
+        .rounded_xl()
+        .border_1()
+        .border_color(rgba(colors.white_border_soft))
+        .bg(rgba(colors.glass_dark))
+        .px_4()
+        .py_3p5()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::Gauge)
+                                .size_3p5()
+                                .text_color(rgb(colors.muted_text)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(rgb(colors.muted_text))
+                                .child("节点延迟"),
+                        ),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(colors.border_subtle))
+                        .bg(rgb(delay.badge_bg))
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(rgb(delay.color))
+                        .child(delay.badge_label),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_baseline()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(28.))
+                        .line_height(px(30.))
+                        .font_bold()
+                        .text_color(rgb(delay.color))
+                        .child(delay.value.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(rgb(colors.muted_text))
+                        .child(delay.unit),
+                ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(rgb(colors.surface_subtle))
+                        .border_1()
+                        .border_color(rgba(colors.border_subtle))
+                        .overflow_hidden()
+                        .when(delay.quality_percent > 0, |track| {
+                            track.child(
+                                div()
+                                    .h_full()
+                                    .w(relative(ratio))
+                                    .rounded_full()
+                                    .bg(rgb(delay.color)),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(rgb(colors.muted_text))
+                        .child(delay.summary),
+                ),
+        )
+}
 
 impl AppView {
     pub(crate) fn render_overview(&self) -> AnyElement {
@@ -30,27 +241,18 @@ impl AppView {
         let selected_name = group.and_then(|g| self.display_selected_node(g));
         let node = selected_name
             .and_then(|name| group.and_then(|g| g.nodes.iter().find(|n| n.name == name)));
+        let has_selected = selected_name.is_some();
+        let selecting =
+            group.is_some_and(|g| self.snapshot.busy.selecting_groups.contains(&g.name));
         let title = selected_name.unwrap_or(if group.is_some() {
             "未选择节点"
         } else {
             "暂无可用策略组"
         });
-        let subtitle = match (group, node) {
-            (Some(group), Some(node)) => {
-                format!(
-                    "{} · {} · 类型 {}",
-                    group.name, group.group_type, node.proxy_type
-                )
-            }
-            (Some(group), None) => format!("{} · {}", group.name, group.group_type),
-            (None, _) => "内核运行后自动加载策略组与节点".to_owned(),
-        };
         let delay_presentation = node.map_or_else(
             || overview_delay_presentation(None, false),
             |n| overview_delay_presentation(n.delay_ms, n.tested),
         );
-        let delay_text = delay_presentation.value;
-        let delay_color = delay_presentation.color;
         let group_count = self.snapshot.proxies.groups.len();
         let selected_group_nodes = group.map_or(0, |g| g.nodes.len());
         let profile_name = self
@@ -63,6 +265,7 @@ impl AppView {
             || format!("未监听（配置 {}）", self.snapshot.settings.mixed_port),
             |port| port.to_string(),
         );
+        let colors = theme::colors();
 
         h_flex()
             .w_full()
@@ -76,127 +279,157 @@ impl AppView {
                     .overflow_hidden()
                     .rounded_xl()
                     .border_1()
-                    .border_color(rgb(theme::colors().hero_border))
+                    .border_color(rgb(colors.hero_border))
                     .bg(linear_gradient(
                         135.,
-                        linear_color_stop(rgb(theme::colors().hero), 0.),
-                        linear_color_stop(rgb(theme::colors().hero_end), 1.),
+                        linear_color_stop(rgb(colors.hero), 0.),
+                        linear_color_stop(rgb(colors.hero_end), 1.),
                     ))
                     .shadow_lg()
                     .child(card_top_accent(accent_gradient(90.)))
                     .child(
-                        v_flex()
+                        h_flex()
                             .flex_1()
-                            .justify_between()
+                            .min_w_0()
+                            .min_h_0()
+                            .items_stretch()
+                            .gap_5()
                             .p_5()
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(rgba(theme::colors().cyan_border_soft))
-                                            .bg(rgb(theme::colors().cyan_soft))
-                                            .px_2p5()
-                                            .py_1()
-                                            .child(
-                                                Icon::new(IconName::Radio)
-                                                    .size_3p5()
-                                                    .text_color(rgb(theme::colors().cyan)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(rgb(theme::colors().cyan_text))
-                                                    .child("当前出站"),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(rgba(theme::colors().white_border_soft))
-                                            .bg(rgba(theme::colors().glass_dark))
-                                            .px_2p5()
-                                            .py_1()
-                                            .child(dot(if self.snapshot.core.is_running() {
-                                                theme::colors().accent_bright
-                                            } else {
-                                                theme::colors().sidebar_muted
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(theme::colors().text))
-                                                    .child(format!(
-                                                        "内核 {} · {} 模式",
-                                                        core_state_label(self.snapshot.core.state),
-                                                        mode_label(self.snapshot.settings.mode)
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .child(
                                 v_flex()
-                                    .gap_1()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .justify_between()
+                                    .gap_2p5()
                                     .child(
-                                        Label::new(title.to_owned())
-                                            .text_2xl()
-                                            .font_bold()
-                                            .text_color(rgb(theme::colors().text)),
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgba(colors.cyan_border_soft))
+                                                    .bg(rgb(colors.cyan_soft))
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .child(
+                                                        Icon::new(IconName::Radio)
+                                                            .size_3p5()
+                                                            .text_color(rgb(colors.cyan)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(rgb(colors.cyan_text))
+                                                            .child("当前出站"),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgba(colors.white_border_soft))
+                                                    .bg(rgba(colors.glass_dark))
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .child(dot(
+                                                        if self.snapshot.core.is_running() {
+                                                            colors.accent_bright
+                                                        } else {
+                                                            colors.sidebar_muted
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(rgb(colors.text))
+                                                            .child(format!(
+                                                                "内核{} · {}模式",
+                                                                core_state_label(
+                                                                    self.snapshot.core.state
+                                                                ),
+                                                                mode_label(
+                                                                    self.snapshot.settings.mode
+                                                                )
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(selecting, |row| {
+                                                row.child(pill(
+                                                    "切换中…",
+                                                    colors.cyan_soft,
+                                                    colors.cyan_text,
+                                                ))
+                                            }),
                                     )
                                     .child(
                                         h_flex()
+                                            .w_full()
+                                            .min_w_0()
                                             .items_center()
-                                            .gap_1p5()
+                                            .gap_3()
                                             .child(
-                                                Icon::new(IconName::Zap)
-                                                    .size_3p5()
-                                                    .text_color(rgb(theme::colors().violet_bright)),
+                                                div()
+                                                    .flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size(px(44.))
+                                                    .rounded_xl()
+                                                    .border_1()
+                                                    .border_color(if has_selected {
+                                                        rgba(colors.cyan_border_soft)
+                                                    } else {
+                                                        rgba(colors.white_border_soft)
+                                                    })
+                                                    .bg(rgb(if has_selected {
+                                                        colors.cyan_soft
+                                                    } else {
+                                                        colors.surface_subtle
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::Globe)
+                                                            .size_5()
+                                                            .text_color(rgb(if has_selected {
+                                                                colors.cyan
+                                                            } else {
+                                                                colors.muted_text
+                                                            })),
+                                                    ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_sm()
-                                                    .text_color(rgb(theme::colors().muted_text))
-                                                    .child(subtitle),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_end()
-                                    .justify_between()
-                                    .child(
-                                        h_flex()
-                                            .items_baseline()
-                                            .gap_2()
-                                            .child(
-                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
                                                     .text_2xl()
                                                     .font_bold()
-                                                    .text_color(rgb(delay_color))
-                                                    .child(delay_text),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(theme::colors().muted_text))
-                                                    .child(delay_presentation.caption),
+                                                    .text_color(rgb(colors.text))
+                                                    .child(title.to_owned()),
                                             ),
                                     )
-                                    .child(pill(
-                                        format!("当前组 {selected_group_nodes} 个候选"),
-                                        theme::colors().surface_subtle,
-                                        theme::colors().muted_text,
+                                    .child(h_flex().w_full().min_w_0().child(
+                                        render_outbound_metadata_rail(
+                                            group,
+                                            node,
+                                            selected_group_nodes,
+                                        ),
                                     )),
-                            ),
+                            )
+                            .child(render_outbound_delay_panel(&delay_presentation)),
                     ),
             )
             .child(

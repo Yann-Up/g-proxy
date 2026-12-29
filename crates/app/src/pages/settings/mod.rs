@@ -33,6 +33,15 @@ use crate::state::formatting::auto_update_scheduler_text;
 use crate::state::formatting::deep_link_status_text;
 use crate::state::formatting::effective_auto_launch_enabled;
 
+pub(crate) const TEST_URL_PRESETS: [(&str, &str); 6] = [
+    ("Google 204", "http://www.gstatic.com/generate_204"),
+    ("Cloudflare", "https://cp.cloudflare.com/generate_204"),
+    ("GitHub", "https://github.com/favicon.ico"),
+    ("OpenAI", "https://api.openai.com"),
+    ("Claude", "https://api.anthropic.com"),
+    ("Gemini", "https://generativelanguage.googleapis.com"),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTabBadge {
     Warning,
@@ -302,15 +311,47 @@ impl AppView {
                     .child(self.render_terminal_command_row(cx))
                     .child(setting_row(
                         "延迟测试 URL",
-                        "",
+                        "支持一键填入常见测速与 AI API 探测地址",
                         labeled_input(
                             &self.settings.test_url_input,
                             "test-url-input",
                             "延迟测试 URL",
                             340.,
                         ),
-                        true,
+                        false,
                     ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .px_5()
+                            .pb_3p5()
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child("快捷预设："),
+                            )
+                            .children(TEST_URL_PRESETS.into_iter().enumerate().map(
+                                |(idx, (label, url))| {
+                                    Button::new(format!("test-url-preset-{idx}"))
+                                        .ghost()
+                                        .small()
+                                        .h_7()
+                                        .px_2p5()
+                                        .label(label)
+                                        .disabled(settings_busy)
+                                        .accessibility_label(format!("填入 {label} 测速地址"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_test_url_preset(label, url, window, cx);
+                                        }))
+                                },
+                            )),
+                    )
                     .child(setting_row(
                         "系统代理绕过列表",
                         "",
@@ -352,14 +393,48 @@ impl AppView {
         let settings = &self.snapshot.settings;
         let settings_busy = self.settings_busy();
 
+        let current_lang = crate::i18n::current_language();
         v_flex()
             .w_full()
             .gap_4()
-            .child(section_heading("系统代理与偏好", ""))
+            .child(section_heading(
+                crate::i18n::tr("系统代理与偏好", "System & Preferences"),
+                "",
+            ))
             .child(
                 card()
                     .v_flex()
                     .w_full()
+                    .child(setting_row(
+                        crate::i18n::tr("界面语言", "Interface Language"),
+                        crate::i18n::tr(
+                            "支持简体中文与 English 即时切换并持久化保存",
+                            "Switch between Chinese and English immediately",
+                        ),
+                        h_flex()
+                            .gap_1p5()
+                            .children(crate::i18n::UiLanguage::ALL.into_iter().map(|lang| {
+                                let selected = current_lang == lang;
+                                let btn = Button::new(format!("ui-lang-{}", lang.to_u8()))
+                                    .small()
+                                    .h_8()
+                                    .px_3()
+                                    .label(lang.label())
+                                    .selected(selected)
+                                    .aria_selected(selected)
+                                    .accessibility_label(format!("切换界面语言为 {}", lang.label()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_ui_language(lang, cx);
+                                    }));
+                                if selected {
+                                    btn.primary()
+                                } else {
+                                    btn.secondary()
+                                }
+                            }))
+                            .into_any_element(),
+                        true,
+                    ))
                     .children(self.render_settings_tun_rows(cx))
                     .child(setting_row(
                         "自动更新订阅",
@@ -408,15 +483,18 @@ impl AppView {
                         true,
                     ))
                     .child(setting_row(
-                        "关闭窗口最小化到托盘",
-                        "",
+                        crate::i18n::tr("关闭窗口轻量驻留托盘", "Lightweight Close to Tray"),
+                        crate::i18n::tr(
+                            "关闭窗口时销毁界面并释放 GPU 显存与内存，点击托盘图标可随时重建窗口",
+                            "Destroys UI window and GPU surface when closed; click tray icon to reopen",
+                        ),
                         capsule_switch(
                             "close-to-tray",
                             settings.close_to_tray,
                             theme::colors().primary,
                         )
                         .disabled(settings_busy)
-                        .accessibility_label("切换关闭窗口最小化到托盘")
+                        .accessibility_label("切换关闭窗口轻量驻留托盘")
                         .on_click(cx.listener(|this, checked, _, cx| {
                             this.update_settings_patch(
                                 SettingsPatch {
@@ -559,6 +637,7 @@ impl AppView {
             )
             .child(self.render_custom_core_card(cx))
             .child(self.render_resource_status_card(cx))
+            .child(self.render_app_update_card(cx))
             .into_any_element()
     }
 
@@ -575,8 +654,21 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingsTabBadge, settings_tab_badge};
+    use super::{SettingsTabBadge, TEST_URL_PRESETS, settings_tab_badge};
     use crate::state::SettingsTab;
+    use crate::state::formatting::validate_http_url;
+
+    #[test]
+    fn test_url_presets_are_all_valid_http_urls() {
+        assert_eq!(TEST_URL_PRESETS.len(), 6);
+        for (label, url) in TEST_URL_PRESETS {
+            assert!(!label.is_empty());
+            assert!(
+                validate_http_url(url).is_ok(),
+                "preset {label} URL must be valid: {url}"
+            );
+        }
+    }
 
     #[test]
     fn settings_tab_indices_roundtrip_and_reject_out_of_bounds() {

@@ -394,8 +394,8 @@ mod uwp;
 pub(crate) mod tests;
 
 pub use actor::{
-    AppActor, AppActorHandle, AppActorOptions, default_app_root_dir, default_core_data_dir,
-    default_sandbox_data_root,
+    AGENT_STATUS_SCHEMA_VERSION, AgentStatusSnapshot, AppActor, AppActorHandle, AppActorOptions,
+    DEFAULT_AGENT_NO_PROXY, default_app_root_dir, default_core_data_dir, default_sandbox_data_root,
 };
 pub use actor::{
     GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage, GeoUpdateTicket,
@@ -454,6 +454,9 @@ pub use snapshot::{
     SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary, StreamsSnapshot,
     SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot,
     TunSnapshot, VisibilitySnapshot,
+};
+pub use subscription::app_update::{
+    AppUpdateCheckResult, DEFAULT_APP_RELEASES_API_URL, compare_semver,
 };
 pub use subscription::metadata::UserInfo;
 pub use subscription::profile::{

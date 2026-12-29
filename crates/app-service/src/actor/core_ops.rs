@@ -216,6 +216,7 @@ impl ActorState {
             errors.push(err);
         }
         let clean_exit = pre_clean && errors.is_empty();
+        self.agent_status.flush_snapshot(&self.snapshot).await;
 
         ShutdownReport {
             core_stopped,

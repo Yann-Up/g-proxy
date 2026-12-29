@@ -55,8 +55,10 @@ impl AppView {
             return true;
         }
         if self.lifecycle.close_to_tray_flag.load(Ordering::SeqCst) {
-            crate::platform_window::hide_to_tray(window);
             self.note_window_hidden_to_tray(cx);
+            window.defer(cx, |window, _| {
+                window.remove_window();
+            });
             return false;
         }
         self.request_exit(false, cx);
@@ -158,6 +160,14 @@ impl AppView {
         let actor = self.actor.clone();
         cx.spawn(async move |_this, _cx| {
             let _ = actor.set_window_visible(visible).await;
+            if !visible {
+                let _ = actor.set_connections_page_visible(false).await;
+            }
+            if hidden_to_tray {
+                for kind in StreamKind::ALL {
+                    let _ = actor.stop_stream(kind).await;
+                }
+            }
         })
         .detach();
     }

@@ -3,15 +3,25 @@ use std::time::Duration;
 use gpui_kit::base::{StyledExt, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_proxy_app_service::NotificationLevel;
+use gpui_proxy_app_service::{NotificationLevel, ProxyGroupSnapshot};
 
 use crate::theme;
 
 use crate::components::primitives::accent_gradient;
 use crate::components::primitives::dot;
+use crate::pages::proxies::model::is_timeout_node;
 use crate::state::AppView;
 use crate::state::DelayProbeProgress;
 use crate::state::busy::BusyOp;
+
+pub(crate) fn timed_out_node_names(group: &ProxyGroupSnapshot) -> Vec<String> {
+    group
+        .nodes
+        .iter()
+        .filter(|node| is_timeout_node(node))
+        .map(|node| node.name.clone())
+        .collect()
+}
 
 impl AppView {
     pub(crate) fn render_delay_probe_progress(&self) -> Option<AnyElement> {
@@ -246,6 +256,108 @@ impl AppView {
                         this.apply_status(message, NotificationLevel::Error, cx);
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn test_group_timeout_nodes(&mut self, group: String, cx: &mut Context<Self>) {
+        if self.group_delay_busy(&group) || self.proxies.testing_all {
+            return;
+        }
+        if !self.snapshot.core.is_running() {
+            let message = "内核未运行，请先启动内核再重测超时节点".to_owned();
+            self.shell.action_error = Some(message.clone());
+            self.apply_status(message, NotificationLevel::Warning, cx);
+            return;
+        }
+        let Some(target_nodes) = self
+            .snapshot
+            .proxies
+            .find_group(&group)
+            .map(timed_out_node_names)
+            .filter(|nodes| !nodes.is_empty())
+        else {
+            self.apply_status(
+                format!("策略组「{group}」当前没有需要重测的超时节点"),
+                NotificationLevel::Info,
+                cx,
+            );
+            return;
+        };
+        let total = target_nodes.len();
+        let expect_gen = self.snapshot.core.core_generation.clone();
+        self.busy.ops.insert(BusyOp::GroupDelay(group.clone()));
+        self.proxies.delay_probe_seq = self.proxies.delay_probe_seq.wrapping_add(1);
+        let probe_seq = self.proxies.delay_probe_seq;
+        self.proxies.delay_probe_progress = Some(DelayProbeProgress::Batch {
+            current_group: format!("{group} 超时节点"),
+            finished: 0,
+            total,
+        });
+        self.shell.status = format!("正在重测策略组「{group}」的 {total} 个超时节点…");
+        self.shell.status_level = NotificationLevel::Info;
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let mut recovered = 0usize;
+            let mut aborted_by_gen = false;
+            for (index, node) in target_nodes.into_iter().enumerate() {
+                let current_gen = this
+                    .read_with(cx, |this, _| this.snapshot.core.core_generation.clone())
+                    .ok();
+                if current_gen != Some(expect_gen.clone()) {
+                    aborted_by_gen = true;
+                    break;
+                }
+                if let Ok(res) = actor.test_node_delay(&node, None, None).await
+                    && res.delay_ms.is_some()
+                {
+                    recovered += 1;
+                }
+                let finished = index + 1;
+                let _ = this.update(cx, |this, cx| {
+                    if this.proxies.delay_probe_seq == probe_seq {
+                        this.proxies.delay_probe_progress = Some(DelayProbeProgress::Batch {
+                            current_group: node.clone(),
+                            finished,
+                            total,
+                        });
+                        cx.notify();
+                    }
+                });
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.busy.ops.remove(&BusyOp::GroupDelay(group.clone()));
+                if aborted_by_gen {
+                    if this.proxies.delay_probe_seq == probe_seq {
+                        this.proxies.delay_probe_progress = None;
+                    }
+                    this.apply_status(
+                        "内核实例已变更，已中止重测超时节点".to_owned(),
+                        NotificationLevel::Warning,
+                        cx,
+                    );
+                    return;
+                }
+                let level = if recovered > 0 {
+                    NotificationLevel::Success
+                } else {
+                    NotificationLevel::Warning
+                };
+                if this.proxies.delay_probe_seq == probe_seq {
+                    this.proxies.delay_probe_progress = Some(DelayProbeProgress::Finished {
+                        summary: format!("{group} 重测：{recovered} / {total} 恢复"),
+                        success: recovered > 0,
+                    });
+                    this.schedule_delay_probe_clear(probe_seq, cx);
+                }
+                this.apply_status(
+                    format!("策略组「{group}」超时节点重测完成：{recovered} / {total} 个恢复可用"),
+                    level,
+                    cx,
+                );
             });
         })
         .detach();

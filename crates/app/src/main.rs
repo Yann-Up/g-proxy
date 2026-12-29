@@ -2,6 +2,7 @@
 
 mod bootstrap;
 mod components;
+mod i18n;
 mod logging;
 mod pages;
 mod platform_window;

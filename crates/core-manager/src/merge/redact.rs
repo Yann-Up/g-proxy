@@ -29,6 +29,8 @@ pub(crate) fn sensitive_key(key: &str) -> bool {
             | "controller-secret"
             | "uuid"
             | "psk"
+            | "pre-shared-key"
+            | "preshared-key"
             | "authorization"
             | "proxy-authorization"
             | "auth"

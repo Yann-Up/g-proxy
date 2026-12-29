@@ -98,6 +98,7 @@ fn quick_templates_append_only_and_never_duplicate_top_level_keys() {
         MergeTemplateKind::AppendDirectRules,
         MergeTemplateKind::AppendProxyRules,
         MergeTemplateKind::PrependDirectRules,
+        MergeTemplateKind::PrependAiAgentRules,
         MergeTemplateKind::CustomDns,
     ] {
         let out = apply_quick_template("", kind, Some("SourceSelect")).expect("empty insert");
@@ -110,6 +111,7 @@ fn quick_templates_append_only_and_never_duplicate_top_level_keys() {
         MergeTemplateKind::AppendDirectRules,
         MergeTemplateKind::AppendProxyRules,
         MergeTemplateKind::PrependDirectRules,
+        MergeTemplateKind::PrependAiAgentRules,
         MergeTemplateKind::CustomDns,
     ] {
         let out = apply_quick_template(base, kind, Some("SourceSelect")).expect("append insert");
@@ -119,6 +121,17 @@ fn quick_templates_append_only_and_never_duplicate_top_level_keys() {
         );
         assert!(out.len() > base.len());
     }
+
+    let ai_rules =
+        apply_quick_template("", MergeTemplateKind::PrependAiAgentRules, Some("US-AI")).unwrap();
+    assert!(ai_rules.contains("DOMAIN-SUFFIX,anthropic.com,US-AI"));
+    assert!(ai_rules.contains("DOMAIN-SUFFIX,openai.com,US-AI"));
+    assert!(ai_rules.contains("DOMAIN-SUFFIX,generativelanguage.googleapis.com,US-AI"));
+    assert!(ai_rules.contains("DOMAIN-SUFFIX,githubcopilot.com,US-AI"));
+    let err = apply_quick_template(&ai_rules, MergeTemplateKind::PrependDirectRules, None)
+        .expect_err("second prepend-rules template must be refused");
+    assert!(err.contains("prepend-rules"));
+    assert!(err.contains("未插入模板"));
 
     let with_append =
         apply_quick_template(base, MergeTemplateKind::AppendDirectRules, None).unwrap();

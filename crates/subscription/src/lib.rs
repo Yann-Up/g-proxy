@@ -1,5 +1,6 @@
 //! Subscription download, share-link parsing, normalization, profile storage and refresh workflows.
 
+pub mod app_update;
 pub mod download;
 pub mod error;
 pub mod geo_update;
@@ -11,6 +12,10 @@ pub mod preview;
 pub mod profile;
 pub mod service;
 
+pub use app_update::{
+    AppUpdateCheckOptions, AppUpdateCheckResult, DEFAULT_APP_RELEASES_API_URL, check_app_update,
+    compare_semver, parse_app_releases_json,
+};
 pub use core_manager::atomic_write;
 pub use core_manager::error::{ParseError, StoreError};
 pub use core_manager::paths;

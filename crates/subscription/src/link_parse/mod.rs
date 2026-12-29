@@ -9,6 +9,7 @@ mod trojan;
 mod tuic;
 mod vless;
 mod vmess;
+mod wireguard;
 
 pub mod common;
 
@@ -25,6 +26,7 @@ use trojan::parse_trojan;
 use tuic::parse_tuic;
 use vless::parse_vless;
 use vmess::parse_vmess;
+use wireguard::parse_wireguard;
 
 #[derive(Clone, PartialEq)]
 pub struct ShareLinkBatch {
@@ -181,10 +183,7 @@ pub(crate) fn parse_single_link(line: &str) -> Result<Mapping, String> {
         Some("hysteria2") | Some("hy2") => parse_hysteria2(line),
         Some("tuic") => parse_tuic(line),
         Some("socks5") => parse_socks5(line),
-        Some("wireguard") => Err(
-            "unsupported share-link scheme 'wireguard' (wireguard import is not supported)"
-                .to_string(),
-        ),
+        Some("wireguard") | Some("wg") => parse_wireguard(line),
         Some(other) => Err(format!("unsupported share-link scheme '{other}'")),
         None => Err("line is not a scheme:// share link".to_string()),
     }

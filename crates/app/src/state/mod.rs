@@ -10,6 +10,7 @@ mod sync;
 pub(crate) mod uwp_loopback;
 
 use std::{
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -56,8 +57,8 @@ impl RuleViewTab {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Rules => "分流规则",
-            Self::Providers => "规则集合",
+            Self::Rules => crate::i18n::tr("分流规则", "Rules"),
+            Self::Providers => crate::i18n::tr("规则集合", "Rule Providers"),
         }
     }
 }
@@ -102,13 +103,13 @@ impl SettingsTab {
         }
     }
 
-    pub(crate) const fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Proxy => "代理与网络",
-            Self::Preferences => "系统偏好",
-            Self::TunDns => "TUN 与 DNS",
-            Self::Core => "内核与资源",
-            Self::Tools => "快捷键与工具",
+            Self::Proxy => crate::i18n::tr("代理与网络", "Proxy & Network"),
+            Self::Preferences => crate::i18n::tr("系统偏好", "Preferences"),
+            Self::TunDns => crate::i18n::tr("TUN 与 DNS", "TUN & DNS"),
+            Self::Core => crate::i18n::tr("内核与资源", "Core & Updates"),
+            Self::Tools => crate::i18n::tr("快捷键与工具", "Hotkeys & Tools"),
         }
     }
 
@@ -231,12 +232,12 @@ impl Page {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Proxies => "代理",
-            Self::Connections => "连接",
-            Self::Profiles => "订阅",
-            Self::Rules => "规则",
-            Self::Logs => "日志",
-            Self::Settings => "设置",
+            Self::Proxies => crate::i18n::tr("代理", "Proxies"),
+            Self::Connections => crate::i18n::tr("连接", "Connections"),
+            Self::Profiles => crate::i18n::tr("订阅", "Profiles"),
+            Self::Rules => crate::i18n::tr("规则", "Rules"),
+            Self::Logs => crate::i18n::tr("日志", "Logs"),
+            Self::Settings => crate::i18n::tr("设置", "Settings"),
         }
     }
 
@@ -270,7 +271,7 @@ pub struct AppView {
     pub(crate) snapshot: AppSnapshot,
     pub(crate) self_weak: WeakEntity<Self>,
     pub(crate) actor: AppActorHandle,
-    pub(crate) tray: AppTray,
+    pub(crate) tray: Rc<AppTray>,
     pub(crate) window_handle: AnyWindowHandle,
     pub(crate) ui_events: async_channel::Sender<UiEvent>,
     pub(crate) _subscriptions: Vec<Subscription>,
@@ -295,12 +296,13 @@ impl AppView {
     pub fn new(
         window: &mut Window,
         actor: AppActorHandle,
-        tray: AppTray,
+        tray: Rc<AppTray>,
         close_to_tray_flag: Arc<AtomicBool>,
         exit_done_flag: Arc<AtomicBool>,
         ui_events: async_channel::Sender<UiEvent>,
         started_at: Instant,
         theme_preset_path: std::path::PathBuf,
+        run_startup_recovery: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut snap_rx = actor.subscribe_snapshots();
@@ -358,7 +360,7 @@ impl AppView {
             busy: BusyTracker::default(),
         };
         view.subscribe_inputs(cx);
-        view.finish_initialization(cx, snap_rx, visibility_poll_rx);
+        view.finish_initialization(cx, snap_rx, visibility_poll_rx, run_startup_recovery);
         if crate::sandbox_mode_enabled() {
             view.apply_status(
                 "沙箱开发模式：系统代理、自启、clash:// 与热键仅在沙箱内存模拟，特权 TUN 服务与真实提权已隔离，数据写入独立沙箱目录。"

@@ -708,6 +708,177 @@ impl AppView {
             .into_any_element()
     }
 
+    pub(crate) fn check_app_update_now(&mut self, cx: &mut Context<Self>) {
+        if self.settings.app_update_checking {
+            return;
+        }
+        self.settings.app_update_checking = true;
+        self.settings.app_update_error = None;
+        let policy = self.settings.geo_proxy_policy;
+        let current_version = env!("CARGO_PKG_VERSION").to_owned();
+        self.shell.status = "正在手动检查 GitHub Releases 最新版本…".to_owned();
+        self.shell.status_level = NotificationLevel::Info;
+        cx.notify();
+
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let result = actor.check_app_update(current_version, policy).await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings.app_update_checking = false;
+                match result {
+                    Ok(info) => {
+                        let message = if info.has_update {
+                            format!(
+                                "发现新版本 {}（当前 v{}），可点击打开发布页核对 SHA-256 下载",
+                                info.tag_name, info.current_version
+                            )
+                        } else {
+                            format!("当前已是最新版本（v{}）", info.current_version)
+                        };
+                        this.settings.app_update_result = Some(info);
+                        this.settings.app_update_error = None;
+                        this.apply_status(message, NotificationLevel::Success, cx);
+                    }
+                    Err(err) => {
+                        let msg = format!("检查更新失败：{}", err.message);
+                        this.settings.app_update_error = Some(msg.clone());
+                        this.apply_status(msg, NotificationLevel::Warning, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_app_update_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let checking = self.settings.app_update_checking;
+        let result = self.settings.app_update_result.as_ref();
+        let error = self.settings.app_update_error.as_ref();
+        card()
+            .v_flex()
+            .w_full()
+            .p_5()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(section_heading(
+                                "应用版本与手动更新检查",
+                                format!("当前版本 v{} · 默认绝不自动联网外连", env!("CARGO_PKG_VERSION")),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child(
+                                        "仅在手动点击时查询 GitHub Releases（沿用上方 Geo 网络策略，不走第三方中转域名）",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("check-app-update-btn")
+                                    .secondary()
+                                    .small()
+                                    .h_9()
+                                    .label(if checking { "检查中…" } else { "检查更新" })
+                                    .loading(checking)
+                                    .disabled(checking)
+                                    .accessibility_label("手动检查 GitHub Releases 是否有新版本")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.check_app_update_now(cx);
+                                    })),
+                            )
+                            .when_some(
+                                result.filter(|info| info.has_update).map(|info| info.release_url.clone()),
+                                |row, url| {
+                                    row.child(
+                                        Button::new("open-app-release-url")
+                                            .primary()
+                                            .small()
+                                            .h_9()
+                                            .label("打开发布页")
+                                            .accessibility_label("在浏览器打开官方 GitHub Release 页面")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.open_url(&url);
+                                                this.apply_status(
+                                                    "已打开官方 GitHub Release 页面，下载后请核对 SHA256SUMS.txt"
+                                                        .to_owned(),
+                                                    NotificationLevel::Info,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                },
+                            ),
+                    ),
+            )
+            .when_some(result, |col, info| {
+                let headline = if info.has_update {
+                    format!(
+                        "发现新版本 {}（{}）",
+                        info.tag_name,
+                        if info.is_prerelease { "预发布版" } else { "正式版" }
+                    )
+                } else {
+                    format!("当前 v{} 已是最新可用版本（最新 {}）", info.current_version, info.tag_name)
+                };
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(if info.has_update {
+                            theme::colors().hero_border
+                        } else {
+                            theme::colors().border
+                        }))
+                        .bg(rgb(if info.has_update {
+                            theme::colors().cyan_soft
+                        } else {
+                            theme::colors().surface_subtle
+                        }))
+                        .px_3p5()
+                        .py_2p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(rgb(if info.has_update {
+                                    theme::colors().cyan_text
+                                } else {
+                                    theme::colors().text
+                                }))
+                                .child(headline),
+                        )
+                        .when_some(info.notes_excerpt.clone(), |box_col, notes| {
+                            box_col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child(notes),
+                            )
+                        }),
+                )
+            })
+            .when_some(error.cloned(), |col, err| {
+                col.child(error_box().w_full().text_xs().child(err))
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn open_directory_in_explorer(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         match gpui_proxy_platform::shell::open_directory(&dir) {
             Ok(()) => self.apply_status(

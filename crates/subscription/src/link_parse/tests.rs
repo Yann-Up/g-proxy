@@ -147,11 +147,12 @@ fn vless_reality_ws_grpc_and_explicit_skips() {
     let grpc = "vless://33333333-2222-3333-4444-555555555555@grpc.example.com:443?type=grpc&security=tls&serviceName=my-grpc#VlessGrpc";
     let bad_transport = "vless://uuid@h.example.com:443?type=xhttp&security=tls#Skip1";
     let bad_reality = "vless://uuid@h.example.com:443?type=tcp&security=reality#Skip2";
-    let wg = "wireguard://supersecretpass@hy.example.com:443#WgSkip";
-    let batch = parse_share_links(&[reality, ws, grpc, bad_transport, bad_reality, wg].join("\n"));
+    let bad_scheme = "anytls://supersecretpass@hy.example.com:443#AnyTlsSkip";
+    let batch =
+        parse_share_links(&[reality, ws, grpc, bad_transport, bad_reality, bad_scheme].join("\n"));
     assert_eq!(batch.imported_count(), 3);
     assert_eq!(batch.skipped_count(), 3);
-    assert_eq!(batch.skipped[2].scheme.as_deref(), Some("wireguard"));
+    assert_eq!(batch.skipped[2].scheme.as_deref(), Some("anytls"));
     assert!(!batch.skipped[2].reason.contains("supersecretpass"));
 
     let r = &batch.proxies[0];
@@ -737,7 +738,7 @@ fn new_protocols_skip_unsupported_parameters_without_silent_loss_or_secret_leak(
         ("socks5://user:passSecret@h3", ""),
         (
             "wireguard://privateKeySecret@wg.example.com:51820#wg",
-            "wireguard",
+            "publickey",
         ),
         ("tuic://%FF:p1@h2:443", "UTF-8"),
     ];
@@ -785,12 +786,28 @@ fn new_protocols_skip_unsupported_parameters_without_silent_loss_or_secret_leak(
     assert_eq!(anon.imported_count(), 1);
     assert_eq!(port_field(&anon.proxies[0]), 1080);
 
-    let preview =
-        preview_share_links("wireguard://key@host:51820#wg\nhysteria2://goodpw@h2:443#ok");
+    let preview = preview_share_links("anytls://key@host:51820#any\nhysteria2://goodpw@h2:443#ok");
     assert_eq!(preview.items.len(), 1);
     assert_eq!(preview.skipped.len(), 1);
-    assert_eq!(preview.skipped[0].scheme, "wireguard");
-    assert!(preview.skipped[0].reason.contains("wireguard"));
+    assert_eq!(preview.skipped[0].scheme, "anytls");
+    assert!(preview.skipped[0].reason.contains("anytls"));
+
+    let wg_ok = parse_share_links(
+        "wireguard://privKeyBase64%2B123%3D@wg.example.com:51820?publickey=pubKeyBase64%3D&address=10.0.0.2/32,fd00::2/128&mtu=1420&reserved=1,2,3&presharedkey=pskSecret&udp=1#WG-US",
+    );
+    assert_eq!(wg_ok.imported_count(), 1, "skipped: {:?}", wg_ok.skipped);
+    let wg_node = &wg_ok.proxies[0];
+    assert_eq!(str_field(wg_node, "type"), "wireguard");
+    assert_eq!(str_field(wg_node, "name"), "WG-US");
+    assert_eq!(str_field(wg_node, "server"), "wg.example.com");
+    assert_eq!(port_field(wg_node), 51820);
+    assert_eq!(str_field(wg_node, "private-key"), "privKeyBase64+123=");
+    assert_eq!(str_field(wg_node, "public-key"), "pubKeyBase64=");
+    assert_eq!(str_field(wg_node, "ip"), "10.0.0.2");
+    assert_eq!(str_field(wg_node, "ipv6"), "fd00::2");
+    assert_eq!(str_field(wg_node, "pre-shared-key"), "pskSecret");
+    assert_eq!(wg_node.get("mtu").and_then(Value::as_u64), Some(1420));
+    assert!(p_bool(wg_node, "udp"));
 }
 
 #[test]

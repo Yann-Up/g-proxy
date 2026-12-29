@@ -50,6 +50,9 @@ pub(crate) struct ShellState {
     pub(crate) theme_preset: theme::ThemePreset,
     pub(crate) theme_menu_open: bool,
     pub(crate) main_scroll_handle: ScrollHandle,
+    pub(crate) copied_terminal_shell: Option<(crate::terminal_proxy::TerminalShell, u64)>,
+    pub(crate) copied_terminal_seq: u64,
+    pub(crate) copied_agent_status_seq: Option<u64>,
 }
 
 pub(crate) struct ProxiesState {
@@ -79,6 +82,7 @@ pub(crate) struct ConnectionsState {
     pub(crate) conn_process_input: Entity<InputState>,
     pub(crate) conn_query: String,
     pub(crate) conn_process_query: String,
+    pub(crate) conn_ai_terminal_only: bool,
     pub(crate) conn_network_filter: ConnectionNetworkFilter,
     pub(crate) conn_sort: ConnectionSort,
     pub(crate) conn_sort_asc: bool,
@@ -156,6 +160,9 @@ pub(crate) struct SettingsState {
     pub(crate) resource_status_seq: u64,
     pub(crate) geo_panel: crate::pages::settings::core_resources::GeoUpdatePanelState,
     pub(crate) geo_proxy_policy: gpui_proxy_app_service::SubscriptionUpdatePolicy,
+    pub(crate) app_update_checking: bool,
+    pub(crate) app_update_result: Option<gpui_proxy_app_service::AppUpdateCheckResult>,
+    pub(crate) app_update_error: Option<String>,
     pub(crate) auto_launch_read_seq: u64,
     pub(crate) mixed_port_input: Entity<InputState>,
     pub(crate) controller_port_input: Entity<InputState>,
@@ -239,6 +246,9 @@ impl ShellState {
             theme_preset: theme::current_preset(),
             theme_menu_open: false,
             main_scroll_handle: ScrollHandle::new(),
+            copied_terminal_shell: None,
+            copied_terminal_seq: 0,
+            copied_agent_status_seq: None,
         }
     }
 }
@@ -301,6 +311,7 @@ impl ConnectionsState {
             conn_process_input,
             conn_query: String::new(),
             conn_process_query: String::new(),
+            conn_ai_terminal_only: false,
             conn_network_filter: ConnectionNetworkFilter::All,
             conn_sort: ConnectionSort::Download,
             conn_sort_asc: false,
@@ -329,8 +340,9 @@ impl ProfilesState {
         let name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("留空则使用订阅返回的名称"));
         let links_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("每行粘贴一个分享链接（支持 ss://、vmess://、trojan://、vless://）")
+            TextareaState::new(window, cx).placeholder(
+                "每行粘贴一个分享链接（支持 ss://、vmess://、trojan://、vless://、hysteria2://、tuic://、socks5://、wireguard://）",
+            )
         });
         let links_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("本地配置名称（默认：分享链接导入）")
@@ -496,6 +508,9 @@ impl SettingsState {
             resource_status_seq: 0,
             geo_panel: Default::default(),
             geo_proxy_policy: gpui_proxy_app_service::SubscriptionUpdatePolicy::default(),
+            app_update_checking: false,
+            app_update_result: None,
+            app_update_error: None,
             auto_launch_read_seq: 0,
             mixed_port_input,
             controller_port_input,

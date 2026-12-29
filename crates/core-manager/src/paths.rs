@@ -127,6 +127,10 @@ impl AppPaths {
         self.runtime_dir().join("state.json")
     }
 
+    pub fn agent_status_json(&self) -> PathBuf {
+        self.runtime_dir().join("agent-status.json")
+    }
+
     pub fn candidate_yaml(&self, candidate_id: &str) -> Result<PathBuf, StoreError> {
         validate_id(candidate_id, "candidate")?;
         Ok(self.candidates_dir().join(format!("{candidate_id}.yaml")))

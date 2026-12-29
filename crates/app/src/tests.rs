@@ -98,13 +98,18 @@ fn tray_toggle_visibility_pauses_and_resumes_polling() {
         .map(|i| toggle_start + i)
         .expect("exit requested branch");
     let toggle_branch = &main_src[toggle_start..toggle_end];
-    assert!(toggle_branch.contains("if shown"));
-    assert!(toggle_branch.contains("view.note_window_visibility_changed(true, cx)"));
-    assert!(toggle_branch.contains("view.note_window_hidden_to_tray(cx)"));
+    assert!(toggle_branch.contains("destroy_window_to_tray"));
+    assert!(toggle_branch.contains("open_or_show_window"));
+    assert!(main_src.contains("view.note_window_visibility_changed(true, cx)"));
+    assert!(main_src.contains("view.note_window_hidden_to_tray(cx)"));
+    assert!(main_src.contains("window.remove_window()"));
 
     let p2_views_src = include_str!("state/exit.rs");
     let hide_body = extract_fn_body(p2_views_src, "fn note_window_hidden_to_tray(");
     assert!(hide_body.contains("self.set_window_visibility(false, true, cx)"));
+    let vis_body = extract_fn_body(p2_views_src, "fn set_window_visibility(");
+    assert!(vis_body.contains("if hidden_to_tray"));
+    assert!(vis_body.contains("actor.stop_stream(kind)"));
     let normal_body = extract_fn_body(p2_views_src, "fn note_window_visibility_changed(");
     assert!(normal_body.contains("self.set_window_visibility(visible, false, cx)"));
 }
@@ -768,15 +773,30 @@ fn accessible_delay_label_reports_timeout_for_tested_timeout_node() {
 fn selected_overview_distinguishes_tested_timeout_from_untested() {
     let timeout = overview_delay_presentation(None, true);
     assert_eq!(timeout.caption, "超时");
+    assert_eq!(timeout.badge_label, "超时");
     assert_ne!(timeout.caption, "尚未测速");
 
     let untested = overview_delay_presentation(None, false);
     assert_eq!(untested.caption, "尚未测速");
+    assert_eq!(untested.badge_label, "未测");
+    assert_eq!(untested.quality_percent, 0);
     assert_ne!(timeout.color, untested.color);
 
-    let measured = overview_delay_presentation(Some(68), true);
-    assert_eq!(measured.value, "68");
-    assert_eq!(measured.caption, "ms 延迟");
+    let fast = overview_delay_presentation(Some(68), true);
+    assert_eq!(fast.value, "68");
+    assert_eq!(fast.unit, "ms");
+    assert_eq!(fast.caption, "ms 延迟");
+    assert_eq!(fast.badge_label, "极速");
+
+    let good = overview_delay_presentation(Some(210), true);
+    assert_eq!(good.badge_label, "良好");
+    assert_ne!(good.color, fast.color);
+
+    let slow = overview_delay_presentation(Some(1512), true);
+    assert_eq!(slow.value, "1512");
+    assert_eq!(slow.badge_label, "较慢");
+    assert_ne!(slow.color, fast.color);
+    assert!(slow.quality_percent < good.quality_percent);
 }
 
 use std::sync::Mutex;
@@ -793,7 +813,7 @@ use gpui_proxy_platform::sysproxy::{ProxyBackend, ProxyField, ProxySnapshot, Reg
 use core_manager::preview_share_links;
 
 use crate::pages::connections::model::{
-    ConnectionNetworkFilter, ConnectionSort, filter_sort_connections,
+    ConnectionNetworkFilter, ConnectionSort, filter_sort_connections, is_ai_terminal_process,
     reconcile_connection_selection,
 };
 use crate::pages::connections::traffic_chart::{
@@ -855,6 +875,7 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
             &rows,
             "",
             "",
+            false,
             ConnectionNetworkFilter::All,
             ConnectionSort::Download,
             false,
@@ -871,6 +892,7 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
         &rows,
         "special-2100",
         "",
+        false,
         ConnectionNetworkFilter::All,
         ConnectionSort::Target,
         true,
@@ -882,6 +904,7 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
         &rows,
         "chrome",
         "",
+        false,
         ConnectionNetworkFilter::Tcp,
         ConnectionSort::Upload,
         true,
@@ -903,6 +926,7 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
         &reordered,
         "conn-id-1500",
         "",
+        false,
         ConnectionNetworkFilter::All,
         ConnectionSort::Target,
         true,
@@ -911,6 +935,151 @@ fn p2_connections_3000_filter_sort_and_selection_retention() {
     reordered.retain(|r| r.id != "conn-id-1500");
     assert!(reconcile_connection_selection(&mut selected, &reordered));
     assert_eq!(selected, None);
+}
+
+#[test]
+fn ai_terminal_process_filter_matches_expected_stems_and_avoids_false_positives() {
+    let conn_with_process = |id: &str, process: &str, process_path: &str| ConnectionEntry {
+        id: id.to_owned(),
+        host: "api.anthropic.com".to_owned(),
+        destination_ip: "1.2.3.4".to_owned(),
+        destination_port: Some("443".to_owned()),
+        source_ip: "127.0.0.1".to_owned(),
+        source_port: Some("50000".to_owned()),
+        network: "tcp".to_owned(),
+        connection_type: "HTTPS".to_owned(),
+        process: process.to_owned(),
+        process_path: process_path.to_owned(),
+        rule: "DOMAIN-SUFFIX".to_owned(),
+        rule_payload: "anthropic.com".to_owned(),
+        chains: vec!["US-AI".to_owned()],
+        provider_chains: Vec::new(),
+        upload: 100,
+        download: 200,
+        start: String::new(),
+    };
+
+    for matched in [
+        conn_with_process("1", "claude.exe", ""),
+        conn_with_process("2", "codex-cli.exe", ""),
+        conn_with_process("3", "node.exe", ""),
+        conn_with_process("4", "python3.12.exe", ""),
+        conn_with_process("5", "pwsh.exe", ""),
+        conn_with_process("6", "uv.exe", ""),
+        conn_with_process(
+            "7",
+            "",
+            r"C:\Users\dev\AppData\Local\Programs\Cursor\Cursor.exe",
+        ),
+        conn_with_process("8", "ollama_llama_server.exe", ""),
+        conn_with_process("9", "mcp-server.exe", ""),
+    ] {
+        assert!(
+            is_ai_terminal_process(&matched),
+            "expected match for {:?} / {:?}",
+            matched.process,
+            matched.process_path
+        );
+    }
+
+    for rejected in [
+        conn_with_process(
+            "10",
+            "chrome.exe",
+            r"C:\Program Files\Google\Chrome\chrome.exe",
+        ),
+        conn_with_process("11", "msedge.exe", ""),
+        conn_with_process("12", "network.exe", ""),
+        conn_with_process("13", "highlight.exe", ""),
+        conn_with_process("14", "svchost.exe", ""),
+        conn_with_process("15", "", ""),
+    ] {
+        assert!(
+            !is_ai_terminal_process(&rejected),
+            "unexpected match for {:?} / {:?}",
+            rejected.process,
+            rejected.process_path
+        );
+    }
+
+    let rows = vec![
+        conn_with_process("a", "chrome.exe", ""),
+        conn_with_process("b", "claude.exe", ""),
+        conn_with_process("c", "node.exe", ""),
+    ];
+    let only_ai = filter_sort_connections(
+        &rows,
+        "",
+        "",
+        true,
+        ConnectionNetworkFilter::All,
+        ConnectionSort::Process,
+        true,
+    );
+    assert_eq!(only_ai.len(), 2);
+    assert_eq!(rows[only_ai[0]].id, "b");
+    assert_eq!(rows[only_ai[1]].id, "c");
+
+    let narrowed = filter_sort_connections(
+        &rows,
+        "",
+        "node",
+        true,
+        ConnectionNetworkFilter::All,
+        ConnectionSort::Process,
+        true,
+    );
+    assert_eq!(narrowed, vec![2]);
+}
+
+#[test]
+fn clipboard_import_classifier_and_timeout_node_selector_work() {
+    use crate::pages::profiles::{ClipboardImportKind, classify_clipboard_import};
+    use crate::pages::proxies::delay::timed_out_node_names;
+    use gpui_proxy_app_service::{ProxyGroupSnapshot, ProxyNodeSnapshot};
+
+    assert_eq!(classify_clipboard_import("   "), ClipboardImportKind::Empty);
+    assert_eq!(
+        classify_clipboard_import("https://sub.example.com/clash?token=abc"),
+        ClipboardImportKind::SubscriptionUrl("https://sub.example.com/clash?token=abc".to_owned())
+    );
+    assert_eq!(
+        classify_clipboard_import("just plain text without links"),
+        ClipboardImportKind::Unrecognized
+    );
+    let links = "trojan://pass@t.example.com:443#T1\nwireguard://privKey@wg.example.com:51820?publickey=pubKey&address=10.0.0.2/32#WG1";
+    match classify_clipboard_import(links) {
+        ClipboardImportKind::ShareLinks { count, .. } => assert_eq!(count, 2),
+        other => panic!("expected ShareLinks, got {other:?}"),
+    }
+
+    let group = ProxyGroupSnapshot {
+        name: "Proxy".to_owned(),
+        group_type: "Selector".to_owned(),
+        selected: Some("HK-01".to_owned()),
+        selection_seq: 1,
+        nodes: vec![
+            ProxyNodeSnapshot {
+                name: "HK-01".to_owned(),
+                proxy_type: "SS".to_owned(),
+                delay_ms: Some(45),
+                tested: true,
+            },
+            ProxyNodeSnapshot {
+                name: "US-Timeout".to_owned(),
+                proxy_type: "VLESS".to_owned(),
+                delay_ms: None,
+                tested: true,
+            },
+            ProxyNodeSnapshot {
+                name: "JP-Untested".to_owned(),
+                proxy_type: "Trojan".to_owned(),
+                delay_ms: None,
+                tested: false,
+            },
+        ],
+    };
+    assert_eq!(timed_out_node_names(&group), vec!["US-Timeout".to_owned()]);
 }
 
 #[test]
@@ -1071,7 +1240,7 @@ fn p2_share_link_preview_never_leaks_credentials_or_query() {
          vless://fixture-uuid-secret-002@example.test:443?type=ws#VLESS-Node\n\
          ss://YWVzLTEyOC1nY206c2VjcmV0LXB3QDEyNy4wLjAuMTo4Mzgw#SS-Node\n\
          vmess://{}\n\
-         wireguard://fixture-hy-secret@example.test:51820\n\
+         anytls://fixture-hy-secret@example.test:51820\n\
          not-a-link\n",
         encode_base64_test(vmess_json.as_bytes())
     );
@@ -2304,8 +2473,8 @@ fn silent_start_cli_precedence_primary_and_secondary_combinations() {
     assert!(
         bootstrap_src.contains("primary_window_visibility(launch, initial_import_url.as_deref())")
     );
-    assert!(bootstrap_src.contains("focus: primary_visibility.focus,"));
-    assert!(bootstrap_src.contains("show: primary_visibility.show,"));
+    assert!(bootstrap_src.contains("if primary_visibility.show"));
+    assert!(bootstrap_src.contains("silent_actor.set_window_visible(false)"));
 }
 
 mod geo_panel_reducer_tests {

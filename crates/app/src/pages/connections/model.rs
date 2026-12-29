@@ -60,6 +60,93 @@ pub(crate) fn connection_rule(entry: &ConnectionEntry) -> String {
 
 pub(crate) const MAX_PROCESS_FILTER_CHARS: usize = 128;
 
+const AI_TERMINAL_EXACT_STEMS: [&str; 35] = [
+    "claude",
+    "codex",
+    "cursor",
+    "antigravity",
+    "windsurf",
+    "aider",
+    "ollama",
+    "lmstudio",
+    "openclaw",
+    "goose",
+    "mcp",
+    "node",
+    "bun",
+    "deno",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "python",
+    "python3",
+    "pythonw",
+    "pip",
+    "uv",
+    "git",
+    "gh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "wt",
+    "bash",
+    "zsh",
+    "sh",
+    "curl",
+    "cargo",
+    "rustc",
+];
+
+const AI_TERMINAL_PREFIX_STEMS: [&str; 9] = [
+    "claude",
+    "codex",
+    "cursor",
+    "antigravity",
+    "windsurf",
+    "ollama",
+    "mcp",
+    "openclaw",
+    "python3",
+];
+
+fn normalize_process_stem(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_owned())
+    }
+}
+
+fn stem_is_ai_terminal(stem: &str) -> bool {
+    if AI_TERMINAL_EXACT_STEMS.contains(&stem) {
+        return true;
+    }
+    AI_TERMINAL_PREFIX_STEMS.iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|rest| {
+            rest.starts_with('-')
+                || rest.starts_with('_')
+                || rest.starts_with('.')
+                || rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+pub(crate) fn is_ai_terminal_process(entry: &ConnectionEntry) -> bool {
+    if normalize_process_stem(&entry.process).is_some_and(|stem| stem_is_ai_terminal(&stem)) {
+        return true;
+    }
+    crate::pages::connections::detail::process_basename(&entry.process_path)
+        .and_then(normalize_process_stem)
+        .is_some_and(|stem| stem_is_ai_terminal(&stem))
+}
+
 pub(crate) fn process_name_matches(entry: &ConnectionEntry, process_query: &str) -> bool {
     let bounded: String = process_query
         .trim()
@@ -81,6 +168,7 @@ pub(crate) fn filter_sort_connections(
     rows: &[ConnectionEntry],
     query: &str,
     process_query: &str,
+    ai_terminal_only: bool,
     network: ConnectionNetworkFilter,
     sort: ConnectionSort,
     ascending: bool,
@@ -136,6 +224,7 @@ pub(crate) fn filter_sort_connections(
         .enumerate()
         .filter(|(index, entry)| {
             network.matches(entry)
+                && (!ai_terminal_only || is_ai_terminal_process(entry))
                 && process_name_matches(entry, process_query)
                 && (q.is_empty() || search_keys[*index].contains(&q))
         })
@@ -213,6 +302,7 @@ impl AppView {
             &rows,
             &self.connections.conn_query,
             &self.connections.conn_process_query,
+            self.connections.conn_ai_terminal_only,
             self.connections.conn_network_filter,
             self.connections.conn_sort,
             self.connections.conn_sort_asc,

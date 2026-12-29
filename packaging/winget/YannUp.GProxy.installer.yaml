@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: YannUp.GProxy
+PackageVersion: 0.1.0
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+InstallerSwitches:
+  Silent: /S /KEEP_SERVICE
+  SilentWithProgress: /S /KEEP_SERVICE
+UpgradeBehavior: install
+Protocols:
+  - clash
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Yann-Up/g-proxy/releases/download/v0.1.0/gpui-proxy-0.1.0-win-x64.exe
+    InstallerSha256: REPLACE_WITH_RELEASE_INSTALLER_SHA256
+ManifestType: installer
+ManifestVersion: 1.6.0

@@ -30,6 +30,17 @@ pub(crate) fn empty_state_box() -> Div {
         .text_color(rgb(theme::colors().muted_text))
 }
 
+fn build_toast_notification(level: NotificationLevel, message: String) -> Notification {
+    match level {
+        NotificationLevel::Info => Notification::info(message),
+        NotificationLevel::Success => Notification::success(message),
+        NotificationLevel::Warning => Notification::warning(message),
+        NotificationLevel::Error => Notification::error(message),
+    }
+    .autohide(true)
+    .closable(true)
+}
+
 impl AppView {
     pub(crate) fn push_log(&mut self, level: &'static str, message: String) {
         if self.logs.ui_logs.len() >= MAX_UI_LOGS {
@@ -44,16 +55,19 @@ impl AppView {
 
     pub(crate) fn push_toast(&self, level: NotificationLevel, message: String, cx: &mut App) {
         let handle = self.window_handle;
-        let _ = handle.update(cx, move |_, window, app| {
-            let note = match level {
-                NotificationLevel::Info => Notification::info(message.clone()),
-                NotificationLevel::Success => Notification::success(message.clone()),
-                NotificationLevel::Warning => Notification::warning(message.clone()),
-                NotificationLevel::Error => Notification::error(message.clone()),
-            }
-            .autohide(true)
-            .closable(true);
-            window.push_notification(note, app);
-        });
+        let deferred_message = message.clone();
+        if handle
+            .update(cx, move |_, window, app| {
+                window.push_notification(build_toast_notification(level, message), app);
+            })
+            .is_err()
+        {
+            cx.defer(move |app| {
+                let _ = handle.update(app, move |_, window, app| {
+                    window
+                        .push_notification(build_toast_notification(level, deferred_message), app);
+                });
+            });
+        }
     }
 }

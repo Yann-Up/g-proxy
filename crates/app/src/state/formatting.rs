@@ -23,7 +23,12 @@ pub(crate) fn accessible_delay_label(delay_ms: Option<u32>, tested: bool) -> Str
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverviewDelayPresentation {
     pub(crate) value: String,
+    pub(crate) unit: &'static str,
     pub(crate) caption: &'static str,
+    pub(crate) badge_label: &'static str,
+    pub(crate) badge_bg: u32,
+    pub(crate) summary: &'static str,
+    pub(crate) quality_percent: u8,
     pub(crate) color: u32,
 }
 
@@ -31,21 +36,67 @@ pub(crate) fn overview_delay_presentation(
     delay_ms: Option<u32>,
     tested: bool,
 ) -> OverviewDelayPresentation {
+    let colors = theme::colors();
     match delay_ms {
+        Some(ms) if ms < 150 => OverviewDelayPresentation {
+            value: ms.to_string(),
+            unit: "ms",
+            caption: "ms 延迟",
+            badge_label: "极速",
+            badge_bg: colors.accent_soft,
+            summary: "连接极速流畅",
+            quality_percent: if ms < 80 { 94 } else { 80 },
+            color: colors.accent_text,
+        },
+        Some(ms) if ms < 300 => OverviewDelayPresentation {
+            value: ms.to_string(),
+            unit: "ms",
+            caption: "ms 延迟",
+            badge_label: "良好",
+            badge_bg: colors.cyan_soft,
+            summary: "连接稳定良好",
+            quality_percent: 62,
+            color: colors.cyan_text,
+        },
+        Some(ms) if ms < 800 => OverviewDelayPresentation {
+            value: ms.to_string(),
+            unit: "ms",
+            caption: "ms 延迟",
+            badge_label: "一般",
+            badge_bg: colors.warning_soft,
+            summary: "延迟略高",
+            quality_percent: 38,
+            color: colors.warning,
+        },
         Some(ms) => OverviewDelayPresentation {
             value: ms.to_string(),
+            unit: "ms",
             caption: "ms 延迟",
-            color: theme::colors().accent_text,
+            badge_label: "较慢",
+            badge_bg: colors.warning_soft,
+            summary: "延迟偏高 · 可切换",
+            quality_percent: 18,
+            color: colors.warning,
         },
         None if tested => OverviewDelayPresentation {
             value: "—".to_owned(),
+            unit: "无响应",
             caption: "超时",
-            color: theme::colors().danger,
+            badge_label: "超时",
+            badge_bg: colors.danger_soft,
+            summary: "测试超时 · 建议切换",
+            quality_percent: 10,
+            color: colors.danger,
         },
         None => OverviewDelayPresentation {
             value: "—".to_owned(),
+            unit: "ms",
             caption: "尚未测速",
-            color: theme::colors().muted_text,
+            badge_label: "未测",
+            badge_bg: colors.surface_subtle,
+            summary: "尚未测速",
+            quality_percent: 0,
+            color: colors.muted_text,
         },
     }
 }
@@ -127,26 +178,35 @@ pub(crate) fn log_level_tag(level: NotificationLevel) -> &'static str {
 
 pub(crate) fn status_badge_label(level: NotificationLevel) -> &'static str {
     match level {
-        NotificationLevel::Info => "提示",
-        NotificationLevel::Success => "成功",
-        NotificationLevel::Warning => "警告",
-        NotificationLevel::Error => "错误",
+        NotificationLevel::Info => crate::i18n::tr("提示", "Info"),
+        NotificationLevel::Success => crate::i18n::tr("成功", "Done"),
+        NotificationLevel::Warning => crate::i18n::tr("警告", "Warn"),
+        NotificationLevel::Error => crate::i18n::tr("错误", "Error"),
     }
 }
 
 pub(crate) fn mode_label(mode: ProxyMode) -> &'static str {
     match mode {
-        ProxyMode::Rule => "规则",
-        ProxyMode::Global => "全局",
-        ProxyMode::Direct => "直连",
+        ProxyMode::Rule => crate::i18n::tr("规则", "Rule"),
+        ProxyMode::Global => crate::i18n::tr("全局", "Global"),
+        ProxyMode::Direct => crate::i18n::tr("直连", "Direct"),
     }
 }
 
 pub(crate) fn mode_description(mode: ProxyMode) -> &'static str {
     match mode {
-        ProxyMode::Rule => "按分流规则自动选择出站线路",
-        ProxyMode::Global => "所有流量统一使用当前代理节点",
-        ProxyMode::Direct => "所有流量绕过代理直接连接",
+        ProxyMode::Rule => crate::i18n::tr(
+            "按分流规则自动选择出站线路",
+            "Route traffic automatically by rules",
+        ),
+        ProxyMode::Global => crate::i18n::tr(
+            "所有流量统一使用当前代理节点",
+            "Route all traffic through the selected proxy",
+        ),
+        ProxyMode::Direct => crate::i18n::tr(
+            "所有流量绕过代理直接连接",
+            "Bypass proxy and connect directly",
+        ),
     }
 }
 

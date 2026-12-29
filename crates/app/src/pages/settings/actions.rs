@@ -9,6 +9,58 @@ use crate::state::formatting::validate_port;
 use crate::state::resolve_settings_save;
 
 impl AppView {
+    pub(crate) fn set_ui_language(
+        &mut self,
+        language: crate::i18n::UiLanguage,
+        cx: &mut Context<Self>,
+    ) {
+        if crate::i18n::current_language() == language {
+            return;
+        }
+        crate::i18n::set_language(language);
+        let lang_path = crate::i18n::language_path_for_root(&self.lifecycle.app_home_dir);
+        let save_res = crate::i18n::save_language(&lang_path, language);
+        self.tray.update_state(
+            &self.snapshot,
+            self.busy.ops.contains(&BusyOp::Core),
+            self.busy.ops.contains(&BusyOp::Sysproxy),
+            self.busy.ops.contains(&BusyOp::TunSwitch),
+        );
+        match save_res {
+            Ok(()) => self.apply_status(
+                match language {
+                    crate::i18n::UiLanguage::ZhCn => "界面语言已切换为简体中文".to_owned(),
+                    crate::i18n::UiLanguage::EnUs => {
+                        "Interface language switched to English".to_owned()
+                    }
+                },
+                NotificationLevel::Success,
+                cx,
+            ),
+            Err(err) => self.apply_status(err, NotificationLevel::Warning, cx),
+        }
+    }
+
+    pub(crate) fn apply_test_url_preset(
+        &mut self,
+        label: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.test_url_input.update(cx, |input, cx| {
+            input.set_value(url.to_owned(), window, cx);
+        });
+        self.settings.settings_dirty = true;
+        self.settings.settings_edit_seq = self.settings.settings_edit_seq.wrapping_add(1);
+        self.settings.settings_error = None;
+        self.apply_status(
+            format!("已填入「{label}」测速地址，点击「保存设置」后生效"),
+            NotificationLevel::Info,
+            cx,
+        );
+    }
+
     pub(crate) fn update_settings_patch(
         &mut self,
         patch: SettingsPatch,

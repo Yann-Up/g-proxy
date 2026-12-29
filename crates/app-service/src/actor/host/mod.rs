@@ -597,6 +597,7 @@ impl ActorState {
             self.refresh_core_snapshot();
         }
         self.refresh_host_snapshots();
+        self.agent_status.flush_snapshot(&self.snapshot).await;
         ShutdownReport {
             core_stopped: local_exit_confirmed && service_stopped,
             sysproxy_restored: proxy_coordinated,

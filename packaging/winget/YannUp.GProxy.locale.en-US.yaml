@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+
+PackageIdentifier: YannUp.GProxy
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Yann-Up
+PublisherUrl: https://github.com/Yann-Up
+PublisherSupportUrl: https://github.com/Yann-Up/g-proxy/issues
+PackageName: GProxy
+PackageUrl: https://github.com/Yann-Up/g-proxy
+License: MIT
+LicenseUrl: https://github.com/Yann-Up/g-proxy/blob/main/LICENSE
+ShortDescription: Native GPU-accelerated Windows proxy client built with Rust, GPUI, and mihomo
+Description: GProxy is a pure Rust + GPUI desktop proxy client for Windows 10/11 with zero WebView2/Electron overhead, isolated SYSTEM service TUN mode, YAML Merge overrides, AI Agent terminal tooling, and SHA-256 verified reproducible builds.
+Tags:
+  - proxy
+  - clash
+  - mihomo
+  - gpui
+  - rust
+  - tun
+ManifestType: locale
+ManifestVersion: 1.6.0

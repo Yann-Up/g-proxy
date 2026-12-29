@@ -835,3 +835,55 @@ async fn unresolved_switch_shutdown_live_pid_and_notrunning_stale_pid_retain_fla
         assert_eq!(world.lock().unwrap().proxy.proxy_enable, None);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_status_file_tracks_runtime_state_and_flushes_on_shutdown() {
+    let env = make_env(original_proxy_snapshot(), true);
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+    let status_path = env.paths.agent_status_json();
+
+    handle.set_system_proxy(true).await.unwrap();
+    handle.set_mode(ProxyMode::Global).await.unwrap();
+
+    let mut observed: Option<AgentStatusSnapshot> = None;
+    for _ in 0..40 {
+        if let Ok(bytes) = std::fs::read(&status_path)
+            && let Ok(parsed) = serde_json::from_slice::<AgentStatusSnapshot>(&bytes)
+            && parsed.running
+            && parsed.mode == "global"
+            && parsed.system_proxy
+        {
+            observed = Some(parsed);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let live = observed.expect("runtime/agent-status.json must reflect live running state");
+    assert_eq!(live.schema_version, AGENT_STATUS_SCHEMA_VERSION);
+    assert_eq!(live.host, "local");
+    assert!(!live.tun);
+    assert_eq!(live.no_proxy, DEFAULT_AGENT_NO_PROXY);
+    assert!(live.mixed_port > 0);
+    assert_eq!(
+        live.proxy_url.as_deref(),
+        Some(format!("http://127.0.0.1:{}", live.mixed_port).as_str())
+    );
+
+    let raw_live = std::fs::read_to_string(&status_path).unwrap();
+    let secret = SettingsStore::from_paths(env.paths.clone())
+        .load()
+        .unwrap()
+        .controller_secret;
+    assert!(!raw_live.contains(&secret));
+
+    let report = handle.shutdown().await.unwrap();
+    assert!(report.clean_exit, "shutdown must be clean: {report:?}");
+
+    let after: AgentStatusSnapshot =
+        serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+    assert!(!after.running);
+    assert_eq!(after.core_state, "stopped");
+    assert!(!after.system_proxy);
+    assert!(!after.tun);
+}

@@ -3,6 +3,11 @@ use super::*;
 pub enum ActorQuery {
     RefreshAutoLaunch(oneshot::Sender<Result<AutoLaunchSnapshot, AppError>>),
     InspectCoreResources(oneshot::Sender<Result<CoreResourceStatus, AppError>>),
+    CheckAppUpdate {
+        current_version: String,
+        policy: subscription::profile::SubscriptionUpdatePolicy,
+        reply: oneshot::Sender<Result<subscription::AppUpdateCheckResult, AppError>>,
+    },
     #[cfg(test)]
     TestSeedDiagnosticLogs(Vec<crate::snapshot::LogLine>, oneshot::Sender<()>),
     StartGeoUpdate {
@@ -93,6 +98,30 @@ impl AppActorHandle {
         self.inner
             .query_tx
             .send(ActorQuery::InspectCoreResources(reply_tx))
+            .await
+            .map_err(|_| {
+                AppError::new(AppErrorKind::ActorClosed, "actor query channel is closed")
+            })?;
+        reply_rx
+            .await
+            .map_err(|_| AppError::new(AppErrorKind::ActorClosed, "actor dropped query response"))?
+    }
+
+    /// Manually checks GitHub Releases for a newer GProxy version (strictly on-demand, never
+    /// automatic on startup). Runs off the actor command loop.
+    pub async fn check_app_update(
+        &self,
+        current_version: impl Into<String>,
+        policy: subscription::profile::SubscriptionUpdatePolicy,
+    ) -> Result<subscription::AppUpdateCheckResult, AppError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner
+            .query_tx
+            .send(ActorQuery::CheckAppUpdate {
+                current_version: current_version.into(),
+                policy,
+                reply: reply_tx,
+            })
             .await
             .map_err(|_| {
                 AppError::new(AppErrorKind::ActorClosed, "actor query channel is closed")

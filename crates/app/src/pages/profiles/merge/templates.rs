@@ -5,6 +5,7 @@ pub(crate) enum MergeTemplateKind {
     AppendDirectRules,
     AppendProxyRules,
     PrependDirectRules,
+    PrependAiAgentRules,
     CustomDns,
 }
 
@@ -14,6 +15,7 @@ impl MergeTemplateKind {
             Self::AppendDirectRules => "追加直连规则",
             Self::AppendProxyRules => "追加代理规则",
             Self::PrependDirectRules => "前置直连规则",
+            Self::PrependAiAgentRules => "AI / Agent 分流",
             Self::CustomDns => "自定义 DNS",
         }
     }
@@ -21,7 +23,7 @@ impl MergeTemplateKind {
     pub(crate) fn top_level_key(self) -> &'static str {
         match self {
             Self::AppendDirectRules | Self::AppendProxyRules => "append-rules",
-            Self::PrependDirectRules => "prepend-rules",
+            Self::PrependDirectRules | Self::PrependAiAgentRules => "prepend-rules",
             Self::CustomDns => "dns",
         }
     }
@@ -65,6 +67,37 @@ pub(crate) fn quick_template_block(kind: MergeTemplateKind, proxy_policy: Option
             "  - \"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\"\n",
         )
         .to_owned(),
+        MergeTemplateKind::PrependAiAgentRules => {
+            let policy = proxy_policy.unwrap_or("GLOBAL");
+            const AI_AGENT_DOMAINS: [&str; 15] = [
+                "anthropic.com",
+                "claude.ai",
+                "claude.com",
+                "openai.com",
+                "chatgpt.com",
+                "oaistatic.com",
+                "oaiusercontent.com",
+                "generativelanguage.googleapis.com",
+                "ai.google.dev",
+                "aistudio.google.com",
+                "gemini.google.com",
+                "cursor.sh",
+                "cursor.com",
+                "githubcopilot.com",
+                "huggingface.co",
+            ];
+            let mut out = String::from(
+                "# GProxy 快捷模板：AI / Agent 专用分流（优先于订阅规则匹配，建议将策略改为美国/日本等可用节点组）\nprepend-rules:\n",
+            );
+            for domain in AI_AGENT_DOMAINS {
+                out.push_str("  - ");
+                out.push_str(&yaml_double_quoted(&format!(
+                    "DOMAIN-SUFFIX,{domain},{policy}"
+                )));
+                out.push('\n');
+            }
+            out
+        }
         MergeTemplateKind::CustomDns => concat!(
             "# GProxy 快捷模板：自定义 DNS（同名列表键会替换订阅对应列表，其他 dns 键深度合并）\n",
             "dns:\n",

@@ -46,7 +46,7 @@ fn provider_only_yaml_is_valid() {
 
 #[test]
 fn base64_and_base64url_subscriptions_and_partial_skips() {
-    let links = "ss://YWVzLTI1Ni1nY206cDE=@h1.example.com:8388#N1\nnot-a-link-line\nwireguard://secretpw@h2:51820#W\n";
+    let links = "ss://YWVzLTI1Ni1nY206cDE=@h1.example.com:8388#N1\nnot-a-link-line\nanytls://secretpw@h2:51820#W\n";
     let b64 = STANDARD.encode(links.as_bytes());
     let norm = parse_subscription(b64.as_bytes(), &ParseLimits::default()).unwrap();
     assert_eq!(norm.format(), SourceFormat::ShareLinks);
@@ -71,7 +71,7 @@ fn base64_and_base64url_subscriptions_and_partial_skips() {
 
 #[test]
 fn all_unsupported_links_fail_without_producing_config() {
-    let links = "wireguard://secretpw@h:51820#1\nssr://u:p@h2:443#2\n";
+    let links = "anytls://secretpw@h:51820#1\nssr://u:p@h2:443#2\n";
     let err = parse_subscription(links.as_bytes(), &ParseLimits::default()).unwrap_err();
     match err {
         ParseError::NoUsableNodes {

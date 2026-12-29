@@ -77,6 +77,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 use uuid::Uuid;
 
+mod agent_status;
 mod backup;
 mod connections;
 mod core_ops;
@@ -104,6 +105,9 @@ pub use self::options::CoreFactory;
 
 pub(crate) mod ui_state;
 
+pub use self::agent_status::{
+    AGENT_STATUS_SCHEMA_VERSION, AgentStatusSnapshot, DEFAULT_AGENT_NO_PROXY,
+};
 pub use self::connections::{
     ActivePoll, PollFinished, build_connections_snapshot, build_proxies_snapshot, coalesce_pending,
     next_poll_output,
@@ -268,6 +272,7 @@ pub(crate) struct ActorState {
     pub(crate) stream_notices_rx: async_channel::Receiver<StreamNotice>,
     pub(crate) geo_update: GeoUpdateActorState,
     pub(crate) hotkeys: hotkeys::HotkeyActorState,
+    pub(crate) agent_status: agent_status::AgentStatusWriter,
 }
 
 pub fn initial_placeholder_snapshot() -> AppSnapshot {
@@ -447,6 +452,7 @@ impl ActorState {
             .hotkey_runtime
             .take()
             .unwrap_or_else(gpui_proxy_platform::hotkey::default_global_hotkey_runtime);
+        let agent_status_path = paths.agent_status_json();
         let mut state = Self {
             options,
             storage: StorageContext {
@@ -526,14 +532,17 @@ impl ActorState {
             stream_notices_rx,
             geo_update: GeoUpdateActorState::new(),
             hotkeys: hotkeys::HotkeyActorState::new(hotkey_runtime),
+            agent_status: agent_status::AgentStatusWriter::new(agent_status_path),
         };
         state.refresh_auto_launch_snapshot().await;
         state.refresh_deep_link_registration_snapshot().await;
+        state.agent_status.publish_if_changed(&state.snapshot);
         Ok(state)
     }
 
     pub(crate) fn publish(&mut self) {
         self.snapshot.revision = self.snapshot.revision.saturating_add(1);
         self.snapshot_tx.send_replace(self.snapshot.clone());
+        self.agent_status.publish_if_changed(&self.snapshot);
     }
 }

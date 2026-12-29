@@ -32,8 +32,11 @@ impl AppView {
     ) {
         let message = sanitize_user_message(message);
         self.push_log(log_level_tag(level), message.clone());
-        self.shell.status = message;
+        self.shell.status = message.clone();
         self.shell.status_level = level;
+        if level != NotificationLevel::Info {
+            self.push_toast(level, message, cx);
+        }
         cx.notify();
     }
 
@@ -203,6 +206,7 @@ impl AppView {
         cx: &mut Context<Self>,
         mut snap_rx: tokio::sync::watch::Receiver<AppSnapshot>,
         visibility_poll_rx: async_channel::Receiver<()>,
+        run_startup_recovery: bool,
     ) {
         let initial_window_visible = self.lifecycle.window_visible;
         self.rebuild_connection_cache();
@@ -371,6 +375,9 @@ impl AppView {
         })
         .detach();
 
+        if !run_startup_recovery {
+            return;
+        }
         let startup_actor = self.actor.clone();
         cx.spawn(async move |this, cx| {
             let result = startup_actor.recover_startup().await;

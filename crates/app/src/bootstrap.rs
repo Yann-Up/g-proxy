@@ -1,6 +1,11 @@
 use std::{
+    cell::RefCell,
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -8,7 +13,7 @@ use anyhow::Result;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use gpui_proxy_app_service::{
-    AppActor, AppActorOptions, AppPaths, AppRuntime, UiEvent, bounded_events,
+    AppActor, AppActorHandle, AppActorOptions, AppPaths, AppRuntime, UiEvent, bounded_events,
 };
 use gpui_proxy_platform::{
     InstanceStatus, acquire_single_instance_named,
@@ -20,10 +25,12 @@ use gpui_proxy_platform::{
     },
 };
 
+use crate::i18n;
 use crate::state;
 use crate::state::AppView;
+use crate::terminal_proxy::{effective_mixed_port, write_terminal_command_to_clipboard};
 use crate::theme;
-use crate::tray::{self, TrayAction};
+use crate::tray::{self, AppTray, TrayAction};
 use crate::{SecondaryAction, parse_launch_args, primary_window_visibility, secondary_action};
 use crate::{logging, platform_window};
 
@@ -113,6 +120,146 @@ impl SingleInstancePipe {
 impl Drop for SingleInstancePipe {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[derive(Clone)]
+struct ActiveWindowSlot {
+    view: WeakEntity<AppView>,
+    handle: AnyWindowHandle,
+}
+
+type WindowReadyCallback = Box<dyn FnOnce(&mut AppView, &mut Context<AppView>) + 'static>;
+
+#[derive(Clone)]
+struct WindowHostContext {
+    actor: AppActorHandle,
+    tray: Rc<AppTray>,
+    close_to_tray: Arc<AtomicBool>,
+    exit_done: Arc<AtomicBool>,
+    startup_recovery_started: Arc<AtomicBool>,
+    events_tx: async_channel::Sender<UiEvent>,
+    started_at: Instant,
+    theme_preset_path: PathBuf,
+    active_window: Rc<RefCell<Option<ActiveWindowSlot>>>,
+}
+
+impl WindowHostContext {
+    fn live_window(&self) -> Option<ActiveWindowSlot> {
+        let mut slot = self.active_window.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            if existing.view.upgrade().is_some() {
+                return Some(existing.clone());
+            }
+            *slot = None;
+        }
+        None
+    }
+
+    fn open_or_show_window(
+        &self,
+        initial_import_url: Option<String>,
+        on_ready: Option<WindowReadyCallback>,
+        cx: &mut App,
+    ) {
+        if let Some(existing) = self.live_window() {
+            let view_weak = existing.view.clone();
+            let _ = existing.handle.update(cx, |_, window, app| {
+                platform_window::show_and_activate(window);
+                let _ = view_weak.update(app, |view, cx| {
+                    view.note_window_visibility_changed(true, cx);
+                    if let Some(url) = initial_import_url.as_deref() {
+                        view.request_external_import(url, cx);
+                    }
+                    if let Some(callback) = on_ready {
+                        callback(view, cx);
+                    }
+                });
+            });
+            return;
+        }
+
+        let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some("GProxy".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            app_owns_titlebar_drag: true,
+            window_bounds: Some(WindowBounds::centered(
+                None,
+                size(px(1340.0), px(840.0)),
+                cx,
+            )),
+            window_min_size: Some(size(px(1100.0), px(700.0))),
+            focus: true,
+            show: true,
+            ..TitleBar::window_options()
+        };
+
+        let ctx = self.clone();
+        let run_startup_recovery = !ctx.startup_recovery_started.swap(true, Ordering::SeqCst);
+        let result = gpui_kit::open_window(options, cx, move |window, cx| {
+            platform_window::set_icon(window);
+            let view = cx.new(|cx| {
+                AppView::new(
+                    window,
+                    ctx.actor.clone(),
+                    ctx.tray.clone(),
+                    ctx.close_to_tray.clone(),
+                    ctx.exit_done.clone(),
+                    ctx.events_tx.clone(),
+                    ctx.started_at,
+                    ctx.theme_preset_path.clone(),
+                    run_startup_recovery,
+                    cx,
+                )
+            });
+            let view_weak = view.downgrade();
+            let handle = window.window_handle();
+            *ctx.active_window.borrow_mut() = Some(ActiveWindowSlot {
+                view: view_weak.clone(),
+                handle,
+            });
+
+            let slot_on_close = ctx.active_window.clone();
+            window.on_window_should_close(cx, move |window, app| {
+                let keep_closing = view_weak
+                    .update(app, |view, cx| view.handle_window_close_request(window, cx))
+                    .unwrap_or(true);
+                if keep_closing || ctx.close_to_tray.load(Ordering::SeqCst) {
+                    *slot_on_close.borrow_mut() = None;
+                }
+                keep_closing
+            });
+
+            if let Some(initial_focus) = view.read(cx).initial_focus_handle(cx) {
+                window.focus(&initial_focus, cx);
+            }
+            if let Some(url) = initial_import_url {
+                view.update(cx, |view, cx| view.request_external_import(&url, cx));
+                window.activate_window();
+            }
+            if let Some(callback) = on_ready {
+                view.update(cx, callback);
+            }
+            view
+        });
+        result.detach_and_log_err(cx);
+    }
+
+    fn destroy_window_to_tray(&self, cx: &mut App) {
+        let Some(existing) = self.live_window() else {
+            return;
+        };
+        let view_weak = existing.view.clone();
+        *self.active_window.borrow_mut() = None;
+        let _ = existing.handle.update(cx, |_, window, app| {
+            let _ = view_weak.update(app, |view, cx| {
+                view.note_window_hidden_to_tray(cx);
+            });
+            window.remove_window();
+        });
     }
 }
 
@@ -213,13 +360,17 @@ pub(crate) fn run() -> Result<()> {
     }
     let actor = AppActor::spawn(&runtime_handle, actor_options)?;
 
+    let saved_language = i18n::load_language(&i18n::language_path_for_root(&data_root));
+    i18n::set_language(saved_language);
+
     let (events_tx, events_rx) = bounded_events();
     let (tray_actions_tx, tray_actions_rx) = async_channel::bounded::<TrayAction>(16);
-    let tray = tray::build_tray(events_tx.clone(), tray_actions_tx)?;
+    let tray = Rc::new(tray::build_tray(events_tx.clone(), tray_actions_tx)?);
     let close_to_tray = Arc::new(AtomicBool::new(true));
     let exit_done = Arc::new(AtomicBool::new(false));
+    let startup_recovery_started = Arc::new(AtomicBool::new(false));
     let shutdown_actor = actor.clone();
-    let pipe_async_rx_for_view = pipe_listener.async_rx.clone();
+    let pipe_async_rx_for_app = pipe_listener.async_rx.clone();
     let theme_preset_path = theme::preset_path_for_root(&data_root);
     let initial_theme_preset = theme::load_preset(&theme_preset_path);
     let initial_theme_colors = theme::load_initial_colors(&theme::colors_path());
@@ -238,219 +389,333 @@ pub(crate) fn run() -> Result<()> {
                 KeyBinding::new("ctrl-shift-t", state::ToggleTun, None),
             ]);
 
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("GProxy".into()),
-                    appears_transparent: true,
-                    ..Default::default()
-                }),
-                app_owns_titlebar_drag: true,
-                window_bounds: Some(WindowBounds::centered(
-                    None,
-                    size(px(1340.0), px(840.0)),
-                    cx,
-                )),
-                window_min_size: Some(size(px(1100.0), px(700.0))),
-                focus: primary_visibility.focus,
-                show: primary_visibility.show,
-                ..TitleBar::window_options()
+            let host = WindowHostContext {
+                actor: actor.clone(),
+                tray: tray.clone(),
+                close_to_tray: close_to_tray.clone(),
+                exit_done: exit_done.clone(),
+                startup_recovery_started: startup_recovery_started.clone(),
+                events_tx: events_tx.clone(),
+                started_at,
+                theme_preset_path: theme_preset_path.clone(),
+                active_window: Rc::new(RefCell::new(None)),
             };
 
-            let initial_import_for_view = initial_import_url.clone();
-            let theme_preset_path_for_view = theme_preset_path.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                platform_window::set_icon(window);
-                let view = cx.new(|cx| {
-                    AppView::new(
-                        window,
-                        actor,
-                        tray,
-                        close_to_tray,
-                        exit_done,
-                        events_tx.clone(),
-                        started_at,
-                        theme_preset_path_for_view,
-                        cx,
-                    )
-                });
-                let view_weak = view.downgrade();
-
-                cx.on_action({
-                    let weak = view.downgrade();
-                    move |_: &state::QuitApp, app| {
-                        let _ = weak.update(app, |view, cx| view.request_exit(false, cx));
-                    }
-                });
-                cx.on_action({
-                    let weak = view.downgrade();
-                    move |_: &state::ToggleTrafficPause, app| {
-                        let _ = weak.update(app, |view, cx| view.toggle_traffic_paused(cx));
-                    }
-                });
-                cx.on_action({
-                    let weak = view.downgrade();
-                    move |_: &state::ToggleTun, app| {
-                        let _ = weak.update(app, |view, cx| view.toggle_tun_from_tray(cx));
-                    }
-                });
-
-                window.on_window_should_close(cx, move |window, app| {
-                    view_weak
-                        .update(app, |view, cx| view.handle_window_close_request(window, cx))
-                        .unwrap_or(false)
-                });
-
-                if let Some(initial_focus) = view.read(cx).initial_focus_handle(cx) {
-                    window.focus(&initial_focus, cx);
+            let host_quit = host.clone();
+            cx.on_action(move |_: &state::QuitApp, app| {
+                if let Some(slot) = host_quit.live_window() {
+                    let _ = slot.view.update(app, |view, cx| view.request_exit(false, cx));
                 }
+            });
+            let host_pause = host.clone();
+            cx.on_action(move |_: &state::ToggleTrafficPause, app| {
+                if let Some(slot) = host_pause.live_window() {
+                    let _ = slot
+                        .view
+                        .update(app, |view, cx| view.toggle_traffic_paused(cx));
+                }
+            });
+            let host_tun = host.clone();
+            cx.on_action(move |_: &state::ToggleTun, app| {
+                if let Some(slot) = host_tun.live_window() {
+                    let _ = slot
+                        .view
+                        .update(app, |view, cx| view.toggle_tun_from_tray(cx));
+                }
+            });
 
-                let view_weak_events = view.downgrade();
-                let window_handle = window.window_handle();
+            if primary_visibility.show {
+                host.open_or_show_window(initial_import_url.clone(), None, cx);
+            } else {
+                // Silent start directly in lightweight zero-window tray residency.
+                if !startup_recovery_started.swap(true, Ordering::SeqCst) {
+                    let silent_actor = actor.clone();
+                    let silent_tray = tray.clone();
+                    let silent_close = close_to_tray.clone();
+                    cx.spawn(async move |_cx| {
+                        let _ = silent_actor.set_window_visible(false).await;
+                        let _ = silent_actor.recover_startup().await;
+                        let snap = silent_actor.snapshot();
+                        silent_close.store(snap.settings.close_to_tray, Ordering::SeqCst);
+                        silent_tray.update_state(&snap, false, false, false);
+                    })
+                    .detach();
+                }
+            }
+
+            // Keep tray state synced even while no GPUI window is open.
+            {
+                let host_sync = host.clone();
+                let mut snap_rx = actor.subscribe_snapshots();
+                cx.spawn(async move |cx| {
+                    while snap_rx.changed().await.is_ok() {
+                        let snap = snap_rx.borrow_and_update().clone();
+                        cx.update(|_| {
+                            if host_sync.live_window().is_none() {
+                                host_sync
+                                    .close_to_tray
+                                    .store(snap.settings.close_to_tray, Ordering::SeqCst);
+                                host_sync.tray.update_state(&snap, false, false, false);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+
+            // App-level UiEvent loop (survives window destruction/recreation).
+            {
+                let host_events = host.clone();
                 cx.spawn(async move |cx| {
                     while let Ok(event) = events_rx.recv().await {
-                        let result = match event {
-                            UiEvent::ReloadTheme => view_weak_events
-                                .update(cx, |view, cx| match theme::apply_pending_reload(cx) {
+                        match event {
+                            UiEvent::ReloadTheme => {
+                                cx.update(|app| match theme::apply_pending_reload(app) {
                                     Ok(true) => {
                                         tracing::info!("theme colors hot reloaded");
-                                        view.on_theme_reloaded(cx);
-                                        view.apply_status(
-                                            "主题颜色已热重载".to_string(),
-                                            gpui_proxy_app_service::NotificationLevel::Success,
-                                            cx,
-                                        );
+                                        if let Some(slot) = host_events.live_window() {
+                                            let _ = slot.view.update(app, |view, cx| {
+                                                view.on_theme_reloaded(cx);
+                                                view.apply_status(
+                                                    "主题颜色已热重载".to_string(),
+                                                    gpui_proxy_app_service::NotificationLevel::Success,
+                                                    cx,
+                                                );
+                                            });
+                                        }
                                     }
                                     Ok(false) => {}
                                     Err(err) => {
                                         tracing::warn!(error = %err, "theme hot reload failed");
-                                        view.apply_status(
-                                            "主题颜色热重载失败，已保留当前主题配色".to_string(),
-                                            gpui_proxy_app_service::NotificationLevel::Warning,
-                                            cx,
-                                        );
-                                    }
-                                })
-                                .map(|_| ()),
-                            UiEvent::BackgroundCompleted(message) => view_weak_events
-                                .update(cx, |view, cx| view.set_status(message, cx))
-                                .map(|_| ()),
-                            UiEvent::HideWindow => window_handle.update(cx, |_, window, app| {
-                                platform_window::hide_to_tray(window);
-                                let _ = view_weak_events.update(app, |view, cx| {
-                                    view.note_window_hidden_to_tray(cx);
-                                });
-                            }),
-                            UiEvent::ShowWindow => window_handle.update(cx, |_, window, app| {
-                                platform_window::show_and_activate(window);
-                                let _ = view_weak_events.update(app, |view, cx| {
-                                    view.note_window_visibility_changed(true, cx);
-                                });
-                            }),
-                            UiEvent::ToggleWindow => window_handle.update(cx, |_, window, app| {
-                                platform_window::toggle(window);
-                                let shown = platform_window::is_presentable(window);
-                                let _ = view_weak_events.update(app, |view, cx| {
-                                    if shown {
-                                        view.note_window_visibility_changed(true, cx);
-                                    } else {
-                                        view.note_window_hidden_to_tray(cx);
+                                        if let Some(slot) = host_events.live_window() {
+                                            let _ = slot.view.update(app, |view, cx| {
+                                                view.apply_status(
+                                                    "主题颜色热重载失败，已保留当前主题配色"
+                                                        .to_string(),
+                                                    gpui_proxy_app_service::NotificationLevel::Warning,
+                                                    cx,
+                                                );
+                                            });
+                                        }
                                     }
                                 });
-                            }),
-                            UiEvent::ExitRequested => {
-                                let _ = window_handle.update(cx, |_, window, _| {
-                                    platform_window::show_and_activate(window);
-                                });
-                                view_weak_events
-                                    .update(cx, |view, cx| {
-                                        view.note_window_visibility_changed(true, cx);
-                                        view.request_exit(false, cx);
-                                    })
-                                    .map(|_| ())
                             }
-                        };
-                        if result.is_err() {
-                            break;
+                            UiEvent::BackgroundCompleted(message) => {
+                                cx.update(|app| {
+                                    if let Some(slot) = host_events.live_window() {
+                                        let _ = slot
+                                            .view
+                                            .update(app, |view, cx| view.set_status(message, cx));
+                                    }
+                                });
+                            }
+                            UiEvent::HideWindow => {
+                                cx.update(|app| {
+                                    host_events.destroy_window_to_tray(app);
+                                });
+                            }
+                            UiEvent::ShowWindow => {
+                                cx.update(|app| {
+                                    host_events.open_or_show_window(None, None, app);
+                                });
+                            }
+                            UiEvent::ToggleWindow => {
+                                cx.update(|app| {
+                                    if host_events.live_window().is_some() {
+                                        host_events.destroy_window_to_tray(app);
+                                    } else {
+                                        host_events.open_or_show_window(None, None, app);
+                                    }
+                                });
+                            }
+                            UiEvent::ExitRequested => {
+                                let has_window = cx.update(|app| {
+                                    if let Some(slot) = host_events.live_window() {
+                                        let _ = slot.handle.update(app, |_, window, _| {
+                                            platform_window::show_and_activate(window);
+                                        });
+                                        let _ = slot.view.update(app, |view, cx| {
+                                            view.note_window_visibility_changed(true, cx);
+                                            view.request_exit(false, cx);
+                                        });
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if !has_window {
+                                    // Lightweight exit directly without flashing a window unless recovery is needed.
+                                    let exit_actor = host_events.actor.clone();
+                                    let report = exit_actor.shutdown().await;
+                                    match report {
+                                        Ok(rep) if rep.clean_exit => {
+                                            host_events.exit_done.store(true, Ordering::SeqCst);
+                                            cx.update(|app| app.quit());
+                                        }
+                                        _ => {
+                                            cx.update(|app| {
+                                                host_events.open_or_show_window(
+                                                    None,
+                                                    Some(Box::new(|view, cx| {
+                                                        view.request_exit(false, cx);
+                                                    })),
+                                                    app,
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 })
                 .detach();
+            }
 
-                let view_weak_tray = view.downgrade();
-                let window_handle_tray = window.window_handle();
+            // App-level TrayAction loop (works both with window open and in zero-window lightweight mode).
+            {
+                let host_tray = host.clone();
                 cx.spawn(async move |cx| {
                     while let Ok(action) = tray_actions_rx.recv().await {
-                        let result = match action {
-                            TrayAction::Core => {
-                                view_weak_tray.update(cx, |view, cx| view.toggle_core(cx))
-                            }
-                            TrayAction::SystemProxy => view_weak_tray
-                                .update(cx, |view, cx| view.toggle_system_proxy_from_tray(cx)),
-                            TrayAction::Tun => {
-                                view_weak_tray.update(cx, |view, cx| view.toggle_tun_from_tray(cx))
-                            }
+                        match action {
                             TrayAction::OpenWindow => {
-                                window_handle_tray.update(cx, |_, window, app| {
-                                    platform_window::show_and_activate(window);
-                                    let _ = view_weak_tray.update(app, |view, cx| {
-                                        view.note_window_visibility_changed(true, cx);
-                                    });
-                                })
+                                cx.update(|app| {
+                                    host_tray.open_or_show_window(None, None, app);
+                                });
                             }
-                            TrayAction::SetMode(mode) => view_weak_tray
-                                .update(cx, |view, cx| view.set_proxy_mode_from_tray(mode, cx)),
-                            TrayAction::CopyTerminal(shell) => view_weak_tray
-                                .update(cx, |view, cx| view.copy_terminal_proxy_command(shell, cx)),
-                        };
-                        if result.is_err() {
-                            break;
+                            TrayAction::Core => {
+                                let handled = cx.update(|app| {
+                                    if let Some(slot) = host_tray.live_window() {
+                                        let _ = slot
+                                            .view
+                                            .update(app, |view, cx| view.toggle_core(cx));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if !handled {
+                                    let actor_bg = host_tray.actor.clone();
+                                    let running = actor_bg.snapshot().core.is_running();
+                                    if running {
+                                        let _ = actor_bg.stop_core().await;
+                                    } else {
+                                        let _ = actor_bg.start_core().await;
+                                    }
+                                }
+                            }
+                            TrayAction::SystemProxy => {
+                                let handled = cx.update(|app| {
+                                    if let Some(slot) = host_tray.live_window() {
+                                        let _ = slot.view.update(app, |view, cx| {
+                                            view.toggle_system_proxy_from_tray(cx)
+                                        });
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if !handled {
+                                    let actor_bg = host_tray.actor.clone();
+                                    let next = !actor_bg.snapshot().system_proxy.enabled;
+                                    let _ = actor_bg.set_system_proxy(next).await;
+                                }
+                            }
+                            TrayAction::Tun => {
+                                cx.update(|app| {
+                                    host_tray.open_or_show_window(
+                                        None,
+                                        Some(Box::new(|view, cx| {
+                                            view.toggle_tun_from_tray(cx);
+                                        })),
+                                        app,
+                                    );
+                                });
+                            }
+                            TrayAction::SetMode(mode) => {
+                                let handled = cx.update(|app| {
+                                    if let Some(slot) = host_tray.live_window() {
+                                        let _ = slot.view.update(app, |view, cx| {
+                                            view.set_proxy_mode_from_tray(mode, cx)
+                                        });
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if !handled {
+                                    let _ = host_tray.actor.set_mode(mode).await;
+                                }
+                            }
+                            TrayAction::SelectNode { group, node } => {
+                                let handled = cx.update(|app| {
+                                    if let Some(slot) = host_tray.live_window() {
+                                        let _ = slot.view.update(app, |view, cx| {
+                                            view.select_proxy_node(&group, &node, cx)
+                                        });
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if !handled {
+                                    let _ = host_tray
+                                        .actor
+                                        .submit_select_node(group, node)
+                                        .await;
+                                }
+                            }
+                            TrayAction::CopyTerminal(shell) => {
+                                cx.update(|app| {
+                                    if let Some(slot) = host_tray.live_window() {
+                                        let _ = slot.view.update(app, |view, cx| {
+                                            view.copy_terminal_proxy_command(shell, cx)
+                                        });
+                                    } else {
+                                        let snap = host_tray.actor.snapshot();
+                                        let port = effective_mixed_port(&snap.settings);
+                                        let _ = write_terminal_command_to_clipboard(
+                                            shell,
+                                            port,
+                                            &mut |text| {
+                                                app.write_to_clipboard(ClipboardItem::new_string(
+                                                    text,
+                                                ));
+                                            },
+                                        );
+                                    }
+                                });
+                            }
                         }
                     }
                 })
                 .detach();
+            }
 
-                if let Some(pipe_rx) = pipe_async_rx_for_view {
-                    let view_weak_pipe = view.downgrade();
-                    let window_handle_pipe = window.window_handle();
-                    cx.spawn(async move |cx| {
-                        while let Ok(command) = pipe_rx.recv().await {
-                            match command {
-                                InstanceCommand::ImportUrl { url } => {
-                                    let _ = window_handle_pipe.update(cx, |_, window, _| {
-                                        platform_window::show_and_activate(window);
-                                    });
-                                    let _ = view_weak_pipe.update(cx, |view, cx| {
-                                        view.note_window_visibility_changed(true, cx);
-                                        view.request_external_import(&url, cx);
-                                    });
-                                }
-                                InstanceCommand::ShowWindow => {
-                                    let _ = window_handle_pipe.update(cx, |_, window, _| {
-                                        platform_window::show_and_activate(window);
-                                    });
-                                    let _ = view_weak_pipe.update(cx, |view, cx| {
-                                        view.note_window_visibility_changed(true, cx);
-                                    });
-                                }
-                                InstanceCommand::Exit => {
-                                    let _ = view_weak_pipe.update(cx, |view, cx| {
-                                        view.request_exit(false, cx);
-                                    });
-                                }
+            // App-level single-instance pipe loop (survives window destruction/recreation).
+            if let Some(pipe_rx) = pipe_async_rx_for_app {
+                let host_pipe = host.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok(command) = pipe_rx.recv().await {
+                        match command {
+                            InstanceCommand::ImportUrl { url } => {
+                                cx.update(|app| {
+                                    host_pipe.open_or_show_window(Some(url), None, app);
+                                });
+                            }
+                            InstanceCommand::ShowWindow => {
+                                cx.update(|app| {
+                                    host_pipe.open_or_show_window(None, None, app);
+                                });
+                            }
+                            InstanceCommand::Exit => {
+                                let _ = host_pipe.events_tx.try_send(UiEvent::ExitRequested);
                             }
                         }
-                    })
-                    .detach();
-                }
-
-                if let Some(url) = initial_import_for_view {
-                    view.update(cx, |view, cx| view.request_external_import(&url, cx));
-                    window.activate_window();
-                }
-
-                view
-            })
-            .detach_and_log_err(cx);
+                    }
+                })
+                .detach();
+            }
         });
 
     runtime

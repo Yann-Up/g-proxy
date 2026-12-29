@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::component::{Disableable as _, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::NotificationLevel;
@@ -25,7 +25,86 @@ use crate::state::busy::BusyOp;
 use crate::state::busy::ProfileActionKind;
 use crate::state::formatting::validate_subscription_url;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClipboardImportKind {
+    SubscriptionUrl(String),
+    ShareLinks { text: String, count: usize },
+    Empty,
+    Unrecognized,
+}
+
+pub(crate) fn classify_clipboard_import(raw: &str) -> ClipboardImportKind {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ClipboardImportKind::Empty;
+    }
+    if !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && validate_subscription_url(trimmed).is_ok()
+    {
+        return ClipboardImportKind::SubscriptionUrl(trimmed.to_owned());
+    }
+    let preview = core_manager::preview_share_links(trimmed);
+    if !preview.items.is_empty() {
+        return ClipboardImportKind::ShareLinks {
+            text: trimmed.to_owned(),
+            count: preview.items.len(),
+        };
+    }
+    ClipboardImportKind::Unrecognized
+}
+
 impl AppView {
+    pub(crate) fn import_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.apply_status(
+                "剪贴板为空或不包含文本内容".to_owned(),
+                NotificationLevel::Warning,
+                cx,
+            );
+            return;
+        };
+        match classify_clipboard_import(&text) {
+            ClipboardImportKind::SubscriptionUrl(url) => {
+                self.profiles.subscription_error = None;
+                self.profiles.url_input.update(cx, |input, cx| {
+                    input.set_value(url, window, cx);
+                });
+                self.apply_status(
+                    "已从剪贴板填入订阅地址，确认无误后点击「添加订阅」".to_owned(),
+                    NotificationLevel::Success,
+                    cx,
+                );
+            }
+            ClipboardImportKind::ShareLinks { text, count } => {
+                let preview = core_manager::preview_share_links(&text);
+                self.profiles.links_error = None;
+                self.profiles.links_preview = Some(preview);
+                self.profiles.links_input.update(cx, |input, cx| {
+                    input.set_value(text, window, cx);
+                });
+                self.apply_status(
+                    format!("已从剪贴板识别 {count} 个节点分享链接，请确认预览后导入"),
+                    NotificationLevel::Success,
+                    cx,
+                );
+            }
+            ClipboardImportKind::Empty => {
+                self.apply_status(
+                    "剪贴板为空或不包含文本内容".to_owned(),
+                    NotificationLevel::Warning,
+                    cx,
+                );
+            }
+            ClipboardImportKind::Unrecognized => {
+                self.apply_status(
+                    "剪贴板中未识别到有效的 http(s) 订阅地址或节点分享链接".to_owned(),
+                    NotificationLevel::Warning,
+                    cx,
+                );
+            }
+        }
+    }
     pub(crate) fn submit_subscription(&mut self, cx: &mut Context<Self>) {
         if self.busy.ops.contains(&BusyOp::AddSubscription) {
             return;
@@ -200,23 +279,41 @@ impl AppView {
                             theme::colors().cyan_text,
                         )),
                 )
-                .child(pill(
-                    if self.snapshot.core.is_running() {
-                        "内核运行中"
-                    } else {
-                        "内核已停止"
-                    },
-                    if self.snapshot.core.is_running() {
-                        theme::colors().accent_soft
-                    } else {
-                        theme::colors().surface_subtle
-                    },
-                    if self.snapshot.core.is_running() {
-                        theme::colors().accent_text
-                    } else {
-                        theme::colors().muted_text
-                    },
-                )),
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("profiles-import-clipboard")
+                                .secondary()
+                                .small()
+                                .h_8()
+                                .label("从剪贴板识别导入")
+                                .icon(Icon::new(IconName::Copy).size_4())
+                                .disabled(adding)
+                                .accessibility_label("从剪贴板识别订阅地址或节点分享链接并填入表单")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_from_clipboard(window, cx);
+                                })),
+                        )
+                        .child(pill(
+                            if self.snapshot.core.is_running() {
+                                "内核运行中"
+                            } else {
+                                "内核已停止"
+                            },
+                            if self.snapshot.core.is_running() {
+                                theme::colors().accent_soft
+                            } else {
+                                theme::colors().surface_subtle
+                            },
+                            if self.snapshot.core.is_running() {
+                                theme::colors().accent_text
+                            } else {
+                                theme::colors().muted_text
+                            },
+                        )),
+                ),
         );
 
         list = list.child(self.render_subscription_form(cx, adding));

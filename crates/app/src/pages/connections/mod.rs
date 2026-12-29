@@ -159,6 +159,22 @@ impl AppView {
                             h_flex()
                                 .items_center()
                                 .gap_2()
+                                .child(
+                                    segmented_filter_button(
+                                        "conn-ai-terminal-filter",
+                                        "仅看终端 / AI",
+                                        "仅显示终端与 AI Agent 相关进程的连接",
+                                        self.connections.conn_ai_terminal_only,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.connections.conn_ai_terminal_only =
+                                                !this.connections.conn_ai_terminal_only;
+                                            this.rebuild_connection_cache();
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
                                 .children(network_buttons)
                                 .child(
                                     Button::new("refresh-connections")

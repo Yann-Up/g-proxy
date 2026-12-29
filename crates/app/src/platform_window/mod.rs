@@ -3,8 +3,7 @@ mod win32;
 
 #[cfg(windows)]
 pub(crate) use win32::{
-    ICON_RESOURCE_ID, hide_to_tray, is_presentable, open_file_with_default_app, set_icon,
-    show_and_activate, toggle,
+    ICON_RESOURCE_ID, is_presentable, open_file_with_default_app, set_icon, show_and_activate,
 };
 
 pub(crate) fn ensure_editor_file_openable(path: &std::path::Path) -> Result<(), String> {
