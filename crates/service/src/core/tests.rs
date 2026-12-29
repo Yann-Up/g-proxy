@@ -82,16 +82,29 @@ async fn core_request_streaming_response_over_budget_aborts_early() {
         let chunk = vec![b'z'; 64 * 1024];
         let frame_head = format!("{:x}\r\n", chunk.len());
         let mut sent = 0usize;
+        let (mut rx, mut tx) = stream.into_split();
+        let mut close_probe = [0u8; 64];
         while sent < target_total {
-            if stream.write_all(frame_head.as_bytes()).await.is_err()
-                || stream.write_all(&chunk).await.is_err()
-                || stream.write_all(b"\r\n").await.is_err()
-            {
-                break;
+            tokio::select! {
+                read_res = rx.read(&mut close_probe) => {
+                    match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+                write_res = async {
+                    tx.write_all(frame_head.as_bytes()).await?;
+                    tx.write_all(&chunk).await?;
+                    tx.write_all(b"\r\n").await
+                } => {
+                    if write_res.is_err() {
+                        break;
+                    }
+                    sent += chunk.len();
+                }
             }
-            sent += chunk.len();
         }
-        let _ = stream.shutdown().await;
+        let _ = tx.shutdown().await;
         sent
     });
 
