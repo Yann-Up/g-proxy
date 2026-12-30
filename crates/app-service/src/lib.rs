@@ -1,8 +1,9 @@
-//! UI-framework-agnostic business bridge for GPUI (design.md D7, §§5, 6, 8, 9.2-9.4, 10.1).
+//! UI-framework-agnostic business bridge for GPUI.
 //!
 //! [`AppActor`] serializes every shared-state mutation through one bounded command channel on a
 //! tokio runtime owned by [`AppRuntime`]. It orchestrates `core-manager` (`CoreSupervisor`,
-//! `ProfileService`, stores, candidate transactions) and `platform` (`SysproxyManager`).
+//! stores, candidate transactions), `subscription` (`ProfileService`), and `platform`
+//! (`SysproxyManager`).
 //!
 //! # GPUI integration contract (for the UI crate)
 //!

@@ -1,4 +1,4 @@
-//! Reusable Windows privilege boundary (design.md §10.4 and §11).
+//! Reusable Windows privilege boundary.
 //!
 //! Covers protected service/core path and ACL verification, SHA-256 checks, quoted `ShellExecuteW`
 //! `runas` elevation with distinct user-cancel outcomes, fixed-path SCM service wrappers and

@@ -1,5 +1,5 @@
 //! Deterministic Merge, candidate configuration transactions, immutable local storage
-//! and Windows ordinary-mode mihomo sidecar supervision (design §§5, 6, 7, 11, 12).
+//! and Windows ordinary-mode mihomo sidecar supervision.
 //!
 //! Subscription download/normalization and profile metadata storage live in the
 //! `gpui-proxy-subscription` crate, which composes these primitives one-way.

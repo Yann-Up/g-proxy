@@ -1,10 +1,11 @@
-//! Privileged P3 Windows service host (`gpui-proxy-service.exe`, lib crate `service_host`).
+//! Privileged Windows service host (`gpui-proxy-service.exe`, lib crate `service_host`).
 //!
-//! Implements the SYSTEM-owned mihomo service boundary from design §10.4 and §11 without installing
+//! Implements the SYSTEM-owned mihomo service boundary without installing
 //! or registering any real service:
 //!
-//! - Fixed service core binary and protected `runtime/`, `providers/`, `logs/` roots; service-owned
-//!   32-byte mihomo secret in `runtime/secret` (never serialized onto IPC, UI files, or unredacted logs).
+//! - Fixed service core binary and protected `control/`, `runtime/`, `providers/`, `logs/` roots;
+//!   service-owned 32-byte mihomo secret in `control/secret` (never serialized onto IPC, UI files,
+//!   or unredacted logs).
 //! - Secured named-pipe server built on `platform::privilege::create_service_pipe_server` (protected
 //!   DACL for authorized SID + Administrators, `PIPE_REJECT_REMOTE_CLIENTS`) plus client process token
 //!   SID checks and bounded concurrent client connections. Uses `service-ipc` canonical framing,

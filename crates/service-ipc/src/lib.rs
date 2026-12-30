@@ -1,4 +1,4 @@
-//! Shared platform-agnostic UI/service IPC protocol for P3 (design §10.4).
+//! Shared platform-agnostic UI/service IPC protocol.
 //!
 //! This crate contains wire envelopes, typed commands/results/events/status/errors with redacted
 //! `Debug`, bounded 4-byte little-endian JSON framing (64 KiB normal request, 32 MiB config request,
