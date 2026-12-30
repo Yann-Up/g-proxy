@@ -540,8 +540,19 @@ impl ServiceTransport {
         test_url: &str,
         timeout_ms: u32,
     ) -> Result<u32, ApiError> {
+        self.node_delay_with_expected(name, test_url, timeout_ms, None)
+            .await
+    }
+
+    pub async fn node_delay_with_expected(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected: Option<&str>,
+    ) -> Result<u32, ApiError> {
         let path = rest::node_delay_path(name).map_err(|e| self.tag(e, None))?;
-        let query = rest::delay_query(test_url, timeout_ms);
+        let query = rest::delay_query_with_expected(test_url, timeout_ms, expected);
         let timeout = delay_ipc_timeout(timeout_ms, self.inner.options.request_timeout);
         let parsed: DelayResponse = self
             .core_json(CoreMethod::Get, path, &query, None, Some(timeout))

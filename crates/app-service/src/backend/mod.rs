@@ -115,12 +115,30 @@ pub trait CoreBackend: Send + Sync {
         test_url: &'a str,
         timeout_ms: u32,
     ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>>;
+    fn delay_test_with_expected<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+        _expected_status: Option<&'a str>,
+    ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>> {
+        self.delay_test(name, test_url, timeout_ms)
+    }
     fn group_delay_test<'a>(
         &'a self,
         group: &'a str,
         test_url: &'a str,
         timeout_ms: u32,
     ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>>;
+    fn group_delay_test_with_expected<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+        _expected_status: Option<&'a str>,
+    ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
+        self.group_delay_test(group, test_url, timeout_ms)
+    }
     fn proxies<'a>(&'a self) -> BoxFut<'a, Result<ProxiesResponse, AppError>>;
     fn connections<'a>(&'a self) -> BoxFut<'a, Result<ConnectionsResponse, AppError>> {
         Box::pin(async {
@@ -385,6 +403,23 @@ pub trait ServiceClient: Send + Sync {
         })
     }
 
+    fn node_delay_with_expected<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+        expected_status: Option<&'a str>,
+    ) -> ServiceFut<'a, u32> {
+        Box::pin(async move {
+            if let Some(t) = self.transport() {
+                t.node_delay_with_expected(name, test_url, timeout_ms, expected_status)
+                    .await
+            } else {
+                self.node_delay(name, test_url, timeout_ms).await
+            }
+        })
+    }
+
     fn group_delay<'a>(
         &'a self,
         group: &'a str,
@@ -394,6 +429,23 @@ pub trait ServiceClient: Send + Sync {
         Box::pin(async move {
             let t = self.transport().ok_or_else(unavailable_transport_error)?;
             t.group_delay(group, test_url, timeout_ms).await
+        })
+    }
+
+    fn group_delay_with_expected<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+        expected_status: Option<&'a str>,
+    ) -> ServiceFut<'a, BTreeMap<String, u32>> {
+        Box::pin(async move {
+            if let Some(t) = self.transport() {
+                t.group_delay_with_expected(group, test_url, timeout_ms, expected_status)
+                    .await
+            } else {
+                self.group_delay(group, test_url, timeout_ms).await
+            }
         })
     }
 

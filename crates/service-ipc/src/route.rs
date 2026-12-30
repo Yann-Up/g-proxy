@@ -17,6 +17,7 @@ pub const MAX_CORE_PATH_BYTES: usize = 8192;
 pub const MAX_CORE_QUERY_BYTES: usize = 8192;
 pub const MAX_NAME_SEGMENT_BYTES: usize = 1024;
 pub const MAX_TEST_URL_BYTES: usize = 2048;
+pub const MAX_EXPECTED_STATUS_BYTES: usize = 64;
 pub const MIN_DELAY_TIMEOUT_MS: u32 = 1;
 pub const MAX_DELAY_TIMEOUT_MS: u32 = 120_000;
 pub const MAX_QUERY_PAIRS: usize = 16;
@@ -258,8 +259,65 @@ fn ensure_no_query(params: &BTreeMap<String, String>) -> Result<(), ServiceError
     }
 }
 
+/// Validates mihomo's optional `expected` HTTP status expression (e.g. `204`, `200-399`,
+/// `200/204/301-302`, or `*`). Rejects empty, oversized, malformed, or out-of-range status codes.
+pub fn validate_expected_status(raw: &str) -> Result<String, ServiceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EXPECTED_STATUS_BYTES {
+        return Err(invalid_query(
+            "expected status must be 1..=64 bytes when provided",
+        ));
+    }
+    if trimmed == "*" {
+        return Ok("*".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'/' || b == b'-')
+    {
+        return Err(invalid_query(
+            "expected status may only contain digits, '/', '-', or '*'",
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.is_empty() || parts.len() > 16 {
+        return Err(invalid_query(
+            "expected status must contain 1..=16 status entries",
+        ));
+    }
+    for part in parts {
+        if part.is_empty() {
+            return Err(invalid_query("expected status contains an empty entry"));
+        }
+        if let Some((start_raw, end_raw)) = part.split_once('-') {
+            if start_raw.is_empty() || end_raw.is_empty() || end_raw.contains('-') {
+                return Err(invalid_query("expected status range is malformed"));
+            }
+            let start: u16 = start_raw
+                .parse()
+                .map_err(|_| invalid_query("expected status range start is invalid"))?;
+            let end: u16 = end_raw
+                .parse()
+                .map_err(|_| invalid_query("expected status range end is invalid"))?;
+            if !(100..=599).contains(&start) || !(100..=599).contains(&end) || start > end {
+                return Err(invalid_query(
+                    "expected status range must satisfy 100 <= start <= end <= 599",
+                ));
+            }
+        } else {
+            let code: u16 = part
+                .parse()
+                .map_err(|_| invalid_query("expected status code is invalid"))?;
+            if !(100..=599).contains(&code) {
+                return Err(invalid_query("expected status code must be in 100..=599"));
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 fn validate_delay_query(params: &BTreeMap<String, String>) -> Result<String, ServiceError> {
-    let allowed: BTreeSet<&str> = ["url", "timeout"].into_iter().collect();
+    let allowed: BTreeSet<&str> = ["url", "timeout", "expected"].into_iter().collect();
     for key in params.keys() {
         if !allowed.contains(key.as_str()) {
             return Err(invalid_query(format!(
@@ -296,11 +354,18 @@ fn validate_delay_query(params: &BTreeMap<String, String>) -> Result<String, Ser
             "delay timeout must be in {MIN_DELAY_TIMEOUT_MS}..={MAX_DELAY_TIMEOUT_MS} ms"
         )));
     }
-    let query = url::form_urlencoded::Serializer::new(String::new())
+    let expected = match params.get("expected") {
+        Some(raw) => Some(validate_expected_status(raw)?),
+        None => None,
+    };
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer
         .append_pair("url", test_url)
-        .append_pair("timeout", &timeout_ms.to_string())
-        .finish();
-    Ok(query)
+        .append_pair("timeout", &timeout_ms.to_string());
+    if let Some(expected) = expected.as_deref() {
+        serializer.append_pair("expected", expected);
+    }
+    Ok(serializer.finish())
 }
 
 fn validate_logs_query(
@@ -617,4 +682,64 @@ pub fn validate_core_request(
         query,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn delay_cmd(path: &str, query: &str) -> CoreRequestCommand {
+        CoreRequestCommand {
+            operation_id: Uuid::new_v4(),
+            op_seq: 1,
+            core_generation: Uuid::new_v4(),
+            method: CoreMethod::Get,
+            path: path.to_string(),
+            query: query.to_string(),
+            body: None,
+        }
+    }
+
+    #[test]
+    fn expected_status_validation_accepts_valid_and_rejects_malformed() {
+        for valid in ["204", "200", "200-399", "200/204/301-302/401/404", "*"] {
+            assert_eq!(validate_expected_status(valid).unwrap(), valid);
+        }
+        for invalid in [
+            "",
+            "   ",
+            "99",
+            "600",
+            "400-200",
+            "200-",
+            "-200",
+            "200--300",
+            "200//204",
+            "200;drop",
+            "*200",
+            "200/201/202/203/204/205/206/207/208/209/210/211/212/213/214/215/216",
+        ] {
+            assert!(
+                validate_expected_status(invalid).is_err(),
+                "expected invalid: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn delay_route_accepts_optional_expected_query_param() {
+        let with_expected = delay_cmd(
+            "/proxies/NodeA/delay",
+            "url=https%3A%2F%2Fapi.openai.com&timeout=5000&expected=200%2F204%2F401%2F404",
+        );
+        let validated = with_expected.validate().expect("valid delay with expected");
+        assert!(validated.query.contains("expected=200%2F204%2F401%2F404"));
+
+        let bad_expected = delay_cmd(
+            "/group/Proxy/delay",
+            "url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=5000&expected=999",
+        );
+        assert!(bad_expected.validate().is_err());
+    }
 }

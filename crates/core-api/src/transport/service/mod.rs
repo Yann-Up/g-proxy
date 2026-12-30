@@ -251,6 +251,16 @@ impl Transport for ServiceTransport {
         ServiceTransport::node_delay(self, name, test_url, timeout_ms)
     }
 
+    fn node_delay_with_expected(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected: Option<&str>,
+    ) -> impl Future<Output = Result<u32, ApiError>> + Send {
+        ServiceTransport::node_delay_with_expected(self, name, test_url, timeout_ms, expected)
+    }
+
     fn group_delay(
         &self,
         group: &str,
@@ -258,6 +268,16 @@ impl Transport for ServiceTransport {
         timeout_ms: u32,
     ) -> impl Future<Output = Result<BTreeMap<String, u32>, ApiError>> + Send {
         ServiceTransport::group_delay(self, group, test_url, timeout_ms)
+    }
+
+    fn group_delay_with_expected(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected: Option<&str>,
+    ) -> impl Future<Output = Result<BTreeMap<String, u32>, ApiError>> + Send {
+        ServiceTransport::group_delay_with_expected(self, group, test_url, timeout_ms, expected)
     }
 
     fn connections(&self) -> impl Future<Output = Result<ConnectionsResponse, ApiError>> + Send {

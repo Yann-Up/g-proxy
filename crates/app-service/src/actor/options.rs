@@ -520,6 +520,7 @@ impl ActorState {
         &mut self,
         name: &str,
         timeout_ms: u32,
+        test_url_display: &str,
         gen_at_start: Option<String>,
         res: Result<core_manager::supervisor::DelayOutcome, SupervisorError>,
     ) -> Result<NodeDelayResult, AppError> {
@@ -538,6 +539,7 @@ impl ActorState {
                 if gen_at_start == gen_after && gen_at_start.as_deref() == Some(out_gen.as_str()) {
                     self.selection.tested_nodes.insert(name.to_string());
                     self.set_node_delay_in_snapshot(name, delay_ms);
+                    self.record_node_delay_meta(name, test_url_display);
                 }
                 Ok(NodeDelayResult {
                     name: name.to_string(),
@@ -552,6 +554,7 @@ impl ActorState {
                     if gen_at_start == gen_after && gen_after.is_some() {
                         self.selection.tested_nodes.insert(name.to_string());
                         self.set_node_delay_in_snapshot(name, None);
+                        self.record_node_delay_meta(name, test_url_display);
                     }
                     return Ok(NodeDelayResult {
                         name: name.to_string(),

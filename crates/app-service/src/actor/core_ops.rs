@@ -375,14 +375,23 @@ impl ActorState {
                         .insert(group.to_string(), selection_seq);
                     let preferred = self.preferred_group_order().await;
                     let timeout_ms = self.storage.settings.test_timeout_ms;
-                    self.snapshot.proxies = Arc::new(build_proxies_snapshot(
+                    let preserved_meta = if self.snapshot.proxies.core_generation.as_deref()
+                        == Some(out_gen.as_str())
+                    {
+                        self.snapshot.proxies.delay_meta.clone()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let mut built = build_proxies_snapshot(
                         outcome.proxies,
                         out_gen.clone(),
                         &preferred,
                         &self.selection.group_last_applied_seq,
                         &self.selection.tested_nodes,
                         timeout_ms,
-                    ));
+                    );
+                    built.delay_meta = preserved_meta;
+                    self.snapshot.proxies = Arc::new(built);
                 }
                 self.refresh_core_snapshot();
                 Ok(SelectionResult {
@@ -582,6 +591,7 @@ impl ActorState {
                 | AppCommand::ConfirmDeepLinkImport { .. }
                 | AppCommand::TestNodeDelay { .. }
                 | AppCommand::TestGroupDelay { .. }
+                | AppCommand::TestNodesDelay { .. }
                 | AppCommand::StartStream { .. }
                 | AppCommand::FlushFakeIpCache
         ) || is_provider_command(command)

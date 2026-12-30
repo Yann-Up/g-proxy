@@ -168,6 +168,22 @@ pub(crate) fn validate_port(raw: &str) -> Result<u16, &'static str> {
     }
 }
 
+pub(crate) fn validate_delay_timeout_ms(raw: &str) -> Result<u32, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("超时时间不能为空");
+    }
+    let ms = trimmed
+        .parse::<u32>()
+        .map_err(|_| "超时时间必须是 100-120000 之间的整数（毫秒）")?;
+    if !(gpui_proxy_app_service::MIN_TEST_TIMEOUT_MS..=gpui_proxy_app_service::MAX_TEST_TIMEOUT_MS)
+        .contains(&ms)
+    {
+        return Err("超时时间必须在 100-120000 毫秒之间");
+    }
+    Ok(ms)
+}
+
 pub(crate) fn log_level_tag(level: NotificationLevel) -> &'static str {
     match level {
         NotificationLevel::Warning => "WARN",
@@ -253,6 +269,19 @@ pub(crate) fn format_relative_time(timestamp: i64) -> String {
         format!("{} 小时前更新", diff / 3600)
     } else {
         format!("{} 天前更新", diff / 86_400)
+    }
+}
+
+pub(crate) fn format_delay_age(timestamp: i64) -> String {
+    let diff = unix_now().saturating_sub(timestamp);
+    if diff < 60 {
+        "刚刚".to_owned()
+    } else if diff < 3600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} 小时前", diff / 3600)
+    } else {
+        format!("{} 天前", diff / 86_400)
     }
 }
 
@@ -401,5 +430,21 @@ pub(crate) fn deep_link_status_text(status: &gpui_proxy_app_service::DeepLinkSna
         "clash:// 已注册但指向其他程序，可重新开启以修正".to_owned()
     } else {
         "开启后注册 clash://；外部请求一律需确认后才下载".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_delay_timeout_ms;
+
+    #[test]
+    fn delay_timeout_validation_enforces_bounds() {
+        assert_eq!(validate_delay_timeout_ms("100"), Ok(100));
+        assert_eq!(validate_delay_timeout_ms("5000"), Ok(5000));
+        assert_eq!(validate_delay_timeout_ms(" 120000 "), Ok(120_000));
+        assert!(validate_delay_timeout_ms("").is_err());
+        assert!(validate_delay_timeout_ms("99").is_err());
+        assert!(validate_delay_timeout_ms("120001").is_err());
+        assert!(validate_delay_timeout_ms("abc").is_err());
     }
 }

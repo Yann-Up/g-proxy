@@ -38,12 +38,30 @@ pub trait Transport: Clone + Send + Sync + 'static {
         test_url: &str,
         timeout_ms: u32,
     ) -> impl Future<Output = Result<u32, ApiError>> + Send;
+    fn node_delay_with_expected(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        _expected: Option<&str>,
+    ) -> impl Future<Output = Result<u32, ApiError>> + Send {
+        self.node_delay(name, test_url, timeout_ms)
+    }
     fn group_delay(
         &self,
         group: &str,
         test_url: &str,
         timeout_ms: u32,
     ) -> impl Future<Output = Result<BTreeMap<String, u32>, ApiError>> + Send;
+    fn group_delay_with_expected(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        _expected: Option<&str>,
+    ) -> impl Future<Output = Result<BTreeMap<String, u32>, ApiError>> + Send {
+        self.group_delay(group, test_url, timeout_ms)
+    }
     fn connections(&self) -> impl Future<Output = Result<ConnectionsResponse, ApiError>> + Send;
     fn close_connection(&self, id: &str) -> impl Future<Output = Result<(), ApiError>> + Send;
     fn close_all_connections(&self) -> impl Future<Output = Result<(), ApiError>> + Send;

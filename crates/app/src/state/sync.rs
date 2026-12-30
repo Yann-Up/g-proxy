@@ -168,10 +168,12 @@ impl AppView {
         let mixed_port = self.settings.mixed_port_input.clone();
         let controller_port = self.settings.controller_port_input.clone();
         let test_url = self.settings.test_url_input.clone();
+        let test_timeout = self.settings.test_timeout_input.clone();
         let bypass = self.settings.bypass_input.clone();
         let mixed_value = settings.mixed_port.to_string();
         let controller_value = settings.controller_port.to_string();
         let test_url_value = settings.test_url.clone();
+        let test_timeout_value = settings.test_timeout_ms.to_string();
         let bypass_value = settings.system_proxy_bypass.clone();
         let filter_input = self.settings.fake_ip_filter_input.clone();
         let dns_input = self.settings.upstream_dns_input.clone();
@@ -181,6 +183,7 @@ impl AppView {
             sync_input_value(&mixed_port, &mixed_value, window, app);
             sync_input_value(&controller_port, &controller_value, window, app);
             sync_input_value(&test_url, &test_url_value, window, app);
+            sync_input_value(&test_timeout, &test_timeout_value, window, app);
             sync_input_value(&bypass, &bypass_value, window, app);
             for (input, value) in [(filter_input, filter_value), (dns_input, dns_value)] {
                 if input.read(app).value() != value.as_str() {

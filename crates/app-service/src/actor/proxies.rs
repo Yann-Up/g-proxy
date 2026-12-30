@@ -395,6 +395,7 @@ impl ActorState {
         &mut self,
         group: &str,
         timeout_ms: u32,
+        test_url_display: &str,
         gen_at_start: Option<String>,
         res: Result<BTreeMap<String, u32>, SupervisorError>,
     ) -> Result<GroupDelayResult, AppError> {
@@ -407,15 +408,55 @@ impl ActorState {
         match res {
             Ok(delays) => {
                 if gen_at_start == gen_after && gen_at_start.is_some() {
+                    let group_names: BTreeSet<String> = self
+                        .snapshot
+                        .proxies
+                        .groups
+                        .iter()
+                        .map(|g| g.name.clone())
+                        .collect();
+                    let missing_leaf_nodes: Vec<String> = self
+                        .snapshot
+                        .proxies
+                        .find_group(group)
+                        .map(|g| {
+                            g.nodes
+                                .iter()
+                                .filter(|node| {
+                                    !delays.contains_key(&node.name)
+                                        && !group_names.contains(&node.name)
+                                        && !is_builtin_non_probe_node(&node.name)
+                                })
+                                .map(|node| node.name.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let mut batch = Vec::with_capacity(delays.len() + missing_leaf_nodes.len());
                     for (node_name, raw) in &delays {
-                        self.selection.tested_nodes.insert(node_name.clone());
                         let display = if *raw != 0 && *raw < timeout_ms {
                             Some(*raw)
                         } else {
                             None
                         };
-                        self.set_node_delay_in_snapshot(node_name, display);
+                        batch.push(delay::DelayNodeOutcomeEntry {
+                            name: node_name.clone(),
+                            delay_ms: display,
+                            mark_tested: true,
+                        });
                     }
+                    for node_name in missing_leaf_nodes {
+                        batch.push(delay::DelayNodeOutcomeEntry {
+                            name: node_name,
+                            delay_ms: None,
+                            mark_tested: true,
+                        });
+                    }
+                    self.set_nodes_delay_batch_in_snapshot(
+                        &batch,
+                        test_url_display,
+                        now_unix_seconds(),
+                    );
                 }
                 Ok(GroupDelayResult {
                     group: group.to_string(),

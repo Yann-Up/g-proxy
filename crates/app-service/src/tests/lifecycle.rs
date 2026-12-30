@@ -133,6 +133,7 @@ mod actor_publish_perf_tests {
             delays: (0..3_200)
                 .map(|i| (format!("node-{i}"), Some(50)))
                 .collect(),
+            delay_meta: std::collections::BTreeMap::new(),
         });
         let profiles = Arc::new(ProfilesSnapshot {
             active_profile_id: Some("profile-0".to_string()),

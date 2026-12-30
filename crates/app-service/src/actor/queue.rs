@@ -84,7 +84,9 @@ pub fn bg_slot_index(command: &AppCommand) -> usize {
         return PROVIDER_BG_SLOT;
     }
     match command {
-        AppCommand::TestNodeDelay { .. } | AppCommand::TestGroupDelay { .. } => 1,
+        AppCommand::TestNodeDelay { .. }
+        | AppCommand::TestGroupDelay { .. }
+        | AppCommand::TestNodesDelay { .. } => DELAY_BG_SLOT,
         AppCommand::StartStream { .. } => 2,
         _ => 0,
     }
@@ -144,15 +146,18 @@ pub enum BgOutcome {
     NodeDelay {
         name: String,
         timeout_ms: u32,
+        test_url_display: String,
         gen_at_start: Option<String>,
         result: Result<core_manager::supervisor::DelayOutcome, SupervisorError>,
     },
     GroupDelay {
         group: String,
         timeout_ms: u32,
+        test_url_display: String,
         gen_at_start: Option<String>,
         result: Result<BTreeMap<String, u32>, SupervisorError>,
     },
+    NodesDelay(NodesDelayFinalPayload),
     StreamOpen {
         request: Arc<crate::streams::ManualOpenRequest>,
         result: Result<crate::streams::StreamSource, core_api::ApiError>,

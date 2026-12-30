@@ -399,7 +399,8 @@ pub use actor::{
     DEFAULT_AGENT_NO_PROXY, default_app_root_dir, default_core_data_dir, default_sandbox_data_root,
 };
 pub use actor::{
-    GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage, GeoUpdateTicket,
+    DEFAULT_DELAY_CONCURRENCY, GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage,
+    GeoUpdateTicket, MAX_DELAY_CONCURRENCY,
 };
 pub use backend::AutoLaunchRestoreBackend;
 pub use backend::{ServiceClient, ServiceFut, ServiceUnitFut};
@@ -415,6 +416,7 @@ pub use core_manager::backup::{
 pub use core_manager::hotkeys::GlobalHotkeys;
 pub use core_manager::logs::is_process_path_rule;
 pub use core_manager::paths::GPUI_PROXY_HOME_ENV;
+pub use core_manager::settings::{MAX_TEST_TIMEOUT_MS, MIN_TEST_TIMEOUT_MS};
 pub use core_manager::tun_dns::{
     MAX_FAKE_IP_FILTER_APPEND, MAX_UPSTREAM_DNS,
     default_fake_ip_filter as default_fake_ip_filter_baseline,
@@ -429,9 +431,9 @@ pub use diagnostics::{
 pub use error::{AppError, AppErrorKind};
 pub use event::{
     AppEvent, AppNotification, CommandCompletion, CommandOutcome, ConnectionCloseResult,
-    CoreRecoveryStatus, GroupDelayResult, NodeDelayResult, NotificationLevel, RecoveryReport,
-    SelectionResult, ShutdownReport, SkippedNodeSummary, Submission, SubscriptionResult,
-    SysproxyRecoveryStatus,
+    CoreRecoveryStatus, GroupDelayResult, NodeDelayResult, NodesDelayResult, NotificationLevel,
+    RecoveryReport, SelectionResult, ShutdownReport, SkippedNodeSummary, Submission,
+    SubscriptionResult, SysproxyRecoveryStatus,
 };
 pub use gpui_proxy_platform::autolaunch::RunValueEntry;
 pub use gpui_proxy_platform::hotkey::{HotkeyAction, HotkeyChord, HotkeyRegistrationState};
@@ -441,20 +443,21 @@ pub use merge::{
     MergeOpenMode, MergeOpenResult, MergeTarget, MergeValidationReport, MergeWriteCondition,
     PlatformConfigShellBackend,
 };
+pub use service_ipc::route::validate_expected_status;
 pub use snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
     ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
     DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PROVIDERS, DEFAULT_MAX_RULES,
-    DeepLinkImportPrompt, DeepLinkRegistrationStatus, DeepLinkSnapshot, FakeIpFlushResult,
-    FakeIpFlushSnapshot, HotkeySlotSnapshot, HotkeysSnapshot, LogLine, LogSnapshot,
-    MAX_LOG_ENTRIES, MemorySnapshot, ProfileSummary, ProfilesSnapshot, ProviderActionItemResult,
-    ProviderActionReport, ProviderActionStatus, ProviderKind, ProviderOperation,
-    ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot, ProxyGroupSnapshot,
-    ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry, RuleProviderEntry,
-    RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot,
-    SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary, StreamsSnapshot,
-    SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot,
-    TunSnapshot, VisibilitySnapshot,
+    DeepLinkImportPrompt, DeepLinkRegistrationStatus, DeepLinkSnapshot, DelayProbeSnapshot,
+    FakeIpFlushResult, FakeIpFlushSnapshot, HotkeySlotSnapshot, HotkeysSnapshot, LogLine,
+    LogSnapshot, MAX_LOG_ENTRIES, MemorySnapshot, NodeDelayMeta, ProfileSummary, ProfilesSnapshot,
+    ProviderActionItemResult, ProviderActionReport, ProviderActionStatus, ProviderKind,
+    ProviderOperation, ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot,
+    ProxyGroupSnapshot, ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry,
+    RuleProviderEntry, RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement,
+    ServiceSnapshot, SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary,
+    StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY,
+    TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
 };
 pub use subscription::app_update::{
     AppUpdateCheckResult, DEFAULT_APP_RELEASES_API_URL, compare_semver,

@@ -215,6 +215,7 @@ pub fn build_proxies_snapshot(
         core_generation: Some(core_generation),
         groups,
         delays,
+        delay_meta: BTreeMap::new(),
     }
 }
 
@@ -597,19 +598,36 @@ impl ActorState {
             BgOutcome::NodeDelay {
                 name,
                 timeout_ms,
+                test_url_display,
                 gen_at_start,
                 result,
             } => self
-                .apply_node_delay_outcome(&name, timeout_ms, gen_at_start, result)
+                .apply_node_delay_outcome(
+                    &name,
+                    timeout_ms,
+                    &test_url_display,
+                    gen_at_start,
+                    result,
+                )
                 .map(CommandOutcome::NodeDelayTested),
             BgOutcome::GroupDelay {
                 group,
                 timeout_ms,
+                test_url_display,
                 gen_at_start,
                 result,
             } => self
-                .apply_group_delay_outcome(&group, timeout_ms, gen_at_start, result)
+                .apply_group_delay_outcome(
+                    &group,
+                    timeout_ms,
+                    &test_url_display,
+                    gen_at_start,
+                    result,
+                )
                 .map(CommandOutcome::GroupDelayTested),
+            BgOutcome::NodesDelay(payload) => self
+                .apply_nodes_delay_outcome(payload)
+                .map(CommandOutcome::NodesDelayTested),
             BgOutcome::StreamOpen { request, result } => {
                 let kind = request.kind;
                 let (res, _changed) = self.streams_rt.complete_manual_open(

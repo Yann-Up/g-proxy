@@ -438,12 +438,24 @@ impl CoreSupervisor {
         test_url: &str,
         timeout_ms: u32,
     ) -> Result<DelayOutcome, SupervisorError> {
+        self.delay_test_with_expected(name, test_url, timeout_ms, None)
+            .await
+    }
+
+    pub async fn delay_test_with_expected(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected_status: Option<&str>,
+    ) -> Result<DelayOutcome, SupervisorError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::DelayTest {
                 name: name.to_string(),
                 test_url: test_url.to_string(),
                 timeout_ms,
+                expected_status: expected_status.map(str::to_string),
                 reply: reply_tx,
             })
             .await
@@ -457,12 +469,24 @@ impl CoreSupervisor {
         test_url: &str,
         timeout_ms: u32,
     ) -> Result<BTreeMap<String, u32>, SupervisorError> {
+        self.group_delay_test_with_expected(group, test_url, timeout_ms, None)
+            .await
+    }
+
+    pub async fn group_delay_test_with_expected(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected_status: Option<&str>,
+    ) -> Result<BTreeMap<String, u32>, SupervisorError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCommand::GroupDelayTest {
                 group: group.to_string(),
                 test_url: test_url.to_string(),
                 timeout_ms,
+                expected_status: expected_status.map(str::to_string),
                 reply: reply_tx,
             })
             .await

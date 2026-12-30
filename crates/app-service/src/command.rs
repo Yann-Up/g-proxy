@@ -147,6 +147,8 @@ pub enum CommandKind {
     SelectNode,
     TestNodeDelay,
     TestGroupDelay,
+    TestNodesDelay,
+    CancelDelayTests,
     SetMode,
     UpdateSettings,
     FlushFakeIpCache,
@@ -249,6 +251,16 @@ pub enum AppCommand {
         test_url: Option<String>,
         timeout_ms: Option<u32>,
     },
+    TestNodesDelay {
+        label: String,
+        nodes: Vec<String>,
+        test_url: Option<String>,
+        timeout_ms: Option<u32>,
+        expected_status: Option<String>,
+        concurrency: Option<usize>,
+        show_progress: bool,
+    },
+    CancelDelayTests,
     SetMode {
         mode: ProxyMode,
     },
@@ -400,6 +412,8 @@ impl AppCommand {
             Self::SelectNode { .. } => CommandKind::SelectNode,
             Self::TestNodeDelay { .. } => CommandKind::TestNodeDelay,
             Self::TestGroupDelay { .. } => CommandKind::TestGroupDelay,
+            Self::TestNodesDelay { .. } => CommandKind::TestNodesDelay,
+            Self::CancelDelayTests => CommandKind::CancelDelayTests,
             Self::SetMode { .. } => CommandKind::SetMode,
             Self::UpdateSettings { .. } => CommandKind::UpdateSettings,
             Self::FlushFakeIpCache => CommandKind::FlushFakeIpCache,
@@ -568,6 +582,25 @@ impl fmt::Debug for AppCommand {
                         .field("test_url", test_url)
                         .field("timeout_ms", timeout_ms)
                         .finish(),
+                    Self::TestNodesDelay {
+                        label,
+                        nodes,
+                        test_url,
+                        timeout_ms,
+                        expected_status,
+                        concurrency,
+                        show_progress,
+                    } => f
+                        .debug_struct("TestNodesDelay")
+                        .field("label", label)
+                        .field("node_count", &nodes.len())
+                        .field("test_url", test_url)
+                        .field("timeout_ms", timeout_ms)
+                        .field("expected_status", expected_status)
+                        .field("concurrency", concurrency)
+                        .field("show_progress", show_progress)
+                        .finish(),
+                    Self::CancelDelayTests => f.debug_tuple("CancelDelayTests").finish(),
                     Self::SetMode { mode } => f.debug_tuple("SetMode").field(mode).finish(),
                     Self::UpdateSettings { patch } => {
                         f.debug_tuple("UpdateSettings").field(patch).finish()

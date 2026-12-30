@@ -180,11 +180,18 @@ pub struct ProxyGroupSnapshot {
     pub nodes: Vec<ProxyNodeSnapshot>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeDelayMeta {
+    pub test_url: String,
+    pub tested_at_unix: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxiesSnapshot {
     pub core_generation: Option<String>,
     pub groups: Vec<ProxyGroupSnapshot>,
     pub delays: BTreeMap<String, Option<u32>>,
+    pub delay_meta: BTreeMap<String, NodeDelayMeta>,
 }
 
 impl ProxiesSnapshot {

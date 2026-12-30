@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use gpui_proxy_app_service::{ProxyGroupSnapshot, ProxyNodeSnapshot};
 
@@ -25,6 +26,90 @@ impl ProxySortOrder {
 
 pub(crate) fn is_timeout_node(node: &ProxyNodeSnapshot) -> bool {
     node.tested && node.delay_ms.is_none()
+}
+
+pub(crate) fn is_builtin_non_probe_node(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+    )
+}
+
+/// Collects deduplicated probeable node names from a single proxy group, skipping built-in
+/// blackhole targets like `REJECT`.
+pub(crate) fn collect_group_probe_nodes(group: &ProxyGroupSnapshot) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(group.nodes.len());
+    for node in &group.nodes {
+        if is_builtin_non_probe_node(&node.name) {
+            continue;
+        }
+        if seen.insert(node.name.clone()) {
+            out.push(node.name.clone());
+        }
+    }
+    out
+}
+
+/// Collects deduplicated probeable node names across all proxy groups so shared leaf nodes are
+/// tested once instead of once per group. Leaf nodes are ordered before referenced sub-groups.
+pub(crate) fn collect_all_probe_nodes(groups: &[ProxyGroupSnapshot]) -> Vec<String> {
+    let group_names: BTreeSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+    let mut seen = BTreeSet::new();
+    let mut leaf_nodes = Vec::new();
+    let mut nested_groups = Vec::new();
+    for group in groups {
+        for node in &group.nodes {
+            if is_builtin_non_probe_node(&node.name) {
+                continue;
+            }
+            if !seen.insert(node.name.clone()) {
+                continue;
+            }
+            if group_names.contains(node.name.as_str()) {
+                nested_groups.push(node.name.clone());
+            } else {
+                leaf_nodes.push(node.name.clone());
+            }
+        }
+    }
+    leaf_nodes.extend(nested_groups);
+    leaf_nodes
+}
+
+/// Finds the fastest node (lowest valid delay) in `group`, breaking ties by original list order.
+pub(crate) fn fastest_available_node(group: &ProxyGroupSnapshot) -> Option<(&str, u32)> {
+    let mut best: Option<(&str, u32)> = None;
+    for node in &group.nodes {
+        let Some(ms) = node.delay_ms else {
+            continue;
+        };
+        if ms == 0 || is_builtin_non_probe_node(&node.name) {
+            continue;
+        }
+        match best {
+            None => best = Some((node.name.as_str(), ms)),
+            Some((_, best_ms)) if ms < best_ms => best = Some((node.name.as_str(), ms)),
+            _ => {}
+        }
+    }
+    best
+}
+
+pub(crate) fn normalize_probe_url_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    without_query.trim_end_matches('/').to_ascii_lowercase()
+}
+
+pub(crate) fn is_delay_meta_stale(meta_url: Option<&str>, active_test_url: &str) -> bool {
+    let Some(tested_url) = meta_url else {
+        return false;
+    };
+    if tested_url.trim().is_empty() || active_test_url.trim().is_empty() {
+        return false;
+    }
+    normalize_probe_url_for_compare(tested_url) != normalize_probe_url_for_compare(active_test_url)
 }
 
 pub(crate) fn node_matches_proxy_filter(
@@ -286,5 +371,65 @@ mod tests {
             plan_locate_selected_node(&none_selected, None, NodeDelayFilter::All, false, "")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn collect_probe_nodes_dedups_across_groups_and_skips_reject() {
+        let g1 = ProxyGroupSnapshot {
+            name: "节点选择".to_owned(),
+            group_type: "Selector".to_owned(),
+            selected: Some("HK-01".to_owned()),
+            selection_seq: 1,
+            nodes: vec![
+                node("自动选择", Some(90), true),
+                node("HK-01", Some(50), true),
+                node("JP-01", None, false),
+                node("REJECT", None, false),
+            ],
+        };
+        let g2 = ProxyGroupSnapshot {
+            name: "自动选择".to_owned(),
+            group_type: "URLTest".to_owned(),
+            selected: Some("HK-01".to_owned()),
+            selection_seq: 1,
+            nodes: vec![
+                node("HK-01", Some(50), true),
+                node("US-01", Some(180), true),
+                node("PASS", None, false),
+            ],
+        };
+        assert_eq!(
+            super::collect_group_probe_nodes(&g1),
+            vec!["自动选择", "HK-01", "JP-01"]
+        );
+        assert_eq!(
+            super::collect_all_probe_nodes(&[g1, g2]),
+            vec!["HK-01", "JP-01", "US-01", "自动选择"]
+        );
+    }
+
+    #[test]
+    fn fastest_available_node_and_stale_target_detection() {
+        let group = sample_group();
+        assert_eq!(super::fastest_available_node(&group), Some(("Alpha", 80)));
+
+        let all_timeout = ProxyGroupSnapshot {
+            name: "Empty".to_owned(),
+            group_type: "Selector".to_owned(),
+            selected: None,
+            selection_seq: 0,
+            nodes: vec![node("T1", None, true), node("REJECT", Some(1), true)],
+        };
+        assert_eq!(super::fastest_available_node(&all_timeout), None);
+
+        assert!(!super::is_delay_meta_stale(
+            Some("https://api.openai.com/"),
+            "https://API.OPENAI.COM?x=1"
+        ));
+        assert!(super::is_delay_meta_stale(
+            Some("http://www.gstatic.com/generate_204"),
+            "https://api.openai.com"
+        ));
+        assert!(!super::is_delay_meta_stale(None, "https://api.openai.com"));
     }
 }

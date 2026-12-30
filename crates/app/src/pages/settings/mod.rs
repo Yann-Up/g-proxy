@@ -42,6 +42,43 @@ pub(crate) const TEST_URL_PRESETS: [(&str, &str); 6] = [
     ("Gemini", "https://generativelanguage.googleapis.com"),
 ];
 
+pub(crate) const TEST_TIMEOUT_PRESETS_MS: [u32; 4] = [2000, 3000, 5000, 8000];
+
+/// Returns the recommended mihomo `expected` HTTP status expression for built-in test URL presets.
+/// AI API presets accept standard 2xx/3xx/401/404 responses while rejecting 403 regional/CF blocks
+/// and 5xx failures. Custom URLs default to `None` (accept any HTTP response).
+pub(crate) fn expected_status_for_test_url(url: &str) -> Option<&'static str> {
+    match url.trim() {
+        "http://www.gstatic.com/generate_204" | "https://cp.cloudflare.com/generate_204" => {
+            Some("204")
+        }
+        "https://github.com/favicon.ico" => Some("200"),
+        "https://api.openai.com"
+        | "https://api.anthropic.com"
+        | "https://generativelanguage.googleapis.com" => Some("200/204/301/302/401/404"),
+        _ => None,
+    }
+}
+
+pub(crate) fn test_url_display_label(url: &str) -> String {
+    let trimmed = url.trim();
+    for (label, preset_url) in TEST_URL_PRESETS {
+        if preset_url.eq_ignore_ascii_case(trimmed) {
+            return label.to_owned();
+        }
+    }
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = stripped.split(['/', '?', '#']).next().unwrap_or(trimmed);
+    if host.is_empty() {
+        "自定义目标".to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTabBadge {
     Warning,
@@ -311,7 +348,7 @@ impl AppView {
                     .child(self.render_terminal_command_row(cx))
                     .child(setting_row(
                         "延迟测试 URL",
-                        "支持一键填入常见测速与 AI API 探测地址",
+                        "支持一键填入常见测速与 AI API 探测地址（预设自动启用状态码校验，过滤 403/5xx）",
                         labeled_input(
                             &self.settings.test_url_input,
                             "test-url-input",
@@ -348,6 +385,49 @@ impl AppView {
                                         .accessibility_label(format!("填入 {label} 测速地址"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.apply_test_url_preset(label, url, window, cx);
+                                        }))
+                                },
+                            )),
+                    )
+                    .child(setting_row(
+                        "延迟测试超时（ms）",
+                        "单节点探测超时上限（100–120000 ms），弱网可适当调高",
+                        labeled_input(
+                            &self.settings.test_timeout_input,
+                            "test-timeout-input",
+                            "延迟测试超时（毫秒）",
+                            200.,
+                        ),
+                        false,
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .px_5()
+                            .pb_3p5()
+                            .border_b_1()
+                            .border_color(rgb(theme::colors().border))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child("快捷超时："),
+                            )
+                            .children(TEST_TIMEOUT_PRESETS_MS.into_iter().enumerate().map(
+                                |(idx, ms)| {
+                                    Button::new(format!("test-timeout-preset-{idx}"))
+                                        .ghost()
+                                        .small()
+                                        .h_7()
+                                        .px_2p5()
+                                        .label(format!("{ms} ms"))
+                                        .disabled(settings_busy)
+                                        .accessibility_label(format!("设置延迟测试超时为 {ms} 毫秒"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_test_timeout_preset(ms, window, cx);
                                         }))
                                 },
                             )),
@@ -666,6 +746,28 @@ mod tests {
             assert!(
                 validate_http_url(url).is_ok(),
                 "preset {label} URL must be valid: {url}"
+            );
+            assert_eq!(super::test_url_display_label(url), label);
+            let expected = super::expected_status_for_test_url(url)
+                .expect("every built-in preset defines expected HTTP status");
+            assert!(
+                gpui_proxy_app_service::validate_expected_status(expected).is_ok(),
+                "preset {label} expected status must satisfy IPC whitelist: {expected}"
+            );
+        }
+        assert_eq!(
+            super::expected_status_for_test_url("https://custom.example.com/ping"),
+            None
+        );
+        assert_eq!(
+            super::test_url_display_label("https://custom.example.com/ping"),
+            "custom.example.com"
+        );
+        for ms in super::TEST_TIMEOUT_PRESETS_MS {
+            assert!(
+                (gpui_proxy_app_service::MIN_TEST_TIMEOUT_MS
+                    ..=gpui_proxy_app_service::MAX_TEST_TIMEOUT_MS)
+                    .contains(&ms)
             );
         }
     }

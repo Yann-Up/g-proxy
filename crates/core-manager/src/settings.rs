@@ -19,6 +19,8 @@ pub const DEFAULT_MIXED_PORT: u16 = 7890;
 pub const DEFAULT_CONTROLLER_PORT: u16 = 19090;
 pub const DEFAULT_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 pub const DEFAULT_TEST_TIMEOUT_MS: u32 = 5000;
+pub const MIN_TEST_TIMEOUT_MS: u32 = 100;
+pub const MAX_TEST_TIMEOUT_MS: u32 = service_ipc::route::MAX_DELAY_TIMEOUT_MS;
 pub const DEFAULT_SYSTEM_PROXY_BYPASS: &str =
     "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
 pub const DEFAULT_TUN_STACK: &str = "mixed";

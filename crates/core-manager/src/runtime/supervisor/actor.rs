@@ -52,12 +52,14 @@ pub(super) enum ActorCommand {
         name: String,
         test_url: String,
         timeout_ms: u32,
+        expected_status: Option<String>,
         reply: oneshot::Sender<Result<DelayOutcome, SupervisorError>>,
     },
     GroupDelayTest {
         group: String,
         test_url: String,
         timeout_ms: u32,
+        expected_status: Option<String>,
         reply: oneshot::Sender<Result<BTreeMap<String, u32>, SupervisorError>>,
     },
 }
@@ -280,18 +282,20 @@ impl SupervisorInner {
                 name,
                 test_url,
                 timeout_ms,
+                expected_status,
                 reply,
             } => {
-                self.spawn_delay_test(name, test_url, timeout_ms, reply);
+                self.spawn_delay_test(name, test_url, timeout_ms, expected_status, reply);
                 false
             }
             ActorCommand::GroupDelayTest {
                 group,
                 test_url,
                 timeout_ms,
+                expected_status,
                 reply,
             } => {
-                self.spawn_group_delay_test(group, test_url, timeout_ms, reply);
+                self.spawn_group_delay_test(group, test_url, timeout_ms, expected_status, reply);
                 false
             }
         }
@@ -373,6 +377,7 @@ impl SupervisorInner {
         name: String,
         test_url: String,
         timeout_ms: u32,
+        expected_status: Option<String>,
         reply: oneshot::Sender<Result<DelayOutcome, SupervisorError>>,
     ) {
         if !matches!(self.read_status().state, CoreState::Running { .. }) {
@@ -390,7 +395,7 @@ impl SupervisorInner {
         tokio::spawn(async move {
             let fetched = tokio::select! {
                 _ = cancel.cancelled() => Err(SupervisorError::Cancelled),
-                res = client.node_delay(&name, &test_url, timeout_ms) => {
+                res = client.node_delay_with_expected(&name, &test_url, timeout_ms, expected_status.as_deref()) => {
                     res.map_err(SupervisorError::Api)
                 }
             };
@@ -413,6 +418,7 @@ impl SupervisorInner {
         group: String,
         test_url: String,
         timeout_ms: u32,
+        expected_status: Option<String>,
         reply: oneshot::Sender<Result<BTreeMap<String, u32>, SupervisorError>>,
     ) {
         if !matches!(self.read_status().state, CoreState::Running { .. }) {
@@ -430,7 +436,7 @@ impl SupervisorInner {
         tokio::spawn(async move {
             let fetched = tokio::select! {
                 _ = cancel.cancelled() => Err(SupervisorError::Cancelled),
-                res = client.group_delay(&group, &test_url, timeout_ms) => {
+                res = client.group_delay_with_expected(&group, &test_url, timeout_ms, expected_status.as_deref()) => {
                     res.map_err(SupervisorError::Api)
                 }
             };

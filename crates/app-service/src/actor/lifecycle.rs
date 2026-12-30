@@ -349,6 +349,17 @@ impl ActorState {
                 AppErrorKind::ActorClosed,
                 "group delay runs in background",
             )),
+            AppCommand::TestNodesDelay { .. } => Err(AppError::new(
+                AppErrorKind::ActorClosed,
+                "batch node delay runs in background",
+            )),
+            AppCommand::CancelDelayTests => {
+                let (cancelled_active, dropped_queued) = self.cancel_delay_tests_inner();
+                Ok(CommandOutcome::DelayTestsCancelled {
+                    cancelled_active,
+                    dropped_queued,
+                })
+            }
             AppCommand::SetMode { mode } => {
                 self.set_mode_inner(*mode, op_seq).await?;
                 Ok(CommandOutcome::ModeChanged { mode: *mode })

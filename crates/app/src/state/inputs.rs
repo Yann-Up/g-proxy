@@ -12,6 +12,7 @@ impl AppView {
         let mixed_port_input = self.settings.mixed_port_input.clone();
         let controller_port_input = self.settings.controller_port_input.clone();
         let test_url_input = self.settings.test_url_input.clone();
+        let test_timeout_input = self.settings.test_timeout_input.clone();
         let bypass_input = self.settings.bypass_input.clone();
         let conn_search_input = self.connections.conn_search_input.clone();
         let conn_process_input = self.connections.conn_process_input.clone();
@@ -128,6 +129,7 @@ impl AppView {
             &mixed_port_input,
             &controller_port_input,
             &test_url_input,
+            &test_timeout_input,
             &bypass_input,
         ] {
             subscriptions.push(cx.subscribe(

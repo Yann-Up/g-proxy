@@ -80,6 +80,7 @@ impl ActorState {
         let mut pending: VecDeque<Envelope> = VecDeque::new();
         let open_done_rx = self.streams_rt.open_done_receiver();
         let bg_done_rx = self.polling.bg_done_rx.clone();
+        let delay_progress_rx = self.polling.delay_progress_rx.clone();
         let geo_done_rx = self.geo_update.done_rx.clone();
         let uwp_done_rx = self.uwp_loopback.done_rx.clone();
         let hotkey_rx = self.hotkeys.event_rx.clone();
@@ -176,6 +177,12 @@ impl ActorState {
                         }
                         continue;
                     }
+                    update = delay_progress_rx.recv() => {
+                        if let Ok(update) = update {
+                            self.apply_delay_batch_update(update);
+                        }
+                        continue;
+                    }
                     done = geo_done_rx.recv() => {
                         if let Ok(done) = done {
                             self.handle_geo_update_done(done).await;
@@ -224,6 +231,12 @@ impl ActorState {
             for _ in 0..16 {
                 match uwp_done_rx.try_recv() {
                     Ok(done) => self.complete_uwp_loopback_from(done),
+                    Err(_) => break,
+                }
+            }
+            for _ in 0..32 {
+                match delay_progress_rx.try_recv() {
+                    Ok(update) => self.apply_delay_batch_update(update),
                     Err(_) => break,
                 }
             }

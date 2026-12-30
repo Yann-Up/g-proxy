@@ -157,11 +157,22 @@ pub fn reload_configs_query(force: bool) -> String {
 }
 
 pub fn delay_query(test_url: &str, timeout_ms: u32) -> String {
-    let encoded = url::form_urlencoded::Serializer::new(String::new())
+    delay_query_with_expected(test_url, timeout_ms, None)
+}
+
+pub fn delay_query_with_expected(
+    test_url: &str,
+    timeout_ms: u32,
+    expected: Option<&str>,
+) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer
         .append_pair("url", test_url)
-        .append_pair("timeout", &timeout_ms.to_string())
-        .finish();
-    format!("?{encoded}")
+        .append_pair("timeout", &timeout_ms.to_string());
+    if let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        serializer.append_pair("expected", expected);
+    }
+    format!("?{}", serializer.finish())
 }
 
 pub fn endpoint_url(base: &Url, path_and_query: &str) -> Result<Url, ApiError> {
@@ -258,6 +269,26 @@ mod tests {
                 ),
                 ("timeout".to_string(), "5000".to_string())
             ]
+        );
+
+        let q_expected =
+            delay_query_with_expected("https://api.openai.com", 4000, Some("200/204/401/404"));
+        let parsed_exp = Url::parse(&format!(
+            "http://127.0.0.1:19090/proxies/n/delay{q_expected}"
+        ))
+        .unwrap();
+        let exp_pairs: Vec<_> = parsed_exp.query_pairs().into_owned().collect();
+        assert_eq!(
+            exp_pairs,
+            vec![
+                ("url".to_string(), "https://api.openai.com".to_string()),
+                ("timeout".to_string(), "4000".to_string()),
+                ("expected".to_string(), "200/204/401/404".to_string()),
+            ]
+        );
+        assert_eq!(
+            delay_query_with_expected("https://api.openai.com", 4000, Some("   ")),
+            delay_query("https://api.openai.com", 4000)
         );
     }
 

@@ -694,3 +694,177 @@ async fn select_node_coalesce_direct_queue_out_of_order_tie_missing_and_routing(
     assert_eq!(cs[1].op_seq, 2);
     assert_node_selected(&cs[1], "seq2-node", 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_delay_marks_omitted_leaf_nodes_as_timeout_and_records_meta() {
+    let env = make_env(original_proxy_snapshot(), true);
+    // Give DIRECT a stale delay before group_delay omits it (mihomo omits timed-out nodes).
+    env.core
+        .shared
+        .lock()
+        .unwrap()
+        .proxies
+        .proxies
+        .get_mut("DIRECT")
+        .unwrap()
+        .history
+        .push(ProxyHistory {
+            time: "t0".into(),
+            delay: 42,
+        });
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    assert_eq!(
+        handle
+            .snapshot()
+            .proxies
+            .find_node("DIRECT")
+            .unwrap()
+            .delay_ms,
+        Some(42)
+    );
+
+    let res = handle
+        .test_group_delay(
+            "Proxy",
+            Some("https://cp.cloudflare.com/generate_204?secret=ignore".into()),
+            Some(3000),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.group, "Proxy");
+
+    let snap = handle.snapshot();
+    let node_a = snap.proxies.find_node("NodeA").unwrap();
+    let node_b = snap.proxies.find_node("NodeB").unwrap();
+    let direct = snap.proxies.find_node("DIRECT").unwrap();
+    assert_eq!(node_a.delay_ms, Some(55));
+    assert!(node_a.tested);
+    assert_eq!(node_b.delay_ms, None);
+    assert!(node_b.tested);
+    assert_eq!(
+        direct.delay_ms, None,
+        "omitted leaf node must not retain stale delay"
+    );
+    assert!(direct.tested, "omitted leaf node must be marked tested");
+
+    let meta = snap.proxies.delay_meta.get("NodeA").unwrap();
+    assert_eq!(meta.test_url, "https://cp.cloudflare.com/generate_204");
+    assert!(meta.tested_at_unix > 0);
+    assert!(snap.proxies.delay_meta.contains_key("DIRECT"));
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_nodes_delay_dedups_runs_concurrently_and_supports_cancel() {
+    let env = make_env(original_proxy_snapshot(), true);
+    env.core.shared.lock().unwrap().delay_test_delay_ms = 60;
+    let runtime = rt();
+    let handle = AppActor::spawn(&runtime.handle(), actor_options(&env)).unwrap();
+
+    // 1. Deduplication, expected status validation, and sanitized metadata.
+    let bad = handle
+        .test_nodes_delay(
+            "Bad",
+            vec!["NodeA".into()],
+            Some("https://api.openai.com".into()),
+            Some(3000),
+            Some("999".into()),
+            Some(4),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad.kind, AppErrorKind::SettingsInvalid);
+
+    let summary = handle
+        .test_nodes_delay(
+            "全部节点",
+            vec![
+                "NodeA".into(),
+                "NodeB".into(),
+                "NodeA".into(),
+                "  ".into(),
+                "DIRECT".into(),
+            ],
+            Some("https://api.openai.com?token=secret123".into()),
+            Some(3000),
+            Some("200/204/301/302/401/404".into()),
+            Some(4),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.total, 3);
+    assert_eq!(summary.tested, 3);
+    assert_eq!(summary.available, 3);
+    assert_eq!(summary.timed_out, 0);
+    assert_eq!(summary.failed, 0);
+    assert!(!summary.cancelled);
+    assert_eq!(summary.test_url, "https://api.openai.com/");
+
+    let snap = handle.snapshot();
+    assert!(snap.busy.delay_probe.is_none());
+    assert!(snap.busy.testing_nodes.is_empty());
+    assert_eq!(snap.proxies.find_node("NodeA").unwrap().delay_ms, Some(123));
+    assert_eq!(
+        snap.proxies.delay_meta.get("NodeA").unwrap().test_url,
+        "https://api.openai.com/"
+    );
+
+    // 2. Cancellation immediately aborts an in-flight batch and clears busy state.
+    env.core.shared.lock().unwrap().delay_test_delay_ms = 2000;
+    let handle_for_batch = handle.clone();
+    let batch_task = tokio::spawn(async move {
+        handle_for_batch
+            .test_nodes_delay(
+                "SlowBatch",
+                vec!["NodeA".into(), "NodeB".into(), "DIRECT".into()],
+                None,
+                Some(5000),
+                None,
+                Some(2),
+                true,
+            )
+            .await
+    });
+    assert!(
+        wait_until(|| handle.snapshot().busy.delay_probe.is_some(), 2000).await,
+        "delay_probe should become visible while batch is running"
+    );
+    let (cancelled_active, _dropped) = handle.cancel_delay_tests().await.unwrap();
+    assert!(cancelled_active);
+
+    let cancelled_res = tokio::time::timeout(Duration::from_secs(2), batch_task)
+        .await
+        .expect("cancelled batch resolves promptly")
+        .unwrap()
+        .unwrap();
+    assert!(cancelled_res.cancelled);
+    let after_cancel = handle.snapshot();
+    assert!(after_cancel.busy.delay_probe.is_none());
+    assert!(after_cancel.busy.testing_nodes.is_empty());
+
+    // 3. test_timeout_ms upper bound check in update_settings.
+    let too_high = handle
+        .update_settings(SettingsPatch {
+            test_timeout_ms: Some(crate::MAX_TEST_TIMEOUT_MS + 1),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(too_high.kind, AppErrorKind::SettingsInvalid);
+
+    let updated = handle
+        .update_settings(SettingsPatch {
+            test_timeout_ms: Some(8000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.test_timeout_ms, 8000);
+
+    handle.shutdown().await.unwrap();
+}

@@ -10,9 +10,9 @@ use crate::command::{AppCommand, ProxyMode, SettingsPatch};
 use crate::error::{AppError, AppErrorKind};
 use crate::event::{
     AppEvent, AppNotification, CommandCompletion, CommandOutcome, ConnectionCloseResult,
-    CoreRecoveryStatus, GroupDelayResult, NodeDelayResult, NotificationLevel, RecoveryReport,
-    SelectionResult, ShutdownReport, SkippedNodeSummary, Submission, SubscriptionResult,
-    SysproxyRecoveryStatus,
+    CoreRecoveryStatus, GroupDelayResult, NodeDelayResult, NodesDelayResult, NotificationLevel,
+    RecoveryReport, SelectionResult, ShutdownReport, SkippedNodeSummary, Submission,
+    SubscriptionResult, SysproxyRecoveryStatus,
 };
 use crate::host_switch::{
     HostKind, HostSwitchPhase, HostSwitchRecord, generate_forward_semantic_candidate,
@@ -24,13 +24,13 @@ use crate::snapshot::{
     ActorPhase, AppSnapshot, AutoLaunchSnapshot, BusyOperation, BusySnapshot, ConnectionEntry,
     ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot, DEFAULT_AUTO_INTERVAL_HOURS,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PROVIDERS, DEFAULT_MAX_RULES, DeepLinkImportPrompt,
-    DeepLinkRegistrationStatus, LogSnapshot, MemorySnapshot, ProfileSummary, ProfilesSnapshot,
-    ProviderActionItemResult, ProviderActionReport, ProviderActionStatus, ProviderKind,
-    ProviderOperation, ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot,
-    ProxyGroupSnapshot, ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry,
-    RuleProviderEntry, RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement,
-    ServiceSnapshot, SettingsSnapshot, StreamKind, StreamStateSummary, SystemProxyOwnership,
-    SystemProxySnapshot, TrafficSnapshot, VisibilitySnapshot,
+    DeepLinkRegistrationStatus, DelayProbeSnapshot, LogSnapshot, MemorySnapshot, NodeDelayMeta,
+    ProfileSummary, ProfilesSnapshot, ProviderActionItemResult, ProviderActionReport,
+    ProviderActionStatus, ProviderKind, ProviderOperation, ProviderUsageSnapshot,
+    ProvidersSnapshot, ProxiesSnapshot, ProxyGroupSnapshot, ProxyNodeSnapshot, ProxyProviderEntry,
+    RecoverableErrorSnapshot, RuleEntry, RuleProviderEntry, RulesSnapshot, ServiceConnectionState,
+    ServiceInstallRequirement, ServiceSnapshot, SettingsSnapshot, StreamKind, StreamStateSummary,
+    SystemProxyOwnership, SystemProxySnapshot, TrafficSnapshot, VisibilitySnapshot,
 };
 use crate::streams::{StreamNotice, StreamsRuntime};
 use core_api::{
@@ -81,6 +81,7 @@ mod agent_status;
 mod backup;
 mod connections;
 mod core_ops;
+mod delay;
 mod fakeip;
 mod geo_update;
 mod handle;
@@ -115,6 +116,11 @@ pub use self::connections::{
 pub use self::core_ops::{
     CoreResourceStatus, GeoResourceState, resolve_core_path, resolve_core_selection,
     run_blocking_io,
+};
+pub use self::delay::{DEFAULT_DELAY_CONCURRENCY, MAX_DELAY_CONCURRENCY};
+pub(crate) use self::delay::{
+    DELAY_BG_SLOT, DelayBatchUpdate, NodesDelayFinalPayload, is_builtin_non_probe_node,
+    sanitize_delay_test_url,
 };
 #[cfg(test)]
 pub(crate) use self::geo_update::GeoAdmissionTestFault;
@@ -241,6 +247,8 @@ pub(crate) struct PollingAndScheduler {
     pub(crate) bg_pending: VecDeque<Envelope>,
     pub(crate) bg_done_tx: async_channel::Sender<BgTaskDone>,
     pub(crate) bg_done_rx: async_channel::Receiver<BgTaskDone>,
+    pub(crate) delay_progress_tx: async_channel::Sender<DelayBatchUpdate>,
+    pub(crate) delay_progress_rx: async_channel::Receiver<DelayBatchUpdate>,
     pub(crate) force_preempt: Arc<AtomicBool>,
     pub(crate) force_notify: Arc<tokio::sync::Notify>,
 }
@@ -448,6 +456,7 @@ impl ActorState {
             .take()
             .unwrap_or_else(|| Arc::new(crate::merge::PlatformConfigShellBackend));
         let (bg_done_tx, bg_done_rx) = async_channel::bounded(32);
+        let (delay_progress_tx, delay_progress_rx) = async_channel::bounded(64);
         let hotkey_runtime = options
             .hotkey_runtime
             .take()
@@ -510,6 +519,8 @@ impl ActorState {
                 bg_pending: VecDeque::new(),
                 bg_done_tx,
                 bg_done_rx,
+                delay_progress_tx,
+                delay_progress_rx,
                 force_preempt: Arc::new(AtomicBool::new(false)),
                 force_notify: Arc::new(tokio::sync::Notify::new()),
             },

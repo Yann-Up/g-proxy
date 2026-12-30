@@ -149,6 +149,21 @@ impl CoreBackend for SupervisorCoreBackend {
         Box::pin(self.supervisor.delay_test(name, test_url, timeout_ms))
     }
 
+    fn delay_test_with_expected<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+        expected_status: Option<&'a str>,
+    ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>> {
+        Box::pin(self.supervisor.delay_test_with_expected(
+            name,
+            test_url,
+            timeout_ms,
+            expected_status,
+        ))
+    }
+
     fn group_delay_test<'a>(
         &'a self,
         group: &'a str,
@@ -159,6 +174,21 @@ impl CoreBackend for SupervisorCoreBackend {
             self.supervisor
                 .group_delay_test(group, test_url, timeout_ms),
         )
+    }
+
+    fn group_delay_test_with_expected<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+        expected_status: Option<&'a str>,
+    ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
+        Box::pin(self.supervisor.group_delay_test_with_expected(
+            group,
+            test_url,
+            timeout_ms,
+            expected_status,
+        ))
     }
 
     fn proxies<'a>(&'a self) -> BoxFut<'a, Result<ProxiesResponse, AppError>> {

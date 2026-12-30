@@ -149,6 +149,11 @@ impl ActorState {
             }
             AppCommand::TestGroupDelay { group, .. } => {
                 self.snapshot.busy.testing_groups.remove(group);
+                self.snapshot.busy.delay_probe = None;
+            }
+            AppCommand::TestNodesDelay { .. } => {
+                self.snapshot.busy.testing_nodes.clear();
+                self.snapshot.busy.delay_probe = None;
             }
             AppCommand::SelectNode { group, .. } => {
                 let latest = self
@@ -215,14 +220,23 @@ impl ActorState {
         if gen_before.is_some() && gen_before == gen_after {
             let preferred = self.preferred_group_order().await;
             let timeout_ms = self.storage.settings.test_timeout_ms;
-            self.snapshot.proxies = Arc::new(build_proxies_snapshot(
+            let next_gen = gen_after.unwrap_or_default();
+            let preserved_meta =
+                if self.snapshot.proxies.core_generation.as_deref() == Some(next_gen.as_str()) {
+                    self.snapshot.proxies.delay_meta.clone()
+                } else {
+                    BTreeMap::new()
+                };
+            let mut built = build_proxies_snapshot(
                 response,
-                gen_after.unwrap_or_default(),
+                next_gen,
                 &preferred,
                 &self.selection.group_last_applied_seq,
                 &self.selection.tested_nodes,
                 timeout_ms,
-            ));
+            );
+            built.delay_meta = preserved_meta;
+            self.snapshot.proxies = Arc::new(built);
             self.publish();
         }
         Ok(())
@@ -234,11 +248,17 @@ impl ActorState {
         op_seq: u64,
     ) -> Result<SettingsSnapshot, AppError> {
         if let Some(timeout) = patch.test_timeout_ms
-            && timeout < 100
+            && !(core_manager::settings::MIN_TEST_TIMEOUT_MS
+                ..=core_manager::settings::MAX_TEST_TIMEOUT_MS)
+                .contains(&timeout)
         {
             return Err(AppError::new(
                 AppErrorKind::SettingsInvalid,
-                "test_timeout_ms must be at least 100 ms",
+                format!(
+                    "test_timeout_ms must be in {}..={} ms",
+                    core_manager::settings::MIN_TEST_TIMEOUT_MS,
+                    core_manager::settings::MAX_TEST_TIMEOUT_MS
+                ),
             ));
         }
         if let Some(url) = patch.test_url.as_deref() {

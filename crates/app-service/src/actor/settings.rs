@@ -225,6 +225,9 @@ impl ActorState {
         if self.cancel_stale_provider_tasks(current_gen_str) {
             self.promote_bg_pending().await;
         }
+        if self.cancel_stale_delay_tasks(current_gen_str) {
+            self.promote_bg_pending().await;
+        }
 
         let transport = running.as_ref().and_then(|_| {
             self.host
@@ -555,17 +558,24 @@ impl ActorState {
                 timeout_ms,
             } => {
                 match self
-                    .prepare_delay_probe(test_url.clone(), *timeout_ms)
+                    .prepare_delay_probe_with_expected(test_url.clone(), *timeout_ms, None)
                     .await
                 {
-                    Ok((core, url, timeout, gen_at_start)) => {
+                    Ok((core, url, timeout, expected, gen_at_start)) => {
                         let node_name = name.clone();
+                        let test_url_display = sanitize_delay_test_url(&url);
+                        let gen_for_slot = gen_at_start.clone();
                         self.snapshot.busy.testing_nodes.insert(node_name.clone());
                         self.publish();
                         let task_c = task_cancel.clone();
                         let join = tokio::spawn(async move {
                             let result = {
-                                let fut = core.delay_test(&node_name, &url, timeout);
+                                let fut = core.delay_test_with_expected(
+                                    &node_name,
+                                    &url,
+                                    timeout,
+                                    expected.as_deref(),
+                                );
                                 tokio::pin!(fut);
                                 tokio::select! {
                                     biased;
@@ -579,6 +589,7 @@ impl ActorState {
                                     outcome: BgOutcome::NodeDelay {
                                         name: node_name,
                                         timeout_ms: timeout,
+                                        test_url_display,
                                         gen_at_start,
                                         result,
                                     },
@@ -587,7 +598,7 @@ impl ActorState {
                         });
                         PreparedBg::Ready {
                             join,
-                            core_generation: None,
+                            core_generation: gen_for_slot,
                         }
                     }
                     Err(err) => PreparedBg::Done(Err(err)),
@@ -599,17 +610,39 @@ impl ActorState {
                 timeout_ms,
             } => {
                 match self
-                    .prepare_delay_probe(test_url.clone(), *timeout_ms)
+                    .prepare_delay_probe_with_expected(test_url.clone(), *timeout_ms, None)
                     .await
                 {
-                    Ok((core, url, timeout, gen_at_start)) => {
+                    Ok((core, url, timeout, expected, gen_at_start)) => {
                         let group_name = group.clone();
+                        let test_url_display = sanitize_delay_test_url(&url);
+                        let gen_for_slot = gen_at_start.clone();
+                        let total_nodes = self
+                            .snapshot
+                            .proxies
+                            .find_group(&group_name)
+                            .map_or(0, |g| g.nodes.len());
                         self.snapshot.busy.testing_groups.insert(group_name.clone());
+                        self.snapshot.busy.delay_probe = Some(DelayProbeSnapshot {
+                            label: group_name.clone(),
+                            finished: 0,
+                            total: total_nodes,
+                            available: 0,
+                            timed_out: 0,
+                            current_target: Some(group_name.clone()),
+                            test_url: test_url_display.clone(),
+                            is_group_probe: true,
+                        });
                         self.publish();
                         let task_c = task_cancel.clone();
                         let join = tokio::spawn(async move {
                             let result = {
-                                let fut = core.group_delay_test(&group_name, &url, timeout);
+                                let fut = core.group_delay_test_with_expected(
+                                    &group_name,
+                                    &url,
+                                    timeout,
+                                    expected.as_deref(),
+                                );
                                 tokio::pin!(fut);
                                 tokio::select! {
                                     biased;
@@ -623,6 +656,7 @@ impl ActorState {
                                     outcome: BgOutcome::GroupDelay {
                                         group: group_name,
                                         timeout_ms: timeout,
+                                        test_url_display,
                                         gen_at_start,
                                         result,
                                     },
@@ -631,11 +665,34 @@ impl ActorState {
                         });
                         PreparedBg::Ready {
                             join,
-                            core_generation: None,
+                            core_generation: gen_for_slot,
                         }
                     }
                     Err(err) => PreparedBg::Done(Err(err)),
                 }
+            }
+            AppCommand::TestNodesDelay {
+                label,
+                nodes,
+                test_url,
+                timeout_ms,
+                expected_status,
+                concurrency,
+                show_progress,
+            } => {
+                self.prepare_nodes_delay_background(
+                    task_id,
+                    label.clone(),
+                    nodes.clone(),
+                    test_url.clone(),
+                    *timeout_ms,
+                    expected_status.clone(),
+                    *concurrency,
+                    *show_progress,
+                    done_tx.clone(),
+                    task_cancel.clone(),
+                )
+                .await
             }
             AppCommand::StartStream { kind, log_level } => {
                 let kind = *kind;
@@ -761,28 +818,6 @@ impl ActorState {
                 });
             }
         }
-    }
-
-    pub(crate) async fn prepare_delay_probe(
-        &mut self,
-        test_url: Option<String>,
-        timeout_ms: Option<u32>,
-    ) -> Result<(Arc<dyn CoreBackend>, String, u32, Option<String>), AppError> {
-        let core_ref = self.ensure_core_backend().await?;
-        let status = core_ref.status();
-        if !matches!(status.state, CoreState::Running { .. }) {
-            return Err(AppError::new(
-                AppErrorKind::CoreNotRunning,
-                "cannot test delay while the core is not running",
-            ));
-        }
-        let gen_at_start = status_core_generation(&status);
-        let settings = self.load_settings_from_disk().await?;
-        let url = test_url
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or(settings.test_url);
-        let timeout = timeout_ms.unwrap_or(settings.test_timeout_ms).max(1);
-        Ok((core_ref, url, timeout, gen_at_start))
     }
 
     pub(crate) fn cancel_background_downloads(&mut self, err: AppError) {

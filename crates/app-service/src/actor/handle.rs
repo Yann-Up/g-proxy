@@ -458,6 +458,46 @@ impl AppActorHandle {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn test_nodes_delay(
+        &self,
+        label: impl Into<String>,
+        nodes: Vec<String>,
+        test_url: Option<String>,
+        timeout_ms: Option<u32>,
+        expected_status: Option<String>,
+        concurrency: Option<usize>,
+        show_progress: bool,
+    ) -> Result<NodesDelayResult, AppError> {
+        self.execute_typed(
+            AppCommand::TestNodesDelay {
+                label: label.into(),
+                nodes,
+                test_url,
+                timeout_ms,
+                expected_status,
+                concurrency,
+                show_progress,
+            },
+            |out| match out {
+                CommandOutcome::NodesDelayTested(result) => Some(result),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    pub async fn cancel_delay_tests(&self) -> Result<(bool, usize), AppError> {
+        self.execute_typed(AppCommand::CancelDelayTests, |out| match out {
+            CommandOutcome::DelayTestsCancelled {
+                cancelled_active,
+                dropped_queued,
+            } => Some((cancelled_active, dropped_queued)),
+            _ => None,
+        })
+        .await
+    }
+
     /// Exports a bounded redacted JSON diagnostic bundle through the serialized actor to a
     /// user-selected `.json` path using atomic create-if-absent semantics. Never overwrites an
     /// existing file and never emits network/core mutations. The returned path is for local UI display.

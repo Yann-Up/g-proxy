@@ -9,6 +9,18 @@ pub struct BusyOperation {
     pub group: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelayProbeSnapshot {
+    pub label: String,
+    pub finished: usize,
+    pub total: usize,
+    pub available: usize,
+    pub timed_out: usize,
+    pub current_target: Option<String>,
+    pub test_url: String,
+    pub is_group_probe: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BusySnapshot {
     pub active: Option<BusyOperation>,
@@ -16,6 +28,7 @@ pub struct BusySnapshot {
     pub refreshing_profiles: BTreeSet<String>,
     pub testing_nodes: BTreeSet<String>,
     pub testing_groups: BTreeSet<String>,
+    pub delay_probe: Option<DelayProbeSnapshot>,
     pub selecting_groups: BTreeSet<String>,
     pub fetching_providers: bool,
     pub refreshing_proxy_providers: BTreeSet<String>,

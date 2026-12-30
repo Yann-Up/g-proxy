@@ -4,6 +4,7 @@ use gpui_proxy_app_service::{NotificationLevel, SettingsPatch};
 use crate::state::AppView;
 use crate::state::SettingsPatchOrigin;
 use crate::state::busy::BusyOp;
+use crate::state::formatting::validate_delay_timeout_ms;
 use crate::state::formatting::validate_http_url;
 use crate::state::formatting::validate_port;
 use crate::state::resolve_settings_save;
@@ -56,6 +57,25 @@ impl AppView {
         self.settings.settings_error = None;
         self.apply_status(
             format!("已填入「{label}」测速地址，点击「保存设置」后生效"),
+            NotificationLevel::Info,
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_test_timeout_preset(
+        &mut self,
+        timeout_ms: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.test_timeout_input.update(cx, |input, cx| {
+            input.set_value(timeout_ms.to_string(), window, cx);
+        });
+        self.settings.settings_dirty = true;
+        self.settings.settings_edit_seq = self.settings.settings_edit_seq.wrapping_add(1);
+        self.settings.settings_error = None;
+        self.apply_status(
+            format!("已填入测速超时 {timeout_ms} ms，点击「保存设置」后生效"),
             NotificationLevel::Info,
             cx,
         );
@@ -160,6 +180,12 @@ impl AppView {
             .value()
             .trim()
             .to_string();
+        let test_timeout_raw = self
+            .settings
+            .test_timeout_input
+            .read(cx)
+            .value()
+            .to_string();
         let bypass = self
             .settings
             .bypass_input
@@ -205,6 +231,13 @@ impl AppView {
             );
             return;
         }
+        let test_timeout_ms = match validate_delay_timeout_ms(&test_timeout_raw) {
+            Ok(ms) => ms,
+            Err(err) => {
+                self.settings_form_error(format!("延迟测试超时：{err}"), cx);
+                return;
+            }
+        };
         if bypass.is_empty() {
             self.settings_form_error("系统代理绕过列表不能为空".to_owned(), cx);
             return;
@@ -238,6 +271,7 @@ impl AppView {
                 mixed_port: Some(mixed_port),
                 controller_port: Some(controller_port),
                 test_url: Some(test_url),
+                test_timeout_ms: Some(test_timeout_ms),
                 system_proxy_bypass: Some(bypass),
                 custom_fake_ip_filter: Some(custom_filter),
                 upstream_dns: Some(upstream_dns),

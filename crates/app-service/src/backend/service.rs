@@ -453,8 +453,21 @@ impl CoreBackend for ServiceCoreBackend {
         test_url: &'a str,
         timeout_ms: u32,
     ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>> {
+        self.delay_test_with_expected(name, test_url, timeout_ms, None)
+    }
+
+    fn delay_test_with_expected<'a>(
+        &'a self,
+        name: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+        expected_status: Option<&'a str>,
+    ) -> BoxFut<'a, Result<DelayOutcome, SupervisorError>> {
         Box::pin(async move {
-            let delay_ms = self.client.node_delay(name, test_url, timeout_ms).await?;
+            let delay_ms = self
+                .client
+                .node_delay_with_expected(name, test_url, timeout_ms, expected_status)
+                .await?;
             let core_generation = self
                 .client
                 .transport()
@@ -475,9 +488,19 @@ impl CoreBackend for ServiceCoreBackend {
         test_url: &'a str,
         timeout_ms: u32,
     ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
+        self.group_delay_test_with_expected(group, test_url, timeout_ms, None)
+    }
+
+    fn group_delay_test_with_expected<'a>(
+        &'a self,
+        group: &'a str,
+        test_url: &'a str,
+        timeout_ms: u32,
+        expected_status: Option<&'a str>,
+    ) -> BoxFut<'a, Result<BTreeMap<String, u32>, SupervisorError>> {
         Box::pin(async move {
             self.client
-                .group_delay(group, test_url, timeout_ms)
+                .group_delay_with_expected(group, test_url, timeout_ms, expected_status)
                 .await
                 .map_err(SupervisorError::from)
         })

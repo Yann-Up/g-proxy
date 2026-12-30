@@ -358,13 +358,24 @@ impl LocalTransport {
         test_url: &str,
         timeout_ms: u32,
     ) -> Result<u32, ApiError> {
+        self.node_delay_with_expected(name, test_url, timeout_ms, None)
+            .await
+    }
+
+    pub async fn node_delay_with_expected(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected: Option<&str>,
+    ) -> Result<u32, ApiError> {
         let path = rest::node_delay_path(name).map_err(|e| self.tagged(e))?;
         let http_timeout = delay_http_timeout(timeout_ms, self.request_timeout);
         let parsed: DelayResponse = self
             .send_json(
                 "GET",
                 &path,
-                &rest::delay_query(test_url, timeout_ms),
+                &rest::delay_query_with_expected(test_url, timeout_ms, expected),
                 None,
                 Some(http_timeout),
             )
@@ -378,12 +389,23 @@ impl LocalTransport {
         test_url: &str,
         timeout_ms: u32,
     ) -> Result<BTreeMap<String, u32>, ApiError> {
+        self.group_delay_with_expected(group, test_url, timeout_ms, None)
+            .await
+    }
+
+    pub async fn group_delay_with_expected(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected: Option<&str>,
+    ) -> Result<BTreeMap<String, u32>, ApiError> {
         let path = rest::group_delay_path(group).map_err(|e| self.tagged(e))?;
         let http_timeout = delay_http_timeout(timeout_ms, self.request_timeout);
         self.send_json(
             "GET",
             &path,
-            &rest::delay_query(test_url, timeout_ms),
+            &rest::delay_query_with_expected(test_url, timeout_ms, expected),
             None,
             Some(http_timeout),
         )
@@ -458,6 +480,16 @@ impl Transport for LocalTransport {
         LocalTransport::node_delay(self, name, test_url, timeout_ms)
     }
 
+    fn node_delay_with_expected(
+        &self,
+        name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected: Option<&str>,
+    ) -> impl Future<Output = Result<u32, ApiError>> + Send {
+        LocalTransport::node_delay_with_expected(self, name, test_url, timeout_ms, expected)
+    }
+
     fn group_delay(
         &self,
         group: &str,
@@ -465,6 +497,16 @@ impl Transport for LocalTransport {
         timeout_ms: u32,
     ) -> impl Future<Output = Result<BTreeMap<String, u32>, ApiError>> + Send {
         LocalTransport::group_delay(self, group, test_url, timeout_ms)
+    }
+
+    fn group_delay_with_expected(
+        &self,
+        group: &str,
+        test_url: &str,
+        timeout_ms: u32,
+        expected: Option<&str>,
+    ) -> impl Future<Output = Result<BTreeMap<String, u32>, ApiError>> + Send {
+        LocalTransport::group_delay_with_expected(self, group, test_url, timeout_ms, expected)
     }
 
     fn connections(&self) -> impl Future<Output = Result<ConnectionsResponse, ApiError>> + Send {

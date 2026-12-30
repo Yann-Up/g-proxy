@@ -128,6 +128,19 @@ pub struct GroupDelayResult {
     pub core_generation: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodesDelayResult {
+    pub label: String,
+    pub total: usize,
+    pub tested: usize,
+    pub available: usize,
+    pub timed_out: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+    pub core_generation: String,
+    pub test_url: String,
+}
+
 /// Result payload for a completed command.
 ///
 /// Raw `AppActorHandle::submit` / `try_submit` / `execute` return `Coalesced` when a queued request
@@ -156,6 +169,11 @@ pub enum CommandOutcome {
     NodeSelected(SelectionResult),
     NodeDelayTested(NodeDelayResult),
     GroupDelayTested(GroupDelayResult),
+    NodesDelayTested(NodesDelayResult),
+    DelayTestsCancelled {
+        cancelled_active: bool,
+        dropped_queued: usize,
+    },
     ModeChanged {
         mode: ProxyMode,
     },

@@ -188,7 +188,7 @@ impl AppView {
         v_flex()
             .w_full()
             .gap_4()
-            .child(self.render_overview())
+            .child(self.render_overview(cx))
             .child(self.render_core_controls(cx))
             .child(self.render_tun_service_card(cx))
             .child(self.render_mode_bar(cx))
@@ -199,6 +199,13 @@ impl AppView {
 
     pub(crate) fn render_nodes(&self, cx: &mut Context<Self>) -> AnyElement {
         let groups = &self.snapshot.proxies.groups;
+        let any_probe_busy = self.any_delay_probe_busy();
+        let (active_probe_url, _) = self.effective_probe_target();
+        let probe_target_label = format!(
+            "目标：{} · {}s",
+            crate::pages::settings::test_url_display_label(&active_probe_url),
+            (self.snapshot.settings.test_timeout_ms + 500) / 1000
+        );
         let group_header = h_flex()
             .w_full()
             .min_w_0()
@@ -217,7 +224,23 @@ impl AppView {
                         format!("{} 组", groups.len()),
                         theme::colors().cyan_soft,
                         theme::colors().cyan_text,
-                    )),
+                    ))
+                    .child(
+                        Button::new("toggle-probe-target-picker")
+                            .ghost()
+                            .small()
+                            .h_8()
+                            .px_2p5()
+                            .label(probe_target_label)
+                            .selected(self.proxies.probe_target_picker_open)
+                            .accessibility_label("切换测速目标预设")
+                            .tooltip("点击展开/收起测速目标快捷切换（支持 AI API 探测与状态码校验）")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.proxies.probe_target_picker_open =
+                                    !this.proxies.probe_target_picker_open;
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 h_flex()
@@ -227,7 +250,7 @@ impl AppView {
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .when_some(self.render_delay_probe_progress(), |row, badge| {
+                    .when_some(self.render_delay_probe_progress(cx), |row, badge| {
                         row.child(badge)
                     })
                     .child(
@@ -257,8 +280,7 @@ impl AppView {
                                             .is_some_and(|name| self.group_delay_busy(name)),
                                     )
                                     .disabled(
-                                        self.selected_group_name().is_none()
-                                            || self.proxies.testing_all,
+                                        self.selected_group_name().is_none() || any_probe_busy,
                                     )
                                     .accessibility_label("测试当前策略组节点延迟")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -282,7 +304,6 @@ impl AppView {
                                     })
                                     .filter(|(_, count)| *count > 0),
                                 |row, (group_name, timeout_count)| {
-                                    let group_busy = self.group_delay_busy(&group_name);
                                     row.child(
                                         Button::new("probe-timeout-nodes")
                                             .outline()
@@ -290,9 +311,9 @@ impl AppView {
                                             .h_10()
                                             .px_3()
                                             .label(format!("重测超时 ({timeout_count})"))
-                                            .disabled(group_busy || self.proxies.testing_all)
+                                            .disabled(any_probe_busy)
                                             .accessibility_label(format!(
-                                                "仅重新测试当前策略组中 {timeout_count} 个超时节点"
+                                                "并发重新测试当前策略组中 {timeout_count} 个超时节点"
                                             ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.test_group_timeout_nodes(
@@ -316,8 +337,10 @@ impl AppView {
                                     })
                                     .icon(Icon::new(IconName::RefreshCw).size_4())
                                     .loading(self.proxies.testing_all)
-                                    .disabled(self.snapshot.proxies.groups.is_empty())
-                                    .accessibility_label("测试全部策略组节点延迟")
+                                    .disabled(
+                                        self.snapshot.proxies.groups.is_empty() || any_probe_busy,
+                                    )
+                                    .accessibility_label("去重并发测试全部策略组节点延迟")
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.test_all_delays(cx)),
                                     ),
@@ -362,6 +385,9 @@ impl AppView {
                 }));
 
         let mut body = v_flex().w_full().gap_4().child(group_header);
+        if self.proxies.probe_target_picker_open {
+            body = body.child(self.render_probe_target_picker(cx));
+        }
         if groups.is_empty() {
             body = body.child(
                 card()
@@ -397,6 +423,17 @@ impl AppView {
     pub(crate) fn render_group_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let (total, visible) = self.selected_group_snapshot().map_or((0, 0), |group| {
             (group.nodes.len(), self.proxies.node_visible_indices.len())
+        });
+        let fastest_candidate = self.selected_group_snapshot().and_then(|group| {
+            if group.group_type != "Selector" {
+                return None;
+            }
+            let (fastest_name, fastest_ms) = model::fastest_available_node(group)?;
+            let current_selected = self.display_selected_node(group);
+            if current_selected == Some(fastest_name) {
+                return None;
+            }
+            Some((group.name.clone(), fastest_name.to_owned(), fastest_ms))
         });
 
         card()
@@ -506,6 +543,29 @@ impl AppView {
                                         cx.notify();
                                     },
                                 )),
+                            )
+                            .when_some(
+                                fastest_candidate,
+                                |row, (group_name, node_name, delay_ms)| {
+                                    row.child(
+                                        Button::new("select-fastest-node")
+                                            .secondary()
+                                            .small()
+                                            .h_9()
+                                            .px_3()
+                                            .label(format!("选最快 ({delay_ms} ms)"))
+                                            .icon(Icon::new(IconName::Zap).size_4())
+                                            .accessibility_label(format!(
+                                                "切换到当前策略组延迟最低节点 {node_name}（{delay_ms} 毫秒）"
+                                            ))
+                                            .tooltip(format!(
+                                                "一键切换到延迟最低节点「{node_name}」（{delay_ms} ms）"
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_proxy_node(&group_name, &node_name, cx);
+                                            })),
+                                    )
+                                },
                             )
                             .child(
                                 Button::new("locate-selected-node")

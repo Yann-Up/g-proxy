@@ -63,6 +63,8 @@ pub(crate) struct ProxiesState {
     pub(crate) testing_all: bool,
     pub(crate) delay_probe_progress: Option<DelayProbeProgress>,
     pub(crate) delay_probe_seq: u64,
+    pub(crate) probe_target_override: Option<String>,
+    pub(crate) probe_target_picker_open: bool,
     pub(crate) pending_mode: Option<ProxyMode>,
     pub(crate) pending_core_action: Option<CoreAction>,
     pub(crate) selection_state: NodeSelectionState,
@@ -167,6 +169,7 @@ pub(crate) struct SettingsState {
     pub(crate) mixed_port_input: Entity<InputState>,
     pub(crate) controller_port_input: Entity<InputState>,
     pub(crate) test_url_input: Entity<InputState>,
+    pub(crate) test_timeout_input: Entity<InputState>,
     pub(crate) bypass_input: Entity<InputState>,
     pub(crate) fake_ip_filter_input: Entity<TextareaState>,
     pub(crate) upstream_dns_input: Entity<TextareaState>,
@@ -274,6 +277,8 @@ impl ProxiesState {
             testing_all: false,
             delay_probe_progress: None,
             delay_probe_seq: 0,
+            probe_target_override: None,
+            probe_target_picker_open: false,
             pending_mode: None,
             pending_core_action: None,
             selection_state: NodeSelectionState::default(),
@@ -435,6 +440,9 @@ impl SettingsState {
         });
         let test_url_input = cx
             .new(|cx| InputState::new(window, cx).default_value(initial.settings.test_url.clone()));
+        let test_timeout_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(initial.settings.test_timeout_ms.to_string())
+        });
         let bypass_input = cx.new(|cx| {
             InputState::new(window, cx).default_value(initial.settings.system_proxy_bypass.clone())
         });
@@ -515,6 +523,7 @@ impl SettingsState {
             mixed_port_input,
             controller_port_input,
             test_url_input,
+            test_timeout_input,
             bypass_input,
             fake_ip_filter_input,
             upstream_dns_input,

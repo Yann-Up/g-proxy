@@ -141,19 +141,7 @@ pub(crate) enum CoreAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DelayProbeProgress {
-    Batch {
-        current_group: String,
-        finished: usize,
-        total: usize,
-    },
-    SingleGroup {
-        group: String,
-        total_nodes: usize,
-    },
-    Finished {
-        summary: String,
-        success: bool,
-    },
+    Finished { summary: String, success: bool },
 }
 
 pub(crate) enum PendingClose {

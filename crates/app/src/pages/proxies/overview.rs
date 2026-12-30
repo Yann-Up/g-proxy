@@ -124,20 +124,42 @@ fn render_outbound_metadata_rail(
     }
 }
 
-fn render_outbound_delay_panel(delay: &OverviewDelayPresentation) -> Div {
+fn render_outbound_delay_panel(
+    delay: &OverviewDelayPresentation,
+    testing: bool,
+    selected_node_name: Option<String>,
+    cx: &mut Context<AppView>,
+) -> Stateful<Div> {
     let colors = theme::colors();
     let ratio = f32::from(delay.quality_percent) / 100.0;
-    v_flex()
+    let can_click = selected_node_name.is_some() && !testing;
+    let panel = v_flex()
+        .id("overview-outbound-delay-panel")
         .w(px(204.))
         .h_full()
         .flex_shrink_0()
         .justify_between()
         .rounded_xl()
         .border_1()
-        .border_color(rgba(colors.white_border_soft))
+        .border_color(if testing {
+            rgba(colors.cyan_border_soft)
+        } else {
+            rgba(colors.white_border_soft)
+        })
         .bg(rgba(colors.glass_dark))
         .px_4()
         .py_3p5()
+        .when(can_click, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.border_color(rgb(colors.cyan)))
+        })
+        .when_some(selected_node_name, |el, node_name| {
+            el.on_click(cx.listener(move |this, _, _, cx| {
+                this.test_single_node_delay(node_name.clone(), cx);
+            }))
+        });
+
+    panel
         .child(
             h_flex()
                 .w_full()
@@ -149,9 +171,17 @@ fn render_outbound_delay_panel(delay: &OverviewDelayPresentation) -> Div {
                         .items_center()
                         .gap_1p5()
                         .child(
-                            Icon::new(IconName::Gauge)
-                                .size_3p5()
-                                .text_color(rgb(colors.muted_text)),
+                            Icon::new(if testing {
+                                IconName::RefreshCw
+                            } else {
+                                IconName::Gauge
+                            })
+                            .size_3p5()
+                            .text_color(rgb(if testing {
+                                colors.cyan
+                            } else {
+                                colors.muted_text
+                            })),
                         )
                         .child(
                             div()
@@ -169,13 +199,25 @@ fn render_outbound_delay_panel(delay: &OverviewDelayPresentation) -> Div {
                         .rounded_full()
                         .border_1()
                         .border_color(rgba(colors.border_subtle))
-                        .bg(rgb(delay.badge_bg))
+                        .bg(rgb(if testing {
+                            colors.cyan_soft
+                        } else {
+                            delay.badge_bg
+                        }))
                         .px_2()
                         .py_0p5()
                         .text_xs()
                         .font_semibold()
-                        .text_color(rgb(delay.color))
-                        .child(delay.badge_label),
+                        .text_color(rgb(if testing {
+                            colors.cyan_text
+                        } else {
+                            delay.color
+                        }))
+                        .child(if testing {
+                            "测速中"
+                        } else {
+                            delay.badge_label
+                        }),
                 ),
         )
         .child(
@@ -188,15 +230,23 @@ fn render_outbound_delay_panel(delay: &OverviewDelayPresentation) -> Div {
                         .text_size(px(28.))
                         .line_height(px(30.))
                         .font_bold()
-                        .text_color(rgb(delay.color))
-                        .child(delay.value.clone()),
+                        .text_color(rgb(if testing {
+                            colors.cyan_text
+                        } else {
+                            delay.color
+                        }))
+                        .child(if testing {
+                            "…".to_owned()
+                        } else {
+                            delay.value.clone()
+                        }),
                 )
                 .child(
                     div()
                         .text_xs()
                         .font_medium()
                         .text_color(rgb(colors.muted_text))
-                        .child(delay.unit),
+                        .child(if testing { "探测中" } else { delay.unit }),
                 ),
         )
         .child(
@@ -212,7 +262,7 @@ fn render_outbound_delay_panel(delay: &OverviewDelayPresentation) -> Div {
                         .border_1()
                         .border_color(rgba(colors.border_subtle))
                         .overflow_hidden()
-                        .when(delay.quality_percent > 0, |track| {
+                        .when(delay.quality_percent > 0 && !testing, |track| {
                             track.child(
                                 div()
                                     .h_full()
@@ -230,17 +280,30 @@ fn render_outbound_delay_panel(delay: &OverviewDelayPresentation) -> Div {
                         .whitespace_nowrap()
                         .text_xs()
                         .text_color(rgb(colors.muted_text))
-                        .child(delay.summary),
+                        .child(if testing {
+                            "正在探测当前节点延迟…"
+                        } else if can_click {
+                            "点击即可单测当前节点"
+                        } else {
+                            delay.summary
+                        }),
                 ),
         )
 }
 
 impl AppView {
-    pub(crate) fn render_overview(&self) -> AnyElement {
+    pub(crate) fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
         let group = self.selected_group_snapshot();
         let selected_name = group.and_then(|g| self.display_selected_node(g));
         let node = selected_name
             .and_then(|name| group.and_then(|g| g.nodes.iter().find(|n| n.name == name)));
+        let selected_node_testing =
+            selected_name.is_some_and(|name| self.snapshot.busy.testing_nodes.contains(name));
+        let selected_node_for_probe = if self.snapshot.core.is_running() {
+            selected_name.map(str::to_owned)
+        } else {
+            None
+        };
         let has_selected = selected_name.is_some();
         let selecting =
             group.is_some_and(|g| self.snapshot.busy.selecting_groups.contains(&g.name));
@@ -429,7 +492,12 @@ impl AppView {
                                         ),
                                     )),
                             )
-                            .child(render_outbound_delay_panel(&delay_presentation)),
+                            .child(render_outbound_delay_panel(
+                                &delay_presentation,
+                                selected_node_testing,
+                                selected_node_for_probe,
+                                cx,
+                            )),
                     ),
             )
             .child(
