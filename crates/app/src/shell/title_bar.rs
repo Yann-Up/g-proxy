@@ -101,9 +101,18 @@ impl AppView {
             IconName::PanelLeftClose
         };
         let sidebar_tooltip = if self.shell.sidebar_collapsed {
-            "展开侧边栏"
+            crate::i18n::tr("展开侧边栏", "Expand sidebar")
         } else {
-            "折叠侧边栏"
+            crate::i18n::tr("折叠侧边栏", "Collapse sidebar")
+        };
+        let current_lang = crate::i18n::current_language();
+        let next_lang = match current_lang {
+            crate::i18n::UiLanguage::ZhCn => crate::i18n::UiLanguage::EnUs,
+            crate::i18n::UiLanguage::EnUs => crate::i18n::UiLanguage::ZhCn,
+        };
+        let lang_tooltip = match next_lang {
+            crate::i18n::UiLanguage::EnUs => "Switch to English",
+            crate::i18n::UiLanguage::ZhCn => "切换为简体中文",
         };
         TitleBar::new()
             .bg(rgb(theme::colors().sidebar_bg))
@@ -129,6 +138,34 @@ impl AppView {
                             .font_semibold()
                             .text_color(rgb(theme::colors().text))
                             .child("GProxy"),
+                    )
+                    .child(
+                        h_flex()
+                            .id("titlebar-sidebar-toggle-group")
+                            .ml_2()
+                            .items_center()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Self::title_bar_icon_button(
+                                    "titlebar-sidebar-toggle",
+                                    sidebar_icon,
+                                    sidebar_tooltip,
+                                    sidebar_tooltip,
+                                    self.shell.sidebar_collapsed,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.shell.sidebar_collapsed =
+                                            !this.shell.sidebar_collapsed;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             )
             .child(
@@ -173,16 +210,15 @@ impl AppView {
                     )
                     .child(
                         Self::title_bar_icon_button(
-                            "titlebar-sidebar-toggle",
-                            sidebar_icon,
-                            sidebar_tooltip,
-                            sidebar_tooltip,
-                            self.shell.sidebar_collapsed,
+                            "titlebar-language",
+                            IconName::Languages,
+                            lang_tooltip,
+                            lang_tooltip,
+                            false,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.shell.sidebar_collapsed = !this.shell.sidebar_collapsed;
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_ui_language(next_lang, cx);
                         })),
                     )
                     .child(
