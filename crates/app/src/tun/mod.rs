@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::tun::elevation::ElevatedServiceAction;
 pub(crate) mod actions;
 pub(crate) mod banner;

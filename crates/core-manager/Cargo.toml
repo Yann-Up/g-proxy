@@ -19,13 +19,8 @@ path = "src/bin/fake-mihomo.rs"
 required-features = ["test-support"]
 
 [[test]]
-name = "core_recovery"
-path = "tests/core_recovery.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "supervisor_faults"
-path = "tests/supervisor_faults.rs"
+name = "faults"
+path = "tests/faults/main.rs"
 required-features = ["test-support"]
 
 [lints]

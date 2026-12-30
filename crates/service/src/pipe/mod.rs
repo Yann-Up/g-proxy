@@ -2,8 +2,6 @@ mod auth;
 mod connection;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod wp05_tests;
 
 use crate::config::HostOptions;
 use crate::error::HostError;
