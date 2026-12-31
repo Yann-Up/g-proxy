@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Automated safety and functionality tests for gpui-proxy packaging in temporary directories.
 
@@ -2244,15 +2244,25 @@ public static class FakeSignMain {
 
         $sumsRaw = Get-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Raw
         $sumLines = @($sumsRaw -split "`r?`n" | Where-Object { $_ -ne '' })
-        Assert-Equal 6 $sumLines.Count 'SHA256SUMS.txt has 6 artifact entries'
+        Assert-Equal 7 $sumLines.Count 'SHA256SUMS.txt has 7 artifact entries (including portable zip)'
         $sumMap = @{}
         foreach ($l in $sumLines) {
             Assert-True ($l -match '^([0-9a-f]{64})  ([^/\\]+)$') "SHA256SUMS line format: $l"
             $sumMap[$Matches[2]] = $Matches[1]
         }
-        foreach ($name in @('gpui-proxy-0.1.0-win-x64.exe', 'gpui-proxy-service-setup.exe', 'gpui-proxy-service.exe', 'core-manifest.json', 'service-manifest.json', 'build-info.json')) {
+        foreach ($name in @('gpui-proxy-0.1.0-win-x64.exe', 'gpui-proxy-0.1.0-win-x64.zip', 'gpui-proxy-service-setup.exe', 'gpui-proxy-service.exe', 'core-manifest.json', 'service-manifest.json', 'build-info.json')) {
             Assert-True ($sumMap.ContainsKey($name)) "SHA256SUMS contains $name"
             Assert-Equal (Get-Sha256Hex (Join-Path $outDir $name)) $sumMap[$name] "SHA256SUMS hash matches $name"
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $portableZip = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $outDir 'gpui-proxy-0.1.0-win-x64.zip'))
+        try {
+            $zipEntries = @($portableZip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+            Assert-True ($zipEntries -contains 'gpui-proxy.exe') 'portable zip includes root gpui-proxy.exe'
+            Assert-True ($zipEntries -contains 'core/mihomo.exe') 'portable zip includes core/mihomo.exe'
+            Assert-True ($zipEntries -contains 'core/core-manifest.json') 'portable zip includes core/core-manifest.json'
+        } finally {
+            $portableZip.Dispose()
         }
 
         # VerifyOnly must verify Authenticode because metadata records signed=true; fake signer leaves no real signature.

@@ -101,6 +101,11 @@ fn free_port() -> u16 {
     }
 }
 
+fn long_temp_app_paths(dir: &tempfile::TempDir) -> AppPaths {
+    let resolved = core_manager::paths::canonical_or_absolute(dir.path()).unwrap();
+    AppPaths::new(resolved)
+}
+
 fn settings_with_free_ports() -> AppSettings {
     AppSettings {
         mixed_port: free_port(),
@@ -250,7 +255,7 @@ async fn lifecycle_switch_delay_hot_reload_failure_preservation_and_restart() {
         return;
     };
     let home = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(home.path());
+    let paths = long_temp_app_paths(&home);
     let settings = settings_with_free_ports();
     let mut opts = supervisor_options(core, &settings);
     opts.auto_restart = false;
@@ -470,7 +475,7 @@ async fn slash_and_plus_names_encoded_on_real_core() {
         return;
     };
     let home = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(home.path());
+    let paths = long_temp_app_paths(&home);
     let settings = settings_with_free_ports();
     let supervisor = CoreSupervisor::new(
         paths,
@@ -516,7 +521,7 @@ async fn concurrent_stop_cancels_inflight_start_and_leaves_no_orphan_core() {
         return;
     };
     let home = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(home.path());
+    let paths = long_temp_app_paths(&home);
     let settings = settings_with_free_ports();
     let mut opts = supervisor_options(core, &settings).with_auto_restart(false);
     opts.max_port_attempts = 10;
@@ -569,7 +574,7 @@ async fn port_retry_avoids_occupied_ports_without_touching_occupier() {
         return;
     };
     let home = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(home.path());
+    let paths = long_temp_app_paths(&home);
     let mut settings = settings_with_free_ports();
     let occupied_ctrl = TcpListener::bind("127.0.0.1:0").unwrap();
     let occupied_port = occupied_ctrl.local_addr().unwrap().port();
@@ -630,7 +635,7 @@ async fn external_crash_auto_restarts_with_new_generation_and_filters_old_events
         return;
     };
     let home = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(home.path());
+    let paths = long_temp_app_paths(&home);
     let settings = settings_with_free_ports();
     let mut opts = supervisor_options(core, &settings);
     opts.auto_restart = true;
@@ -715,7 +720,7 @@ async fn first_bootstrap_config_failure_enters_crashed_without_fabricating_activ
         return;
     };
     let home = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(home.path());
+    let paths = long_temp_app_paths(&home);
     let settings = settings_with_free_ports();
     let supervisor = CoreSupervisor::new(
         paths.clone(),
@@ -987,7 +992,7 @@ async fn real_core_mixed_port_only_apply_keeps_controller_endpoint() {
         return;
     };
     let home = tempfile::tempdir().unwrap();
-    let paths = AppPaths::new(home.path());
+    let paths = long_temp_app_paths(&home);
     let settings = settings_with_free_ports();
     let mut opts = supervisor_options(core, &settings).with_auto_restart(false);
     opts.verify_timeout = Duration::from_secs(8);

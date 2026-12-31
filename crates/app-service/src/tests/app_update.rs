@@ -238,15 +238,15 @@ async fn portable_mode_returns_open_directory_outcome_after_verified_download() 
 
     let zip_bytes = b"PKfake-portable-bundle-026".to_vec();
     let zip_sha = sha256_hex(&zip_bytes);
-    let sums = format!("{zip_sha}  gproxy-0.2.6-win-x64-release-bundle.zip\r\n").into_bytes();
-    let gh_json = br#"[{"tag_name":"v0.2.6","draft":false,"prerelease":false,"html_url":"","body":"GH portable","assets":[{"name":"gproxy-0.2.6-win-x64-release-bundle.zip","size":26,"path":"/dl/gproxy-0.2.6-win-x64-release-bundle.zip"},{"name":"SHA256SUMS.txt","size":104,"path":"/dl/SHA256SUMS.txt"}]}]"#.to_vec();
+    let sums = format!("{zip_sha}  gpui-proxy-0.2.6-win-x64.zip\r\n").into_bytes();
+    let gh_json = br#"[{"tag_name":"v0.2.6","draft":false,"prerelease":false,"html_url":"","body":"GH portable","assets":[{"name":"gpui-proxy-0.2.6-win-x64.zip","size":26,"path":"/dl/gpui-proxy-0.2.6-win-x64.zip"},{"name":"SHA256SUMS.txt","size":96,"path":"/dl/SHA256SUMS.txt"}]}]"#.to_vec();
 
     let (origin, _hits, server) = spawn_update_mock(vec![
         ("/cnb/releases".to_owned(), 500, b"down".to_vec()),
         ("/gh/releases".to_owned(), 200, gh_json),
         ("/dl/SHA256SUMS.txt".to_owned(), 200, sums),
         (
-            "/dl/gproxy-0.2.6-win-x64-release-bundle.zip".to_owned(),
+            "/dl/gpui-proxy-0.2.6-win-x64.zip".to_owned(),
             200,
             zip_bytes,
         ),

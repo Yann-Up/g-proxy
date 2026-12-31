@@ -37,6 +37,9 @@ outputs:
   installer-file:
     description: Main NSIS installer filename
     value: gpui-proxy-${{ steps.version.outputs.version }}-win-x64.exe
+  portable-zip:
+    description: Portable ready-to-run zip filename
+    value: gpui-proxy-${{ steps.version.outputs.version }}-win-x64.zip
   bundle-zip:
     description: Release bundle zip filename
     value: gproxy-${{ steps.version.outputs.version }}-win-x64-release-bundle.zip
@@ -212,8 +215,10 @@ runs:
         & $psExe @verifyArgs2
         if ($LASTEXITCODE -ne 0) { throw "package.ps1 VerifyOnly failed for service installer with exit code $LASTEXITCODE" }
 
+        $portableZipName = "gpui-proxy-$env:RELEASE_VERSION-win-x64.zip"
         $expectedFiles = @(
           $installerName,
+          $portableZipName,
           'gpui-proxy-service-setup.exe',
           'gpui-proxy-service.exe',
           'core-manifest.json',
@@ -221,8 +226,8 @@ runs:
           'build-info.json'
         )
         $sumLines = @(Get-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        if ($sumLines.Count -ne 6) {
-          throw "SHA256SUMS.txt must contain 6 entries, found $($sumLines.Count)"
+        if ($sumLines.Count -ne 7) {
+          throw "SHA256SUMS.txt must contain 7 entries, found $($sumLines.Count)"
         }
         $listedNames = New-Object System.Collections.Generic.List[string]
         $hashMap = @{}

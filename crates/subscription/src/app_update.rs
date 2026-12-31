@@ -293,7 +293,7 @@ pub fn expected_installer_filename(version: &str) -> String {
 
 pub fn expected_portable_filename(version: &str) -> String {
     let clean = version.trim().trim_start_matches(['v', 'V']);
-    format!("gproxy-{clean}-win-x64-release-bundle.zip")
+    format!("gpui-proxy-{clean}-win-x64.zip")
 }
 
 fn is_safe_release_filename(name: &str) -> bool {
@@ -1152,9 +1152,9 @@ mod tests {
                         "browser_download_url": "https://github.com/Yann-Up/g-proxy/releases/download/v0.2.0/gpui-proxy-0.2.0-win-x64.exe"
                     },
                     {
-                        "name": "gproxy-0.2.0-win-x64-release-bundle.zip",
+                        "name": "gpui-proxy-0.2.0-win-x64.zip",
                         "size": 23456789,
-                        "browser_download_url": "https://github.com/Yann-Up/g-proxy/releases/download/v0.2.0/gproxy-0.2.0-win-x64-release-bundle.zip"
+                        "browser_download_url": "https://github.com/Yann-Up/g-proxy/releases/download/v0.2.0/gpui-proxy-0.2.0-win-x64.zip"
                     },
                     {
                         "name": "SHA256SUMS.txt",
@@ -1181,7 +1181,7 @@ mod tests {
         );
         assert_eq!(
             parsed.portable_asset.as_ref().unwrap().name,
-            "gproxy-0.2.0-win-x64-release-bundle.zip"
+            "gpui-proxy-0.2.0-win-x64.zip"
         );
         assert_eq!(
             parsed.checksums_asset.as_ref().unwrap().name,

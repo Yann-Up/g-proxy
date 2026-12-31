@@ -874,6 +874,28 @@ try {
         Assert-AuthenticodeValid -Path $stageServiceExe -ExpectedThumbprint $effectiveThumbprint
     }
 
+    $portableZipName = "gpui-proxy-$Version-win-x64.zip"
+    $portableStageDir = Join-Path $StageRoot 'portable-stage'
+    $portableCoreDir = Join-Path $portableStageDir 'core'
+    New-Item -ItemType Directory -Path $portableCoreDir -Force | Out-Null
+    Copy-Item -LiteralPath $stageAppExe -Destination (Join-Path $portableStageDir 'gpui-proxy.exe') -Force
+    Copy-Item -LiteralPath $stageServiceExe -Destination (Join-Path $portableStageDir 'gpui-proxy-service.exe') -Force
+    Copy-Item -LiteralPath $stageServiceSetupExe -Destination (Join-Path $portableStageDir 'gpui-proxy-service-setup.exe') -Force
+    Copy-Item -LiteralPath $serviceManifestPath -Destination (Join-Path $portableStageDir 'service-manifest.json') -Force
+    foreach ($name in $CoreFileNames) {
+        Copy-Item -LiteralPath (Join-Path $stageCore $name) -Destination (Join-Path $portableCoreDir $name) -Force
+    }
+    Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $portableCoreDir 'core-manifest.json') -Force
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $portableZipStage = Join-Path $StageRoot $portableZipName
+    if (Test-Path -LiteralPath $portableZipStage) { Remove-Item -LiteralPath $portableZipStage -Force }
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($portableStageDir, $portableZipStage, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    $portableZipOut = Join-Path $OutputDir $portableZipName
+    Copy-FileAtomic -SourcePath $portableZipStage -DestinationPath $portableZipOut
+    $portableZipBytes = [int64](Get-Item -LiteralPath $portableZipOut).Length
+    $portableZipSha256 = Get-Sha256Hex $portableZipOut
+
     $bundledHashes = [ordered]@{}
     $bundledHashes['gpui-proxy.exe'] = (Get-Sha256Hex $stageAppExe)
     $bundledHashes['gpui-proxy-service.exe'] = (Get-Sha256Hex $stageServiceExe)
@@ -893,6 +915,10 @@ try {
         maxInstallerBytes = $MaxInstallerBytes
         sizeLimitPassed   = ($verified.Bytes -le $MaxInstallerBytes)
         installerSha256   = $verified.Sha256
+        portableZipFile   = $portableZipName
+        portableZipBytes  = $portableZipBytes
+        portableZipMiB    = [Math]::Round($portableZipBytes / 1MB, 2)
+        portableZipSha256 = $portableZipSha256
         signed            = [bool]$signingEnabled
         requireSigned     = [bool]$RequireSigned
         signCertThumbprint = $(if ($signingEnabled) { $effectiveThumbprint } else { '' })
@@ -912,7 +938,7 @@ try {
     Copy-FileAtomic -SourcePath $serviceManifestPath -DestinationPath (Join-Path $OutputDir 'service-manifest.json')
     Write-TextAtomicFile -DestinationPath (Join-Path $OutputDir 'build-info.json') -Text ($buildInfo | ConvertTo-Json -Depth 6)
 
-    $sumNames = @($installerName, $serviceSetupName, 'gpui-proxy-service.exe', 'core-manifest.json', 'service-manifest.json', 'build-info.json')
+    $sumNames = @($installerName, $portableZipName, $serviceSetupName, 'gpui-proxy-service.exe', 'core-manifest.json', 'service-manifest.json', 'build-info.json')
     $sumBuilder = New-Object System.Text.StringBuilder
     foreach ($name in $sumNames) {
         $hash = Get-Sha256Hex (Join-Path $OutputDir $name)

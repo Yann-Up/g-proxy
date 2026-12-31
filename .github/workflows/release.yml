@@ -29,8 +29,98 @@ env:
   RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
 
 jobs:
+  quality-gate:
+    name: Pre-release quality and regression gates
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install pinned Rust 1.100.1 MSVC toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default $env:RUST_TOOLCHAIN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sysroot = (rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          if (Test-Path -LiteralPath $lld -PathType Leaf) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "RUSTFLAGS=-C linker-flavor=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Cache Cargo CI build dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+            target/.rustc_info.json
+          key: cargo-target-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            cargo-target-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            cargo-target-ci-${{ runner.os }}-
+
+      - name: Cache pinned core and Geo resources
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: resources/core
+          key: core-pins-${{ runner.os }}-${{ hashFiles('packaging/core-pins.json') }}
+
+      - name: Check formatting, Clippy, and privileged dependency trees
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupTree = cargo tree -p gpui-proxy-service-setup -e normal,build --locked | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($setupTree -match 'tokio|reqwest|rustls|serde_norway') { throw 'service-setup full tree leaked' }
+          $svcTree = cargo tree -p gpui-proxy-service -e normal,build --locked | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($svcTree -match 'base64|subscription') { throw 'service full tree leaked' }
+
+      - name: Fetch pinned core and Geo resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-core.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run workspace and test-support tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p gpui-proxy-core-manager --features test-support --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   build-verify-package:
-    name: Reproducible Windows build and 6-artifact verification
+    name: Reproducible Windows build and 7-artifact verification
+    needs: quality-gate
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -77,6 +167,7 @@ jobs:
           name: gproxy-${{ steps.pkg.outputs.version }}-win-x64
           path: |
             ${{ steps.pkg.outputs.output-dir }}/${{ steps.pkg.outputs.installer-file }}
+            ${{ steps.pkg.outputs.output-dir }}/${{ steps.pkg.outputs.portable-zip }}
             ${{ steps.pkg.outputs.output-dir }}/gpui-proxy-service-setup.exe
             ${{ steps.pkg.outputs.output-dir }}/gpui-proxy-service.exe
             ${{ steps.pkg.outputs.output-dir }}/core-manifest.json
@@ -95,6 +186,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.pkg.outputs.version }}
           PACKAGE_OUTPUT_DIR: ${{ steps.pkg.outputs.output-dir }}
           INSTALLER_FILE: ${{ steps.pkg.outputs.installer-file }}
+          PORTABLE_ZIP: ${{ steps.pkg.outputs.portable-zip }}
           BUNDLE_ZIP: ${{ steps.pkg.outputs.bundle-zip }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -102,6 +194,7 @@ jobs:
           $assets = @(
             (Join-Path $outDir $env:BUNDLE_ZIP),
             (Join-Path $outDir $env:INSTALLER_FILE),
+            (Join-Path $outDir $env:PORTABLE_ZIP),
             (Join-Path $outDir 'gpui-proxy-service-setup.exe'),
             (Join-Path $outDir 'gpui-proxy-service.exe'),
             (Join-Path $outDir 'core-manifest.json'),
@@ -136,6 +229,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.pkg.outputs.version }}
           PACKAGE_OUTPUT_DIR: ${{ steps.pkg.outputs.output-dir }}
           INSTALLER_FILE: ${{ steps.pkg.outputs.installer-file }}
+          PORTABLE_ZIP: ${{ steps.pkg.outputs.portable-zip }}
           BUNDLE_ZIP: ${{ steps.pkg.outputs.bundle-zip }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -181,6 +275,7 @@ jobs:
           $assets = @(
             (Join-Path $outDir $env:BUNDLE_ZIP),
             (Join-Path $outDir $env:INSTALLER_FILE),
+            (Join-Path $outDir $env:PORTABLE_ZIP),
             (Join-Path $outDir 'gpui-proxy-service-setup.exe'),
             (Join-Path $outDir 'gpui-proxy-service.exe'),
             (Join-Path $outDir 'core-manifest.json'),
