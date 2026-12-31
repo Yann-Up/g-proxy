@@ -24,8 +24,9 @@ pub const MAX_TEST_TIMEOUT_MS: u32 = service_ipc::route::MAX_DELAY_TIMEOUT_MS;
 pub const DEFAULT_SYSTEM_PROXY_BYPASS: &str =
     "<local>;localhost;127.*;10.*;172.16.*;192.168.*;*.local";
 pub const DEFAULT_TUN_STACK: &str = "mixed";
+pub const DEFAULT_APP_UPDATE_SOURCE: &str = "auto";
 
-const PROMOTED_EXTRA_KEYS: [&str; 14] = [
+const PROMOTED_EXTRA_KEYS: [&str; 17] = [
     "system_proxy_bypass",
     "disable_system_proxy_on_core_failure",
     "auto_update_subscriptions",
@@ -40,6 +41,9 @@ const PROMOTED_EXTRA_KEYS: [&str; 14] = [
     "dns_enhanced_mode",
     "custom_fake_ip_filter",
     "upstream_dns",
+    "auto_check_app_update",
+    "app_update_source",
+    "ignored_app_update_version",
 ];
 
 fn default_true() -> bool {
@@ -52,6 +56,31 @@ fn default_system_proxy_bypass() -> String {
 
 fn default_tun_stack() -> String {
     DEFAULT_TUN_STACK.to_string()
+}
+
+fn default_app_update_source() -> String {
+    DEFAULT_APP_UPDATE_SOURCE.to_string()
+}
+
+pub fn validate_app_update_source(value: &str) -> Result<(), &'static str> {
+    if matches!(value, "auto" | "cnb" | "github") {
+        Ok(())
+    } else {
+        Err("app_update_source must be auto, cnb, or github")
+    }
+}
+
+pub fn validate_ignored_app_update_version(value: Option<&str>) -> Result<(), &'static str> {
+    if let Some(ver) = value {
+        let trimmed = ver.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err("ignored_app_update_version must be 1..=64 printable ASCII characters");
+        }
+    }
+    Ok(())
 }
 
 fn default_dns_enhanced_mode() -> String {
@@ -187,6 +216,12 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub service_keep_running_on_ui_exit: bool,
     #[serde(default)]
+    pub auto_check_app_update: bool,
+    #[serde(default = "default_app_update_source")]
+    pub app_update_source: String,
+    #[serde(default)]
+    pub ignored_app_update_version: Option<String>,
+    #[serde(default)]
     pub global_hotkeys: GlobalHotkeys,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -220,6 +255,9 @@ impl Default for AppSettings {
             custom_fake_ip_filter: Vec::new(),
             upstream_dns: Vec::new(),
             service_keep_running_on_ui_exit: true,
+            auto_check_app_update: false,
+            app_update_source: default_app_update_source(),
+            ignored_app_update_version: None,
             global_hotkeys: GlobalHotkeys::default(),
             extra: Map::new(),
         }
@@ -234,10 +272,12 @@ impl Serialize for AppSettings {
         let extra_count = self
             .extra
             .keys()
-            .filter(|k| k.as_str() != "global_hotkeys")
+            .filter(|k| {
+                !PROMOTED_EXTRA_KEYS.contains(&k.as_str()) && k.as_str() != "global_hotkeys"
+            })
             .count();
         let hotkey_count = usize::from(!self.global_hotkeys.is_empty());
-        let mut map = serializer.serialize_map(Some(25 + hotkey_count + extra_count))?;
+        let mut map = serializer.serialize_map(Some(28 + hotkey_count + extra_count))?;
         map.serialize_entry("version", &self.version)?;
         map.serialize_entry("mixed_port", &self.mixed_port)?;
         map.serialize_entry("controller_port", &self.controller_port)?;
@@ -268,6 +308,12 @@ impl Serialize for AppSettings {
         map.serialize_entry(
             "service_keep_running_on_ui_exit",
             &self.service_keep_running_on_ui_exit,
+        )?;
+        map.serialize_entry("auto_check_app_update", &self.auto_check_app_update)?;
+        map.serialize_entry("app_update_source", &self.app_update_source)?;
+        map.serialize_entry(
+            "ignored_app_update_version",
+            &self.ignored_app_update_version,
         )?;
         if !self.global_hotkeys.is_empty() {
             map.serialize_entry("global_hotkeys", &self.global_hotkeys)?;
@@ -305,6 +351,12 @@ impl fmt::Debug for AppSettings {
             .field("upstream_dns_count", &self.upstream_dns.len())
             .field("auto_launch", &self.auto_launch)
             .field("silent_start_to_tray", &self.silent_start_to_tray)
+            .field("auto_check_app_update", &self.auto_check_app_update)
+            .field("app_update_source", &self.app_update_source)
+            .field(
+                "ignored_app_update_version",
+                &self.ignored_app_update_version,
+            )
             .finish()
     }
 }
@@ -371,6 +423,9 @@ fn valid_settings_file(settings: &AppSettings) -> bool {
     settings.secret_is_valid()
         && settings.core_settings_snapshot().validate().is_ok()
         && settings.global_hotkeys.validate().is_ok()
+        && validate_app_update_source(&settings.app_update_source).is_ok()
+        && validate_ignored_app_update_version(settings.ignored_app_update_version.as_deref())
+            .is_ok()
 }
 
 impl SettingsStore {
@@ -480,6 +535,10 @@ pub fn validate_settings_for_save(settings: &AppSettings) -> Result<(), StoreErr
     settings
         .global_hotkeys
         .validate()
+        .map_err(StoreError::InvalidSettingsData)?;
+    validate_app_update_source(&settings.app_update_source)
+        .map_err(StoreError::InvalidSettingsData)?;
+    validate_ignored_app_update_version(settings.ignored_app_update_version.as_deref())
         .map_err(StoreError::InvalidSettingsData)
 }
 
@@ -634,7 +693,7 @@ mod tests {
         store.save(&loaded).unwrap();
         let raw = String::from_utf8(fs::read(&main).unwrap()).unwrap();
         let obj: serde_json::Map<String, Value> = serde_json::from_str(&raw).unwrap();
-        assert_eq!(obj.len(), 26);
+        assert_eq!(obj.len(), 29);
         for key in PROMOTED_EXTRA_KEYS {
             assert!(obj.contains_key(key), "missing promoted key {key}");
         }
@@ -799,6 +858,8 @@ mod tests {
             |s| s.controller_port = s.mixed_port,
             |s| s.mode = "invalid".into(),
             |s| s.log_level = "verbose".into(),
+            |s| s.app_update_source = "mirror".into(),
+            |s| s.ignored_app_update_version = Some("bad version with spaces".into()),
         ] {
             let mut bad = initial.clone();
             mutate(&mut bad);

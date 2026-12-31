@@ -273,6 +273,15 @@ impl ActorState {
             }
         }
 
+        if let Some(source) = patch.app_update_source.as_deref() {
+            core_manager::settings::validate_app_update_source(source)
+                .map_err(|msg| AppError::new(AppErrorKind::SettingsInvalid, msg))?;
+        }
+        if let Some(ignored) = patch.ignored_app_update_version.as_ref() {
+            core_manager::settings::validate_ignored_app_update_version(ignored.as_deref())
+                .map_err(|msg| AppError::new(AppErrorKind::SettingsInvalid, msg))?;
+        }
+
         self.guard_no_unresolved_settings_unknown().await?;
 
         let mut settings = self.load_settings_from_disk().await?;
@@ -282,6 +291,9 @@ impl ActorState {
             self.storage.settings = settings;
             self.refresh_core_snapshot();
             self.refresh_settings_snapshot();
+            if patch.auto_check_app_update.is_some() {
+                self.arm_app_update_timer(false);
+            }
             if patch.system_proxy_bypass.is_some() {
                 self.sync_sysproxy_after_core_change().await;
             }
@@ -342,6 +354,9 @@ impl ActorState {
                         apply_non_core_patch(&mut latest, patch);
                         self.save_settings_to_disk(latest.clone()).await?;
                         self.storage.settings = latest;
+                        if patch.auto_check_app_update.is_some() {
+                            self.arm_app_update_timer(false);
+                        }
                     } else {
                         self.reload_settings_best_effort().await;
                     }
@@ -671,26 +686,19 @@ impl ActorState {
             ActorQuery::CheckAppUpdate {
                 current_version,
                 policy,
+                source_override,
                 reply,
             } => {
-                let local_proxy_port = self.snapshot.core.is_running().then(|| {
-                    self.snapshot
-                        .settings
-                        .actual_mixed_port
-                        .filter(|&p| p != 0)
-                        .unwrap_or(self.snapshot.settings.mixed_port)
-                });
-                tokio::spawn(async move {
-                    let opts = subscription::AppUpdateCheckOptions {
-                        policy,
-                        local_proxy_port,
-                        ..subscription::AppUpdateCheckOptions::default()
-                    };
-                    let res = subscription::check_app_update(&current_version, &opts)
-                        .await
-                        .map_err(|msg| AppError::new(AppErrorKind::ProfileDownload, msg));
-                    let _ = reply.send(res);
-                });
+                self.handle_check_app_update_query(current_version, policy, source_override, reply);
+            }
+            ActorQuery::StartAppUpdateDownload { policy, reply } => {
+                self.handle_start_app_update_download_query(policy, reply);
+            }
+            ActorQuery::CancelAppUpdateDownload { reply } => {
+                self.handle_cancel_app_update_download_query(reply);
+            }
+            ActorQuery::LaunchDownloadedAppUpdate { reply } => {
+                self.handle_launch_downloaded_app_update_query(reply).await;
             }
             ActorQuery::InspectCoreResources(reply) => {
                 let explicit = self.options.core_path.clone();

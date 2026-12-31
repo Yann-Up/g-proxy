@@ -82,12 +82,16 @@ impl ActorState {
         let bg_done_rx = self.polling.bg_done_rx.clone();
         let delay_progress_rx = self.polling.delay_progress_rx.clone();
         let geo_done_rx = self.geo_update.done_rx.clone();
+        let app_update_check_done_rx = self.app_update.check_done_rx.clone();
+        let app_update_dl_progress_rx = self.app_update.download_progress_rx.clone();
+        let app_update_dl_done_rx = self.app_update.download_done_rx.clone();
         let uwp_done_rx = self.uwp_loopback.done_rx.clone();
         let hotkey_rx = self.hotkeys.event_rx.clone();
 
         loop {
             self.sync_service_polling();
             self.reconcile_geo_update_guard();
+            self.reconcile_app_update_guard();
             for _ in 0..32 {
                 match query_rx.try_recv() {
                     Ok(query) => self.handle_actor_query(query).await,
@@ -111,6 +115,11 @@ impl ActorState {
                     self.snapshot.phase,
                     ActorPhase::ShuttingDown | ActorPhase::Stopped
                 ) && self.polling.active_auto_refresh.is_none();
+                let next_app_update_check_at = self.app_update.next_check_at;
+                let app_update_timer_enabled = self.snapshot.phase == ActorPhase::Ready
+                    && self.storage.settings.auto_check_app_update
+                    && !self.app_update.check_in_flight
+                    && next_app_update_check_at.is_some();
                 let has_auto_refresh = self.polling.active_auto_refresh.is_some();
                 let streams_running = self.streams_rt.active_count() > 0;
                 let force_notify = self.polling.force_notify.clone();
@@ -189,6 +198,28 @@ impl ActorState {
                         }
                         continue;
                     }
+                    _ = sleep_until_opt(next_app_update_check_at), if app_update_timer_enabled => {
+                        self.start_auto_app_update_check();
+                        continue;
+                    }
+                    done = app_update_check_done_rx.recv() => {
+                        if let Ok(done) = done {
+                            self.handle_app_update_check_done(done).await;
+                        }
+                        continue;
+                    }
+                    progress = app_update_dl_progress_rx.recv() => {
+                        if let Ok(progress) = progress {
+                            self.handle_app_update_download_progress(progress);
+                        }
+                        continue;
+                    }
+                    done = app_update_dl_done_rx.recv() => {
+                        if let Ok(done) = done {
+                            self.handle_app_update_download_done(done);
+                        }
+                        continue;
+                    }
                     done = uwp_done_rx.recv() => {
                         if let Ok(done) = done {
                             self.complete_uwp_loopback_from(done);
@@ -209,7 +240,7 @@ impl ActorState {
                         }
                         continue;
                     }
-                    trigger = hotkey_rx.recv() => {
+                    trigger = hotkey_rx.recv(), if !hotkey_rx.is_closed() => {
                         if let Ok(trigger) = trigger {
                             self.enqueue_hotkey_trigger(trigger, &mut pending);
                         }

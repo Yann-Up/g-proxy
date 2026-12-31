@@ -30,11 +30,21 @@ impl AppView {
         level: NotificationLevel,
         cx: &mut Context<Self>,
     ) {
+        self.apply_status_with_toast(message, level, true, cx);
+    }
+
+    pub(crate) fn apply_status_with_toast(
+        &mut self,
+        message: String,
+        level: NotificationLevel,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
         let message = sanitize_user_message(message);
         self.push_log(log_level_tag(level), message.clone());
         self.shell.status = message.clone();
         self.shell.status_level = level;
-        if level != NotificationLevel::Info {
+        if show_toast && level != NotificationLevel::Info {
             self.push_toast(level, message, cx);
         }
         cx.notify();

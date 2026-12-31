@@ -126,3 +126,90 @@ jobs:
             gh @createArgs
           }
           if ($LASTEXITCODE -ne 0) { throw "gh release publish failed with exit code $LASTEXITCODE" }
+
+      - name: Publish CNB Release mirror for tag pushes (optional)
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        shell: pwsh
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO }}
+          RELEASE_VERSION: ${{ steps.pkg.outputs.version }}
+          PACKAGE_OUTPUT_DIR: ${{ steps.pkg.outputs.output-dir }}
+          INSTALLER_FILE: ${{ steps.pkg.outputs.installer-file }}
+          BUNDLE_ZIP: ${{ steps.pkg.outputs.bundle-zip }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cnbRepo = ($env:CNB_REPO ?? '').Trim().Trim('/')
+          if ([string]::IsNullOrWhiteSpace($env:CNB_TOKEN) -or [string]::IsNullOrWhiteSpace($cnbRepo)) {
+            Write-Host "CNB_TOKEN secret or CNB_REPO repository variable not configured; skipping CNB Release mirror."
+            exit 0
+          }
+          $tag = $env:GITHUB_REF_NAME
+          $apiBase = "https://api.cnb.cool/$cnbRepo/-/releases"
+          $authHeaders = @{
+            Authorization = "Bearer $($env:CNB_TOKEN)"
+            Accept        = 'application/json'
+          }
+
+          $release = $null
+          try {
+            $release = Invoke-RestMethod -Method Get -Uri "$apiBase/tags/$tag" -Headers $authHeaders
+          } catch {
+            $statusCode = $_.Exception.Response.StatusCode.value__
+            if ($statusCode -ne 404) {
+              throw "Failed to query existing CNB release for tag $tag (HTTP $statusCode): $($_.Exception.Message)"
+            }
+          }
+
+          if ($null -eq $release -or [string]::IsNullOrWhiteSpace("$($release.id)")) {
+            $createBody = @{
+              tag_name   = $tag
+              name       = "GProxy $($env:RELEASE_VERSION)"
+              body       = "Mirrored from GitHub Release $tag. Verify downloads against SHA256SUMS.txt."
+              draft      = $false
+              prerelease = ($env:RELEASE_VERSION -match '-')
+            } | ConvertTo-Json -Depth 4
+            $release = Invoke-RestMethod -Method Post -Uri $apiBase -Headers $authHeaders -ContentType 'application/json' -Body $createBody
+          }
+
+          $releaseId = "$($release.id)"
+          if ([string]::IsNullOrWhiteSpace($releaseId)) {
+            throw "CNB release response did not include a release id for tag $tag"
+          }
+
+          $outDir = Join-Path $PWD ($env:PACKAGE_OUTPUT_DIR -replace '/', '\')
+          $assets = @(
+            (Join-Path $outDir $env:BUNDLE_ZIP),
+            (Join-Path $outDir $env:INSTALLER_FILE),
+            (Join-Path $outDir 'gpui-proxy-service-setup.exe'),
+            (Join-Path $outDir 'gpui-proxy-service.exe'),
+            (Join-Path $outDir 'core-manifest.json'),
+            (Join-Path $outDir 'service-manifest.json'),
+            (Join-Path $outDir 'build-info.json'),
+            (Join-Path $outDir 'SHA256SUMS.txt')
+          )
+
+          foreach ($assetPath in $assets) {
+            if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf)) {
+              throw "Release asset not found for CNB upload: $assetPath"
+            }
+            $fileInfo = Get-Item -LiteralPath $assetPath
+            $reqBody = @{
+              asset_name = $fileInfo.Name
+              size       = [int64]$fileInfo.Length
+              overwrite  = $true
+            } | ConvertTo-Json -Depth 4
+            $uploadMeta = Invoke-RestMethod -Method Post -Uri "$apiBase/$releaseId/asset-upload-url" -Headers $authHeaders -ContentType 'application/json' -Body $reqBody
+            if ([string]::IsNullOrWhiteSpace("$($uploadMeta.upload_url)") -or [string]::IsNullOrWhiteSpace("$($uploadMeta.verify_url)")) {
+              throw "CNB asset-upload-url response missing upload_url or verify_url for $($fileInfo.Name)"
+            }
+            # Pre-signed object storage PUT must not send the CNB Authorization header.
+            Invoke-WebRequest -Method Put -Uri $uploadMeta.upload_url -InFile $assetPath -ContentType 'application/octet-stream' | Out-Null
+            $verifyUri = [string]$uploadMeta.verify_url
+            if ($verifyUri -notmatch 'ttl=') {
+              $sep = if ($verifyUri.Contains('?')) { '&' } else { '?' }
+              $verifyUri = "$verifyUri${sep}ttl=0"
+            }
+            Invoke-RestMethod -Method Post -Uri $verifyUri -Headers $authHeaders | Out-Null
+            Write-Host "Uploaded $($fileInfo.Name) ($($fileInfo.Length) bytes) to CNB release $tag"
+          }

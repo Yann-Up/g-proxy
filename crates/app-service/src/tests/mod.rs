@@ -1,3 +1,4 @@
+mod app_update;
 mod backup_hotkeys;
 mod diagnostics;
 mod geo_update;

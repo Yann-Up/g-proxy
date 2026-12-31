@@ -78,6 +78,15 @@ pub fn apply_non_core_patch(settings: &mut AppSettings, patch: &SettingsPatch) {
     if let Some(flag) = patch.close_to_tray {
         settings.close_to_tray = flag;
     }
+    if let Some(flag) = patch.auto_check_app_update {
+        settings.auto_check_app_update = flag;
+    }
+    if let Some(source) = &patch.app_update_source {
+        settings.app_update_source = source.clone();
+    }
+    if let Some(ignored) = &patch.ignored_app_update_version {
+        settings.ignored_app_update_version = ignored.clone();
+    }
 }
 
 pub fn latest_revision_on_disk(paths: &AppPaths, profile_id: &str) -> Option<String> {

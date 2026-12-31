@@ -99,6 +99,10 @@ impl AppPaths {
         self.root.join("staging")
     }
 
+    pub fn app_update_staging_dir(&self) -> PathBuf {
+        self.staging_dir().join("app-update")
+    }
+
     pub fn settings_json(&self) -> PathBuf {
         self.root.join("settings.json")
     }

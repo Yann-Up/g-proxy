@@ -300,13 +300,16 @@ fn legacy_settings_json_defaults_and_unknown_fields_round_trip() {
     let raw: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
     let obj = raw.as_object().unwrap();
-    assert_eq!(obj.len(), 26);
+    assert_eq!(obj.len(), 29);
     for k in [
         "tun_strict_route",
         "dns_ipv6",
         "dns_enhanced_mode",
         "custom_fake_ip_filter",
         "upstream_dns",
+        "auto_check_app_update",
+        "app_update_source",
+        "ignored_app_update_version",
     ] {
         assert!(obj.contains_key(k));
     }

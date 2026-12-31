@@ -120,8 +120,9 @@ impl AppView {
         let settings_busy = self.settings_busy();
         let settings_dirty = self.settings.settings_dirty;
         let apply_outcome_unknown = self.snapshot.settings.apply_outcome_unknown;
-        let geo_running =
-            self.settings.geo_panel.running || self.busy.ops.contains(&BusyOp::GeoUpdate);
+        let geo_running = self.settings.geo_panel.running
+            || self.busy.ops.contains(&BusyOp::GeoUpdate)
+            || self.has_unignored_app_update();
         let hotkeys_dirty = self.settings.hotkeys_dirty;
 
         let tab_bar = TabBar::new("settings-tabs")

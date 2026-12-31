@@ -396,7 +396,9 @@ pub(crate) mod tests;
 
 pub use actor::{
     AGENT_STATUS_SCHEMA_VERSION, AgentStatusSnapshot, AppActor, AppActorHandle, AppActorOptions,
-    DEFAULT_AGENT_NO_PROXY, default_app_root_dir, default_core_data_dir, default_sandbox_data_root,
+    AppUpdateLaunchOutcome, DEFAULT_AGENT_NO_PROXY, DEFAULT_APP_UPDATE_COOLDOWN,
+    DEFAULT_APP_UPDATE_INITIAL_DELAY, default_app_root_dir, default_core_data_dir,
+    default_sandbox_data_root,
 };
 pub use actor::{
     DEFAULT_DELAY_CONCURRENCY, GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage,
@@ -435,6 +437,7 @@ pub use event::{
     RecoveryReport, SelectionResult, ShutdownReport, SkippedNodeSummary, Submission,
     SubscriptionResult, SysproxyRecoveryStatus,
 };
+pub use gpui_proxy_platform::app_update::AppInstallMode;
 pub use gpui_proxy_platform::autolaunch::RunValueEntry;
 pub use gpui_proxy_platform::hotkey::{HotkeyAction, HotkeyChord, HotkeyRegistrationState};
 pub use host_switch::{HostKind, HostSwitchPhase, HostSwitchRecord};
@@ -445,22 +448,25 @@ pub use merge::{
 };
 pub use service_ipc::route::validate_expected_status;
 pub use snapshot::{
-    ActorPhase, AppSnapshot, AutoLaunchSnapshot, AutoUpdateSnapshot, BusyOperation, BusySnapshot,
-    ConnectionEntry, ConnectionsSnapshot, CoreLifecycleState, CoreStatusSnapshot,
-    DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PROVIDERS, DEFAULT_MAX_RULES,
-    DeepLinkImportPrompt, DeepLinkRegistrationStatus, DeepLinkSnapshot, DelayProbeSnapshot,
-    FakeIpFlushResult, FakeIpFlushSnapshot, HotkeySlotSnapshot, HotkeysSnapshot, LogLine,
-    LogSnapshot, MAX_LOG_ENTRIES, MemorySnapshot, NodeDelayMeta, ProfileSummary, ProfilesSnapshot,
-    ProviderActionItemResult, ProviderActionReport, ProviderActionStatus, ProviderKind,
-    ProviderOperation, ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot,
-    ProxyGroupSnapshot, ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry,
-    RuleProviderEntry, RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement,
-    ServiceSnapshot, SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary,
-    StreamsSnapshot, SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY,
-    TrafficSnapshot, TunSnapshot, VisibilitySnapshot,
+    ActorPhase, AppSnapshot, AppUpdateDownloadStatus, AppUpdateSnapshot, AutoLaunchSnapshot,
+    AutoUpdateSnapshot, BusyOperation, BusySnapshot, ConnectionEntry, ConnectionsSnapshot,
+    CoreLifecycleState, CoreStatusSnapshot, DEFAULT_AUTO_INTERVAL_HOURS, DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_PROVIDERS, DEFAULT_MAX_RULES, DeepLinkImportPrompt, DeepLinkRegistrationStatus,
+    DeepLinkSnapshot, DelayProbeSnapshot, FakeIpFlushResult, FakeIpFlushSnapshot,
+    HotkeySlotSnapshot, HotkeysSnapshot, LogLine, LogSnapshot, MAX_LOG_ENTRIES, MemorySnapshot,
+    NodeDelayMeta, ProfileSummary, ProfilesSnapshot, ProviderActionItemResult,
+    ProviderActionReport, ProviderActionStatus, ProviderKind, ProviderOperation,
+    ProviderUsageSnapshot, ProvidersSnapshot, ProxiesSnapshot, ProxyGroupSnapshot,
+    ProxyNodeSnapshot, ProxyProviderEntry, RecoverableErrorSnapshot, RuleEntry, RuleProviderEntry,
+    RulesSnapshot, ServiceConnectionState, ServiceInstallRequirement, ServiceSnapshot,
+    SettingsSnapshot, StreamConnectionStatus, StreamKind, StreamStateSummary, StreamsSnapshot,
+    SystemProxyOwnership, SystemProxySnapshot, TRAFFIC_SAMPLE_CAPACITY, TrafficSnapshot,
+    TunSnapshot, VisibilitySnapshot,
 };
 pub use subscription::app_update::{
-    AppUpdateCheckResult, DEFAULT_APP_RELEASES_API_URL, compare_semver,
+    AppUpdateArtifactKind, AppUpdateAsset, AppUpdateCheckOptions, AppUpdateCheckResult,
+    AppUpdateSourcePreference, DEFAULT_APP_RELEASES_API_URL, DEFAULT_CNB_REPO, DEFAULT_GITHUB_REPO,
+    ResolvedUpdateSource, compare_semver,
 };
 pub use subscription::metadata::UserInfo;
 pub use subscription::profile::{

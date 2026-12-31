@@ -346,6 +346,7 @@ pub(crate) fn run() -> Result<()> {
         actor_options = actor_options.with_platform_exe_path(exe);
     }
     if sandbox_mode {
+        actor_options.app_update_sandbox_mode = true;
         actor_options = actor_options
             .with_sysproxy_backend(gpui_proxy_platform::sandbox::SandboxProxyBackend::default())
             .with_auto_launch_backend(

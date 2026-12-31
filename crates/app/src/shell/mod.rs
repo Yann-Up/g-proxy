@@ -97,6 +97,9 @@ impl Render for AppView {
             .when(self.shell.theme_menu_open, |root| {
                 root.child(self.render_theme_popover(cx))
             })
+            .when(self.shell.app_update_popover_open, |root| {
+                root.child(self.render_app_update_popover(cx))
+            })
             .when_some(self.render_tun_modal(cx), |root, modal| root.child(modal))
             .when(self.snapshot.deep_link.pending_import.is_some(), |root| {
                 root.child(self.render_deep_link_confirm_dialog(cx))
@@ -241,12 +244,17 @@ impl AppView {
     pub(crate) fn dismiss_top_overlay(&mut self, cx: &mut Context<Self>) -> bool {
         let had_overlay = self.profiles.edit_form.is_some()
             || self.shell.theme_menu_open
+            || self.shell.app_update_popover_open
             || self.snapshot.deep_link.pending_import.is_some()
             || self.merge.active.is_some()
             || self.has_dismissible_tun_overlay();
         if self.profiles.edit_form.is_some() {
             self.close_profile_edit_form(cx);
             return true;
+        }
+        if self.shell.app_update_popover_open {
+            self.shell.app_update_popover_open = false;
+            cx.notify();
         }
         if self.shell.theme_menu_open {
             self.shell.theme_menu_open = false;

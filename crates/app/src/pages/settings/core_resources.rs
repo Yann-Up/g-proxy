@@ -7,10 +7,12 @@ use gpui_kit::component::{Disableable as _, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::{
-    AppError, GeoUpdateEvent, GeoUpdateProgress, GeoUpdateReport, GeoUpdateStage,
-    NotificationLevel, SubscriptionUpdatePolicy,
+    AppError, AppInstallMode, AppUpdateArtifactKind, AppUpdateDownloadStatus,
+    AppUpdateLaunchOutcome, AppUpdateSourcePreference, GeoUpdateEvent, GeoUpdateProgress,
+    GeoUpdateReport, GeoUpdateStage, NotificationLevel, SettingsPatch, SubscriptionUpdatePolicy,
 };
 
+use crate::i18n;
 use crate::theme;
 
 use crate::components::feedback::error_box;
@@ -708,15 +710,125 @@ impl AppView {
             .into_any_element()
     }
 
-    pub(crate) fn check_app_update_now(&mut self, cx: &mut Context<Self>) {
-        if self.settings.app_update_checking {
+    pub(crate) fn has_unignored_app_update(&self) -> bool {
+        self.snapshot
+            .app_update
+            .has_unignored_update(self.snapshot.settings.ignored_app_update_version.as_deref())
+    }
+
+    pub(crate) fn toggle_auto_check_app_update(&mut self, cx: &mut Context<Self>) {
+        let next = !self.snapshot.settings.auto_check_app_update;
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let res = actor
+                .update_settings(SettingsPatch {
+                    auto_check_app_update: Some(next),
+                    ..SettingsPatch::default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(_) => this.apply_status(
+                    if next {
+                        i18n::tr(
+                            "已开启自动检查更新（每 24 小时仅查版本元数据，不自动下载）",
+                            "Automatic update check enabled (metadata every 24h, never auto-downloads)",
+                        )
+                        .to_owned()
+                    } else {
+                        i18n::tr(
+                            "已关闭自动检查更新（保持默认零自动外连）",
+                            "Automatic update check disabled (zero background outbound requests)",
+                        )
+                        .to_owned()
+                    },
+                    NotificationLevel::Success,
+                    cx,
+                ),
+                Err(err) => this.apply_status(
+                    format!("更新自动检查设置失败：{}", err.message),
+                    NotificationLevel::Warning,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_app_update_source(
+        &mut self,
+        source: AppUpdateSourcePreference,
+        cx: &mut Context<Self>,
+    ) {
+        if self.snapshot.settings.app_update_source == source {
             return;
         }
-        self.settings.app_update_checking = true;
-        self.settings.app_update_error = None;
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let res = actor
+                .update_settings(SettingsPatch {
+                    app_update_source: Some(source.as_str().to_owned()),
+                    ..SettingsPatch::default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(_) => this.apply_status(
+                    format!("应用更新源已切换为：{}", app_update_source_label(source)),
+                    NotificationLevel::Info,
+                    cx,
+                ),
+                Err(err) => this.apply_status(
+                    format!("保存更新源设置失败：{}", err.message),
+                    NotificationLevel::Warning,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_ignored_app_update_version(
+        &mut self,
+        version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let res = actor
+                .update_settings(SettingsPatch {
+                    ignored_app_update_version: Some(version.clone()),
+                    ..SettingsPatch::default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(_) => {
+                    let msg = match version {
+                        Some(v) => format!("已忽略版本 v{v} 的更新提醒"),
+                        None => "已恢复新版本更新提醒".to_owned(),
+                    };
+                    this.apply_status(msg, NotificationLevel::Info, cx);
+                }
+                Err(err) => this.apply_status(
+                    format!("保存忽略版本设置失败：{}", err.message),
+                    NotificationLevel::Warning,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn check_app_update_now(&mut self, cx: &mut Context<Self>) {
+        if self.shell.app_update_checking || self.snapshot.app_update.checking {
+            return;
+        }
+        self.shell.app_update_checking = true;
         let policy = self.settings.geo_proxy_policy;
         let current_version = env!("CARGO_PKG_VERSION").to_owned();
-        self.shell.status = "正在手动检查 GitHub Releases 最新版本…".to_owned();
+        self.shell.status = i18n::tr(
+            "正在检查最新应用版本（支持 CNB / GitHub 双源）…",
+            "Checking latest release (CNB / GitHub)…",
+        )
+        .to_owned();
         self.shell.status_level = NotificationLevel::Info;
         cx.notify();
 
@@ -724,25 +836,40 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = actor.check_app_update(current_version, policy).await;
             let _ = this.update(cx, |this, cx| {
-                this.settings.app_update_checking = false;
+                this.shell.app_update_checking = false;
                 match result {
                     Ok(info) => {
                         let message = if info.has_update {
                             format!(
-                                "发现新版本 {}（当前 v{}），可点击打开发布页核对 SHA-256 下载",
-                                info.tag_name, info.current_version
+                                "发现新版本 {}（当前 v{} · 来源：{}），支持应用内 SHA-256 校验下载",
+                                info.tag_name,
+                                info.current_version,
+                                info.source.display_name()
                             )
                         } else {
-                            format!("当前已是最新版本（v{}）", info.current_version)
+                            format!(
+                                "当前已是最新版本（v{} · 来源：{}）",
+                                info.current_version,
+                                info.source.display_name()
+                            )
                         };
-                        this.settings.app_update_result = Some(info);
-                        this.settings.app_update_error = None;
-                        this.apply_status(message, NotificationLevel::Success, cx);
+                        let show_toast = !this.shell.app_update_popover_open;
+                        this.apply_status_with_toast(
+                            message,
+                            NotificationLevel::Success,
+                            show_toast,
+                            cx,
+                        );
                     }
                     Err(err) => {
                         let msg = format!("检查更新失败：{}", err.message);
-                        this.settings.app_update_error = Some(msg.clone());
-                        this.apply_status(msg, NotificationLevel::Warning, cx);
+                        let show_toast = !this.shell.app_update_popover_open;
+                        this.apply_status_with_toast(
+                            msg,
+                            NotificationLevel::Warning,
+                            show_toast,
+                            cx,
+                        );
                     }
                 }
             });
@@ -750,10 +877,143 @@ impl AppView {
         .detach();
     }
 
+    pub(crate) fn start_app_update_download_now(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.app_update.download.is_active() {
+            return;
+        }
+        let policy = self.settings.geo_proxy_policy;
+        let actor = self.actor.clone();
+        self.apply_status(
+            i18n::tr(
+                "正在拉取 SHA256SUMS.txt 并流式下载更新包…",
+                "Fetching SHA256SUMS.txt and downloading update package…",
+            )
+            .to_owned(),
+            NotificationLevel::Info,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let res = actor.start_app_update_download(policy).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = res {
+                    this.apply_status(
+                        format!("启动更新下载失败：{}", err.message),
+                        NotificationLevel::Warning,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_app_update_download_now(&mut self, cx: &mut Context<Self>) {
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let res = actor.cancel_app_update_download().await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => this.apply_status(
+                    i18n::tr(
+                        "已取消更新包下载并清理临时文件",
+                        "Update download cancelled",
+                    )
+                    .to_owned(),
+                    NotificationLevel::Info,
+                    cx,
+                ),
+                Err(err) => this.apply_status(
+                    format!("取消下载失败：{}", err.message),
+                    NotificationLevel::Warning,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn launch_downloaded_app_update_now(&mut self, cx: &mut Context<Self>) {
+        let actor = self.actor.clone();
+        cx.spawn(async move |this, cx| {
+            let res = actor.launch_downloaded_app_update().await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(AppUpdateLaunchOutcome::InstallerLaunched { .. }) => {
+                    this.apply_status(
+                        i18n::tr(
+                            "已验证 SHA-256 并启动安装向导，正在安全退出当前进程…",
+                            "Installer verified and launched; exiting gracefully…",
+                        )
+                        .to_owned(),
+                        NotificationLevel::Success,
+                        cx,
+                    );
+                    this.request_exit(false, cx);
+                }
+                Ok(AppUpdateLaunchOutcome::OpenDirectory { dir, file_path }) => {
+                    let name = file_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("release-bundle.zip");
+                    match gpui_proxy_platform::shell::open_directory(&dir) {
+                        Ok(()) => this.apply_status(
+                            format!("已校验 {name} 并打开暂存目录，请解压替换当前便携版目录"),
+                            NotificationLevel::Success,
+                            cx,
+                        ),
+                        Err(err) => this.apply_status(
+                            format!("文件已校验通过，但打开目录失败：{err}"),
+                            NotificationLevel::Warning,
+                            cx,
+                        ),
+                    }
+                }
+                Err(err) => this.apply_status(
+                    format!("启动升级失败：{}", err.message),
+                    NotificationLevel::Warning,
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn render_app_update_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let checking = self.settings.app_update_checking;
-        let result = self.settings.app_update_result.as_ref();
-        let error = self.settings.app_update_error.as_ref();
+        let app_update = &self.snapshot.app_update;
+        let checking = app_update.checking;
+        let downloading = app_update.download.is_active();
+        let result = app_update.latest.as_ref();
+        let error = app_update.last_error.as_ref();
+        let auto_check = self.snapshot.settings.auto_check_app_update;
+        let source_pref = self.snapshot.settings.app_update_source;
+        let ignored_version = self.snapshot.settings.ignored_app_update_version.as_deref();
+        let install_mode_label = match app_update.install_mode {
+            AppInstallMode::NsisInstalled => i18n::tr("NSIS 安装版", "NSIS Installed"),
+            AppInstallMode::PortableOrDev => i18n::tr("便携 / 开发版", "Portable / Dev"),
+        };
+        let auto_summary = if auto_check {
+            i18n::tr(
+                "自动检测：开启（24h 冷却，不自动下载）",
+                "Auto-check: On (24h, metadata only)",
+            )
+        } else {
+            i18n::tr(
+                "自动检测：关闭（默认零自动外连）",
+                "Auto-check: Off (zero auto-outbound)",
+            )
+        };
+
+        let artifact_kind = match app_update.install_mode {
+            AppInstallMode::NsisInstalled => AppUpdateArtifactKind::Installer,
+            AppInstallMode::PortableOrDev => AppUpdateArtifactKind::PortableBundle,
+        };
+        let can_in_app_download = result.is_some_and(|info| {
+            info.has_update
+                && info.asset_for(artifact_kind).is_some()
+                && info.checksums_asset.is_some()
+        });
+        let is_current_latest_ignored = result.is_some_and(|info| {
+            info.has_update && !app_update.has_unignored_update(ignored_version)
+        });
+
         card()
             .v_flex()
             .w_full()
@@ -771,16 +1031,20 @@ impl AppView {
                             .min_w_0()
                             .gap_1()
                             .child(section_heading(
-                                "应用版本与手动更新检查",
-                                format!("当前版本 v{} · 默认绝不自动联网外连", env!("CARGO_PKG_VERSION")),
+                                i18n::tr("应用版本与更新", "App Version & Updates"),
+                                format!(
+                                    "v{} · {install_mode_label} · {auto_summary}",
+                                    env!("CARGO_PKG_VERSION")
+                                ),
                             ))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(theme::colors().muted_text))
-                                    .child(
-                                        "仅在手动点击时查询 GitHub Releases（沿用上方 Geo 网络策略，不走第三方中转域名）",
-                                    ),
+                                    .child(i18n::tr(
+                                        "支持 CNB / GitHub 双源检测与流式下载（强制校验 SHA256SUMS.txt，沿用上方网络策略）",
+                                        "Dual-source (CNB / GitHub) check & streaming download with mandatory SHA256SUMS.txt verification",
+                                    )),
                             ),
                     )
                     .child(
@@ -788,56 +1052,106 @@ impl AppView {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("toggle-auto-check-app-update")
+                                    .small()
+                                    .h_9()
+                                    .label(if auto_check {
+                                        i18n::tr("自动检查：开", "Auto Check: On")
+                                    } else {
+                                        i18n::tr("自动检查：关", "Auto Check: Off")
+                                    })
+                                    .when(auto_check, |b| b.primary())
+                                    .when(!auto_check, |b| b.secondary())
+                                    .accessibility_label("切换定时自动检查更新开关")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_auto_check_app_update(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("check-app-update-btn")
                                     .secondary()
                                     .small()
                                     .h_9()
-                                    .label(if checking { "检查中…" } else { "检查更新" })
+                                    .label(if checking {
+                                        i18n::tr("检查中…", "Checking…")
+                                    } else {
+                                        i18n::tr("检查更新", "Check Updates")
+                                    })
                                     .loading(checking)
-                                    .disabled(checking)
-                                    .accessibility_label("手动检查 GitHub Releases 是否有新版本")
+                                    .disabled(checking || downloading)
+                                    .accessibility_label("检查 CNB 或 GitHub Releases 是否有新版本")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.check_app_update_now(cx);
                                     })),
-                            )
-                            .when_some(
-                                result.filter(|info| info.has_update).map(|info| info.release_url.clone()),
-                                |row, url| {
-                                    row.child(
-                                        Button::new("open-app-release-url")
-                                            .primary()
-                                            .small()
-                                            .h_9()
-                                            .label("打开发布页")
-                                            .accessibility_label("在浏览器打开官方 GitHub Release 页面")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.open_url(&url);
-                                                this.apply_status(
-                                                    "已打开官方 GitHub Release 页面，下载后请核对 SHA256SUMS.txt"
-                                                        .to_owned(),
-                                                    NotificationLevel::Info,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                },
                             ),
                     ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::colors().muted_text))
+                            .child(i18n::tr("更新源：", "Update Source:")),
+                    )
+                    .child(app_update_source_button(
+                        "app-update-source-auto",
+                        i18n::tr("自动（CNB 优先）", "Auto (CNB First)"),
+                        "自动优先尝试 CNB，失败自动回退 GitHub",
+                        source_pref == AppUpdateSourcePreference::Auto,
+                        checking || downloading,
+                        AppUpdateSourcePreference::Auto,
+                        cx,
+                    ))
+                    .child(app_update_source_button(
+                        "app-update-source-cnb",
+                        "CNB",
+                        "仅使用 CNB 镜像源检查与下载更新",
+                        source_pref == AppUpdateSourcePreference::Cnb,
+                        checking || downloading,
+                        AppUpdateSourcePreference::Cnb,
+                        cx,
+                    ))
+                    .child(app_update_source_button(
+                        "app-update-source-github",
+                        "GitHub",
+                        "仅使用 GitHub Releases 检查与下载更新",
+                        source_pref == AppUpdateSourcePreference::GitHub,
+                        checking || downloading,
+                        AppUpdateSourcePreference::GitHub,
+                        cx,
+                    )),
             )
             .when_some(result, |col, info| {
                 let headline = if info.has_update {
                     format!(
-                        "发现新版本 {}（{}）",
+                        "发现新版本 {}（{} · 来源：{}）",
                         info.tag_name,
-                        if info.is_prerelease { "预发布版" } else { "正式版" }
+                        if info.is_prerelease {
+                            "预发布版"
+                        } else {
+                            "正式版"
+                        },
+                        info.source.display_name()
                     )
                 } else {
-                    format!("当前 v{} 已是最新可用版本（最新 {}）", info.current_version, info.tag_name)
+                    format!(
+                        "当前 v{} 已是最新可用版本（最新 {} · 来源：{}）",
+                        info.current_version,
+                        info.tag_name,
+                        info.source.display_name()
+                    )
                 };
+                let release_url = info.release_url.clone();
+                let latest_ver_for_ignore = info.latest_version.clone();
                 col.child(
                     v_flex()
                         .w_full()
-                        .gap_1()
+                        .gap_2()
                         .rounded_lg()
                         .border_1()
                         .border_color(rgb(if info.has_update {
@@ -863,6 +1177,14 @@ impl AppView {
                                 }))
                                 .child(headline),
                         )
+                        .when_some(info.fallback_reason.clone(), |box_col, reason| {
+                            box_col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child(format!("回退说明：{reason}")),
+                            )
+                        })
                         .when_some(info.notes_excerpt.clone(), |box_col, notes| {
                             box_col.child(
                                 div()
@@ -870,9 +1192,89 @@ impl AppView {
                                     .text_color(rgb(theme::colors().muted_text))
                                     .child(notes),
                             )
+                        })
+                        .when(info.has_update, |box_col| {
+                            box_col.child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(
+                                        can_in_app_download
+                                            && matches!(
+                                                app_update.download,
+                                                AppUpdateDownloadStatus::Idle
+                                                    | AppUpdateDownloadStatus::Failed { .. }
+                                            ),
+                                        |row| {
+                                            row.child(
+                                                Button::new("download-app-update-btn")
+                                                    .primary()
+                                                    .small()
+                                                    .h_8()
+                                                    .label(i18n::tr(
+                                                        "应用内下载并校验",
+                                                        "Download & Verify",
+                                                    ))
+                                                    .accessibility_label(
+                                                        "在应用内流式下载更新包并强制校验 SHA-256",
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_app_update_download_now(cx);
+                                                    })),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        Button::new("open-app-release-url")
+                                            .secondary()
+                                            .small()
+                                            .h_8()
+                                            .label(i18n::tr("打开发布页", "Open Release Page"))
+                                            .accessibility_label("在浏览器打开官方发布页面")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.open_url(&release_url);
+                                                this.apply_status(
+                                                    "已打开发布页面，手动下载后请核对 SHA256SUMS.txt"
+                                                        .to_owned(),
+                                                    NotificationLevel::Info,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(if is_current_latest_ignored {
+                                        Button::new("unignore-app-update-btn")
+                                            .ghost()
+                                            .small()
+                                            .h_8()
+                                            .label(i18n::tr("恢复提醒", "Unignore"))
+                                            .accessibility_label("恢复该版本的更新提醒")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_ignored_app_update_version(None, cx);
+                                            }))
+                                    } else {
+                                        Button::new("ignore-app-update-btn")
+                                            .ghost()
+                                            .small()
+                                            .h_8()
+                                            .label(i18n::tr("忽略此版本", "Ignore Version"))
+                                            .accessibility_label("忽略当前检测到的新版本提醒")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_ignored_app_update_version(
+                                                    Some(latest_ver_for_ignore.clone()),
+                                                    cx,
+                                                );
+                                            }))
+                                    }),
+                            )
                         }),
                 )
             })
+            .when_some(
+                render_app_update_download_panel(&app_update.download, app_update.install_mode, cx),
+                |col, panel| col.child(panel),
+            )
             .when_some(error.cloned(), |col, err| {
                 col.child(error_box().w_full().text_xs().child(err))
             })
@@ -891,6 +1293,223 @@ impl AppView {
                 NotificationLevel::Warning,
                 cx,
             ),
+        }
+    }
+}
+
+pub(crate) fn app_update_source_label(source: AppUpdateSourcePreference) -> &'static str {
+    match source {
+        AppUpdateSourcePreference::Auto => "自动（CNB 优先，失败回退 GitHub）",
+        AppUpdateSourcePreference::Cnb => "CNB",
+        AppUpdateSourcePreference::GitHub => "GitHub",
+    }
+}
+
+fn app_update_source_button(
+    id: &'static str,
+    label: &'static str,
+    a11y: &'static str,
+    selected: bool,
+    disabled: bool,
+    source: AppUpdateSourcePreference,
+    cx: &mut Context<AppView>,
+) -> AnyElement {
+    let btn = Button::new(id).small().h_8().label(label);
+    let btn = if selected {
+        btn.primary()
+    } else {
+        btn.secondary()
+    };
+    btn.disabled(disabled)
+        .accessibility_label(a11y)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_app_update_source(source, cx);
+        }))
+        .into_any_element()
+}
+
+fn render_app_update_download_panel(
+    status: &AppUpdateDownloadStatus,
+    install_mode: AppInstallMode,
+    cx: &mut Context<AppView>,
+) -> Option<AnyElement> {
+    match status {
+        AppUpdateDownloadStatus::Idle | AppUpdateDownloadStatus::Failed { .. } => None,
+        AppUpdateDownloadStatus::FetchingChecksums { version, source } => Some(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(theme::colors().border))
+                .bg(rgb(theme::colors().surface_subtle))
+                .px_3p5()
+                .py_2p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::colors().cyan_text))
+                        .child(format!(
+                            "正在从 {} 拉取 v{version} 的 SHA256SUMS.txt 校验清单…",
+                            source.display_name()
+                        )),
+                )
+                .child(
+                    Button::new("cancel-app-update-download-btn")
+                        .ghost()
+                        .small()
+                        .h_8()
+                        .label(i18n::tr("取消", "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_app_update_download_now(cx);
+                        })),
+                )
+                .into_any_element(),
+        ),
+        AppUpdateDownloadStatus::Downloading {
+            version,
+            source,
+            downloaded_bytes,
+            total_bytes,
+            percent,
+        } => {
+            let pct = percent.unwrap_or(0).min(100);
+            let progress_text = match total_bytes {
+                Some(total) if *total > 0 => format!(
+                    "正在从 {} 下载 v{version}：{} / {}（{pct}%）",
+                    source.display_name(),
+                    format_bytes(*downloaded_bytes),
+                    format_bytes(*total)
+                ),
+                _ => format!(
+                    "正在从 {} 下载 v{version}：已下载 {}",
+                    source.display_name(),
+                    format_bytes(*downloaded_bytes)
+                ),
+            };
+            Some(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(theme::colors().border))
+                    .bg(rgb(theme::colors().surface_subtle))
+                    .px_3p5()
+                    .py_2p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().cyan_text))
+                                    .child(progress_text),
+                            )
+                            .child(
+                                Button::new("cancel-app-update-download-btn")
+                                    .ghost()
+                                    .small()
+                                    .h_8()
+                                    .label(i18n::tr("取消下载", "Cancel"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_app_update_download_now(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(theme::colors().border))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative((pct as f32 / 100.0).clamp(0.02, 1.0)))
+                                    .rounded_full()
+                                    .bg(rgb(theme::colors().cyan)),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        }
+        AppUpdateDownloadStatus::Ready {
+            version,
+            file_name,
+            sha256,
+            size_bytes,
+            reused_cache,
+            source,
+            ..
+        } => {
+            let short_sha = &sha256[..sha256.len().min(12)];
+            let cache_hint = if *reused_cache {
+                "（已复用本地校验缓存）"
+            } else {
+                ""
+            };
+            let action_label = if install_mode.is_nsis_installed() {
+                i18n::tr("立即安装并重启", "Install & Restart")
+            } else {
+                i18n::tr("打开下载目录", "Open Download Folder")
+            };
+            Some(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(theme::colors().hero_border))
+                    .bg(rgb(theme::colors().accent_soft))
+                    .px_3p5()
+                    .py_2p5()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(rgb(theme::colors().accent_text))
+                                    .child(format!(
+                                        "v{version} 更新包已就绪并完成 SHA-256 校验{cache_hint}"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::colors().muted_text))
+                                    .child(format!(
+                                        "{file_name} · {} · SHA-256 {short_sha}… · 来源：{}",
+                                        format_bytes(*size_bytes),
+                                        source.display_name()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("launch-app-update-btn")
+                            .primary()
+                            .small()
+                            .h_9()
+                            .label(action_label)
+                            .accessibility_label("复核 SHA-256 后启动升级或打开更新包所在目录")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.launch_downloaded_app_update_now(cx);
+                            })),
+                    )
+                    .into_any_element(),
+            )
         }
     }
 }

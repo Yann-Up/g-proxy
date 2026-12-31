@@ -13,8 +13,13 @@ pub mod profile;
 pub mod service;
 
 pub use app_update::{
-    AppUpdateCheckOptions, AppUpdateCheckResult, DEFAULT_APP_RELEASES_API_URL, check_app_update,
-    compare_semver, parse_app_releases_json,
+    AppUpdateArtifactKind, AppUpdateAsset, AppUpdateCheckOptions, AppUpdateCheckResult,
+    AppUpdateDownloadOptions, AppUpdateDownloadProgress, AppUpdateDownloadResult,
+    AppUpdateSourcePreference, DEFAULT_APP_RELEASES_API_URL, DEFAULT_CNB_REPO, DEFAULT_GITHUB_REPO,
+    MAX_APP_UPDATE_FILE_BYTES, ResolvedUpdateSource, check_app_update, compare_semver,
+    download_verified_app_update, expected_installer_filename, expected_portable_filename,
+    parse_app_releases_json, parse_releases_json_for_source, parse_sha256sums_for_file,
+    verify_downloaded_update_file,
 };
 pub use core_manager::atomic_write;
 pub use core_manager::error::{ParseError, StoreError};

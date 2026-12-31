@@ -8,6 +8,7 @@ use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::PWSTR;
 
+pub mod app_update;
 pub mod autolaunch;
 pub mod command_line;
 pub mod deeplink;

@@ -76,6 +76,9 @@ pub struct SettingsPatch {
     pub dns_enhanced_mode: Option<String>,
     pub custom_fake_ip_filter: Option<Vec<String>>,
     pub upstream_dns: Option<Vec<String>>,
+    pub auto_check_app_update: Option<bool>,
+    pub app_update_source: Option<String>,
+    pub ignored_app_update_version: Option<Option<String>>,
 }
 
 impl fmt::Debug for SettingsPatch {
@@ -103,6 +106,12 @@ impl fmt::Debug for SettingsPatch {
                 "upstream_dns_count",
                 &self.upstream_dns.as_ref().map(Vec::len),
             )
+            .field("auto_check_app_update", &self.auto_check_app_update)
+            .field("app_update_source", &self.app_update_source)
+            .field(
+                "ignored_app_update_version",
+                &self.ignored_app_update_version,
+            )
             .finish()
     }
 }
@@ -127,6 +136,9 @@ impl SettingsPatch {
             || self.disable_system_proxy_on_core_failure.is_some()
             || self.auto_update_subscriptions.is_some()
             || self.close_to_tray.is_some()
+            || self.auto_check_app_update.is_some()
+            || self.app_update_source.is_some()
+            || self.ignored_app_update_version.is_some()
     }
 }
 

@@ -212,6 +212,72 @@ impl Default for HotkeySlotSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AppUpdateDownloadStatus {
+    #[default]
+    Idle,
+    FetchingChecksums {
+        version: String,
+        source: subscription::ResolvedUpdateSource,
+    },
+    Downloading {
+        version: String,
+        source: subscription::ResolvedUpdateSource,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        percent: Option<u8>,
+    },
+    Ready {
+        version: String,
+        file_path: PathBuf,
+        file_name: String,
+        sha256: String,
+        size_bytes: u64,
+        reused_cache: bool,
+        source: subscription::ResolvedUpdateSource,
+        artifact_kind: subscription::AppUpdateArtifactKind,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+impl AppUpdateDownloadStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::FetchingChecksums { .. } | Self::Downloading { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppUpdateSnapshot {
+    pub install_mode: gpui_proxy_platform::app_update::AppInstallMode,
+    pub checking: bool,
+    pub last_checked_at_unix: Option<i64>,
+    pub latest: Option<subscription::AppUpdateCheckResult>,
+    pub download: AppUpdateDownloadStatus,
+    pub last_error: Option<String>,
+}
+
+impl AppUpdateSnapshot {
+    pub fn has_unignored_update(&self, ignored_version: Option<&str>) -> bool {
+        let Some(latest) = self.latest.as_ref() else {
+            return false;
+        };
+        if !latest.has_update {
+            return false;
+        }
+        let Some(ignored) = ignored_version.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let norm_ignored = ignored.trim_start_matches(['v', 'V']);
+        let norm_latest = latest.latest_version.trim().trim_start_matches(['v', 'V']);
+        !norm_ignored.eq_ignore_ascii_case(norm_latest)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSnapshot {
     pub revision: u64,
@@ -240,6 +306,7 @@ pub struct AppSnapshot {
     pub deep_link: DeepLinkSnapshot,
     pub fake_ip_flush: FakeIpFlushSnapshot,
     pub uwp_loopback: crate::uwp::UwpLoopbackSnapshot,
+    pub app_update: AppUpdateSnapshot,
 }
 
 impl Default for SettingsSnapshot {
@@ -259,6 +326,9 @@ impl Default for SettingsSnapshot {
             test_url: "http://www.gstatic.com/generate_204".to_string(),
             test_timeout_ms: 5000,
             auto_update_subscriptions: true,
+            auto_check_app_update: false,
+            app_update_source: subscription::AppUpdateSourcePreference::Auto,
+            ignored_app_update_version: None,
             close_to_tray: true,
             auto_launch: false,
             silent_start_to_tray: false,
@@ -319,6 +389,7 @@ impl Default for AppSnapshot {
             deep_link: DeepLinkSnapshot::default(),
             fake_ip_flush: FakeIpFlushSnapshot::default(),
             uwp_loopback: crate::uwp::UwpLoopbackSnapshot::default(),
+            app_update: AppUpdateSnapshot::default(),
         }
     }
 }

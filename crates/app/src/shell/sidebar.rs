@@ -2,6 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{StyledExt, h_flex, v_flex};
 use gpui_kit::component::button::*;
 use gpui_kit::component::{Icon, Selectable};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_proxy_app_service::NotificationLevel;
 
@@ -173,6 +174,7 @@ impl AppView {
     pub(crate) fn navigation_item(&self, page: Page, cx: &mut Context<Self>) -> Button {
         let selected = self.shell.page == page;
         let collapsed = self.shell.sidebar_collapsed;
+        let show_update_dot = page == Page::Settings && self.has_unignored_app_update();
         let mut button = Button::new(("nav", page as usize))
             .custom(
                 ButtonCustomVariant::new(cx)
@@ -247,6 +249,7 @@ impl AppView {
                     })))
                     .child(
                         div()
+                            .flex_1()
                             .text_sm()
                             .font_medium()
                             .text_color(rgb(if selected {
@@ -255,7 +258,16 @@ impl AppView {
                                 theme::colors().nav_text
                             }))
                             .child(page.title()),
-                    ),
+                    )
+                    .when(show_update_dot, |row| {
+                        row.child(
+                            div()
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(rgb(theme::colors().cyan)),
+                        )
+                    }),
             );
         }
         if page == Page::Proxies {

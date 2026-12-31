@@ -78,6 +78,7 @@ use tokio::time::{Instant as TokioInstant, sleep_until};
 use uuid::Uuid;
 
 mod agent_status;
+mod app_update;
 mod backup;
 mod connections;
 mod core_ops;
@@ -108,6 +109,10 @@ pub(crate) mod ui_state;
 
 pub use self::agent_status::{
     AGENT_STATUS_SCHEMA_VERSION, AgentStatusSnapshot, DEFAULT_AGENT_NO_PROXY,
+};
+pub(crate) use self::app_update::AppUpdateActorState;
+pub use self::app_update::{
+    AppUpdateLaunchOutcome, DEFAULT_APP_UPDATE_COOLDOWN, DEFAULT_APP_UPDATE_INITIAL_DELAY,
 };
 pub use self::connections::{
     ActivePoll, PollFinished, build_connections_snapshot, build_proxies_snapshot, coalesce_pending,
@@ -279,6 +284,7 @@ pub(crate) struct ActorState {
     pub(crate) streams_rt: StreamsRuntime,
     pub(crate) stream_notices_rx: async_channel::Receiver<StreamNotice>,
     pub(crate) geo_update: GeoUpdateActorState,
+    pub(crate) app_update: AppUpdateActorState,
     pub(crate) hotkeys: hotkeys::HotkeyActorState,
     pub(crate) agent_status: agent_status::AgentStatusWriter,
 }
@@ -425,6 +431,9 @@ impl ActorState {
             ServiceInstallRequirement::NotInstalled
         };
         snapshot.auto_update.enabled = settings.auto_update_subscriptions;
+        snapshot.app_update.last_checked_at_unix = ui_state
+            .get("last_app_update_check_unix")
+            .and_then(Value::as_i64);
 
         let auto_launch_backend: Box<dyn AutoLaunchRestoreBackend + Send> =
             options.auto_launch_backend.take().unwrap_or_else(|| {
@@ -441,6 +450,8 @@ impl ActorState {
             .clone()
             .or_else(|| std::env::current_exe().ok())
             .unwrap_or_else(|| PathBuf::from(gpui_proxy_platform::APP_BINARY_NAME));
+        snapshot.app_update.install_mode =
+            gpui_proxy_platform::app_update::detect_install_mode(&platform_exe_path);
         let next_auto_refresh_at = Some(
             TokioInstant::now()
                 + options
@@ -542,9 +553,11 @@ impl ActorState {
             streams_rt,
             stream_notices_rx,
             geo_update: GeoUpdateActorState::new(),
+            app_update: AppUpdateActorState::new(),
             hotkeys: hotkeys::HotkeyActorState::new(hotkey_runtime),
             agent_status: agent_status::AgentStatusWriter::new(agent_status_path),
         };
+        state.arm_app_update_timer(true);
         state.refresh_auto_launch_snapshot().await;
         state.refresh_deep_link_registration_snapshot().await;
         state.agent_status.publish_if_changed(&state.snapshot);

@@ -6,7 +6,18 @@ pub enum ActorQuery {
     CheckAppUpdate {
         current_version: String,
         policy: subscription::profile::SubscriptionUpdatePolicy,
+        source_override: Option<subscription::AppUpdateSourcePreference>,
         reply: oneshot::Sender<Result<subscription::AppUpdateCheckResult, AppError>>,
+    },
+    StartAppUpdateDownload {
+        policy: subscription::profile::SubscriptionUpdatePolicy,
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    CancelAppUpdateDownload {
+        reply: oneshot::Sender<Result<(), AppError>>,
+    },
+    LaunchDownloadedAppUpdate {
+        reply: oneshot::Sender<Result<AppUpdateLaunchOutcome, AppError>>,
     },
     #[cfg(test)]
     TestSeedDiagnosticLogs(Vec<crate::snapshot::LogLine>, oneshot::Sender<()>),
@@ -114,21 +125,8 @@ impl AppActorHandle {
         current_version: impl Into<String>,
         policy: subscription::profile::SubscriptionUpdatePolicy,
     ) -> Result<subscription::AppUpdateCheckResult, AppError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner
-            .query_tx
-            .send(ActorQuery::CheckAppUpdate {
-                current_version: current_version.into(),
-                policy,
-                reply: reply_tx,
-            })
+        self.check_app_update_with_source(current_version, policy, None)
             .await
-            .map_err(|_| {
-                AppError::new(AppErrorKind::ActorClosed, "actor query channel is closed")
-            })?;
-        reply_rx
-            .await
-            .map_err(|_| AppError::new(AppErrorKind::ActorClosed, "actor dropped query response"))?
     }
 
     #[cfg(test)]
