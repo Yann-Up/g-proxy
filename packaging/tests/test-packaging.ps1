@@ -1311,14 +1311,17 @@ if ($resolvedMakensis -and $resolvedCore) {
     Invoke-TestCase 'PackageBuild: 45 MiB size limit actually blocks oversized installer' {
         $bigCore = Join-Path $script:TempRoot 'oversize-core'
         New-Item -ItemType Directory -Force -Path $bigCore | Out-Null
-        Copy-Item -LiteralPath (Join-Path $resolvedCore 'mihomo.exe') -Destination (Join-Path $bigCore 'mihomo.exe')
-        # Incompressible random payloads keep format signatures (MMDB marker / geosite protobuf tag) so the size gate itself is tested.
+        # Incompressible random payloads keep format signatures (MMDB marker / geosite protobuf tag) so the size gate itself is tested
+        # without re-compressing the full ~25 MiB real mihomo binary.
         $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+        $stubMihomo = New-Object byte[] 16384
+        $rng.GetBytes($stubMihomo)
+        [System.IO.File]::WriteAllBytes((Join-Path $bigCore 'mihomo.exe'), $stubMihomo)
         $mmdbMarker = [byte[]]@(0xAB, 0xCD, 0xEF) + [Text.Encoding]::ASCII.GetBytes('MaxMind.com')
         $geoSpecs = @(
-            [pscustomobject]@{ Name = 'geoip.metadb'; Size = 22MB },
-            [pscustomobject]@{ Name = 'geosite.dat'; Size = 22MB },
-            [pscustomobject]@{ Name = 'country.mmdb'; Size = 12MB }
+            [pscustomobject]@{ Name = 'geoip.metadb'; Size = 18MB },
+            [pscustomobject]@{ Name = 'geosite.dat'; Size = 18MB },
+            [pscustomobject]@{ Name = 'country.mmdb'; Size = 11MB }
         )
         foreach ($spec in $geoSpecs) {
             $buf = New-Object byte[] $spec.Size
@@ -1366,29 +1369,6 @@ if ($resolvedMakensis -and $resolvedCore) {
         Assert-True ($r.ExitCode -ne 0) 'oversized installer must fail build'
         Assert-True ($r.StdErr -match 'exceeds the 45 MiB limit') "expected 45 MiB limit error, got $($r.StdErr)"
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $outDir 'build-info.json'))) 'no success build-info.json for oversized installer'
-    }
-
-    Invoke-TestCase 'PackageBuild: package.ps1 succeeds from an arbitrary caller cwd using relative paths' {
-        $callerDir = Join-Path $script:TempRoot 'caller arbitrary cwd 中文'
-        New-Item -ItemType Directory -Force -Path $callerDir | Out-Null
-        New-StubPeExe (Join-Path $callerDir 'in\app.exe') 41
-        New-StubPeExe (Join-Path $callerDir 'in\svc.exe') 42
-        New-StubPeExe (Join-Path $callerDir 'in\setup.exe') 43
-        $r = Invoke-ChildScript $packageScript @(
-            '-Offline',
-            '-BinaryPath', '.\in\app.exe',
-            '-ServiceBinaryPath', '.\in\svc.exe',
-            '-ServiceSetupBinaryPath', '.\in\setup.exe',
-            '-CoreDir', $resolvedCore,
-            '-OutputDir', '.\out dir',
-            '-MakensisPath', $resolvedMakensis
-        ) -TimeoutSec 300 -WorkingDirectory $callerDir
-        Assert-Equal 0 $r.ExitCode "package.ps1 failed from arbitrary cwd: $($r.StdOut) $($r.StdErr)"
-        Assert-True ($r.StdOut -match 'PACKAGE_BUILD_OK') 'PACKAGE_BUILD_OK printed from arbitrary cwd'
-        $outBuildInfo = Join-Path $callerDir 'out dir\build-info.json'
-        Assert-True (Test-Path -LiteralPath $outBuildInfo -PathType Leaf) 'build-info.json written under relative -OutputDir resolved against caller cwd'
-        $info = Get-Content -LiteralPath $outBuildInfo -Raw -Encoding UTF8 | ConvertFrom-Json
-        Assert-Equal (Get-Sha256Hex (Join-Path $callerDir 'in\app.exe')) ([string]$info.bundledSha256.'gpui-proxy.exe') 'relative -BinaryPath resolved against caller cwd'
     }
 } else {
     $script:Skipped += 2
@@ -2143,6 +2123,27 @@ Invoke-TestCase 'PackagePins: offline packaging enforces immutable Geo SHA pins 
 }
 
 if ($resolvedMakensis) {
+    Invoke-TestCase 'PackageBuild: package.ps1 succeeds from an arbitrary caller cwd using relative paths' {
+        $fx = New-SmallPinnedFixture 'caller arbitrary cwd 中文' '0.1.0' 425
+        $callerDir = $fx.Base
+        $r = Invoke-ChildScript $packageScript @(
+            '-Offline',
+            '-BinaryPath', '.\bin\gpui-proxy.exe',
+            '-ServiceBinaryPath', '.\bin\gpui-proxy-service.exe',
+            '-ServiceSetupBinaryPath', '.\bin\gpui-proxy-service-setup.exe',
+            '-CoreDir', '.\core',
+            '-PinsPath', '.\core-pins.json',
+            '-OutputDir', '.\out dir',
+            '-MakensisPath', $resolvedMakensis
+        ) -TimeoutSec 180 -WorkingDirectory $callerDir
+        Assert-Equal 0 $r.ExitCode "package.ps1 failed from arbitrary cwd: $($r.StdOut) $($r.StdErr)"
+        Assert-True ($r.StdOut -match 'PACKAGE_BUILD_OK') 'PACKAGE_BUILD_OK printed from arbitrary cwd'
+        $outBuildInfo = Join-Path $callerDir 'out dir\build-info.json'
+        Assert-True (Test-Path -LiteralPath $outBuildInfo -PathType Leaf) 'build-info.json written under relative -OutputDir resolved against caller cwd'
+        $info = Get-Content -LiteralPath $outBuildInfo -Raw -Encoding UTF8 | ConvertFrom-Json
+        Assert-Equal (Get-Sha256Hex $fx.AppExe) ([string]$info.bundledSha256.'gpui-proxy.exe') 'relative -BinaryPath resolved against caller cwd'
+    }
+
     Invoke-TestCase 'PackageVersion: -AllowVersionOverride builds and passes VerifyOnly with override version' {
         $fx = New-SmallPinnedFixture 'version-override-fixture' '0.1.0' 431
         $outDir = Join-Path $fx.Base 'out-override'
