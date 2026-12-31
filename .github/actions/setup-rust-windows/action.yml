@@ -1,0 +1,85 @@
+name: Setup pinned Rust MSVC toolchain on Windows
+description: Exclude build/Cargo paths from Windows Defender, install the pinned Rust MSVC toolchain, optionally enable bundled rust-lld, and cache Cargo registry/git dependencies
+
+inputs:
+  toolchain:
+    description: Pinned Rust MSVC toolchain identifier
+    required: false
+    default: '1.100.1-x86_64-pc-windows-msvc'
+  components:
+    description: Optional comma-separated rustup components to install (e.g. rustfmt, clippy)
+    required: false
+    default: ''
+  enable-lld:
+    description: Enable bundled rust-lld linker for faster Windows MSVC linking
+    required: false
+    default: 'true'
+  cache-registry:
+    description: Cache Cargo registry and git dependencies
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Exclude build and Cargo directories from Windows Defender
+      shell: pwsh
+      run: |
+        $paths = @(
+          $env:GITHUB_WORKSPACE,
+          (Join-Path $HOME '.cargo'),
+          (Join-Path $HOME '.rustup'),
+          $env:TEMP
+        ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+        foreach ($p in $paths) {
+          try {
+            Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+            Write-Host "Excluded from Windows Defender: $p"
+          } catch {
+            Write-Host "Skipping Defender exclusion for ${p}: $($_.Exception.Message)"
+          }
+        }
+
+    - name: Install pinned Rust MSVC toolchain
+      shell: pwsh
+      env:
+        INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        INPUT_COMPONENTS: ${{ inputs.components }}
+        INPUT_ENABLE_LLD: ${{ inputs.enable-lld }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $toolchain = $env:INPUT_TOOLCHAIN
+        if ([string]::IsNullOrWhiteSpace($toolchain)) {
+          $toolchain = $env:RUST_TOOLCHAIN
+        }
+        $installArgs = @('toolchain', 'install', $toolchain, '--profile', 'minimal')
+        if (-not [string]::IsNullOrWhiteSpace($env:INPUT_COMPONENTS)) {
+          $installArgs += @('--component', $env:INPUT_COMPONENTS)
+        }
+        & rustup @installArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        rustup default $toolchain
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        rustc --version --verbose
+        cargo --version
+        if ($env:INPUT_ENABLE_LLD -eq 'true') {
+          $sysroot = (rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          if (Test-Path -LiteralPath $lld -PathType Leaf) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "RUSTFLAGS=-C linker-flavor=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Enabled bundled rust-lld: $lld"
+          }
+        }
+
+    - name: Cache Cargo registry and git dependencies
+      if: inputs.cache-registry == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        restore-keys: |
+          cargo-registry-${{ runner.os }}-
