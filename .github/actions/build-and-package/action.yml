@@ -1,5 +1,5 @@
 name: Build and package GProxy Windows Release
-description: Fetch verified core/Geo resources, compile Windows Release binaries, package NSIS installer, and run 6-artifact verification
+description: Fetch verified core/Geo resources, compile Windows Release binaries, package NSIS installer, and run 7-artifact verification
 
 inputs:
   requested-version:
@@ -58,17 +58,16 @@ runs:
         restore-keys: |
           cargo-registry-${{ runner.os }}-
 
-    - name: Cache Cargo Release build dependencies
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+    - name: Restore Cargo Release dependency cache
+      id: cargo-release-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
           target/release/build
-          target/release/deps
-          target/release/.fingerprint
           target/.rustc_info.json
-        key: cargo-target-release-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        key: cargo-deps-release-v2-${{ runner.os }}-lld-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
         restore-keys: |
-          cargo-target-release-${{ runner.os }}-
+          cargo-deps-release-v2-${{ runner.os }}-lld-
 
     - name: Cache pinned core and Geo resources
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -185,7 +184,7 @@ runs:
           throw "Unexpected Release executables in target/release: [$($actualReleaseExes -join ', ')] (expected: [$($expectedReleaseExes -join ', ')])"
         }
 
-    - name: Verify 6 artifacts, SHA256SUMS, PE metadata and create release bundle
+    - name: Verify 7 artifacts, SHA256SUMS, PE metadata and create release bundle
       shell: pwsh
       env:
         RELEASE_VERSION: ${{ steps.version.outputs.version }}
@@ -285,3 +284,40 @@ runs:
           [void]$summary.AppendLine("| ${bt}$bundleName${bt} | $bundleSz | ${bt}$bundleHash${bt} |")
           $summary.ToString() | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
         }
+
+    - name: Prune workspace artifacts before saving Cargo Release dependency cache
+      if: steps.cargo-release-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $buildRoot = 'target/release/build'
+        if (Test-Path -LiteralPath $buildRoot -PathType Container) {
+          $workspaceCrates = @(
+            'gpui-proxy',
+            'gpui-proxy-app-service',
+            'gpui-proxy-core-api',
+            'gpui-proxy-core-manager',
+            'gpui-proxy-platform',
+            'gpui-proxy-service',
+            'gpui-proxy-service-ipc',
+            'gpui-proxy-service-setup',
+            'gpui-proxy-subscription'
+          )
+          foreach ($crate in $workspaceCrates) {
+            $dir = Join-Path $buildRoot $crate
+            if (Test-Path -LiteralPath $dir) {
+              Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-ChildItem -LiteralPath $buildRoot -Recurse -Filter '*.pdb' -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+
+    - name: Save Cargo Release dependency cache
+      if: steps.cargo-release-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          target/release/build
+          target/.rustc_info.json
+        key: cargo-deps-release-v2-${{ runner.os }}-lld-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}

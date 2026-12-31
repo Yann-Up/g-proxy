@@ -33,9 +33,29 @@ jobs:
     name: Pre-release quality and regression gates
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Exclude build and Cargo directories from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            (Join-Path $HOME '.cargo'),
+            (Join-Path $HOME '.rustup'),
+            $env:TEMP
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Windows Defender: $p"
+            } catch {
+              Write-Host "Skipping Defender exclusion for ${p}: $($_.Exception.Message)"
+            }
+          }
 
       - name: Install pinned Rust 1.100.1 MSVC toolchain
         shell: pwsh
@@ -63,18 +83,16 @@ jobs:
           restore-keys: |
             cargo-registry-${{ runner.os }}-
 
-      - name: Cache Cargo CI build dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - name: Restore Cargo CI dependency cache
+        id: cargo-target-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             target/debug/build
-            target/debug/deps
-            target/debug/.fingerprint
             target/.rustc_info.json
-          key: cargo-target-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.run_id }}
+          key: cargo-deps-ci-v2-${{ runner.os }}-debug0-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
-            cargo-target-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            cargo-target-ci-${{ runner.os }}-
+            cargo-deps-ci-v2-${{ runner.os }}-debug0-
 
       - name: Cache pinned core and Geo resources
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -91,7 +109,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets --features gpui-proxy-core-manager/test-support --locked -- -D warnings
+          cargo clippy -p gpui-proxy-core-manager --all-targets --features test-support --locked -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setupTree = cargo tree -p gpui-proxy-service-setup -e normal,build --locked | Out-String
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -115,8 +133,45 @@ jobs:
           Remove-Item Env:GPUI_PROXY_TEST_CORE,Env:GPUI_PROXY_TEST_CORE_PATH,Env:GPUI_PROXY_CORE_PATH -ErrorAction SilentlyContinue
           cargo test --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p gpui-proxy-core-manager --features test-support --locked
+          cargo test -p gpui-proxy-core-manager --features test-support --test faults --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Prune workspace artifacts before saving Cargo CI dependency cache
+        if: steps.cargo-target-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $buildRoot = 'target/debug/build'
+          if (Test-Path -LiteralPath $buildRoot -PathType Container) {
+            $workspaceCrates = @(
+              'gpui-proxy',
+              'gpui-proxy-app-service',
+              'gpui-proxy-core-api',
+              'gpui-proxy-core-manager',
+              'gpui-proxy-platform',
+              'gpui-proxy-service',
+              'gpui-proxy-service-ipc',
+              'gpui-proxy-service-setup',
+              'gpui-proxy-subscription'
+            )
+            foreach ($crate in $workspaceCrates) {
+              $dir = Join-Path $buildRoot $crate
+              if (Test-Path -LiteralPath $dir) {
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            Get-ChildItem -LiteralPath $buildRoot -Recurse -Filter '*.pdb' -File -ErrorAction SilentlyContinue |
+              Remove-Item -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Save Cargo CI dependency cache
+        if: steps.cargo-target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            target/debug/build
+            target/.rustc_info.json
+          key: cargo-deps-ci-v2-${{ runner.os }}-debug0-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
   build-verify-package:
     name: Reproducible Windows build and 7-artifact verification
@@ -127,6 +182,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      - name: Exclude build and Cargo directories from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            (Join-Path $HOME '.cargo'),
+            (Join-Path $HOME '.rustup'),
+            $env:TEMP
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Excluded from Windows Defender: $p"
+            } catch {
+              Write-Host "Skipping Defender exclusion for ${p}: $($_.Exception.Message)"
+            }
+          }
+
       - name: Install pinned Rust 1.100.1 MSVC toolchain
         shell: pwsh
         run: |
@@ -136,6 +209,13 @@ jobs:
           rustup default $env:RUST_TOOLCHAIN
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version --verbose
+          $sysroot = (rustc --print sysroot).Trim()
+          $lld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+          if (Test-Path -LiteralPath $lld -PathType Leaf) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "RUSTFLAGS=-C linker-flavor=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Enabled bundled rust-lld for Release build job: $lld"
+          }
 
       - name: Resolve requested release version
         id: req
