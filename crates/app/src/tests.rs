@@ -5,8 +5,15 @@ use gpui_proxy_app_service::{
     ShutdownReport,
 };
 
+use crate::i18n::UiLanguage;
+use crate::pages::connections::model::{
+    manual_ingress_hint_needed, polling_context_note, polling_status_label,
+};
+use crate::state::Page;
 use crate::state::busy::BusyOp;
-use crate::state::exit::{ExitResolution, apply_visibility_flags, resolve_exit_report};
+use crate::state::exit::{
+    ExitResolution, apply_visibility_flags, connection_streams_wanted, resolve_exit_report,
+};
 use crate::state::formatting::{
     accessible_delay_label, format_bytes, overview_delay_presentation,
     resolve_notification_message, sanitize_user_message, validate_http_url, validate_port,
@@ -55,6 +62,64 @@ fn tray_toggle_visibility_pauses_and_resumes_polling() {
     assert!(paused);
     apply_visibility_flags(true, &mut paused, false);
     assert!(!paused);
+}
+
+#[test]
+fn connection_streams_only_run_on_visible_connections_page() {
+    assert!(connection_streams_wanted(Page::Connections, true));
+    assert!(!connection_streams_wanted(Page::Connections, false));
+    for page in Page::ALL.into_iter().filter(|p| *p != Page::Connections) {
+        assert!(!connection_streams_wanted(page, true));
+        assert!(!connection_streams_wanted(page, false));
+    }
+}
+
+#[test]
+fn manual_ingress_hint_only_when_neither_sysproxy_nor_tun_active() {
+    assert!(manual_ingress_hint_needed(false, false));
+    assert!(!manual_ingress_hint_needed(true, false));
+    assert!(!manual_ingress_hint_needed(false, true));
+    assert!(!manual_ingress_hint_needed(true, true));
+}
+
+#[test]
+fn polling_labels_explain_local_scope_in_both_languages() {
+    assert_eq!(
+        polling_status_label(true, 30, UiLanguage::ZhCn),
+        "本地轮询中 · 已完成 30 次"
+    );
+    assert_eq!(
+        polling_status_label(false, 7, UiLanguage::ZhCn),
+        "本地轮询已停止 · 已完成 7 次"
+    );
+    assert_eq!(
+        polling_status_label(true, 30, UiLanguage::EnUs),
+        "Local polling · 30 polls completed"
+    );
+    assert_eq!(
+        polling_status_label(false, 7, UiLanguage::EnUs),
+        "Local polling stopped · 7 polls completed"
+    );
+}
+
+#[test]
+fn polling_context_note_adds_manual_ingress_explanation() {
+    let plain_zh = polling_context_note(true, 2, 5, false, UiLanguage::ZhCn);
+    assert_eq!(plain_zh, "窗口可见 · 显示 2 / 5 个匹配项");
+    assert!(!plain_zh.contains("本地端口"));
+
+    let hinted_zh = polling_context_note(true, 2, 5, true, UiLanguage::ZhCn);
+    assert!(hinted_zh.contains("系统代理与 TUN 未开启"));
+    assert!(hinted_zh.contains("手动接入本地端口"));
+    assert!(hinted_zh.contains("本机回环通信"));
+
+    let hidden_zh = polling_context_note(false, 3, 5, true, UiLanguage::ZhCn);
+    assert!(hidden_zh.starts_with("窗口隐藏 · 已停止轮询"));
+    assert!(hidden_zh.contains("手动接入本地端口"));
+
+    let hinted_en = polling_context_note(true, 2, 5, true, UiLanguage::EnUs);
+    assert!(hinted_en.contains("System proxy & TUN off"));
+    assert!(hinted_en.contains("loopback-only polling"));
 }
 
 #[test]

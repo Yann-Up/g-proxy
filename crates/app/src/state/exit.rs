@@ -45,6 +45,10 @@ pub(crate) fn apply_visibility_flags(visible: bool, poll_paused: &mut bool, hidd
     }
 }
 
+pub(crate) fn connection_streams_wanted(page: Page, window_visible: bool) -> bool {
+    page == Page::Connections && window_visible
+}
+
 impl AppView {
     pub(crate) fn handle_window_close_request(
         &mut self,
@@ -130,6 +134,20 @@ impl AppView {
         self.set_window_visibility(false, true, cx);
     }
 
+    fn bump_stream_sync_seq(&mut self) -> u64 {
+        self.lifecycle.stream_sync_seq = self.lifecycle.stream_sync_seq.wrapping_add(1);
+        self.lifecycle.stream_sync_seq
+    }
+
+    fn stream_sync_current(&self, seq: u64) -> bool {
+        self.lifecycle.stream_sync_seq == seq
+    }
+
+    fn connections_streams_still_wanted(&self, seq: u64) -> bool {
+        self.stream_sync_current(seq)
+            && connection_streams_wanted(self.shell.page, self.lifecycle.window_visible)
+    }
+
     pub(crate) fn set_window_visibility(
         &mut self,
         visible: bool,
@@ -141,6 +159,9 @@ impl AppView {
             &mut self.lifecycle.visibility_poll_paused,
             hidden_to_tray,
         );
+        if !visible {
+            self.bump_stream_sync_seq();
+        }
         if visible {
             let _ = self.lifecycle.visibility_poll_wake.try_send(());
         }
@@ -188,26 +209,46 @@ impl AppView {
             }
         }
         let actor = self.actor.clone();
-        let leave_connections = next != Page::Connections;
+        let stream_seq = self.bump_stream_sync_seq();
         let enter_connections = next == Page::Connections;
         let enter_rules = next == Page::Rules;
         let enter_logs = next == Page::Logs;
-        let traffic_enabled = self.snapshot.streams.traffic.enabled;
-        let memory_enabled = self.snapshot.streams.memory.enabled;
         let logs_enabled = self.snapshot.streams.logs.enabled;
         let core_running = self.snapshot.core.is_running();
         let expect_gen = self.snapshot.core.core_generation.clone();
 
         cx.spawn(async move |this, cx| {
             if enter_connections {
-                let _ = actor.set_connections_page_visible(true).await;
-                if !traffic_enabled {
+                let wanted = this
+                    .update(cx, |this, _| {
+                        this.connections_streams_still_wanted(stream_seq)
+                    })
+                    .unwrap_or(false);
+                if wanted {
+                    let _ = actor.set_connections_page_visible(true).await;
+                }
+                let traffic_wanted = this
+                    .update(cx, |this, _| {
+                        this.connections_streams_still_wanted(stream_seq)
+                    })
+                    .unwrap_or(false);
+                if traffic_wanted && !actor.snapshot().streams.traffic.enabled {
                     let _ = actor.start_stream(StreamKind::Traffic, None).await;
                 }
-                if !memory_enabled {
+                let memory_wanted = this
+                    .update(cx, |this, _| {
+                        this.connections_streams_still_wanted(stream_seq)
+                    })
+                    .unwrap_or(false);
+                if memory_wanted && !actor.snapshot().streams.memory.enabled {
                     let _ = actor.start_stream(StreamKind::Memory, None).await;
                 }
-                if core_running {
+                let refresh_wanted = this
+                    .update(cx, |this, _| {
+                        this.connections_streams_still_wanted(stream_seq)
+                    })
+                    .unwrap_or(false);
+                if refresh_wanted && core_running {
                     let result = actor.refresh_connections().await;
                     let _ = this.update(cx, |this, cx| {
                         match result {
@@ -221,8 +262,25 @@ impl AppView {
                         cx.notify();
                     });
                 }
-            } else if leave_connections {
-                let _ = actor.set_connections_page_visible(false).await;
+            } else {
+                let current = this
+                    .update(cx, |this, _| this.stream_sync_current(stream_seq))
+                    .unwrap_or(false);
+                if current {
+                    let _ = actor.set_connections_page_visible(false).await;
+                }
+                let stop_traffic = this
+                    .update(cx, |this, _| this.stream_sync_current(stream_seq))
+                    .unwrap_or(false);
+                if stop_traffic {
+                    let _ = actor.stop_stream(StreamKind::Traffic).await;
+                }
+                let stop_memory = this
+                    .update(cx, |this, _| this.stream_sync_current(stream_seq))
+                    .unwrap_or(false);
+                if stop_memory {
+                    let _ = actor.stop_stream(StreamKind::Memory).await;
+                }
             }
             if enter_rules && core_running {
                 let result = actor.refresh_rules().await;

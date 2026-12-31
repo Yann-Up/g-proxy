@@ -19,8 +19,11 @@ use crate::components::feedback::error_box;
 use crate::components::primitives::card;
 use crate::components::primitives::pill;
 use crate::components::primitives::stat_card_accent;
-use crate::pages::connections::model::ConnectionNetworkFilter;
-use crate::pages::connections::model::format_rate;
+use crate::i18n;
+use crate::pages::connections::model::{
+    ConnectionNetworkFilter, format_rate, manual_ingress_hint_needed, polling_context_note,
+    polling_status_label,
+};
 use crate::state::AppView;
 use crate::state::PendingClose;
 use crate::state::busy::BusyOp;
@@ -87,17 +90,22 @@ impl AppView {
 
         root = root.child(self.render_traffic_card(window, cx));
 
-        let polling_label = if self.snapshot.visibility.connection_polling {
-            format!(
-                "轮询中 · 已完成 {} 次",
-                self.snapshot.visibility.polls_completed
-            )
-        } else {
-            format!(
-                "轮询已停止 · 已完成 {} 次",
-                self.snapshot.visibility.polls_completed
-            )
-        };
+        let lang = i18n::current_language();
+        let polling_label = polling_status_label(
+            self.snapshot.visibility.connection_polling,
+            self.snapshot.visibility.polls_completed,
+            lang,
+        );
+        let context_note = polling_context_note(
+            self.lifecycle.window_visible,
+            filtered,
+            loaded,
+            manual_ingress_hint_needed(
+                self.snapshot.system_proxy.enabled,
+                crate::tun::presentation::tun_switch_checked(&self.snapshot),
+            ),
+            lang,
+        );
 
         let network_buttons = ConnectionNetworkFilter::ALL.into_iter().map(|filter| {
             let selected = self.connections.conn_network_filter == filter;
@@ -206,6 +214,9 @@ impl AppView {
                         .gap_3()
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
                                 .child(pill(
@@ -225,18 +236,12 @@ impl AppView {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(theme::colors().muted_text))
-                                        .child(if self.lifecycle.window_visible {
-                                            format!(
-                                                "窗口可见 · 显示 {} / {} 个匹配项",
-                                                filtered, loaded
-                                            )
-                                        } else {
-                                            format!("窗口隐藏 · 已停止轮询 · 显示 {filtered} 项")
-                                        }),
+                                        .child(context_note),
                                 ),
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_2()
                                 .child(

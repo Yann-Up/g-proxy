@@ -1,3 +1,4 @@
+use crate::i18n::UiLanguage;
 use crate::state::formatting::format_bytes;
 use std::sync::Arc;
 
@@ -273,6 +274,57 @@ pub(crate) fn format_rate(bytes_per_sec: f64) -> String {
         return "0 B/s".to_owned();
     }
     format!("{}/s", format_bytes(bytes_per_sec.round() as u64))
+}
+
+pub(crate) fn manual_ingress_hint_needed(sysproxy_enabled: bool, tun_active: bool) -> bool {
+    !sysproxy_enabled && !tun_active
+}
+
+pub(crate) fn polling_status_label(
+    polling: bool,
+    polls_completed: u64,
+    lang: UiLanguage,
+) -> String {
+    match (polling, lang) {
+        (true, UiLanguage::ZhCn) => format!("本地轮询中 · 已完成 {polls_completed} 次"),
+        (false, UiLanguage::ZhCn) => format!("本地轮询已停止 · 已完成 {polls_completed} 次"),
+        (true, UiLanguage::EnUs) => {
+            format!("Local polling · {polls_completed} polls completed")
+        }
+        (false, UiLanguage::EnUs) => {
+            format!("Local polling stopped · {polls_completed} polls completed")
+        }
+    }
+}
+
+pub(crate) fn polling_context_note(
+    window_visible: bool,
+    filtered: usize,
+    loaded: usize,
+    show_manual_ingress_hint: bool,
+    lang: UiLanguage,
+) -> String {
+    let base = match (window_visible, lang) {
+        (true, UiLanguage::ZhCn) => format!("窗口可见 · 显示 {filtered} / {loaded} 个匹配项"),
+        (false, UiLanguage::ZhCn) => format!("窗口隐藏 · 已停止轮询 · 显示 {filtered} 项"),
+        (true, UiLanguage::EnUs) => {
+            format!("Window visible · showing {filtered} / {loaded} matches")
+        }
+        (false, UiLanguage::EnUs) => {
+            format!("Window hidden · polling stopped · {filtered} shown")
+        }
+    };
+    if !show_manual_ingress_hint {
+        return base;
+    }
+    match lang {
+        UiLanguage::ZhCn => format!(
+            "{base} · 系统代理与 TUN 未开启，仅统计手动接入本地端口的连接（轮询为本机回环通信，不访问外网）"
+        ),
+        UiLanguage::EnUs => format!(
+            "{base} · System proxy & TUN off: only manual local-port ingress (loopback-only polling, no internet)"
+        ),
+    }
 }
 
 impl ConnectionNetworkFilter {
